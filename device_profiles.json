@@ -1,0 +1,565 @@
+﻿{
+	"devices": [{
+			"model": "mijia.camera.v1",
+			"miss_version": 99999,
+			"full_encrypt": 99999,
+			"video_encoding": {
+				"codec": 0
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 2
+			},
+			"ptz_direction": 0,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.v2",
+			"description": "ipc003",
+			"miss_version": "400",
+			"full_encrypt": "0",
+			"video_encoding": {
+				"codec": 0
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "mijia.camera.v3",
+			"miss_version": 9999999999,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 0
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 2
+			},
+			"ptz_direction": 0,
+			"version": 1
+		},
+		{
+			"model": "mijia.camera.v4",
+			"miss_version": 9999999999,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 2
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.v3",
+			"miss_version": "9999999999",
+			"full_encrypt": "9999999999",
+			"video_encoding": {
+				"codec": 0
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 2
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.v5",
+			"miss_version": "999999999999",
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 2
+			},
+			"ptz_direction": 0,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ipc019",
+			"miss_version": 400,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ipc009",
+			"miss_version": 400,
+			"full_encrypt": 300,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ipc020",
+			"miss_version": 400,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 2,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ipc021",
+			"miss_version": 0,
+			"full_encrypt": 300,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ipc007b",
+			"miss_version": 999999999,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 2
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.v6",
+			"miss_version": 99999999,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 2
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ipc013",
+			"description": "小白智能摄像机青春版013A",
+			"miss_version": 9999999,
+			"full_encrypt": 300,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 2
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ipc016",
+			"miss_version": 400,
+			"full_encrypt": 300,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ip026c",
+			"miss_version": 0,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ipc021",
+			"miss_version": 0,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ip029a",
+			"miss_version": 0,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ipc017",
+			"miss_version": 400,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 0,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.025b02",
+			"miss_version": 0,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ipc019e",
+			"miss_version": 400,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ipc019b",
+			"miss_version": 400,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ipc013d",
+			"miss_version": 400,
+			"full_encrypt": 300,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ipc004b",
+			"miss_version": 400,
+			"full_encrypt": 400,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 2
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.gateway.ipc011",
+			"miss_version": "9999999999999999",
+			"full_encrypt": "9999999999999999",
+			"video_encoding": {
+				"codec": 0
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 2
+			},
+			"ptz_direction": 0,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ipc010",
+			"miss_version": "999999999999",
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 2
+			},
+			"ptz_direction": 0,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.xiaobai",
+			"miss_version": "999999999999",
+			"full_encrypt": "999999999999",
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 2
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.ipc022",
+			"miss_version": 0,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.036a02",
+			"miss_version": 0,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.021e02",
+			"miss_version": 0,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.27a02",
+			"miss_version": 0,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 8000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 0,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.026c02",
+			"miss_version": 0,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		},
+		{
+			"model": "chuangmi.camera.019e04",
+			"miss_version": 0,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		}, 
+		{
+			"model": "chuangmi.camera.021a04",
+			"miss_version": 0,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		}, 
+		{
+			"model": "chuangmi.camera.039a01",
+			"miss_version": 0,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 1,
+			"version": 1
+		}, 
+		{
+			"model": "chuangmi.camera.042a02",
+			"miss_version": 0,
+			"full_encrypt": 0,
+			"video_encoding": {
+				"codec": 1
+			},
+			"audio_encoding": {
+				"codec": 2,
+				"sampleRate": 16000,
+				"sampleSize": 16,
+				"channelCount": 1
+			},
+			"ptz_direction": 2,
+			"version": 1
+		}
+	]
+}

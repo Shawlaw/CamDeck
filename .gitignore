@@ -1,0 +1,41 @@
+# Runtime state & local credentials (never commit)
+config.json
+config.json.*
+.config.json.*.tmp
+go2rtc.yaml
+go2rtc.yaml.*
+.go2rtc.yaml.*.tmp
+.go2rtc-cfg-*.tmp
+app_profile/
+snapshots/
+recordings/
+mpv_shader_cache/
+runtime/
+
+# Prebuilt binaries & native static/shared libraries (reproducible via engine_patch/build_engine.py)
+/bin/go2rtc
+/bin/*.exe
+/bin/*.dll
+/bin/*.dylib
+/bin/*.so
+/bin/*.so.*
+/bin/*.zip
+/ios_native/Vendor/*.a
+
+# Installer, Xcode & local build artifacts
+/build/
+**/.build/
+/dist/
+/logs/
+.venv-mac/
+*.app/
+**/xcuserdata/
+*.xcuserstate
+*.mobileprovision
+*.p12
+
+# Python & OS
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

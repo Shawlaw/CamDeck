@@ -1,0 +1,61 @@
+CamDeck Third-Party Open Source Notices
+=======================================
+
+CamDeck's own source code (Python desktop client, backend, Swift sources,
+and CamDeck patches) is licensed under the MIT License (see LICENSE).
+
+Standalone binary distributions of CamDeck (Windows Setup / Portable and
+macOS .app / .dmg) bundle or dynamically link the following third-party
+open-source components. Their respective licenses apply to those components:
+
+1. go2rtc (MIT License)
+   - Upstream: https://github.com/AlexxIT/go2rtc
+   - Base commit: see engine_patch/BASE_COMMIT
+   - CamDeck modifications: engine_patch/go2rtc_camdeck.patch and
+     engine_patch/new_files/ (reproducible via engine_patch/build_engine.py).
+
+2. Qt / PySide6 (GNU Lesser General Public License v3, LGPLv3)
+   - Website: https://www.qt.io/
+   - Source: https://code.qt.io/
+   - Dynamically linked via shared libraries / frameworks in standalone builds.
+     Users may replace the bundled Qt/PySide6 shared libraries with compatible
+     builds in accordance with LGPLv3.
+
+3. mpv / libmpv (GNU GPLv2+ / LGPLv2.1+)
+   - Website: https://mpv.io/
+   - Source: https://github.com/mpv-player/mpv
+   - Dynamically loaded at runtime via libmpv-2.dll (Windows) or
+     libmpv.2.dylib (macOS).
+   - Windows binary origin: community shinchiro/mpv-winbuild-cmake x86_64
+     releases (https://github.com/shinchiro/mpv-winbuild-cmake).
+   - macOS binary origin: Homebrew `mpv` formula
+     (https://formulae.brew.sh/formula/mpv).
+
+4. FFmpeg and bundled media codec libraries (GNU GPLv2+ / GPLv3 / LGPLv2.1+)
+   - Website: https://ffmpeg.org/
+   - Source: https://ffmpeg.org/download.html
+   - Standalone builds built against stock Homebrew / Windows libmpv packages
+     may include GPL-enabled FFmpeg components and transitive codec libraries
+     such as x264 (https://www.videolan.org/developers/x264.html, GPLv2+),
+     x265 (https://www.videolan.org/developers/x265.html, GPLv2+), and
+     rubberband (https://breakfastquay.com/rubberband/, GPLv2+).
+   - Corresponding source code for all bundled GPL/LGPL components is
+     available from the upstream repositories listed above and via Homebrew
+     formula source archives (`brew fetch --build-from-source mpv ffmpeg`).
+     Where GPLv2/v3 applies to a binary distribution, the distribution as a
+     whole is provided in compliance with the applicable GPL license terms
+     (full license texts: https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt,
+     https://www.gnu.org/licenses/gpl-3.0.txt,
+     https://www.gnu.org/licenses/lgpl-3.0.txt).
+
+5. CPython (Python Software Foundation License v2, PSF-2.0)
+   - Website: https://www.python.org/
+   - Source: https://github.com/python/cpython
+
+6. OpenSSL (Apache License 2.0 / OpenSSL License)
+   - Website: https://www.openssl.org/
+   - Source: https://github.com/openssl/openssl
+
+All trademarks (including Xiaomi, Mi Home, Imilab, Apple, macOS, Windows)
+belong to their respective owners. CamDeck is an independent open-source
+project with no official affiliation.

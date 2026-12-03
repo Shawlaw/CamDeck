@@ -1,0 +1,1144 @@
+import AVFoundation
+import Combine
+import Foundation
+import Photos
+import SwiftUI
+import UIKit
+
+struct RecordingClip: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let url: URL
+    let date: Date
+    let sizeBytes: Int64
+}
+
+enum IOSLayoutMode: String, CaseIterable, Identifiable {
+    case grid4 = "grid-4"
+    case stack2 = "stack-2"
+    case single = "grid-1"
+    case hero = "hero"
+
+    var id: String { rawValue }
+
+    var symbol: String {
+        switch self {
+        case .grid4: return "square.grid.2x2"
+        case .stack2: return "rectangle.split.1x2"
+        case .single: return "rectangle"
+        case .hero: return "rectangle.split.2x1"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .grid4: return "四宫格"
+        case .stack2: return "双屏"
+        case .single: return "单屏"
+        case .hero: return "主副屏"
+        }
+    }
+}
+
+@MainActor
+final class IOSAppStore: ObservableObject {
+    @Published var accounts: [String] = []
+    @Published var selectedAccount: String = ""
+    @Published var region: String = "cn"
+    @Published var cameras: [CameraItem] = []
+    @Published var activeStreams: [String] = []
+    @Published var pausedStreams: Set<String> = []
+    @Published var recordingStreams: Set<String> = []
+
+    let telemetryBus = TelemetryBus()
+
+    @Published var layoutMode: IOSLayoutMode = .grid4
+    @Published var fitMode: VideoFitMode = .fill
+    @Published var smartQuality: Bool = false
+    @Published var maximizedStream: String? = nil
+    @Published var showHUD: Bool = true
+
+    @Published var showPlaybackSheet: Bool = false
+    @Published var clips: [RecordingClip] = []
+    @Published var selectedClip: RecordingClip? = nil
+    @Published var playbackPlayer: AVPlayer? = nil
+    @Published var playbackRate: Float = 1.0
+
+    // MicroSD card timeline playback state (powered by embedded libgo2rtc.a)
+    @Published var sdCameraID: String = ""
+    @Published var sdSegments: [SDTimelineSegment] = []
+    @Published var sdDays: [String] = []
+    @Published var sdSelectedDay: String = ""
+    @Published var sdLoadingTimeline: Bool = false
+    @Published var sdTimelineStartedAt: Double = 0
+    @Published var sdError: String = ""
+    @Published var sdPlaying: Bool = false
+    @Published var sdPaused: Bool = false
+    @Published var sdSpeed: Int = 1
+    @Published var sdCurrentTS: Int = 0
+    @Published var sdTelemetry = StreamTelemetry(connected: false, statusText: "选择时间点开始回看", isError: false)
+
+    @Published var engineReady: Bool = false
+    @Published var bootLoading: Bool = true
+    @Published var bootProgress: Int = 12
+    @Published var bootStageText: String = "正在启动内置流引擎…"
+    @Published var bootPhaseStartedAt: Double = CFAbsoluteTimeGetCurrent()
+    @Published var toastMessage: String = ""
+    @Published var showLoginSheet: Bool = false
+    @Published var showCameraPicker: Bool = false
+
+    let go2rtcPort = 1984
+    let rtspPort = 8554
+    let go2rtc = Go2RTCClient(port: 1984, rtspPort: 8554)
+    let sdPlayer = RTSPStreamPlayer(label: "ios_sd_playback")
+    private var sdActiveStreamName: String = ""
+    private var sdSeekGen: Int = 0
+    private var sdPollTask: Task<Void, Never>? = nil
+    private var players: [String: RTSPStreamPlayer] = [:]
+    private var qualityGen: [String: Int] = [:]
+    private var toastTask: Task<Void, Never>? = nil
+    private var engineStarted = false
+
+    var anyPlaying: Bool {
+        activeStreams.contains { !pausedStreams.contains($0) }
+    }
+
+    func isPaused(_ sid: String) -> Bool {
+        pausedStreams.contains(sid)
+    }
+
+    var docsDir: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+    var privateSupportDir: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent("CamDeck", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var rv = URLResourceValues()
+            rv.isExcludedFromBackup = true
+            var mutableDir = dir
+            try? mutableDir.setResourceValues(rv)
+        }
+        return dir
+    }
+    var configURL: URL { privateSupportDir.appendingPathComponent("config.json") }
+    var go2rtcYamlURL: URL { privateSupportDir.appendingPathComponent("go2rtc.yaml") }
+    var snapshotsDir: URL { docsDir.appendingPathComponent("snapshots") }
+    var recordingsDir: URL { docsDir.appendingPathComponent("recordings") }
+
+    init() {
+        migrateLegacyCredentialsIfNeeded()
+        loadPrefs()
+        Task { await bootstrap() }
+    }
+
+    private func migrateLegacyCredentialsIfNeeded() {
+        let fm = FileManager.default
+        for name in ["config.json", "go2rtc.yaml"] {
+            let legacy = docsDir.appendingPathComponent(name)
+            let dest = privateSupportDir.appendingPathComponent(name)
+            if fm.fileExists(atPath: legacy.path) {
+                if !fm.fileExists(atPath: dest.path) {
+                    try? fm.moveItem(at: legacy, to: dest)
+                } else {
+                    try? fm.removeItem(at: legacy)
+                }
+            }
+        }
+    }
+
+    func showToast(_ msg: String) {
+        toastMessage = msg
+        toastTask?.cancel()
+        toastTask = Task {
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            if !Task.isCancelled {
+                self.toastMessage = ""
+            }
+        }
+    }
+
+    func player(for streamID: String) -> RTSPStreamPlayer {
+        if let existing = players[streamID] { return existing }
+        let p = RTSPStreamPlayer(label: streamID)
+        p.setFitMode(fitMode)
+        p.onTelemetry = { [weak self] t in
+            Task { @MainActor [weak self] in
+                self?.telemetryBus.telemetry[streamID] = t
+            }
+        }
+        players[streamID] = p
+        return p
+    }
+
+    // MARK: - Embedded go2rtc v1.10.0 Engine Lifecycle
+
+    private func updateBootStage(_ pct: Int, _ stage: String) {
+        bootProgress = max(bootProgress, min(100, pct))
+        bootStageText = stage
+        bootPhaseStartedAt = CFAbsoluteTimeGetCurrent()
+    }
+
+    func bootstrap() async {
+        bootLoading = true
+        bootProgress = 12
+        bootStageText = "正在启动内置流引擎…"
+        bootPhaseStartedAt = CFAbsoluteTimeGetCurrent()
+        defer { bootLoading = false }
+
+        syncYamlFromConfigIfNeeded()
+        startEmbeddedEngineIfNeeded()
+        for _ in 0..<40 {
+            if await isGo2RTCReady() {
+                engineReady = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+        guard engineReady else {
+            showToast("内置流引擎启动超时")
+            return
+        }
+        updateBootStage(48, "正在读取本地小米账号…")
+        await loadAccounts()
+        if !selectedAccount.isEmpty {
+            updateBootStage(70, "正在同步摄像机列表…")
+            await loadCameras()
+        } else {
+            showLoginSheet = true
+        }
+        updateBootStage(100, "准备就绪")
+        refreshLocalClips()
+    }
+
+    private func yamlQuote(_ s: String) -> String {
+        let escaped = s
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+        return "\"\(escaped)\""
+    }
+
+    private func uniqueFileURL(in dir: URL, stem: String, ext: String) -> URL {
+        let fm = FileManager.default
+        var candidate = dir.appendingPathComponent("\(stem).\(ext)")
+        var idx = 1
+        while fm.fileExists(atPath: candidate.path) {
+            candidate = dir.appendingPathComponent("\(stem)_\(idx).\(ext)")
+            idx += 1
+        }
+        return candidate
+    }
+
+    private func syncYamlFromConfigIfNeeded() {
+        let fm = FileManager.default
+        if let cfg = readConfigDict(), let accs = cfg["accounts"] as? [String: Any], !accs.isEmpty {
+            var yaml = "api:\n  listen: \"127.0.0.1:\(go2rtcPort)\"\nrtsp:\n  listen: \"127.0.0.1:\(rtspPort)\"\nlog:\n  level: info\nxiaomi:\n"
+            for (k, v) in accs {
+                if let d = v as? [String: Any], let pt = d["passToken"] as? String, !pt.isEmpty {
+                    yaml += "  \(yamlQuote(k)): \(yamlQuote(pt))\n"
+                }
+            }
+            yaml += "streams: {}\n"
+            if let data = yaml.data(using: .utf8) {
+                try? data.write(to: go2rtcYamlURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
+        } else if !fm.fileExists(atPath: go2rtcYamlURL.path) {
+            let emptyYaml = "api:\n  listen: \"127.0.0.1:\(go2rtcPort)\"\nrtsp:\n  listen: \"127.0.0.1:\(rtspPort)\"\nlog:\n  level: info\nstreams: {}\n"
+            if let data = emptyYaml.data(using: .utf8) {
+                try? data.write(to: go2rtcYamlURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
+        }
+    }
+
+    private func startEmbeddedEngineIfNeeded() {
+        guard !engineStarted else { return }
+        engineStarted = true
+        let yamlPath = go2rtcYamlURL.path
+        DispatchQueue.global(qos: .userInitiated).async {
+            yamlPath.withCString { cstr in
+                _ = Go2RTCStart(UnsafeMutablePointer(mutating: cstr))
+            }
+        }
+    }
+
+    private func isGo2RTCReady() async -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:\(go2rtcPort)/api") else { return false }
+        var req = URLRequest(url: url, timeoutInterval: 1.2)
+        req.httpMethod = "GET"
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            return (resp as? HTTPURLResponse)?.statusCode == 200
+        } catch {
+            return false
+        }
+    }
+
+    private var recoveringListeners = false
+
+    func handleScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .background:
+            for sid in activeStreams where !pausedStreams.contains(sid) {
+                pauseStream(sid)
+            }
+            if sdPlaying {
+                Task { await stopSDPlayback() }
+            }
+        case .active:
+            guard !recoveringListeners else { return }
+            recoveringListeners = true
+            Task { [weak self] in
+                guard let self else { return }
+                defer { self.recoveringListeners = false }
+                // Always verify BOTH HTTP (:1984) and RTSP (:8554) listeners on foreground return
+                // because iOS can reclaim the RTSP listener even while an HTTP keep-alive probe succeeds.
+                let rc: Int32 = await Task.detached(priority: .userInitiated) {
+                    Go2RTCEnsureListeners()
+                }.value
+                if rc == 0 {
+                    for _ in 0..<20 {
+                        if await self.isGo2RTCReady() {
+                            self.engineReady = true
+                            return
+                        }
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                    }
+                }
+                self.engineReady = false
+            }
+        default:
+            break
+        }
+    }
+
+    // MARK: - Accounts & Cameras
+
+    func loadAccounts() async {
+        var uidSet = Set<String>()
+        if let url = URL(string: "http://127.0.0.1:\(go2rtcPort)/api/xiaomi") {
+            if let (data, resp) = try? await URLSession.shared.data(from: url),
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any] {
+                for item in arr { uidSet.insert("\(item)") }
+            }
+        }
+        if let cfg = readConfigDict(), let accs = cfg["accounts"] as? [String: Any] {
+            for k in accs.keys { uidSet.insert(k) }
+        }
+        let sorted = uidSet.sorted()
+        accounts = sorted
+        if selectedAccount.isEmpty || !sorted.contains(selectedAccount) {
+            selectedAccount = sorted.first ?? ""
+        }
+    }
+
+    func loadCameras() async {
+        guard !selectedAccount.isEmpty else {
+            cameras = []
+            return
+        }
+        guard var comps = URLComponents(string: "http://127.0.0.1:\(go2rtcPort)/api/xiaomi") else { return }
+        comps.queryItems = [
+            URLQueryItem(name: "id", value: selectedAccount),
+            URLQueryItem(name: "region", value: region),
+        ]
+        guard let url = comps.url else { return }
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(from: url)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let sources = root["sources"] as? [[String: Any]] else {
+                showToast("获取摄像机列表失败，请检查账号或网络")
+                return
+            }
+
+            var loaded: [CameraItem] = []
+            for (idx, src) in sources.enumerated() {
+                let rawURL = src["url"] as? String ?? ""
+                let name = (src["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Camera \(idx + 1)"
+                let uComps = URLComponents(string: rawURL)
+                let qMap = Dictionary(uniqueKeysWithValues: (uComps?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+                let did = qMap["did"] ?? ""
+                let model = qMap["model"] ?? ""
+                let ip = uComps?.host ?? ""
+                let sid = did.isEmpty ? "cam_\(idx + 1)" : "cam_\(did)"
+                loaded.append(CameraItem(
+                    id: sid,
+                    name: name,
+                    did: did,
+                    model: model,
+                    localIP: ip,
+                    online: true,
+                    baseURL: rawURL,
+                    subtype: "sd",
+                    rtspURL: "rtsp://127.0.0.1:\(rtspPort)/\(sid)"
+                ))
+            }
+
+            // Pick up to 4 online cameras (prefer chuangmi.camera models)
+            let saved = savedActiveStreams().filter { id in loaded.contains(where: { $0.id == id }) }
+            let defaultPick: [String]
+            if !activeStreams.isEmpty {
+                defaultPick = activeStreams.filter { id in loaded.contains(where: { $0.id == id }) }
+            } else if !saved.isEmpty {
+                defaultPick = saved
+            } else {
+                let camsOnly = loaded.filter { $0.model.contains("camera") }
+                let sourceList = camsOnly.isEmpty ? loaded : camsOnly
+                defaultPick = Array(sourceList.prefix(4).map(\.id))
+            }
+
+            let existingStreams = await fetchExistingGo2RTCStreams()
+            if bootLoading {
+                updateBootStage(86, "正在注册摄像机通道…")
+            }
+            for i in loaded.indices {
+                let sid = loaded[i].id
+                let desired: String
+                if smartQuality, let pos = defaultPick.firstIndex(of: sid) {
+                    desired = (pos == 0) ? "hd" : "sd"
+                } else {
+                    desired = "hd"
+                }
+                loaded[i].subtype = desired
+                let regURL = buildStreamURL(base: loaded[i].baseURL, subtype: desired)
+                if existingStreams[sid] != [regURL] {
+                    await registerGo2RTCStream(name: sid, src: regURL)
+                }
+            }
+
+            cameras = loaded
+            if activeStreams.isEmpty {
+                activeStreams = defaultPick
+                pausedStreams = Set(defaultPick)
+                for sid in activeStreams {
+                    telemetryBus.telemetry[sid] = StreamTelemetry(connected: false, statusText: "点击播放", isError: false)
+                }
+            }
+            savePrefs()
+        } catch {
+            showToast("加载设备失败: \(error.localizedDescription)")
+        }
+    }
+
+    private func buildStreamURL(base: String, subtype: String) -> String {
+        guard var comps = URLComponents(string: base) else { return base }
+        var items = (comps.queryItems ?? []).filter { $0.name != "subtype" }
+        let wireSub = (subtype == "hd") ? "4" : subtype
+        if wireSub != "auto" {
+            items.append(URLQueryItem(name: "subtype", value: wireSub))
+        }
+        comps.queryItems = items
+        return comps.string ?? base
+    }
+
+    private func fetchExistingGo2RTCStreams() async -> [String: [String]] {
+        guard let url = URL(string: "http://127.0.0.1:\(go2rtcPort)/api/streams") else { return [:] }
+        var req = URLRequest(url: url, timeoutInterval: 3)
+        req.httpMethod = "GET"
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        var out: [String: [String]] = [:]
+        for (k, v) in root {
+            if let obj = v as? [String: Any], let prods = obj["producers"] as? [[String: Any]] {
+                out[k] = prods.compactMap { $0["url"] as? String }
+            }
+        }
+        return out
+    }
+
+    @discardableResult
+    private func registerGo2RTCStream(name: String, src: String) async -> Bool {
+        if var delComps = URLComponents(string: "http://127.0.0.1:\(go2rtcPort)/api/streams") {
+            delComps.queryItems = [URLQueryItem(name: "src", value: name)]
+            if let delURL = delComps.url {
+                var delReq = URLRequest(url: delURL, timeoutInterval: 5)
+                delReq.httpMethod = "DELETE"
+                _ = try? await URLSession.shared.data(for: delReq)
+            }
+        }
+        guard var putComps = URLComponents(string: "http://127.0.0.1:\(go2rtcPort)/api/streams") else { return false }
+        putComps.queryItems = [
+            URLQueryItem(name: "name", value: name),
+            URLQueryItem(name: "src", value: src),
+        ]
+        guard let putURL = putComps.url else { return false }
+        var req = URLRequest(url: putURL, timeoutInterval: 5)
+        req.httpMethod = "PUT"
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            return (200..<300).contains(code)
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: - Stream Control
+
+    func startStream(_ sid: String) {
+        guard let cam = cameras.first(where: { $0.id == sid }) else { return }
+        pausedStreams.remove(sid)
+        telemetryBus.telemetry[sid] = StreamTelemetry(
+            connected: false,
+            statusText: "连接中",
+            isError: false,
+            progress: 12,
+            stageText: "正在连接摄像机…",
+            phaseStartedAt: CFAbsoluteTimeGetCurrent()
+        )
+        let p = player(for: sid)
+        p.setFitMode(fitMode)
+        p.start(url: cam.rtspURL)
+    }
+
+    func stopStream(_ sid: String) {
+        if recordingStreams.contains(sid) {
+            finishRecording(sid, notifyEmpty: false)
+        }
+        players[sid]?.stop()
+        players.removeValue(forKey: sid)
+        telemetryBus.telemetry.removeValue(forKey: sid)
+    }
+
+    func pauseStream(_ sid: String) {
+        guard activeStreams.contains(sid), !pausedStreams.contains(sid) else { return }
+        if recordingStreams.contains(sid) {
+            finishRecording(sid, notifyEmpty: false)
+        }
+        pausedStreams.insert(sid)
+        players[sid]?.stop()
+        telemetryBus.telemetry[sid] = StreamTelemetry(connected: false, statusText: "已待机", isError: false)
+    }
+
+    func playStream(_ sid: String) {
+        guard cameras.contains(where: { $0.id == sid }) else { return }
+        if !activeStreams.contains(sid) {
+            activeStreams.append(sid)
+        }
+        pausedStreams.remove(sid)
+        startStream(sid)
+        savePrefs()
+    }
+
+    func toggleStreamPause(_ sid: String) {
+        if pausedStreams.contains(sid) {
+            playStream(sid)
+        } else {
+            pauseStream(sid)
+        }
+    }
+
+    func toggleAllPlayback() {
+        guard !activeStreams.isEmpty else { return }
+        if anyPlaying {
+            for sid in activeStreams {
+                pauseStream(sid)
+            }
+            showToast("全部画面已待机")
+        } else {
+            for sid in activeStreams {
+                playStream(sid)
+            }
+            showToast("正在播放全部画面")
+        }
+    }
+
+    func promotePrimary(_ sid: String, notify: Bool = true) {
+        guard let cam = cameras.first(where: { $0.id == sid }) else { return }
+        if let idx = activeStreams.firstIndex(of: sid) {
+            if idx == 0 { return }
+            let oldPrimary = activeStreams[0]
+            activeStreams[0] = sid
+            activeStreams[idx] = oldPrimary
+            if smartQuality {
+                Task {
+                    await switchQuality(sid, to: "hd", notify: false)
+                    await switchQuality(oldPrimary, to: "sd", notify: false)
+                }
+            }
+        } else {
+            if layoutMode == .single, let first = activeStreams.first {
+                activeStreams.removeAll()
+                stopStream(first)
+                pausedStreams.remove(first)
+            }
+            activeStreams.insert(sid, at: 0)
+            pausedStreams.insert(sid)
+            telemetryBus.telemetry[sid] = StreamTelemetry(connected: false, statusText: "点击播放", isError: false)
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        savePrefs()
+        if notify {
+            showToast("已将「\(cam.name)」设为主屏")
+        }
+    }
+
+    func toggleCamera(_ sid: String) {
+        if let idx = activeStreams.firstIndex(of: sid) {
+            activeStreams.remove(at: idx)
+            pausedStreams.remove(sid)
+            stopStream(sid)
+            if maximizedStream == sid { maximizedStream = nil }
+        } else {
+            if layoutMode == .single, let first = activeStreams.first {
+                activeStreams.removeAll()
+                pausedStreams.remove(first)
+                stopStream(first)
+            }
+            activeStreams.append(sid)
+            pausedStreams.insert(sid)
+            telemetryBus.telemetry[sid] = StreamTelemetry(connected: false, statusText: "点击播放", isError: false)
+        }
+        savePrefs()
+    }
+
+    func removeCamera(_ sid: String) {
+        guard let idx = activeStreams.firstIndex(of: sid) else { return }
+        activeStreams.remove(at: idx)
+        pausedStreams.remove(sid)
+        stopStream(sid)
+        if maximizedStream == sid { maximizedStream = nil }
+        savePrefs()
+    }
+
+    func toggleMaximize(_ sid: String) {
+        if maximizedStream == sid {
+            maximizedStream = nil
+        } else {
+            maximizedStream = sid
+            if smartQuality {
+                Task { await switchQuality(sid, to: "hd", notify: false) }
+            }
+        }
+    }
+
+    func cycleFitMode() {
+        let all = VideoFitMode.allCases
+        let nextIdx = ((all.firstIndex(of: fitMode) ?? 0) + 1) % all.count
+        fitMode = all[nextIdx]
+        for p in players.values { p.setFitMode(fitMode) }
+        savePrefs()
+        showToast("画面模式：\(fitMode.label)")
+    }
+
+    func setLayout(_ mode: IOSLayoutMode) {
+        layoutMode = mode
+        maximizedStream = nil
+        savePrefs()
+    }
+
+    func switchQuality(_ sid: String, to subtype: String, notify: Bool = true) async {
+        guard let camIdx = cameras.firstIndex(where: { $0.id == sid }) else { return }
+        let gen = (qualityGen[sid] ?? 0) + 1
+        qualityGen[sid] = gen
+        let base = cameras[camIdx].baseURL
+        let ok = await registerGo2RTCStream(name: sid, src: buildStreamURL(base: base, subtype: subtype))
+        guard qualityGen[sid] == gen else { return }
+        if ok {
+            cameras[camIdx].subtype = subtype
+            if !pausedStreams.contains(sid) {
+                startStream(sid)
+            }
+            if notify {
+                showToast("\(cameras[camIdx].name) · \(subtype.uppercased())")
+            }
+        }
+    }
+
+    func reconnect(_ sid: String) {
+        startStream(sid)
+        showToast("正在重连...")
+    }
+
+    // MARK: - Snapshot to Photos & Zero-CPU Recording
+
+    func takeSnapshot(_ sid: String) async {
+        guard let p = players[sid] else {
+            showToast("抓拍失败：画面未就绪")
+            return
+        }
+        let camName = cameras.first(where: { $0.id == sid })?.name ?? sid
+        let cgImg: CGImage? = await Task.detached(priority: .userInitiated) {
+            p.captureLatestFrameCGImage()
+        }.value
+        guard let cgImg else {
+            showToast("抓拍失败：请等待画面出帧")
+            return
+        }
+        let image = UIImage(cgImage: cgImg)
+
+        // 1. Always save locally to Documents/snapshots/ (visible in iOS Files app)
+        var localSaved = false
+        try? FileManager.default.createDirectory(at: snapshotsDir, withIntermediateDirectories: true)
+        let localURL = uniqueFileURL(in: snapshotsDir, stem: "\(sanitizeName(camName))_\(timestampString())", ext: "jpg")
+        if let jpg = image.jpegData(compressionQuality: 0.92) {
+            do {
+                try jpg.write(to: localURL, options: .atomic)
+                localSaved = true
+            } catch {
+                localSaved = false
+            }
+        }
+
+        // 2. Also save to iOS Photos Library
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        if status == .authorized || status == .limited {
+            do {
+                let saveFromFile = localSaved
+                try await PHPhotoLibrary.shared().performChanges {
+                    if saveFromFile {
+                        PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: localURL)
+                    } else {
+                        PHAssetChangeRequest.creationRequestForAsset(from: image)
+                    }
+                }
+                showToast(localSaved ? "截图已保存（本地 + 相册）" : "截图已保存到相册")
+            } catch {
+                showToast(localSaved ? "截图已存本地（写入相册失败）" : "保存相册失败：\(error.localizedDescription)")
+            }
+        } else {
+            showToast(localSaved ? "截图已保存到「文件/CamDeck」（相册未授权）" : "请在系统设置允许写入相册")
+        }
+    }
+
+    private func finishRecording(_ sid: String, notifyEmpty: Bool = true) {
+        guard recordingStreams.contains(sid), let p = players[sid] else { return }
+        recordingStreams.remove(sid)
+        var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "CamDeckFinalizeRecording") {
+            if bgTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskID)
+                bgTaskID = .invalid
+            }
+        }
+        p.stopRecording { [weak self] savedURL in
+            Task { @MainActor [weak self] in
+                defer {
+                    if bgTaskID != .invalid {
+                        UIApplication.shared.endBackgroundTask(bgTaskID)
+                        bgTaskID = .invalid
+                    }
+                }
+                guard let self else { return }
+                guard let savedURL else {
+                    if notifyEmpty {
+                        self.showToast("录像失败：未录到有效画面")
+                    }
+                    return
+                }
+                self.refreshLocalClips()
+                let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+                if status == .authorized || status == .limited {
+                    do {
+                        try await PHPhotoLibrary.shared().performChanges {
+                            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: savedURL)
+                        }
+                        self.showToast("录像已保存（本地 + 相册）")
+                    } catch {
+                        self.showToast("录像已存本地（写相册失败）")
+                    }
+                } else {
+                    self.showToast("录像已存本地「回看」（相册未授权）")
+                }
+            }
+        }
+    }
+
+    func toggleRecording(_ sid: String) {
+        guard let cam = cameras.first(where: { $0.id == sid }) else { return }
+        let p = player(for: sid)
+        if recordingStreams.contains(sid) {
+            finishRecording(sid, notifyEmpty: true)
+        } else {
+            try? FileManager.default.createDirectory(at: recordingsDir, withIntermediateDirectories: true)
+            let outURL = uniqueFileURL(in: recordingsDir, stem: "\(sanitizeName(cam.name))_\(timestampString())", ext: "mp4")
+            if p.startRecording(to: outURL) {
+                recordingStreams.insert(sid)
+                showToast("开始录像")
+            } else {
+                showToast("请等待出帧后再录像")
+            }
+        }
+    }
+
+    func refreshLocalClips() {
+        var found: [RecordingClip] = []
+        let fm = FileManager.default
+        if let items = try? fm.contentsOfDirectory(at: recordingsDir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey], options: [.skipsHiddenFiles]) {
+            for u in items where ["mp4", "mov"].contains(u.pathExtension.lowercased()) {
+                let vals = try? u.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                found.append(RecordingClip(
+                    id: u.path,
+                    name: u.lastPathComponent,
+                    url: u,
+                    date: vals?.contentModificationDate ?? Date(),
+                    sizeBytes: Int64(vals?.fileSize ?? 0)
+                ))
+            }
+        }
+        clips = found.sorted { $0.date > $1.date }
+    }
+
+    func playClip(_ clip: RecordingClip) {
+        selectedClip = clip
+        let avp = AVPlayer(url: clip.url)
+        avp.automaticallyWaitsToMinimizeStalling = false
+        playbackPlayer = avp
+        avp.play()
+        avp.rate = playbackRate
+    }
+
+    func closeClipPlayer() {
+        playbackPlayer?.pause()
+        playbackPlayer = nil
+        selectedClip = nil
+    }
+
+    // MARK: - MicroSD Card Timeline Playback (Embedded libgo2rtc.a)
+
+    private static let sdDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
+
+    func openSDPlaybackIfNeeded() async {
+        let targetSID: String
+        if !sdCameraID.isEmpty && cameras.contains(where: { $0.id == sdCameraID }) {
+            targetSID = sdCameraID
+        } else if let firstActive = activeStreams.first, cameras.contains(where: { $0.id == firstActive }) {
+            targetSID = firstActive
+        } else {
+            targetSID = cameras.first?.id ?? ""
+        }
+        guard !targetSID.isEmpty else { return }
+        if sdCameraID != targetSID || sdSegments.isEmpty {
+            await loadSDTimeline(for: targetSID)
+        }
+    }
+
+    func loadSDTimeline(for sid: String) async {
+        await stopSDPlayback()
+        sdCameraID = sid
+        sdSegments = []
+        sdDays = []
+        sdSelectedDay = ""
+        sdError = ""
+        sdCurrentTS = 0
+        guard let cam = cameras.first(where: { $0.id == sid }), !cam.baseURL.isEmpty else {
+            sdError = "未找到该摄像机的连接地址"
+            return
+        }
+        sdLoadingTimeline = true
+        sdTimelineStartedAt = CFAbsoluteTimeGetCurrent()
+        defer { sdLoadingTimeline = false }
+        do {
+            let segs = try await go2rtc.fetchSDTimeline(baseURL: cam.baseURL, timeout: 24)
+            guard sdCameraID == sid else { return }
+            sdSegments = segs
+            var seenDays = Set<String>()
+            for seg in segs {
+                let startDay = Self.sdDayFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(seg.start)))
+                seenDays.insert(startDay)
+                let endInclusive = max(seg.start, seg.end - 1)
+                let endDay = Self.sdDayFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(endInclusive)))
+                seenDays.insert(endDay)
+            }
+            let orderedDays = seenDays.sorted(by: >)
+            sdDays = orderedDays
+            sdSelectedDay = orderedDays.first ?? ""
+            if segs.isEmpty {
+                sdError = "该摄像机 SD 卡暂无录像片段"
+            }
+        } catch {
+            guard sdCameraID == sid else { return }
+            sdError = "读取 SD 卡时间轴失败：\(error.localizedDescription)"
+        }
+    }
+
+    func sdSegmentsForSelectedDay() -> [SDTimelineSegment] {
+        guard let bounds = sdSelectedDayBounds() else { return [] }
+        return sdSegments.filter { $0.end > bounds.start && $0.start < bounds.end }
+    }
+
+    func sdSelectedDayBounds() -> (start: Int, end: Int)? {
+        guard !sdSelectedDay.isEmpty,
+              let dayStartDate = Self.sdDayFormatter.date(from: sdSelectedDay) else {
+            return nil
+        }
+        let cal = Calendar.current
+        let startOfDay = cal.startOfDay(for: dayStartDate)
+        let nextDay = cal.date(byAdding: .day, value: 1, to: startOfDay) ?? startOfDay.addingTimeInterval(86400)
+        return (Int(startOfDay.timeIntervalSince1970), Int(nextDay.timeIntervalSince1970))
+    }
+
+    func seekSDPlayback(to timestamp: Int, speed: Int? = nil) async {
+        guard let cam = cameras.first(where: { $0.id == sdCameraID }), !cam.baseURL.isEmpty else { return }
+        let validSpeed: Int
+        if let sp = speed, [1, 4, 16].contains(sp) {
+            validSpeed = sp
+        } else {
+            validSpeed = [1, 4, 16].contains(sdSpeed) ? sdSpeed : 1
+        }
+        sdSeekGen += 1
+        let myGen = sdSeekGen
+        let hadPrevious = sdPlaying
+        sdSpeed = validSpeed
+        sdCurrentTS = timestamp
+        sdPaused = false
+        sdPlaying = true
+        sdError = ""
+        sdTelemetry = StreamTelemetry(
+            connected: false,
+            statusText: validSpeed > 1 ? "加载回看 (\(validSpeed)×)…" : "加载回看…",
+            isError: false,
+            progress: 12,
+            stageText: validSpeed > 1 ? "正在请求回看流 (\(validSpeed)×)…" : "正在请求回看流…",
+            phaseStartedAt: CFAbsoluteTimeGetCurrent()
+        )
+        sdPollTask?.cancel()
+        sdPollTask = nil
+
+        // Clean up prior transient SD stream so camera CS2 playback slot is freed cleanly
+        let prevName = sdActiveStreamName
+        sdActiveStreamName = ""
+        if !prevName.isEmpty {
+            await go2rtc.deleteStream(name: prevName)
+            try? await Task.sleep(nanoseconds: 180_000_000)
+        }
+        guard sdSeekGen == myGen else { return }
+
+        let srcURL = go2rtc.buildDirectSDSourceURL(base: cam.baseURL, timestamp: timestamp, speed: validSpeed)
+        let streamName = "sd_\(cam.id)_\(myGen)"
+        let ok = await go2rtc.patchTransientStream(name: streamName, src: srcURL)
+        guard sdSeekGen == myGen else {
+            await go2rtc.deleteStream(name: streamName)
+            return
+        }
+        guard ok else {
+            sdPlayer.stop(keepLastFrame: true)
+            sdPlaying = false
+            sdError = "无法启动回看流"
+            return
+        }
+        sdActiveStreamName = streamName
+        sdPlayer.setFitMode(.fit)
+        sdPlayer.onTelemetry = { [weak self] t in
+            Task { @MainActor [weak self] in
+                guard let self, self.sdSeekGen == myGen else { return }
+                self.sdTelemetry = t
+            }
+        }
+        sdPlayer.start(url: go2rtc.rtspURL(for: streamName), keepLastFrame: hadPrevious)
+
+        // Poll engine playback position every 700ms to keep timeline cursor synced
+        let did = cam.did
+        sdPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                guard let self, !Task.isCancelled, self.sdSeekGen == myGen, self.sdPlaying, !self.sdPaused else { break }
+                if let st = await self.go2rtc.fetchSDPlaybackStatus(did: did) {
+                    guard !Task.isCancelled, self.sdSeekGen == myGen, self.sdPlaying, !self.sdPaused else { break }
+                    if st.active, st.isPlayback, st.timestamp > 1_000_000_000 {
+                        self.sdCurrentTS = st.timestamp
+                    }
+                }
+            }
+        }
+    }
+
+    func toggleSDPause() async {
+        guard sdPlaying || sdPaused else { return }
+        if !sdPaused {
+            sdPaused = true
+            sdPollTask?.cancel()
+            sdPollTask = nil
+            sdPlayer.stop(keepLastFrame: true)
+            let prev = sdActiveStreamName
+            sdActiveStreamName = ""
+            if !prev.isEmpty {
+                await go2rtc.deleteStream(name: prev)
+            }
+            sdTelemetry = StreamTelemetry(connected: false, statusText: "已暂停", isError: false)
+        } else if sdCurrentTS > 0 {
+            await seekSDPlayback(to: sdCurrentTS, speed: sdSpeed)
+        }
+    }
+
+    func setSDSpeed(_ speed: Int) async {
+        guard [1, 4, 16].contains(speed) else { return }
+        sdSpeed = speed
+        if sdPlaying && !sdPaused && sdCurrentTS > 0 {
+            await seekSDPlayback(to: sdCurrentTS, speed: speed)
+        }
+    }
+
+    func stopSDPlayback() async {
+        sdSeekGen += 1
+        sdPollTask?.cancel()
+        sdPollTask = nil
+        sdPlaying = false
+        sdPaused = false
+        sdPlayer.stop(keepLastFrame: false)
+        sdTelemetry = StreamTelemetry(connected: false, statusText: "选择时间点开始回看", isError: false)
+        let prev = sdActiveStreamName
+        sdActiveStreamName = ""
+        if !prev.isEmpty {
+            await go2rtc.deleteStream(name: prev)
+        }
+    }
+
+    // MARK: - Account Login & Config
+
+    func saveTokenAccount(uid: String, passToken: String) async {
+        let trimmedUID = uid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTok = passToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedUID.isEmpty, !trimmedTok.isEmpty else {
+            showToast("请填写小米 User ID 和 passToken")
+            return
+        }
+        var cfg = readConfigDict() ?? ["accounts": [:], "region": region]
+        var accs = (cfg["accounts"] as? [String: Any]) ?? [:]
+        accs[trimmedUID] = ["userId": trimmedUID, "passToken": trimmedTok, "updated_at": Date().timeIntervalSince1970]
+        cfg["accounts"] = accs
+        cfg["region"] = region
+        writeConfigDict(cfg)
+
+        // Hot-reload token via Go API (single writer to go2rtc.yaml once engine is running).
+        if !engineReady {
+            syncYamlFromConfigIfNeeded()
+        }
+        if let url = URL(string: "http://127.0.0.1:\(go2rtcPort)/api/xiaomi") {
+            var comps = URLComponents()
+            comps.queryItems = [
+                URLQueryItem(name: "userId", value: trimmedUID),
+                URLQueryItem(name: "passToken", value: trimmedTok),
+            ]
+            var req = URLRequest(url: url, timeoutInterval: 5)
+            req.httpMethod = "POST"
+            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            req.httpBody = comps.percentEncodedQuery?.data(using: .utf8)
+            _ = try? await URLSession.shared.data(for: req)
+        }
+        selectedAccount = trimmedUID
+        showLoginSheet = false
+        showToast("已保存账号，正在加载设备...")
+        await loadAccounts()
+        await loadCameras()
+    }
+
+    func switchAccount(_ uid: String) async {
+        guard !uid.isEmpty, uid != selectedAccount else { return }
+        for sid in activeStreams { stopStream(sid) }
+        activeStreams = []
+        pausedStreams = []
+        maximizedStream = nil
+        selectedAccount = uid
+        savePrefs()
+        await loadCameras()
+        showToast("已切换账号 \(uid)")
+    }
+
+    func setRegion(_ newRegion: String) async {
+        guard newRegion != region else { return }
+        region = newRegion
+        savePrefs()
+        if !selectedAccount.isEmpty {
+            await loadCameras()
+        }
+    }
+
+    func deleteAccount(_ uid: String) async {
+        var cfg = readConfigDict() ?? ["accounts": [:], "region": region]
+        var accs = (cfg["accounts"] as? [String: Any]) ?? [:]
+        accs.removeValue(forKey: uid)
+        cfg["accounts"] = accs
+        writeConfigDict(cfg)
+        if !engineReady {
+            syncYamlFromConfigIfNeeded()
+        }
+
+        if var comps = URLComponents(string: "http://127.0.0.1:\(go2rtcPort)/api/xiaomi") {
+            comps.queryItems = [URLQueryItem(name: "id", value: uid)]
+            if let url = comps.url {
+                var req = URLRequest(url: url, timeoutInterval: 5)
+                req.httpMethod = "DELETE"
+                _ = try? await URLSession.shared.data(for: req)
+            }
+        }
+        if selectedAccount == uid {
+            for sid in activeStreams { stopStream(sid) }
+            activeStreams = []
+            pausedStreams = []
+            cameras = []
+            selectedAccount = ""
+        }
+        await loadAccounts()
+        if !selectedAccount.isEmpty {
+            await loadCameras()
+        }
+        showToast("已移除账号 \(uid)")
+    }
+
+    private func readConfigDict() -> [String: Any]? {
+        guard let data = try? Data(contentsOf: configURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return obj
+    }
+
+    private func writeConfigDict(_ dict: [String: Any]) {
+        if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]) {
+            try? data.write(to: configURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
+
+    private func savedActiveStreams() -> [String] {
+        guard let cfg = readConfigDict(),
+              let prefs = cfg["ios_prefs"] as? [String: Any],
+              let list = prefs["active_streams"] as? [String] else { return [] }
+        return list
+    }
+
+    private func loadPrefs() {
+        guard let cfg = readConfigDict() else { return }
+        if let reg = cfg["region"] as? String, !reg.isEmpty { region = reg }
+        if let prefs = cfg["ios_prefs"] as? [String: Any] {
+            if let lm = prefs["layout"] as? String, let m = IOSLayoutMode(rawValue: lm) { layoutMode = m }
+            if let fm = prefs["fit_mode"] as? String, let m = VideoFitMode(rawValue: fm) { fitMode = m }
+            if let sq = prefs["smart_quality"] as? Bool { smartQuality = sq }
+        }
+    }
+
+    private func savePrefs() {
+        var cfg = readConfigDict() ?? ["accounts": [:], "region": region]
+        cfg["region"] = region
+        cfg["ios_prefs"] = [
+            "layout": layoutMode.rawValue,
+            "fit_mode": fitMode.rawValue,
+            "smart_quality": smartQuality,
+            "active_streams": activeStreams,
+        ]
+        writeConfigDict(cfg)
+    }
+
+    private func sanitizeName(_ s: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-"))
+        let cleaned = s.unicodeScalars.map { allowed.contains($0) || $0.value >= 0x4E00 ? Character($0) : "_" }
+        return String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+    }
+
+    private func timestampString() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd_HHmmss"
+        return f.string(from: Date())
+    }
+}
