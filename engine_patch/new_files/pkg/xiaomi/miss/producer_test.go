@@ -300,3 +300,77 @@ func TestHasActiveVideoSenderConcurrentWithGetTrackRace(t *testing.T) {
 	}
 	<-done
 }
+
+type captureCmdConn struct {
+	fakeConn
+	cmds []struct {
+		id   uint32
+		data []byte
+	}
+}
+
+func (c *captureCmdConn) WriteCommand(id uint32, data []byte) error {
+	cp := append([]byte(nil), data...)
+	c.cmds = append(c.cmds, struct {
+		id   uint32
+		data []byte
+	}{id: id, data: cp})
+	return nil
+}
+
+func TestMoveMotorAndMoveActive(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	conn := &captureCmdConn{}
+	cli := &Client{Conn: conn, key: key, model: "chuangmi.camera.079ac1"}
+	did := "test_ptz_did_079ac1"
+	p := &Producer{client: cli, did: did}
+
+	sessionMu.Lock()
+	activeSessions[did] = p
+	sessionMu.Unlock()
+	t.Cleanup(func() {
+		sessionMu.Lock()
+		delete(activeSessions, did)
+		sessionMu.Unlock()
+	})
+
+	cases := []struct {
+		dir  string
+		want string
+	}{
+		{"left", `{"operation":1}`},
+		{"right", `{"operation":2}`},
+		{"up", `{"operation":3}`},
+		{"down", `{"operation":4}`},
+		{"stop", `{"operation":-1001}`},
+		{"calibrate", `{"operation":5}`},
+	}
+	for idx, tc := range cases {
+		if err := MoveActive(did, tc.dir); err != nil {
+			t.Fatalf("MoveActive(%q) failed: %v", tc.dir, err)
+		}
+		if len(conn.cmds) != idx+1 {
+			t.Fatalf("expected %d cmds, got %d", idx+1, len(conn.cmds))
+		}
+		got := conn.cmds[idx]
+		if got.id != cmdEncoded {
+			t.Fatalf("cmd id=%#x, want %#x", got.id, cmdEncoded)
+		}
+		dec, err := crypto.Decode(got.data, key)
+		if err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		if len(dec) < 4 || binary.BigEndian.Uint32(dec[:4]) != cmdMotorReq {
+			t.Fatalf("inner cmd=%x, want cmdMotorReq", dec)
+		}
+		if string(dec[4:]) != tc.want {
+			t.Fatalf("dir=%q payload=%q, want %q", tc.dir, string(dec[4:]), tc.want)
+		}
+	}
+	if err := MoveActive(did, "bogus"); err == nil {
+		t.Fatal("expected error for invalid direction")
+	}
+}

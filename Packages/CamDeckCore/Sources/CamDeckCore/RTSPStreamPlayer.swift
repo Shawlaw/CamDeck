@@ -441,8 +441,8 @@ final class RTSPStreamPlayer: @unchecked Sendable {
         var retryAttempt = 0
         let isSD = url.contains("/sd_")
         while isCurrent(gen) {
-            let status = retryAttempt == 0 ? "连接中" : "重连中(\(retryAttempt))"
-            let stage = retryAttempt == 0 ? (isSD ? "正在连接回看…" : "正在连接摄像机…") : "正在重连 (\(retryAttempt))…"
+            let status = retryAttempt == 0 ? "连接中" : "重连中"
+            let stage = retryAttempt == 0 ? (isSD ? "加载回看…" : "连接中…") : "正在重连 (\(retryAttempt))…"
             emitLoadingStage(progress: 18, statusText: status, stageText: stage, isError: false)
             resetDecoderState()
             retryResetFlag = false
@@ -456,7 +456,7 @@ final class RTSPStreamPlayer: @unchecked Sendable {
                 }
                 retryAttempt += 1
                 let delay = retryAttempt == 1 ? 0.6 : min(5.0, 1.0 + Double(retryAttempt - 1) * 1.0)
-                emitLoadingStage(progress: 0, statusText: "重连中...", stageText: "连接中断，准备重连…", isError: true)
+                emitLoadingStage(progress: 0, statusText: "重连中", stageText: "连接断开，重试中…", isError: true)
                 interruptibleSleep(delay, gen: gen)
                 continue
             }
@@ -528,8 +528,8 @@ final class RTSPStreamPlayer: @unchecked Sendable {
 
         // 1. DESCRIBE
         let isSD = url.contains("/sd_")
-        emitLoadingStage(progress: 34, statusText: "协商中", stageText: isSD ? "正在请求录像流…" : "正在协商 P2P 视频流…")
-        let descReq = "DESCRIBE \(url) RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\nUser-Agent: CamDeck/0.1\r\n\r\n"
+        emitLoadingStage(progress: 34, statusText: "连接中", stageText: isSD ? "加载回看…" : "连接中…")
+        let descReq = "DESCRIBE \(url) RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\nUser-Agent: CamDeck/3.1\r\n\r\n"
         try sendAll(fd: fd, data: Data(descReq.utf8))
         let (descHead, sdpBody) = try readRTSPResponse(fd: fd, buffer: &readBuf)
         guard descHead.contains(" 200 ") else {
@@ -542,7 +542,7 @@ final class RTSPStreamPlayer: @unchecked Sendable {
         }
 
         // 2. SETUP (video track ONLY — zero audio overhead!)
-        emitLoadingStage(progress: 58, statusText: "建链中", stageText: "正在建立视频通道…")
+        emitLoadingStage(progress: 58, statusText: "加载中", stageText: isSD ? "加载回看…" : "加载画面…")
         let setupURL: String
         if trackControl.hasPrefix("rtsp://") {
             setupURL = trackControl
@@ -560,7 +560,7 @@ final class RTSPStreamPlayer: @unchecked Sendable {
         let sessionId = extractHeader("Session", from: setupHead)?.split(separator: ";").first.map(String.init) ?? ""
 
         // 3. PLAY
-        emitLoadingStage(progress: 76, statusText: "缓冲中", stageText: "正在缓冲首帧…")
+        emitLoadingStage(progress: 76, statusText: "加载中", stageText: isSD ? "加载回看…" : "加载画面…")
         var playReq = "PLAY \(url) RTSP/1.0\r\nCSeq: 3\r\n"
         if !sessionId.isEmpty { playReq += "Session: \(sessionId)\r\n" }
         playReq += "Range: npt=0.000-\r\n\r\n"
@@ -570,7 +570,7 @@ final class RTSPStreamPlayer: @unchecked Sendable {
             throw NSError(domain: "RTSP", code: -5, userInfo: [NSLocalizedDescriptionKey: "PLAY failed"])
         }
 
-        emitLoadingStage(progress: 86, statusText: "等待首帧", stageText: "正在等待关键帧…")
+        emitLoadingStage(progress: 86, statusText: "加载中", stageText: isSD ? "加载回看…" : "加载画面…")
 
         // Switch from 25s handshake timeout to tighter 10s live stream watchdog timeout
         var liveTV = timeval(tv_sec: 10, tv_usec: 0)
@@ -632,7 +632,7 @@ final class RTSPStreamPlayer: @unchecked Sendable {
                         if ch == 0 && pktLen >= 12 {
                             if !notifiedDecodingFirstFrame && lastFrameTime == 0 {
                                 notifiedDecodingFirstFrame = true
-                                emitLoadingStage(progress: 92, statusText: "解码中", stageText: "正在解码首帧…")
+                                emitLoadingStage(progress: 92, statusText: "加载中", stageText: isSD ? "加载回看…" : "加载画面…")
                             }
                             let start = offset + 4
                             processRTPPacket(ring, start: start, length: pktLen)

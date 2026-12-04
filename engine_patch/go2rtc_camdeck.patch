@@ -505,7 +505,7 @@ index f3b8df0..654234b 100644
  	streamsMu.Lock()
  	names := make([]string, 0, len(streams))
 diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
-index cd26353..4bc0822 100644
+index cd26353..4f74bac 100644
 --- a/internal/xiaomi/xiaomi.go
 +++ b/internal/xiaomi/xiaomi.go
 @@ -7,8 +7,11 @@ import (
@@ -528,16 +528,17 @@ index cd26353..4bc0822 100644
  	"github.com/rs/zerolog"
  )
  
-@@ -48,6 +52,8 @@ func Init() {
+@@ -48,6 +52,9 @@ func Init() {
  	})
  
  	api.HandleFunc("api/xiaomi", apiXiaomi)
 +	api.HandleFunc("api/xiaomi/timeline", apiTimeline)
 +	api.HandleFunc("api/xiaomi/playback", apiPlayback)
++	api.HandleFunc("api/xiaomi/ptz", apiPTZ)
  }
  
  var log zerolog.Logger
-@@ -224,6 +230,18 @@ func apiXiaomi(w http.ResponseWriter, r *http.Request) {
+@@ -224,6 +231,18 @@ func apiXiaomi(w http.ResponseWriter, r *http.Request) {
  		apiDeviceList(w, r)
  	case "POST":
  		apiAuth(w, r)
@@ -556,7 +557,7 @@ index cd26353..4bc0822 100644
  	}
  }
  
-@@ -307,6 +325,26 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
+@@ -307,6 +326,26 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
  	password := r.Form.Get("password")
  	captcha := r.Form.Get("captcha")
  	verify := r.Form.Get("verify")
@@ -583,7 +584,7 @@ index cd26353..4bc0822 100644
  
  	var err error
  
-@@ -333,6 +371,7 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
+@@ -333,6 +372,7 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
  		} else {
  			tokens[userID] = token
  		}
@@ -591,7 +592,7 @@ index cd26353..4bc0822 100644
  		cloudsMu.Unlock()
  
  		err = app.PatchConfig([]string{"xiaomi", userID}, token)
-@@ -353,6 +392,161 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
+@@ -353,6 +393,198 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
  
  const AppXiaomiHome = "xiaomiio"
  
@@ -750,6 +751,43 @@ index cd26353..4bc0822 100644
 +	api.ResponseJSON(w, miss.GetPlaybackPos(did))
 +}
 +
++func apiPTZ(w http.ResponseWriter, r *http.Request) {
++	q := r.URL.Query()
++	did := strings.TrimSpace(q.Get("did"))
++	if did == "" {
++		http.Error(w, "missing did parameter", http.StatusBadRequest)
++		return
++	}
++	if r.Method == "GET" {
++		pos := miss.GetPlaybackPos(did)
++		api.ResponseJSON(w, map[string]any{"did": did, "active": pos.Active})
++		return
++	}
++	if r.Method != "POST" {
++		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
++		return
++	}
++	dir := strings.ToLower(strings.TrimSpace(q.Get("dir")))
++	if dir == "" {
++		dir = strings.ToLower(strings.TrimSpace(q.Get("direction")))
++	}
++	switch dir {
++	case "left", "right", "up", "down", "stop", "calibrate":
++	default:
++		http.Error(w, "invalid ptz direction", http.StatusBadRequest)
++		return
++	}
++	if err := miss.MoveActive(did, dir); err != nil {
++		if strings.Contains(err.Error(), "no active stream") {
++			http.Error(w, err.Error(), http.StatusConflict)
++		} else {
++			http.Error(w, err.Error(), http.StatusBadGateway)
++		}
++		return
++	}
++	api.ResponseJSON(w, map[string]any{"ok": true, "did": did, "dir": dir})
++}
++
  func GetBaseURL(region string) string {
  	switch region {
  	case "de", "i2", "in", "ru", "sg", "tw", "us":
@@ -807,7 +845,7 @@ index 06468e1..091f51b 100644
  	sender.Handler = c.packetWriter(track.Codec, channel, codec.PayloadType)
  
 diff --git a/pkg/xiaomi/miss/client.go b/pkg/xiaomi/miss/client.go
-index 896a1dc..b55fa42 100644
+index 896a1dc..99cf2a1 100644
 --- a/pkg/xiaomi/miss/client.go
 +++ b/pkg/xiaomi/miss/client.go
 @@ -8,6 +8,7 @@ import (
@@ -834,7 +872,7 @@ index 896a1dc..b55fa42 100644
  	cmdDevInfoReq        = 0x110
  	cmdDevInfoRes        = 0x111
  	cmdMotorReq          = 0x112
-@@ -205,6 +208,176 @@ func (c *Client) StartMedia(channel, quality, audio string) error {
+@@ -205,6 +208,230 @@ func (c *Client) StartMedia(channel, quality, audio string) error {
  	return c.WriteCommand(data)
  }
  
@@ -1008,10 +1046,64 @@ index 896a1dc..b55fa42 100644
 +	return c.WriteCommand(data)
 +}
 +
++const (
++	motorLeft      = 1
++	motorRight     = 2
++	motorUp        = 3
++	motorDown      = 4
++	motorCalibrate = 5
++	motorStop      = -1001
++)
++
++// MoveMotor sends a local PTZ motor command over the active encrypted MISS control channel.
++// direction: left | right | up | down | stop | calibrate
++func (c *Client) MoveMotor(direction string) error {
++	switch c.model {
++	case ModelDafang, ModelXiaofang:
++		var h, v byte
++		switch direction {
++		case "left":
++			h = 1
++		case "right":
++			h = 2
++		case "up":
++			v = 2
++		case "down":
++			v = 1
++		case "stop":
++			// h=0, v=0
++		default:
++			return fmt.Errorf("miss: invalid ptz direction %q", direction)
++		}
++		return c.WriteCommand(dafangRaw(0xff2404, h, v, 5))
++	}
++
++	var op int
++	switch direction {
++	case "left":
++		op = motorLeft
++	case "right":
++		op = motorRight
++	case "up":
++		op = motorUp
++	case "down":
++		op = motorDown
++	case "stop":
++		op = motorStop
++	case "calibrate":
++		op = motorCalibrate
++	default:
++		return fmt.Errorf("miss: invalid ptz direction %q", direction)
++	}
++	data := binary.BigEndian.AppendUint32(nil, cmdMotorReq)
++	data = fmt.Appendf(data, `{"operation":%d}`, op)
++	return c.WriteCommand(data)
++}
++
  func (c *Client) StopMedia() error {
  	data := binary.BigEndian.AppendUint32(nil, cmdVideoStop)
  	if c.subdid != "" {
-@@ -252,10 +425,11 @@ func (c *Client) ReadPacket() (*Packet, error) {
+@@ -252,10 +479,11 @@ func (c *Client) ReadPacket() (*Packet, error) {
  	}
  
  	pkt := &Packet{
@@ -1027,7 +1119,7 @@ index 896a1dc..b55fa42 100644
  	}
  
  	switch c.model {
-@@ -290,11 +464,11 @@ func (c *Client) WriteAudio(codecID uint32, payload []byte) error {
+@@ -290,11 +518,11 @@ func (c *Client) WriteAudio(codecID uint32, payload []byte) error {
  
  type Packet struct {
  	//Length    uint32
@@ -1293,7 +1385,7 @@ index 85254de..824f5f8 100644
  	_, conn := newTestConn(t, false)
  
 diff --git a/pkg/xiaomi/miss/producer.go b/pkg/xiaomi/miss/producer.go
-index a98808d..15aa637 100644
+index a98808d..6b30181 100644
 --- a/pkg/xiaomi/miss/producer.go
 +++ b/pkg/xiaomi/miss/producer.go
 @@ -3,6 +3,10 @@ package miss
@@ -1307,7 +1399,7 @@ index a98808d..15aa637 100644
  	"time"
  
  	"github.com/AlexxIT/go2rtc/pkg/core"
-@@ -15,6 +19,270 @@ import (
+@@ -15,6 +19,293 @@ import (
  type Producer struct {
  	core.Connection
  	client *Client
@@ -1472,6 +1564,29 @@ index a98808d..15aa637 100644
 +	return p.SwitchToLive()
 +}
 +
++// MoveActive sends a local PTZ motor command on an already-connected MISS session (~15ms LAN RTT).
++func MoveActive(did, direction string) error {
++	if did == "" {
++		return fmt.Errorf("miss: missing did")
++	}
++	sessionMu.RLock()
++	p := activeSessions[did]
++	sessionMu.RUnlock()
++	if p == nil || p.client == nil {
++		return fmt.Errorf("miss: no active stream for did %s", did)
++	}
++	return p.MovePTZ(direction)
++}
++
++func (p *Producer) MovePTZ(direction string) error {
++	p.ctrlMu.Lock()
++	defer p.ctrlMu.Unlock()
++	if p.client == nil {
++		return fmt.Errorf("miss: client closed")
++	}
++	return p.client.MoveMotor(direction)
++}
++
 +func GetPlaybackPos(did string) PlaybackPos {
 +	sessionMu.RLock()
 +	p := activeSessions[did]
@@ -1578,7 +1693,7 @@ index a98808d..15aa637 100644
  }
  
  func Dial(rawURL string) (core.Producer, error) {
-@@ -25,20 +293,80 @@ func Dial(rawURL string) (core.Producer, error) {
+@@ -25,20 +316,80 @@ func Dial(rawURL string) (core.Producer, error) {
  
  	u, _ := url.Parse(rawURL)
  	query := u.Query()
@@ -1669,7 +1784,7 @@ index a98808d..15aa637 100644
  		Connection: core.Connection{
  			ID:         core.NewID(),
  			FormatName: "xiaomi/miss",
-@@ -48,24 +376,41 @@ func Dial(rawURL string) (core.Producer, error) {
+@@ -48,24 +399,41 @@ func Dial(rawURL string) (core.Producer, error) {
  			Medias:     medias,
  			Transport:  client,
  		},
@@ -1719,7 +1834,7 @@ index a98808d..15aa637 100644
  		}
  
  		switch pkt.CodecID {
-@@ -74,27 +419,141 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
+@@ -74,27 +442,141 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
  				buf := annexb.EncodeToAVCC(pkt.Payload)
  				if h264.NALUType(buf) == h264.NALUTypeSPS {
  					vcodec = h264.AVCCToCodec(buf)
@@ -1863,7 +1978,7 @@ index a98808d..15aa637 100644
  		}
  	}
  
-@@ -122,81 +581,333 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
+@@ -122,81 +604,333 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
  		})
  	}
  
@@ -2228,7 +2343,7 @@ index a98808d..15aa637 100644
 +		} else if p.isPlayback.Load() {
 +			_ = p.client.Close()
 +			return fmt.Errorf("miss: SD playback consumer did not finish its media handshake")
- 		}
++		}
 +		p.initPkts = nil
 +	}
 +
@@ -2242,7 +2357,7 @@ index a98808d..15aa637 100644
 +		if err != nil {
 +			_ = p.client.Close()
 +			return err
-+		}
+ 		}
 +
 +		p.dispatchPacket(pkt, &audioTS)
  	}

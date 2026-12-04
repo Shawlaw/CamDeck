@@ -2,7 +2,7 @@
 """
 Build a 100% self-contained macOS ARM64 application bundle & DMG:
   - dist/CamDeck.app
-  - dist/CamDeck-0.1.0-macOS-arm64.dmg
+  - dist/CamDeck-0.2.0-macOS-arm64.dmg
 
 Bundles inside CamDeck.app (zero external Homebrew / repo / venv dependency):
   - Compiled ARM64 Mach-O launcher (Contents/MacOS/CamDeck)
@@ -27,7 +27,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
 BUILD = ROOT / "build"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 MIN_MACOS_VERSION = "14.0"
 APP_NAME = "CamDeck.app"
 APP_BUNDLE = DIST / APP_NAME

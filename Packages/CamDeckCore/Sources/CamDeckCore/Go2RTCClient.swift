@@ -221,4 +221,39 @@ struct Go2RTCClient: Sendable {
         comps.queryItems = items
         return comps.string ?? base
     }
+
+    enum PTZCommandResult: Sendable {
+        case ok
+        case inactive
+        case failed(String)
+    }
+
+    /// Send a local P2P PTZ motor command directly to the camera via go2rtc (`/api/xiaomi/ptz`).
+    func sendPTZ(did: String, direction: String) async -> PTZCommandResult {
+        guard !did.isEmpty, !direction.isEmpty,
+              var comps = URLComponents(string: "\(baseHTTP)/api/xiaomi/ptz") else {
+            return .failed("参数无效")
+        }
+        comps.queryItems = [
+            URLQueryItem(name: "did", value: did),
+            URLQueryItem(name: "dir", value: direction),
+        ]
+        guard let url = comps.url else { return .failed("地址无效") }
+        var req = URLRequest(url: url, timeoutInterval: 2.5)
+        req.httpMethod = "POST"
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 200 {
+                return .ok
+            }
+            if code == 409 {
+                return .inactive
+            }
+            let msg = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return .failed(msg.isEmpty ? "云台暂不可用" : msg)
+        } catch {
+            return .failed("云台控制失败")
+        }
+    }
 }

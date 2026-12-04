@@ -370,9 +370,8 @@ class Go2RTCManager:
 
         if _is_packaged_distribution() or os.environ.get("CAMDECK_ALLOW_UPSTREAM_GO2RTC") != "1":
             raise RuntimeError(
-                f"内置流引擎文件缺失或被安全软件隔离：{self.binary_path}。"
-                "请重新安装 CamDeck、将安装目录加入安全软件白名单，或在源码目录运行 "
-                "`python3 engine_patch/build_engine.py` 重新编译。"
+                f"后台服务文件缺失或被安全软件隔离：{self.binary_path}。"
+                "请重新安装 CamDeck 或将安装目录加入安全软件白名单。"
             )
 
         sys_name = platform.system()
@@ -1530,7 +1529,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 return
             code, img, _ = GO2RTC.api_request(f"/api/frame.jpeg?src={urllib.parse.quote(stream_id)}", timeout=15)
             if code != 200 or not img:
-                self._send_json({"error": f"抓拍失败（流未就绪或不支持帧抓取，HTTP {code}）"}, 502)
+                self._send_json({"error": f"截图失败（画面未就绪，HTTP {code}）"}, 502)
                 return
             snap_dir, _, _ = get_media_dirs()
             ts = time.strftime("%Y%m%d_%H%M%S")

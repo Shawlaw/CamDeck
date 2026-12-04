@@ -144,7 +144,7 @@ final class AppStore: ObservableObject {
             refreshLocalClips()
         } catch {
             engineReady = false
-            showToast("流引擎启动失败: \(error.localizedDescription)")
+            showToast("启动失败：\(error.localizedDescription)")
         }
     }
 
@@ -152,7 +152,7 @@ final class AppStore: ObservableObject {
         if await isGo2RTCReady() { return }
         let binURL = projectDir.appendingPathComponent("bin/go2rtc")
         guard FileManager.default.fileExists(atPath: binURL.path) else {
-            throw NSError(domain: "Go2RTC", code: -1, userInfo: [NSLocalizedDescriptionKey: "未找到 bin/go2rtc"])
+            throw NSError(domain: "Go2RTC", code: -1, userInfo: [NSLocalizedDescriptionKey: "缺少运行组件"])
         }
         let proc = Process()
         proc.executableURL = binURL
@@ -167,7 +167,7 @@ final class AppStore: ObservableObject {
             if await isGo2RTCReady() { return }
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
-        throw NSError(domain: "Go2RTC", code: -2, userInfo: [NSLocalizedDescriptionKey: "go2rtc 启动超时"])
+        throw NSError(domain: "Go2RTC", code: -2, userInfo: [NSLocalizedDescriptionKey: "启动超时"])
     }
 
     private func isGo2RTCReady() async -> Bool {
@@ -426,7 +426,7 @@ final class AppStore: ObservableObject {
     func toggleSmartQuality() {
         smartQuality.toggle()
         savePrefs()
-        showToast(smartQuality ? "智能省流已开启：主屏 HD / 副屏 SD" : "已切换为全路高清 HD")
+        showToast(smartQuality ? "已开启省流：主屏高清 / 副屏标清" : "已切换为全高清")
         Task {
             for (idx, sid) in activeStreams.enumerated() {
                 let desired = smartQuality ? (idx == 0 ? "hd" : "sd") : "hd"
@@ -460,7 +460,7 @@ final class AppStore: ObservableObject {
 
     func reconnect(_ sid: String) {
         startStream(sid)
-        showToast("正在重连...")
+        showToast("正在重连…")
     }
 
     // MARK: - Snapshot & Zero-CPU Recording
@@ -468,28 +468,28 @@ final class AppStore: ObservableObject {
     func takeSnapshot(_ sid: String) async {
         guard let cam = cameras.first(where: { $0.id == sid }),
               let p = players[sid] else {
-            showToast("抓拍失败：画面未就绪")
+            showToast("画面还没加载好")
             return
         }
         let cgImg: CGImage? = await Task.detached(priority: .userInitiated) {
             p.captureLatestFrameCGImage()
         }.value
         guard let cgImg else {
-            showToast("抓拍失败：请等待画面出帧")
+            showToast("画面还没加载好")
             return
         }
         let rep = NSBitmapImageRep(cgImage: cgImg)
         guard let jpgData = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92]) else {
-            showToast("抓拍失败：JPEG 编码失败")
+            showToast("截图保存失败")
             return
         }
         do {
             try FileManager.default.createDirectory(at: snapshotsDir, withIntermediateDirectories: true)
             let outURL = uniqueFileURL(in: snapshotsDir, stem: "\(sanitizeName(cam.name))_\(timestampString())", ext: "jpg")
             try jpgData.write(to: outURL, options: .atomic)
-            showToast("截图已保存: \(outURL.lastPathComponent)")
+            showToast("截图已保存：\(outURL.lastPathComponent)")
         } catch {
-            showToast("抓拍失败: \(error.localizedDescription)")
+            showToast("截图失败：\(error.localizedDescription)")
         }
     }
 
@@ -501,7 +501,7 @@ final class AppStore: ObservableObject {
             p.stopRecording { [weak self] savedURL in
                 Task { @MainActor [weak self] in
                     if let savedURL {
-                        self?.showToast("录像已保存: \(savedURL.lastPathComponent)")
+                        self?.showToast("录像已保存：\(savedURL.lastPathComponent)")
                         self?.refreshLocalClips()
                     } else {
                         self?.showToast("录像已停止")
@@ -514,9 +514,9 @@ final class AppStore: ObservableObject {
             let fname = outURL.lastPathComponent
             if p.startRecording(to: outURL) {
                 recordingStreams.insert(sid)
-                showToast("开始零转码无损录像: \(fname)")
+                showToast("开始录像：\(fname)")
             } else {
-                showToast("请等待画面出帧后再录像")
+                showToast("请等画面出来后再录像")
             }
         }
     }
@@ -638,7 +638,7 @@ final class AppStore: ObservableObject {
         let reg = region
         let uid = selectedAccount
 
-        showToast("正在加载云端回看...")
+        showToast("正在加载云端录像…")
         let m3u8Text: String? = await Task.detached(priority: .userInitiated) {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
@@ -659,13 +659,13 @@ final class AppStore: ObservableObject {
         }.value
 
         guard let m3u8Text, m3u8Text.contains("#EXTM3U") else {
-            showToast("云端回看片段暂不可用（需开通小米云存储）")
+            showToast("该云端片段暂不可播放")
             return
         }
         cloudHLSProxy?.stop()
         cloudHLSProxy = LocalCloudHLSProxy(m3u8Text: m3u8Text)
         guard let playURL = cloudHLSProxy?.playlistURL else {
-            showToast("无法启动本地回看代理")
+            showToast("无法播放该云端片段")
             return
         }
         selectedClip = clip

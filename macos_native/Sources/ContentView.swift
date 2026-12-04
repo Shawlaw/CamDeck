@@ -192,10 +192,10 @@ struct CameraTileView: View {
                                 .menuStyle(.borderlessButton)
                                 .fixedSize()
 
-                                tileIconButton("camera", help: "高清截图") {
+                                tileIconButton("camera", help: "截图") {
                                     Task { await store.takeSnapshot(cam.id) }
                                 }
-                                tileIconButton(isRec ? "stop.circle.fill" : "record.circle", tint: isRec ? .red : .white.opacity(0.85), help: isRec ? "停止录像" : "无损录像") {
+                                tileIconButton(isRec ? "stop.circle.fill" : "record.circle", tint: isRec ? .red : .white.opacity(0.85), help: isRec ? "停止录像" : "录像") {
                                     store.toggleRecording(cam.id)
                                 }
                                 if showPromote {
@@ -373,7 +373,7 @@ struct TopBarView: View {
             .buttonStyle(.plain)
             .help("切换画面填充：铺满无黑边 / 原比例 16:9 / 拉伸")
 
-            barButton("bolt", active: store.smartQuality, help: "智能省流（主HD / 副SD）") {
+            barButton("bolt", active: store.smartQuality, help: "省流模式（主屏高清 / 副屏标清）") {
                 store.toggleSmartQuality()
             }
 
@@ -787,17 +787,17 @@ struct PlaybackDrawerView: View {
             if store.playbackSource == "cloud" && store.loadingCloudClips {
                 HStack(spacing: 8) {
                     ProgressView().scaleEffect(0.65)
-                    Text("正在拉取小米云端 24 小时事件...")
+                    Text("正在加载云端录像…")
                         .font(.system(size: 11.5))
                         .foregroundColor(.white.opacity(0.55))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if displayedClips.isEmpty {
                 VStack(spacing: 5) {
-                    Text(store.playbackSource == "cloud" ? "近 24 小时暂无云端事件片段" : "暂无本地录像片段")
+                    Text(store.playbackSource == "cloud" ? "近 24 小时暂无云端录像" : "暂无本地录像")
                         .font(.system(size: 12))
                         .foregroundColor(.white.opacity(0.45))
-                    Text(store.playbackSource == "cloud" ? "可切换顶部摄像机查看其他设备，或使用本地无损录制" : "悬停任意画面点击录像按钮，即可零 CPU 无损录制 MP4 并在此按时间轴回看")
+                    Text(store.playbackSource == "cloud" ? "可切换顶部摄像机查看其他设备" : "悬停画面点击录像按钮即可保存视频")
                         .font(.system(size: 10.5))
                         .foregroundColor(.white.opacity(0.3))
                 }
@@ -949,7 +949,7 @@ struct TokenLoginSheet: View {
                     .buttonStyle(.plain)
                     .foregroundColor(.secondary)
             }
-            Text("当前已自动继承本机登录凭据；如需切换账号，可填入 User ID 与 passToken (V1:...)")
+            Text("如需切换账号，可填写 User ID 和 passToken")
                 .font(.system(size: 11.5))
                 .foregroundColor(.secondary)
             TextField("小米 User ID", text: $uid)

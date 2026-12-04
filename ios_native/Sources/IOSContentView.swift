@@ -31,25 +31,31 @@ final class IOSLayerHostView: UIView {
 
     func attach(displayLayer newLayer: AVSampleBufferDisplayLayer) {
         if self.displayLayer !== newLayer {
-            self.displayLayer.removeFromSuperlayer()
+            if self.displayLayer.superlayer === self.layer {
+                self.displayLayer.removeFromSuperlayer()
+            }
             self.displayLayer = newLayer
         }
         if newLayer.superlayer !== self.layer {
             newLayer.removeFromSuperlayer()
             self.layer.addSublayer(newLayer)
         }
+        syncFrame()
+    }
+
+    private func syncFrame() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        newLayer.frame = bounds
+        if displayLayer.frame != bounds {
+            displayLayer.frame = bounds
+        }
         CATransaction.commit()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        displayLayer.frame = bounds
-        CATransaction.commit()
+        syncFrame()
     }
 }
 
@@ -134,7 +140,7 @@ struct IOSTileLoadingOverlay: View {
             statusText: "连接中",
             isError: false,
             progress: 12,
-            stageText: "正在连接摄像机…",
+            stageText: "连接中…",
             phaseStartedAt: CFAbsoluteTimeGetCurrent()
         )
     }
@@ -218,10 +224,7 @@ struct IOSTileStatusPill: View {
                 .foregroundColor(.white.opacity(0.92))
                 .lineLimit(1)
             if showDetails || !stats.connected {
-                let label = (!stats.connected && !stats.isError && stats.progress > 0 && stats.progress < 100)
-                    ? "\(stats.statusText) \(stats.progress)%"
-                    : stats.statusText
-                Text(label)
+                Text(stats.statusText)
                     .font(.system(size: 9.5, design: .monospaced))
                     .foregroundColor(.white.opacity(0.62))
                     .lineLimit(1)
@@ -362,6 +365,12 @@ struct IOSCameraTileView: View {
                             }
                         }
                         .onTapGesture(count: 1) {
+                            if !isMaximized && store.showHUD && store.showInlineTimeline && store.inlineFocusCameraID != cam.id {
+                                store.inlineSDCameraID = cam.id
+                                Task { await store.ensureInlineSDTimeline(for: cam.id) }
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                return
+                            }
                             withAnimation(.easeOut(duration: 0.16)) {
                                 store.showHUD.toggle()
                             }
@@ -421,18 +430,84 @@ struct IOSCameraTileView: View {
                                 }
                                 tileBtn("arrow.clockwise") { store.reconnect(cam.id) }
                                 tileBtn("arrow.down.right.and.arrow.up.left") {
-                                    withAnimation(.easeOut(duration: 0.18)) {
+                                    withAnimation(.easeOut(duration: 0.2)) {
                                         zoomScale = 1.0
                                         lastZoomScale = 1.0
                                         panOffset = .zero
                                         lastPanOffset = .zero
-                                        store.toggleMaximize(cam.id)
+                                        if store.maximizedStream != nil {
+                                            store.toggleMaximize(cam.id)
+                                        } else if store.layoutMode == .single {
+                                            store.setLayout(.grid4)
+                                        }
                                     }
                                 }
                             }
+                        } else if store.showHUD && isSubTile {
+                            HStack(spacing: 6) {
+                                Button {
+                                    store.pauseStream(cam.id)
+                                } label: {
+                                    Image(systemName: "pause.fill")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .frame(width: 32, height: 32)
+                                        .background(Color.black.opacity(0.60), in: Circle())
+                                        .background(.ultraThinMaterial, in: Circle())
+                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.32), lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        store.toggleMaximize(cam.id)
+                                    }
+                                } label: {
+                                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundColor(.white.opacity(0.92))
+                                        .frame(width: 30, height: 30)
+                                        .background(Color.black.opacity(0.55), in: Circle())
+                                        .background(.ultraThinMaterial, in: Circle())
+                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        } else if store.showHUD && !isMaximized && store.layoutMode == .grid4 {
+                            HStack(spacing: 6) {
+                                Button {
+                                    store.pauseStream(cam.id)
+                                } label: {
+                                    Image(systemName: "pause.fill")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .frame(width: 32, height: 32)
+                                        .background(Color.black.opacity(0.60), in: Circle())
+                                        .background(.ultraThinMaterial, in: Circle())
+                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.32), lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        store.toggleMaximize(cam.id)
+                                    }
+                                } label: {
+                                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundColor(.white.opacity(0.92))
+                                        .frame(width: 30, height: 30)
+                                        .background(Color.black.opacity(0.55), in: Circle())
+                                        .background(.ultraThinMaterial, in: Circle())
+                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8))
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
-                    .padding(8)
+                    .padding(.horizontal, isSubTile ? 6 : 8)
+                    .padding(.bottom, 8)
+                    .padding(.top, (isMaximized && store.showHUD) ? 46 : (isSubTile ? 6 : 8))
 
                     Spacer()
 
@@ -447,18 +522,27 @@ struct IOSCameraTileView: View {
                             Spacer(minLength: 4)
                             if !isMaximized && !isSubTile {
                                 HStack(spacing: 4) {
-                                    tileBtn("pause.fill", tint: .white.opacity(0.85)) {
-                                        store.pauseStream(cam.id)
+                                    if store.layoutMode != .grid4 {
+                                        tileBtn("pause.fill", tint: .white) {
+                                            store.pauseStream(cam.id)
+                                        }
                                     }
                                     tileBtn("camera") { Task { await store.takeSnapshot(cam.id) } }
                                     tileBtn(isRec ? "stop.circle.fill" : "record.circle", tint: isRec ? .red : .white.opacity(0.85)) {
                                         store.toggleRecording(cam.id)
                                     }
+                                    if store.layoutMode != .grid4 {
+                                        tileBtn("arrow.up.left.and.arrow.down.right", tint: .white.opacity(0.9)) {
+                                            withAnimation(.easeOut(duration: 0.2)) {
+                                                store.toggleMaximize(cam.id)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 7)
+                        .padding(.horizontal, isSubTile ? 6 : 8)
+                        .padding(.bottom, (isMaximized && store.showInlineTimeline) ? 90 : 7)
                     }
                 }
             }
@@ -466,11 +550,19 @@ struct IOSCameraTileView: View {
         .overlay(
             Rectangle()
                 .strokeBorder(
-                    isRec ? Color.red.opacity(0.65) : (isPrimary && store.layoutMode == .hero ? Color.white.opacity(0.28) : Color.white.opacity(0.08)),
+                    isRec ? Color.red.opacity(0.65) : (isMaximized ? Color.clear : (isPrimary && store.layoutMode == .hero ? Color.white.opacity(0.28) : Color.white.opacity(0.08))),
                     lineWidth: isPrimary && store.layoutMode == .hero ? 1.0 : 0.5
                 )
         )
         .clipped()
+        .onChange(of: isMaximized) { maxNow in
+            if !maxNow {
+                zoomScale = 1.0
+                lastZoomScale = 1.0
+                panOffset = .zero
+                lastPanOffset = .zero
+            }
+        }
         .contextMenu {
             if !isPrimary {
                 Button {
@@ -482,7 +574,17 @@ struct IOSCameraTileView: View {
             Button {
                 store.toggleStreamPause(cam.id)
             } label: {
-                Label(isPaused ? "播放画面" : "待机省电", systemImage: isPaused ? "play.fill" : "pause.fill")
+                Label(isPaused ? "继续播放" : "暂停播放", systemImage: isPaused ? "play.fill" : "pause.fill")
+            }
+            Button {
+                if !isPrimary && store.maximizedStream == nil {
+                    store.promotePrimary(cam.id, notify: false)
+                }
+                withAnimation(.easeOut(duration: 0.16)) {
+                    store.showPTZJoystick = true
+                }
+            } label: {
+                Label("云台摇杆", systemImage: "circle.grid.cross.fill")
             }
             Button { Task { await store.switchQuality(cam.id, to: "hd") } } label: {
                 Label("切换高清 (HD)", systemImage: "sparkles.tv")
@@ -523,43 +625,67 @@ struct IOSContentView: View {
         store.activeStreams.compactMap { sid in store.cameras.first(where: { $0.id == sid }) }
     }
 
+    private struct TilePlacement {
+        let rect: CGRect
+        let visible: Bool
+        let isMaximized: Bool
+        let isPrimary: Bool
+        let isSubTile: Bool
+        let zIndex: Double
+    }
+
     var body: some View {
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
             let floatingHUD = isLandscape || store.maximizedStream != nil || store.layoutMode == .single
+            let showInlineBar = store.showHUD && store.showInlineTimeline && !store.cameras.isEmpty
+            let showCamStrip = store.showHUD && !isLandscape && !store.cameras.isEmpty && store.maximizedStream == nil
+            let topInset: CGFloat = (!floatingHUD && store.showHUD) ? 42 : 0
+            let bottomInset: CGFloat = !floatingHUD
+                ? ((showInlineBar ? 82 : 0) + (showCamStrip ? 42 : 0))
+                : 0
+            let stageSize = CGSize(
+                width: max(1, geo.size.width),
+                height: max(1, geo.size.height - topInset - bottomInset)
+            )
 
             ZStack(alignment: .bottom) {
                 Color.black.ignoresSafeArea()
 
-                if floatingHUD {
-                    // Overlay HUD over full-bleed stage so toggling HUD never resizes or jumps video
-                    ZStack {
-                        stageContainer(isLandscape: isLandscape)
+                // Single persistent zero-reparent stage: toggling fullscreen, switching layouts,
+                // rotating, or toggling HUD NEVER destroys IOSLayerHostView or detaches AVSampleBufferDisplayLayer!
+                ZStack(alignment: .topLeading) {
+                    Color.black
+                    persistentStage(size: stageSize, isLandscape: isLandscape)
+                        .frame(width: stageSize.width, height: stageSize.height)
+                        .offset(y: topInset)
+                }
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
 
-                        VStack(spacing: 0) {
-                            if store.showHUD {
-                                topToolbar(isLandscape: isLandscape)
-                                    .transition(.opacity)
-                            }
-                            Spacer()
-                            if store.showHUD && !isLandscape && !store.cameras.isEmpty {
-                                bottomCameraStrip
-                                    .transition(.opacity)
-                            }
-                        }
+                VStack(spacing: 0) {
+                    if store.showHUD {
+                        topToolbar(isLandscape: isLandscape)
+                            .transition(.opacity)
                     }
-                } else {
-                    VStack(spacing: 0) {
-                        if store.showHUD {
-                            topToolbar(isLandscape: isLandscape)
-                        }
-
-                        stageContainer(isLandscape: isLandscape)
-
-                        if store.showHUD && !store.cameras.isEmpty {
-                            bottomCameraStrip
-                        }
+                    Spacer(minLength: 0)
+                    if showInlineBar {
+                        IOSInlinePlaybackBar(store: store, isFloating: floatingHUD)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
+                    if showCamStrip {
+                        bottomCameraStrip
+                            .transition(.opacity)
+                    }
+                }
+
+                if store.showHUD && store.showPTZJoystick && !store.inlineFocusCameraID.isEmpty {
+                    HStack {
+                        Spacer(minLength: 0)
+                        IOSPTZJoystickOverlay(store: store)
+                    }
+                    .padding(.trailing, 14)
+                    .padding(.bottom, (showInlineBar ? 92 : 12) + (showCamStrip ? 46 : 0))
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
                 }
 
                 if !store.toastMessage.isEmpty {
@@ -569,7 +695,7 @@ struct IOSContentView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.bottom, isLandscape ? 16 : 64)
+                        .padding(.bottom, showInlineBar ? (showCamStrip ? 132 : 94) : (isLandscape ? 16 : 64))
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
@@ -584,17 +710,156 @@ struct IOSContentView: View {
         }
     }
 
-    private func stageContainer(isLandscape: Bool) -> some View {
-        GeometryReader { stageGeo in
-            if activeCams.isEmpty {
-                emptyState
-            } else if let maxID = store.maximizedStream,
-                      let cam = activeCams.first(where: { $0.id == maxID }) {
-                IOSCameraTileView(store: store, cam: cam, isMaximized: true)
-                    .frame(width: stageGeo.size.width, height: stageGeo.size.height)
-            } else {
-                gridStage(size: stageGeo.size, isLandscape: isLandscape)
+    private func computePlacements(cams: [CameraItem], size: CGSize, isLandscape: Bool) -> [String: TilePlacement] {
+        var gridRects: [String: (rect: CGRect, isPrimary: Bool, isSubTile: Bool, isSingleLike: Bool)] = [:]
+        let w = max(1, size.width)
+        let h = max(1, size.height)
+
+        switch store.layoutMode {
+        case .single:
+            if let first = cams.first {
+                gridRects[first.id] = (CGRect(x: 0, y: 0, width: w, height: h), true, false, true)
             }
+        case .stack2:
+            let shown = Array(cams.prefix(2))
+            let n = max(1, shown.count)
+            for (idx, cam) in shown.enumerated() {
+                if isLandscape {
+                    let cw = (w - CGFloat(n - 1)) / CGFloat(n)
+                    let r = CGRect(x: CGFloat(idx) * (cw + 1), y: 0, width: cw, height: h)
+                    gridRects[cam.id] = (r, idx == 0, false, n == 1)
+                } else {
+                    let ch = (h - CGFloat(n - 1)) / CGFloat(n)
+                    let r = CGRect(x: 0, y: CGFloat(idx) * (ch + 1), width: w, height: ch)
+                    gridRects[cam.id] = (r, idx == 0, false, n == 1)
+                }
+            }
+        case .hero:
+            if cams.count <= 1, let first = cams.first {
+                gridRects[first.id] = (CGRect(x: 0, y: 0, width: w, height: h), true, false, true)
+            } else if !cams.isEmpty {
+                let subs = Array(cams.dropFirst().prefix(3))
+                let subCount = max(1, subs.count)
+                if isLandscape {
+                    let pw = w * 0.72
+                    let sw = max(1, w - pw - 1)
+                    gridRects[cams[0].id] = (CGRect(x: 0, y: 0, width: pw, height: h), true, false, false)
+                    let sh = (h - CGFloat(subCount - 1)) / CGFloat(subCount)
+                    for (idx, cam) in subs.enumerated() {
+                        let r = CGRect(x: pw + 1, y: CGFloat(idx) * (sh + 1), width: sw, height: sh)
+                        gridRects[cam.id] = (r, false, true, false)
+                    }
+                } else {
+                    let ph = h * 0.62
+                    let sh = max(1, h - ph - 1)
+                    gridRects[cams[0].id] = (CGRect(x: 0, y: 0, width: w, height: ph), true, false, false)
+                    let sw = (w - CGFloat(subCount - 1)) / CGFloat(subCount)
+                    for (idx, cam) in subs.enumerated() {
+                        let r = CGRect(x: CGFloat(idx) * (sw + 1), y: ph + 1, width: sw, height: sh)
+                        gridRects[cam.id] = (r, false, true, false)
+                    }
+                }
+            }
+        case .grid4:
+            let shown = Array(cams.prefix(4))
+            let cols = shown.count <= 1 ? 1 : (isLandscape ? 2 : (shown.count <= 2 ? 1 : 2))
+            let rows = max(1, Int(ceil(Double(shown.count) / Double(cols))))
+            let cw = max(80, (w - CGFloat(cols - 1)) / CGFloat(cols))
+            let ch = max(80, (h - CGFloat(rows - 1)) / CGFloat(rows))
+            for (idx, cam) in shown.enumerated() {
+                let rIdx = idx / cols
+                let cIdx = idx % cols
+                let rect = CGRect(
+                    x: CGFloat(cIdx) * (cw + 1),
+                    y: CGFloat(rIdx) * (ch + 1),
+                    width: cw,
+                    height: ch
+                )
+                gridRects[cam.id] = (rect, idx == 0, false, shown.count == 1)
+            }
+        }
+
+        let maxID = store.maximizedStream.flatMap { id in cams.contains(where: { $0.id == id }) ? id : nil }
+        var out: [String: TilePlacement] = [:]
+        let fallbackRect = CGRect(x: 0, y: 0, width: max(80, w / 2), height: max(80, h / 2))
+
+        for cam in cams {
+            if let maxID {
+                if cam.id == maxID {
+                    out[cam.id] = TilePlacement(
+                        rect: CGRect(x: 0, y: 0, width: w, height: h),
+                        visible: true,
+                        isMaximized: true,
+                        isPrimary: true,
+                        isSubTile: false,
+                        zIndex: 10
+                    )
+                } else {
+                    let base = gridRects[cam.id]?.rect ?? fallbackRect
+                    out[cam.id] = TilePlacement(
+                        rect: base,
+                        visible: false,
+                        isMaximized: false,
+                        isPrimary: false,
+                        isSubTile: false,
+                        zIndex: 0
+                    )
+                }
+            } else if let g = gridRects[cam.id] {
+                out[cam.id] = TilePlacement(
+                    rect: g.rect,
+                    visible: true,
+                    isMaximized: g.isSingleLike,
+                    isPrimary: g.isPrimary,
+                    isSubTile: g.isSubTile,
+                    zIndex: g.isPrimary ? 2 : 1
+                )
+            } else {
+                out[cam.id] = TilePlacement(
+                    rect: fallbackRect,
+                    visible: false,
+                    isMaximized: false,
+                    isPrimary: false,
+                    isSubTile: false,
+                    zIndex: 0
+                )
+            }
+        }
+        return out
+    }
+
+    @ViewBuilder
+    private func persistentStage(size: CGSize, isLandscape: Bool) -> some View {
+        if activeCams.isEmpty {
+            emptyState
+        } else {
+            let placements = computePlacements(cams: activeCams, size: size, isLandscape: isLandscape)
+            ZStack(alignment: .topLeading) {
+                ForEach(activeCams) { cam in
+                    let p = placements[cam.id] ?? TilePlacement(
+                        rect: CGRect(x: 0, y: 0, width: max(1, size.width), height: max(1, size.height)),
+                        visible: false,
+                        isMaximized: false,
+                        isPrimary: false,
+                        isSubTile: false,
+                        zIndex: 0
+                    )
+                    IOSCameraTileView(
+                        store: store,
+                        cam: cam,
+                        isMaximized: p.isMaximized,
+                        isPrimary: p.isPrimary,
+                        isSubTile: p.isSubTile
+                    )
+                    .frame(width: max(1, p.rect.width), height: max(1, p.rect.height))
+                    .position(x: p.rect.midX, y: p.rect.midY)
+                    .opacity(p.visible ? 1.0 : 0.0)
+                    .allowsHitTesting(p.visible)
+                    .zIndex(p.zIndex)
+                }
+            }
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .clipped()
         }
     }
 
@@ -655,14 +920,21 @@ struct IOSContentView: View {
             .buttonStyle(.plain)
 
             Button {
-                store.refreshLocalClips()
-                store.showPlaybackSheet = true
+                withAnimation(.easeOut(duration: 0.16)) {
+                    store.showInlineTimeline.toggle()
+                }
+                if store.showInlineTimeline {
+                    let focusID = store.inlineFocusCameraID
+                    if !focusID.isEmpty {
+                        Task { await store.ensureInlineSDTimeline(for: focusID) }
+                    }
+                }
             } label: {
                 Image(systemName: "clock.arrow.circlepath")
                     .font(.system(size: 12))
-                    .foregroundColor(.white.opacity(0.85))
+                    .foregroundColor(store.showInlineTimeline ? Color(red: 0.96, green: 0.52, blue: 0.20) : .white.opacity(0.85))
                     .frame(width: 26, height: 26)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                    .background(store.showInlineTimeline ? Color(red: 0.96, green: 0.52, blue: 0.20).opacity(0.18) : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
             }
             .buttonStyle(.plain)
 
@@ -680,89 +952,6 @@ struct IOSContentView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, isLandscape ? 6 : 8)
         .background(Color(red: 0.04, green: 0.045, blue: 0.055))
-    }
-
-    @ViewBuilder
-    private func gridStage(size: CGSize, isLandscape: Bool) -> some View {
-        switch store.layoutMode {
-        case .single:
-            if let cam = activeCams.first {
-                IOSCameraTileView(store: store, cam: cam, isMaximized: true)
-                    .frame(width: size.width, height: size.height)
-            }
-        case .stack2:
-            let shown = Array(activeCams.prefix(2))
-            if isLandscape {
-                HStack(spacing: 1) {
-                    ForEach(shown) { cam in
-                        IOSCameraTileView(store: store, cam: cam, isMaximized: false)
-                            .frame(width: (size.width - CGFloat(shown.count - 1)) / CGFloat(shown.count), height: size.height)
-                    }
-                }
-            } else {
-                VStack(spacing: 1) {
-                    ForEach(shown) { cam in
-                        IOSCameraTileView(store: store, cam: cam, isMaximized: false)
-                            .frame(width: size.width, height: (size.height - CGFloat(shown.count - 1)) / CGFloat(shown.count))
-                    }
-                }
-            }
-        case .hero:
-            if activeCams.count <= 1, let first = activeCams.first {
-                IOSCameraTileView(store: store, cam: first, isMaximized: true, isPrimary: true)
-                    .frame(width: size.width, height: size.height)
-            } else {
-                let subs = Array(activeCams.dropFirst().prefix(3))
-                if isLandscape {
-                    let pw = size.width * 0.72
-                    let sw = size.width - pw - 1
-                    HStack(spacing: 1) {
-                        IOSCameraTileView(store: store, cam: activeCams[0], isMaximized: false, isPrimary: true)
-                            .frame(width: pw, height: size.height)
-                        VStack(spacing: 1) {
-                            ForEach(subs) { cam in
-                                IOSCameraTileView(store: store, cam: cam, isMaximized: false, isPrimary: false, isSubTile: true)
-                                    .frame(width: sw, height: (size.height - CGFloat(subs.count - 1)) / CGFloat(subs.count))
-                            }
-                        }
-                    }
-                } else {
-                    let ph = size.height * 0.62
-                    let sh = size.height - ph - 1
-                    VStack(spacing: 1) {
-                        IOSCameraTileView(store: store, cam: activeCams[0], isMaximized: false, isPrimary: true)
-                            .frame(width: size.width, height: ph)
-                        HStack(spacing: 1) {
-                            ForEach(subs) { cam in
-                                IOSCameraTileView(store: store, cam: cam, isMaximized: false, isPrimary: false, isSubTile: true)
-                                    .frame(width: (size.width - CGFloat(subs.count - 1)) / CGFloat(subs.count), height: sh)
-                            }
-                        }
-                    }
-                }
-            }
-        case .grid4:
-            let shown = Array(activeCams.prefix(4))
-            let cols = shown.count <= 1 ? 1 : (isLandscape ? 2 : (shown.count <= 2 ? 1 : 2))
-            let rows = Int(ceil(Double(shown.count) / Double(cols)))
-            let cw = max(80, (size.width - CGFloat(cols - 1)) / CGFloat(cols))
-            let ch = max(80, (size.height - CGFloat(rows - 1)) / CGFloat(rows))
-            VStack(spacing: 1) {
-                ForEach(0..<rows, id: \.self) { r in
-                    HStack(spacing: 1) {
-                        ForEach(0..<cols, id: \.self) { c in
-                            let idx = r * cols + c
-                            if idx < shown.count {
-                                IOSCameraTileView(store: store, cam: shown[idx], isMaximized: false, isPrimary: idx == 0)
-                                    .frame(width: cw, height: ch)
-                            } else {
-                                Color.black.frame(width: cw, height: ch)
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     private var bottomCameraStrip: some View {
@@ -812,7 +1001,7 @@ struct IOSContentView: View {
                             Button {
                                 store.toggleStreamPause(cam.id)
                             } label: {
-                                Label(paused ? "播放画面" : "待机省电", systemImage: paused ? "play.fill" : "pause.fill")
+                                Label(paused ? "继续播放" : "暂停播放", systemImage: paused ? "play.fill" : "pause.fill")
                             }
                             Button(role: .destructive) {
                                 store.removeCamera(cam.id)
@@ -858,11 +1047,11 @@ struct IOSContentView: View {
                     Image(systemName: "video.slash")
                         .font(.system(size: 32, weight: .ultraLight))
                         .foregroundColor(.white.opacity(0.35))
-                    Text(store.cameras.isEmpty ? "尚未加载小米摄像头" : "在下方选择要观看的摄像头")
+                    Text(store.cameras.isEmpty ? "还没有摄像机" : "在下方选择要看的摄像机")
                         .font(.system(size: 14))
                         .foregroundColor(.white.opacity(0.6))
                     if store.cameras.isEmpty {
-                        Button("配置小米账号") { store.showLoginSheet = true }
+                        Button("登录小米账号") { store.showLoginSheet = true }
                             .buttonStyle(.borderedProminent)
                     }
                 }
@@ -894,7 +1083,7 @@ struct IOSLoginSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("添加小米账号（内置独立引擎，支持 4G/5G/Wi-Fi）") {
+                Section("添加小米账号") {
                     TextField("小米 User ID", text: $uid)
                         .keyboardType(.numberPad)
                         .focused($focusedField, equals: .uid)
@@ -904,7 +1093,7 @@ struct IOSLoginSheet: View {
                         .focused($focusedField, equals: .token)
                 }
                 Section {
-                    Button("保存并加载摄像机") {
+                    Button("保存并加载") {
                         focusedField = nil
                         Task { await store.saveTokenAccount(uid: uid, passToken: token) }
                     }
@@ -921,7 +1110,7 @@ struct IOSLoginSheet: View {
                     }
                 }
                 if !store.accounts.isEmpty {
-                    Section("已保存账号（点击切换，左滑移除）") {
+                    Section("已保存账号") {
                         ForEach(store.accounts, id: \.self) { acc in
                             Button {
                                 Task {
@@ -947,7 +1136,7 @@ struct IOSLoginSheet: View {
                             }
                         }
                         if !store.selectedAccount.isEmpty {
-                            Button("重新拉取设备列表") {
+                            Button("刷新设备列表") {
                                 Task {
                                     await store.loadCameras()
                                     store.showLoginSheet = false
@@ -1111,7 +1300,7 @@ struct IOSPlaybackSheet: View {
         .task {
             await store.openSDPlaybackIfNeeded()
         }
-        .onChange(of: tab) { _, newTab in
+        .onChange(of: tab) { newTab in
             if newTab == 1 {
                 Task { await store.stopSDPlayback() }
                 store.refreshLocalClips()
@@ -1180,8 +1369,8 @@ struct IOSPlaybackSheet: View {
                             let pct = min(94, 18 + Int(floor(76.0 * (1.0 - exp(-elapsed / 2.8)))))
                             IOSLoadingProgressCard(
                                 percent: pct,
-                                title: "SD 卡时间轴",
-                                stageText: "正在读取录像索引…",
+                                title: "SD 卡回看",
+                                stageText: "正在加载录像…",
                                 isError: false,
                                 isCompact: false
                             )
@@ -1191,7 +1380,7 @@ struct IOSPlaybackSheet: View {
                             Image(systemName: "sdcard")
                                 .font(.system(size: 26, weight: .light))
                                 .foregroundColor(.white.opacity(0.45))
-                            Text(store.sdError.isEmpty ? "在下方时间轴点选录像开始回看" : store.sdError)
+                            Text(store.sdError.isEmpty ? "点选下方时间轴开始回看" : store.sdError)
                                 .font(.caption)
                                 .foregroundColor(.white.opacity(0.65))
                                 .multilineTextAlignment(.center)
@@ -1540,13 +1729,13 @@ struct IOSPlaybackSheet: View {
                 .onAppear {
                     ensureInitialCenter(bounds: bounds, segs: daySegs)
                 }
-                .onChange(of: store.sdSelectedDay) { _, _ in
+                .onChange(of: store.sdSelectedDay) { _ in
                     viewCenterTS = 0
                     if let nb = store.sdSelectedDayBounds() {
                         ensureInitialCenter(bounds: nb, segs: store.sdSegmentsForSelectedDay())
                     }
                 }
-                .onChange(of: store.sdCurrentTS) { _, newTS in
+                .onChange(of: store.sdCurrentTS) { newTS in
                     if scrubTS == nil && dragStartCenter == nil && newTS >= bounds.start && newTS <= bounds.end {
                         viewCenterTS = Double(newTS)
                     }
@@ -1681,8 +1870,8 @@ struct IOSPlaybackSheet: View {
                     Image(systemName: "film")
                         .font(.system(size: 28, weight: .light))
                         .foregroundColor(.secondary)
-                    Text("暂无本地录像片段").foregroundColor(.secondary)
-                    Text("点击监控画面的录像按钮即可零耗电无损录制 MP4")
+                    Text("暂无本地录像").foregroundColor(.secondary)
+                    Text("点击画面上的录像按钮即可保存视频")
                         .font(.caption)
                         .foregroundColor(.secondary.opacity(0.7))
                 }
@@ -1710,6 +1899,598 @@ struct IOSPlaybackSheet: View {
                 }
                 .listStyle(.plain)
             }
+        }
+    }
+}
+
+// MARK: - Always-Ready Inline Bottom SD Playback Bar (Zero-Popup Scrubbing)
+
+struct IOSInlinePlaybackBar: View {
+    @ObservedObject var store: IOSAppStore
+    let isFloating: Bool
+
+    @State private var zoomIndex: Int = 3 // default 1小时 (index into zoomPresets)
+    @State private var viewCenterTS: Double = 0
+    @State private var dragStartCenter: Double? = nil
+    @State private var scrubTS: Int? = nil
+
+    private static let zoomPresets: [(span: Double, label: String, major: Int, minor: Int, showSeconds: Bool)] = [
+        (120, "2分", 30, 5, true),
+        (300, "5分", 60, 10, false),
+        (900, "15分", 300, 60, false),
+        (3600, "1小时", 600, 120, false),
+        (14400, "4小时", 3600, 600, false),
+        (86400, "24小时", 14400, 3600, false),
+    ]
+
+    private static let timeHMSFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    private static let timeHMFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private var focusID: String { store.inlineFocusCameraID }
+    private var isInSD: Bool { store.inlineSDPlaying[focusID] == true }
+    private var isPaused: Bool { store.isPaused(focusID) }
+    private var speed: Int { store.inlineSDSpeed[focusID] ?? 1 }
+    private var activeTS: Int { store.inlineSDCurrentTS[focusID] ?? 0 }
+
+    private func currentZoom() -> (span: Double, label: String, major: Int, minor: Int, showSeconds: Bool) {
+        Self.zoomPresets[min(max(0, zoomIndex), Self.zoomPresets.count - 1)]
+    }
+
+    private func formatHMS(_ ts: Int) -> String {
+        Self.timeHMSFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
+    }
+
+    private func formatTick(_ ts: Int, showSeconds: Bool) -> String {
+        let d = Date(timeIntervalSince1970: TimeInterval(ts))
+        return showSeconds ? Self.timeHMSFormatter.string(from: d) : Self.timeHMFormatter.string(from: d)
+    }
+
+    private func shortDay(_ day: String) -> String {
+        let parts = day.split(separator: "-")
+        if parts.count == 3 { return "\(parts[1])/\(parts[2])" }
+        return day
+    }
+
+    private func snapToRecorded(_ rawTS: Int, in segs: [SDTimelineSegment]) -> Int? {
+        guard !segs.isEmpty else { return nil }
+        var best: SDTimelineSegment? = nil
+        var bestDist = Int.max
+        for seg in segs {
+            if rawTS >= seg.start && rawTS <= seg.end {
+                return max(seg.start, min(seg.end > seg.start + 1 ? seg.end - 1 : seg.start, rawTS))
+            }
+            let d = min(abs(rawTS - seg.start), abs(rawTS - seg.end))
+            if d < bestDist {
+                bestDist = d
+                best = seg
+            }
+        }
+        if let b = best, bestDist <= 900 {
+            return rawTS >= b.end ? max(b.start, b.end - 2) : b.start
+        }
+        return nil
+    }
+
+    var body: some View {
+        let bounds = store.inlineSDSelectedDayBounds()
+        let daySegs = store.inlineSDSegmentsForSelectedDay()
+        let zp = currentZoom()
+
+        VStack(spacing: 4) {
+            // Row 1: Date pills + 实时 + Clock/Speed + Zoom + Local clips
+            HStack(spacing: 5) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(store.inlineSDDays.prefix(5).reversed(), id: \.self) { day in
+                            let selected = (day == store.inlineSDSelectedDay)
+                            Button {
+                                store.inlineSDSelectedDay = day
+                                if let b = store.inlineSDSelectedDayBounds() {
+                                    let segs = store.inlineSDSegmentsForSelectedDay()
+                                    viewCenterTS = Double(segs.last?.end ?? (b.start + 43200))
+                                }
+                            } label: {
+                                Text(shortDay(day))
+                                    .font(.system(size: 10.5, weight: selected ? .bold : .medium, design: .monospaced))
+                                    .foregroundColor(selected ? .white : .white.opacity(0.60))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(selected ? Color.white.opacity(0.18) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Button {
+                            guard !focusID.isEmpty else { return }
+                            Task { await store.returnInlineToLive(focusID) }
+                        } label: {
+                            Text("实时")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(!isInSD ? .white : .white.opacity(0.75))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    !isInSD ? Color(red: 0.91, green: 0.42, blue: 0.14) : Color.white.opacity(0.10),
+                                    in: RoundedRectangle(cornerRadius: 5)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .frame(height: 22)
+
+                if let st = scrubTS {
+                    Text(formatHMS(st))
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(Color(red: 0.91, green: 0.42, blue: 0.14), in: RoundedRectangle(cornerRadius: 4))
+                } else if isInSD && activeTS > 1_000_000_000 {
+                    Text(formatHMS(activeTS))
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(Color(red: 0.91, green: 0.42, blue: 0.14).opacity(0.88), in: RoundedRectangle(cornerRadius: 4))
+                }
+
+                Button {
+                    guard !focusID.isEmpty else { return }
+                    Task { await store.cycleInlineSDSpeed(for: focusID) }
+                } label: {
+                    Text("\(speed)×")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(speed > 1 ? Color(red: 0.98, green: 0.72, blue: 0.28) : .white.opacity(0.85))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+
+                HStack(spacing: 2) {
+                    Button {
+                        if zoomIndex < Self.zoomPresets.count - 1 { zoomIndex += 1 }
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white.opacity(zoomIndex < Self.zoomPresets.count - 1 ? 0.85 : 0.3))
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(zoomIndex >= Self.zoomPresets.count - 1)
+
+                    Button {
+                        if zoomIndex > 0 { zoomIndex -= 1 }
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white.opacity(zoomIndex > 0 ? 0.85 : 0.3))
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(zoomIndex <= 0)
+                }
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+
+                Button {
+                    store.refreshLocalClips()
+                    store.showPlaybackSheet = true
+                } label: {
+                    Image(systemName: "film.stack")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(.white.opacity(0.82))
+                        .frame(width: 24, height: 20)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Row 2: [Pause/Play Circle] [PTZ Joystick Circle] [ ========= Touch-Scrubbable Ruler ========= ]
+            HStack(spacing: 6) {
+                Button {
+                    guard !focusID.isEmpty else { return }
+                    store.toggleStreamPause(focusID)
+                } label: {
+                    Image(systemName: isPaused ? "play.fill" : "pause.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.black)
+                        .frame(width: 32, height: 32)
+                        .background(Color.white.opacity(0.94), in: Circle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        store.togglePTZJoystick()
+                    }
+                } label: {
+                    Image(systemName: "circle.grid.cross.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 32, height: 32)
+                        .background(
+                            store.showPTZJoystick
+                                ? Color(red: 0.36, green: 0.56, blue: 1.0)
+                                : Color.white.opacity(0.12),
+                            in: Circle()
+                        )
+                        .overlay(
+                            Circle().strokeBorder(
+                                store.showPTZJoystick ? Color(red: 0.50, green: 0.68, blue: 1.0) : Color.white.opacity(0.18),
+                                lineWidth: 0.8
+                            )
+                        )
+                }
+                .buttonStyle(.plain)
+
+                if let bounds {
+                    let defaultCenter: Double = {
+                        if isInSD && activeTS >= bounds.start && activeTS <= bounds.end {
+                            return Double(activeTS)
+                        }
+                        if let lastEnd = daySegs.last?.end {
+                            return Double(lastEnd)
+                        }
+                        return Double(bounds.start + 43200)
+                    }()
+                    let centerVal = (viewCenterTS >= Double(bounds.start) && viewCenterTS <= Double(bounds.end)) ? viewCenterTS : defaultCenter
+                    let halfSpan = zp.span / 2.0
+                    let viewStart = centerVal - halfSpan
+                    let viewEnd = centerVal + halfSpan
+
+                    GeometryReader { geo in
+                        let w = max(1.0, geo.size.width)
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color.white.opacity(0.07))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(Color.white.opacity(0.12), lineWidth: 0.8)
+                                )
+
+                            Canvas { ctx, size in
+                                let rulerH: CGFloat = 14
+                                let barH = max(12, size.height - rulerH - 4)
+                                let span = max(1.0, viewEnd - viewStart)
+
+                                for seg in daySegs {
+                                    let s = Double(seg.start)
+                                    let e = Double(seg.end)
+                                    if e < viewStart || s > viewEnd { continue }
+                                    let x0 = (max(s, viewStart) - viewStart) / span * size.width
+                                    let x1 = (min(e, viewEnd) - viewStart) / span * size.width
+                                    let rect = CGRect(x: x0, y: 2, width: max(1.5, x1 - x0), height: barH)
+                                    let color: Color = seg.type == 2
+                                        ? Color(red: 0.85, green: 0.47, blue: 0.34)
+                                        : (seg.type == 1 ? Color(red: 0.41, green: 0.60, blue: 1.0) : Color(red: 0.28, green: 0.32, blue: 0.40))
+                                    ctx.fill(Path(rect), with: .color(color.opacity(0.94)))
+                                }
+
+                                let divY = 2 + barH + 1
+                                var divPath = Path()
+                                divPath.move(to: CGPoint(x: 0, y: divY))
+                                divPath.addLine(to: CGPoint(x: size.width, y: divY))
+                                ctx.stroke(divPath, with: .color(Color.white.opacity(0.12)), lineWidth: 0.7)
+
+                                let minorStep = Double(zp.minor)
+                                let firstOffset = max(0, Int(floor((viewStart - Double(bounds.start)) / minorStep))) * zp.minor
+                                var offset = firstOffset
+                                while Double(bounds.start + offset) <= viewEnd + minorStep {
+                                    let ts = bounds.start + offset
+                                    if Double(ts) >= viewStart && Double(ts) <= viewEnd && ts >= bounds.start && ts <= bounds.end {
+                                        let x = (Double(ts) - viewStart) / span * size.width
+                                        let isMajor = (offset % zp.major) == 0
+                                        var tick = Path()
+                                        if isMajor {
+                                            tick.move(to: CGPoint(x: x, y: divY))
+                                            tick.addLine(to: CGPoint(x: x, y: divY + 5))
+                                            ctx.stroke(tick, with: .color(Color.white.opacity(0.45)), lineWidth: 0.9)
+                                            let lbl = offset >= 86400 ? "24:00" : formatTick(ts, showSeconds: zp.showSeconds)
+                                            let txt = Text(lbl)
+                                                .font(.system(size: 8, weight: .medium, design: .monospaced))
+                                                .foregroundColor(Color.white.opacity(0.65))
+                                            ctx.draw(txt, at: CGPoint(x: min(max(18, x), size.width - 18), y: divY + 8.5), anchor: .center)
+                                        } else {
+                                            tick.move(to: CGPoint(x: x, y: divY))
+                                            tick.addLine(to: CGPoint(x: x, y: divY + 3))
+                                            ctx.stroke(tick, with: .color(Color.white.opacity(0.22)), lineWidth: 0.6)
+                                        }
+                                    }
+                                    offset += zp.minor
+                                }
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                            // Center playhead needle
+                            VStack(spacing: 0) {
+                                Image(systemName: "arrowtriangle.down.fill")
+                                    .font(.system(size: 6))
+                                    .foregroundColor(Color.white.opacity(0.95))
+                                Rectangle()
+                                    .fill(Color.white.opacity(0.95))
+                                    .frame(width: 1.8)
+                            }
+                            .allowsHitTesting(false)
+                        }
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { val in
+                                    if dragStartCenter == nil {
+                                        dragStartCenter = centerVal
+                                    }
+                                    let base = dragStartCenter ?? centerVal
+                                    let dt = -(Double(val.translation.width) / Double(w)) * zp.span
+                                    let clamped = min(max(Double(bounds.start), base + dt), Double(bounds.end - 1))
+                                    viewCenterTS = clamped
+                                    scrubTS = Int(clamped)
+                                }
+                                .onEnded { val in
+                                    let base = dragStartCenter ?? centerVal
+                                    dragStartCenter = nil
+                                    let rawTarget: Int
+                                    if abs(val.translation.width) < 4 {
+                                        // Direct tap on bar jumps right to tapped timestamp
+                                        let frac = max(0.0, min(1.0, Double(val.location.x) / Double(w)))
+                                        let tapped = viewStart + frac * zp.span
+                                        rawTarget = Int(min(max(Double(bounds.start), tapped), Double(bounds.end - 1)))
+                                    } else {
+                                        let dt = -(Double(val.translation.width) / Double(w)) * zp.span
+                                        rawTarget = Int(min(max(Double(bounds.start), base + dt), Double(bounds.end - 1)))
+                                    }
+                                    scrubTS = nil
+                                    guard !focusID.isEmpty else { return }
+                                    if let snapped = snapToRecorded(rawTarget, in: daySegs) {
+                                        viewCenterTS = Double(snapped)
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        Task { await store.seekInlineSD(sid: focusID, to: snapped) }
+                                    }
+                                }
+                        )
+                    }
+                    .frame(height: 40)
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.white.opacity(0.06))
+                        if store.inlineSDLoading {
+                            HStack(spacing: 6) {
+                                ProgressView().scaleEffect(0.7).tint(.white)
+                                Text("加载时间轴…")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.white.opacity(0.6))
+                            }
+                        } else {
+                            Button {
+                                guard !focusID.isEmpty else { return }
+                                Task { await store.ensureInlineSDTimeline(for: focusID, forceRefresh: true) }
+                            } label: {
+                                Text(store.inlineSDError.isEmpty ? "点按加载录像时间轴" : store.inlineSDError)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.white.opacity(0.55))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .frame(height: 40)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(isFloating ? Color.black.opacity(0.78) : Color(red: 0.04, green: 0.045, blue: 0.055))
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.6)
+        }
+        .onAppear {
+            if !focusID.isEmpty && store.inlineSDCameraID != focusID {
+                Task { await store.ensureInlineSDTimeline(for: focusID) }
+            } else if let b = store.inlineSDSelectedDayBounds(), viewCenterTS < Double(b.start) || viewCenterTS > Double(b.end) {
+                let segs = store.inlineSDSegmentsForSelectedDay()
+                viewCenterTS = Double(segs.last?.end ?? (b.start + 43200))
+            }
+        }
+        .onChange(of: focusID) { newID in
+            if !newID.isEmpty {
+                viewCenterTS = 0
+                Task { await store.ensureInlineSDTimeline(for: newID) }
+            }
+        }
+        .onChange(of: activeTS) { newTS in
+            if isInSD && scrubTS == nil && newTS > 1_000_000_000 {
+                viewCenterTS = Double(newTS)
+            }
+        }
+    }
+}
+
+// MARK: - Floating Touch PTZ Joystick
+
+struct IOSPTZJoystickOverlay: View {
+    @ObservedObject var store: IOSAppStore
+    @State private var knobOffset: CGSize = .zero
+    @State private var activeDirection: String = ""
+    @State private var activeStreamID: String = ""
+
+    private let padSize: CGFloat = 122
+    private let knobSize: CGFloat = 38
+    private let maxRadius: CGFloat = 24
+    private let deadzone: CGFloat = 10
+
+    private var focusID: String { store.inlineFocusCameraID }
+
+    private var camName: String {
+        store.cameras.first(where: { $0.id == focusID })?.name ?? "云台摇杆"
+    }
+
+    private var statusHint: String {
+        switch activeDirection {
+        case "left": return "← 向左"
+        case "right": return "→ 向右"
+        case "up": return "↑ 向上"
+        case "down": return "↓ 向下"
+        default: return "按住拖动 · 松手即停"
+        }
+    }
+
+    private func computeDirection(dx: CGFloat, dy: CGFloat) -> (dir: String, offset: CGSize) {
+        let dist = hypot(dx, dy)
+        let clamped: CGSize
+        if dist > maxRadius, dist > 0 {
+            let scale = maxRadius / dist
+            clamped = CGSize(width: dx * scale, height: dy * scale)
+        } else {
+            clamped = CGSize(width: dx, height: dy)
+        }
+        if dist < deadzone {
+            return ("", clamped)
+        }
+        if abs(dx) >= abs(dy) {
+            return (dx > 0 ? "right" : "left", clamped)
+        }
+        return (dy > 0 ? "down" : "up", clamped)
+    }
+
+    private func updateDirection(_ newDir: String) {
+        guard newDir != activeDirection else { return }
+        let prev = activeDirection
+        activeDirection = newDir
+        if !newDir.isEmpty {
+            activeStreamID = focusID
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            store.sendPTZ(activeStreamID, direction: newDir)
+        } else if !prev.isEmpty {
+            let stopID = activeStreamID.isEmpty ? focusID : activeStreamID
+            activeStreamID = ""
+            store.sendPTZ(stopID, direction: "stop")
+        }
+    }
+
+    private func resetToCenter(sendStop: Bool) {
+        let wasActive = !activeDirection.isEmpty
+        let stopID = activeStreamID.isEmpty ? focusID : activeStreamID
+        activeDirection = ""
+        activeStreamID = ""
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.72)) {
+            knobOffset = .zero
+        }
+        if sendStop && wasActive && !stopID.isEmpty {
+            store.sendPTZ(stopID, direction: "stop")
+        }
+    }
+
+    var body: some View {
+        let accent = Color(red: 0.41, green: 0.60, blue: 1.0)
+        VStack(spacing: 6) {
+            HStack(spacing: 4) {
+                Text(camName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.92))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    resetToCenter(sendStop: true)
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        store.showPTZJoystick = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white.opacity(0.65))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 4)
+
+            ZStack {
+                Circle()
+                    .fill(Color(red: 0.11, green: 0.12, blue: 0.14).opacity(0.92))
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+
+                Circle()
+                    .fill(Color.black.opacity(0.45))
+                    .frame(width: padSize - 38, height: padSize - 38)
+
+                // Directional chevrons
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(activeDirection == "up" ? accent : .white.opacity(0.42))
+                    .offset(y: -(padSize / 2 - 12))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(activeDirection == "down" ? accent : .white.opacity(0.42))
+                    .offset(y: padSize / 2 - 12)
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(activeDirection == "left" ? accent : .white.opacity(0.42))
+                    .offset(x: -(padSize / 2 - 12))
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(activeDirection == "right" ? accent : .white.opacity(0.42))
+                    .offset(x: padSize / 2 - 12)
+
+                // Tactile thumb knob
+                Circle()
+                    .fill(Color(red: 0.95, green: 0.96, blue: 0.97))
+                    .frame(width: knobSize, height: knobSize)
+                    .overlay(
+                        Circle().strokeBorder(activeDirection.isEmpty ? Color.white.opacity(0.35) : accent, lineWidth: activeDirection.isEmpty ? 1 : 2)
+                    )
+                    .overlay(
+                        Circle()
+                            .fill(activeDirection.isEmpty ? Color.black.opacity(0.32) : accent)
+                            .frame(width: 6, height: 6)
+                    )
+                    .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
+                    .offset(knobOffset)
+            }
+            .frame(width: padSize, height: padSize)
+            .contentShape(Circle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { val in
+                        let cx = padSize / 2
+                        let cy = padSize / 2
+                        let res = computeDirection(dx: val.location.x - cx, dy: val.location.y - cy)
+                        knobOffset = res.offset
+                        updateDirection(res.dir)
+                    }
+                    .onEnded { _ in
+                        resetToCenter(sendStop: true)
+                    }
+            )
+
+            Text(statusHint)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(activeDirection.isEmpty ? .white.opacity(0.55) : accent)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(width: 154)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .background(Color.black.opacity(0.52), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)
+        )
+        .onChange(of: focusID) { _ in
+            resetToCenter(sendStop: true)
+        }
+        .onDisappear {
+            resetToCenter(sendStop: true)
         }
     }
 }

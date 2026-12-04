@@ -9,13 +9,13 @@ Unicode true
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.0"
+  !define APP_VERSION "0.2.0"
 !endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "../build/stage_win64"
 !endif
 !ifndef OUTPUT_EXE
-  !define OUTPUT_EXE "../dist/CamDeck-0.1.0-Win10-x64-Setup.exe"
+  !define OUTPUT_EXE "../dist/CamDeck-0.2.0-Win10-x64-Setup.exe"
 !endif
 
 !define APP_NAME "CamDeck 监控台"

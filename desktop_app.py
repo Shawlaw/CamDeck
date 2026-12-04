@@ -73,7 +73,7 @@ if str(BASE_DIR) not in sys.path:
 
 IS_MAC = platform.system() == "Darwin"
 IS_WIN = platform.system() == "Windows"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 # Xiaomi MISS hardware playback natively supports 1x (with audio), 4x, and 16x across camera models.
 PLAYBACK_SPEEDS = (1, 4, 16)
 
@@ -136,6 +136,7 @@ try:
         QEasingCurve,
         QEvent,
         QParallelAnimationGroup,
+        QPoint,
         QPointF,
         QPropertyAnimation,
         QRect,
@@ -326,9 +327,12 @@ def _draw_vec_icon_paths(p: QPainter, name: str, color: str) -> None:
         p.setBrush(QColor(color))
         p.drawRoundedRect(QRectF(4.2, 4.2, 7.6, 7.6), 1.4, 1.4)
     elif name == "ptz":
-        p.drawLine(QPointF(8.0, 2.2), QPointF(8.0, 13.8))
-        p.drawLine(QPointF(2.2, 8.0), QPointF(13.8, 8.0))
-        p.drawEllipse(QPointF(8.0, 8.0), 2.4, 2.4)
+        p.drawPolyline(QPolygonF([QPointF(6.2, 4.0), QPointF(8.0, 2.0), QPointF(9.8, 4.0)]))
+        p.drawPolyline(QPolygonF([QPointF(6.2, 12.0), QPointF(8.0, 14.0), QPointF(9.8, 12.0)]))
+        p.drawPolyline(QPolygonF([QPointF(4.0, 6.2), QPointF(2.0, 8.0), QPointF(4.0, 9.8)]))
+        p.drawPolyline(QPolygonF([QPointF(12.0, 6.2), QPointF(14.0, 8.0), QPointF(12.0, 9.8)]))
+        p.setBrush(QColor(color))
+        p.drawEllipse(QPointF(8.0, 8.0), 1.9, 1.9)
     elif name == "pin":
         p.drawLine(QPointF(8.0, 9.8), QPointF(8.0, 13.8))
         p.drawRoundedRect(QRectF(4.8, 2.6, 6.4, 7.0), 1.6, 1.6)
@@ -538,16 +542,16 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "status_ok": "#3ac276",
         "status_warn": "#e5a93c",
         "status_err": "#eb5547",
-        "tl_well": "#1b1c21",
-        "tl_border": "#30323a",
-        "tl_normal": "#3e6b54",
-        "tl_motion": "#c78532",
-        "tl_alarm": "#e05a47",
+        "tl_well": "#15161a",
+        "tl_border": "#2b2d35",
+        "tl_normal": "#3d4657",
+        "tl_motion": "#6899ff",
+        "tl_alarm": "#d97757",
         "tl_tick_major": (243, 244, 246, 85),
         "tl_tick_minor": (243, 244, 246, 48),
         "tl_label": (243, 244, 246, 195),
         "tl_hover_line": (104, 153, 255, 165),
-        "tl_needle": "#6899ff",
+        "tl_needle": "#f3f4f6",
         "tl_hover_bg": (32, 33, 39, 238),
         "tl_hover_border": "#3d4049",
         "tl_hover_fg": "#f3f4f6",
@@ -586,24 +590,24 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "badge_border": "#e2e2de",
         "badge_top": "#ffffff",
         "badge_fg": "#1c1d20",
-        "live_badge_bg": "#edf8f1",
-        "live_badge_border": "#cdebd7",
-        "live_badge_fg": "#248a4c",
+        "live_badge_bg": "#f0f0ee",
+        "live_badge_border": "#dededa",
+        "live_badge_fg": "#4e5056",
         "online_dot": "#3bc36f",
         "offline_dot": "#b8b8b4",
         "status_ok": "#2ca85d",
         "status_warn": "#c47d24",
         "status_err": "#ed5049",
-        "tl_well": "#ecece9",
-        "tl_border": "#ddddda",
-        "tl_normal": "#4da675",
-        "tl_motion": "#d4943a",
-        "tl_alarm": "#e35b4f",
+        "tl_well": "#e9e9e6",
+        "tl_border": "#d8d8d4",
+        "tl_normal": "#c2c7d1",
+        "tl_motion": "#5b84f0",
+        "tl_alarm": "#d47152",
         "tl_tick_major": (28, 29, 32, 72),
         "tl_tick_minor": (28, 29, 32, 38),
         "tl_label": (28, 29, 32, 180),
         "tl_hover_line": (96, 140, 247, 150),
-        "tl_needle": "#608cf7",
+        "tl_needle": "#1c1d20",
         "tl_hover_bg": (28, 29, 32, 232),
         "tl_hover_border": "#3c3e45",
         "tl_hover_fg": "#ffffff",
@@ -1422,30 +1426,22 @@ _FLUTED_TILE_CACHE: Dict[str, QPixmap] = {}
 
 
 def _fluted_tile_pixmap(theme: Optional[str] = None) -> QPixmap:
-    """Return a cached 6px-pitch vertical micro-fluted hardware texture tile for the active theme."""
+    """Return a clean solid matte surface tile for the active theme."""
     key = theme or CURRENT_THEME
     cached = _FLUTED_TILE_CACHE.get(key)
     if cached is not None and not cached.isNull():
         return cached
     pal = THEMES.get(key, THEMES["dark"])
-    c_a = QColor(pal["flute_a"])
-    c_m = QColor(pal["flute_m"])
-    c_b = QColor(pal["flute_b"])
     tile = QPixmap(6, 32)
-    tile.fill(c_m)
-    p = QPainter(tile)
-    cols = (c_a, c_m, c_b, c_b, c_m, c_a)
-    for x, col in enumerate(cols):
-        p.fillRect(x, 0, 1, 32, col)
-    p.end()
+    tile.fill(QColor(pal["page"]))
     _FLUTED_TILE_CACHE[key] = tile
     return tile
 
 
 def _paint_fluted_bg(p: QPainter, rect: QRect, theme: Optional[str] = None) -> None:
-    """Paint the subtle 6px vertical micro-fluted canvas onto rect."""
-    tile = _fluted_tile_pixmap(theme)
-    p.drawTiledPixmap(rect, tile, rect.topLeft())
+    """Paint the clean solid matte canvas onto rect (no vertical stripes)."""
+    pal = THEMES.get(theme or CURRENT_THEME, THEMES["dark"])
+    p.fillRect(rect, QColor(pal["page"]))
 
 
 def _paint_hardware_pill(
@@ -1757,32 +1753,285 @@ else:
     MpvGLSurface = None  # type: ignore[assignment]
 
 
+class PtzJoystickWidget(QWidget):
+    """Tactile circular PTZ thumbstick: drag or hold any direction, release to stop immediately."""
+
+    direction_changed = Signal(str)  # "left" | "right" | "up" | "down" | "stop"
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(132, 132)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self._pressed: bool = False
+        self._knob_dx: float = 0.0
+        self._knob_dy: float = 0.0
+        self._active_dir: str = ""
+        self._hover_dir: str = ""
+
+    def active_direction(self) -> str:
+        return self._active_dir
+
+    def _compute_dir_and_offset(self, x: float, y: float) -> tuple[str, float, float]:
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        dx = x - cx
+        dy = y - cy
+        dist = math.hypot(dx, dy)
+        max_r = 25.0
+        if dist > max_r and dist > 0.0:
+            scale = max_r / dist
+            kx, ky = dx * scale, dy * scale
+        else:
+            kx, ky = dx, dy
+        if dist < 11.0:
+            return "", kx, ky
+        if abs(dx) >= abs(dy):
+            return ("right" if dx > 0 else "left"), kx, ky
+        return ("down" if dy > 0 else "up"), kx, ky
+
+    def _set_active_dir(self, new_dir: str) -> None:
+        if new_dir == self._active_dir:
+            return
+        prev = self._active_dir
+        self._active_dir = new_dir
+        if new_dir:
+            self.direction_changed.emit(new_dir)
+        elif prev:
+            self.direction_changed.emit("stop")
+
+    def reset_to_center(self) -> None:
+        was_active = bool(self._active_dir)
+        self._pressed = False
+        self._knob_dx = 0.0
+        self._knob_dy = 0.0
+        self._active_dir = ""
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.update()
+        if was_active:
+            self.direction_changed.emit("stop")
+
+    def mousePressEvent(self, ev: Any) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            d, kx, ky = self._compute_dir_and_offset(float(ev.position().x()), float(ev.position().y()))
+            self._knob_dx, self._knob_dy = kx, ky
+            self._set_active_dir(d)
+            self.update()
+            ev.accept()
+
+    def mouseMoveEvent(self, ev: Any) -> None:
+        x, y = float(ev.position().x()), float(ev.position().y())
+        if self._pressed:
+            d, kx, ky = self._compute_dir_and_offset(x, y)
+            self._knob_dx, self._knob_dy = kx, ky
+            self._set_active_dir(d)
+            self.update()
+            ev.accept()
+        else:
+            hd, _, _ = self._compute_dir_and_offset(x, y)
+            if hd != self._hover_dir:
+                self._hover_dir = hd
+                self.update()
+
+    def mouseReleaseEvent(self, ev: Any) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton and self._pressed:
+            self.reset_to_center()
+            ev.accept()
+
+    def leaveEvent(self, _ev: Any) -> None:
+        if not self._pressed and self._hover_dir:
+            self._hover_dir = ""
+            self.update()
+
+    def hideEvent(self, ev: Any) -> None:
+        self.reset_to_center()
+        super().hideEvent(ev)
+
+    def paintEvent(self, _ev: Any) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        is_dark = CURRENT_THEME == "dark"
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        outer_r = min(cx, cy) - 4.0
+
+        # Outer matte ring
+        ring_bg = QColor(28, 30, 36, 232) if is_dark else QColor(246, 246, 244, 240)
+        ring_bd = QColor(255, 255, 255, 34) if is_dark else QColor(28, 29, 32, 30)
+        inner_well = QColor(18, 19, 23, 220) if is_dark else QColor(232, 232, 228, 225)
+        p.setPen(QPen(ring_bd, 1.2))
+        p.setBrush(ring_bg)
+        p.drawEllipse(QPointF(cx, cy), outer_r, outer_r)
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(inner_well)
+        p.drawEllipse(QPointF(cx, cy), outer_r - 20.0, outer_r - 20.0)
+
+        # Directional chevrons (up / down / left / right)
+        acc = QColor(tc("accent"))
+        idle_chev = QColor(243, 244, 246, 105) if is_dark else QColor(28, 29, 32, 105)
+        hov_chev = QColor(243, 244, 246, 185) if is_dark else QColor(28, 29, 32, 185)
+        chev_dist = outer_r - 11.5
+        for d_name, dx, dy, pts in [
+            ("up", 0.0, -chev_dist, [(-4.2, 2.2), (0.0, -2.4), (4.2, 2.2)]),
+            ("down", 0.0, chev_dist, [(-4.2, -2.2), (0.0, 2.4), (4.2, -2.2)]),
+            ("left", -chev_dist, 0.0, [(2.2, -4.2), (-2.4, 0.0), (2.2, 4.2)]),
+            ("right", chev_dist, 0.0, [(-2.2, -4.2), (2.4, 0.0), (-2.2, 4.2)]),
+        ]:
+            col = acc if self._active_dir == d_name else (hov_chev if self._hover_dir == d_name else idle_chev)
+            pen = QPen(col, 2.0 if self._active_dir == d_name else 1.6)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            poly = QPolygonF([QPointF(cx + dx + px, cy + dy + py) for px, py in pts])
+            p.drawPolyline(poly)
+
+        # Tactile center thumb knob
+        kx = cx + self._knob_dx
+        ky = cy + self._knob_dy
+        knob_r = 20.0
+        knob_bg = QColor("#f3f4f6" if is_dark else "#1c1d20")
+        knob_bd = acc if self._active_dir else (QColor(255, 255, 255, 65) if is_dark else QColor(255, 255, 255, 45))
+        p.setPen(QPen(knob_bd, 1.8 if self._active_dir else 1.0))
+        p.setBrush(knob_bg)
+        p.drawEllipse(QPointF(kx, ky), knob_r, knob_r)
+
+        # Subtle center tactile dot
+        dot_col = acc if self._active_dir else (QColor(24, 25, 29, 90) if is_dark else QColor(255, 255, 255, 130))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(dot_col)
+        p.drawEllipse(QPointF(kx, ky), 3.2, 3.2)
+        p.end()
+
+
+class PtzFloatingOverlay(QWidget):
+    """Frameless translucent floating PTZ joystick anchored cleanly above native video surfaces."""
+
+    direction_changed = Signal(str, str)  # (stream_id, direction)
+    closed = Signal()
+
+    _DIR_LABELS = {
+        "left": "← 向左",
+        "right": "→ 向右",
+        "up": "↑ 向上",
+        "down": "↓ 向下",
+        "": "按住拖动 · 松手即停",
+    }
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFixedSize(164, 190)
+        self._stream_id: str = ""
+        self._cam_name: str = ""
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(4)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(4, 0, 0, 0)
+        head.setSpacing(4)
+
+        self._title_lbl = QLabel("云台摇杆")
+        self._title_lbl.setMinimumWidth(0)
+        self._title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        head.addWidget(self._title_lbl, stretch=1)
+
+        self._close_btn = QPushButton()
+        self._close_btn.setFixedSize(20, 20)
+        self._close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._close_btn.setProperty("iconBtn", True)
+        self._close_btn.setToolTip("关闭摇杆 (Esc)")
+        self._close_btn.clicked.connect(self._close_panel)
+        head.addWidget(self._close_btn)
+        lay.addLayout(head)
+
+        self.joystick = PtzJoystickWidget(self)
+        self.joystick.direction_changed.connect(self._on_dir)
+        lay.addWidget(self.joystick, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        self._hint_lbl = QLabel(self._DIR_LABELS[""])
+        self._hint_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self._hint_lbl)
+        self.refresh_theme()
+
+    @property
+    def stream_id(self) -> str:
+        return self._stream_id
+
+    def set_target(self, sid: str, cam_name: str) -> None:
+        if self._stream_id != sid:
+            self.joystick.reset_to_center()
+        self._stream_id = sid
+        self._cam_name = cam_name or sid
+        self._title_lbl.setText(self._cam_name)
+        self._title_lbl.setToolTip(self._cam_name)
+
+    def _on_dir(self, direction: str) -> None:
+        key = direction if direction in self._DIR_LABELS else ""
+        self._hint_lbl.setText(self._DIR_LABELS[key])
+        if self._stream_id:
+            self.direction_changed.emit(self._stream_id, direction)
+
+    def _close_panel(self) -> None:
+        self.joystick.reset_to_center()
+        self.hide()
+        self.closed.emit()
+
+    def refresh_theme(self) -> None:
+        is_dark = CURRENT_THEME == "dark"
+        self._title_lbl.setStyleSheet(f"color:{tc('ink')};font-size:11px;font-weight:600;background:transparent;")
+        self._hint_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10px;background:transparent;")
+        hov = "rgba(255,255,255,0.10)" if is_dark else "rgba(28,29,32,0.08)"
+        self._close_btn.setStyleSheet(
+            f"QPushButton{{background:transparent;border:none;border-radius:10px;padding:0px;}}"
+            f"QPushButton:hover{{background:{hov};}}"
+        )
+        self._close_btn.setIcon(make_vec_icon("close", tc("icon_muted"), 10))
+        self._close_btn.setIconSize(QSize(10, 10))
+        self.joystick.update()
+        self.update()
+
+    def paintEvent(self, _ev: Any) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        is_dark = CURRENT_THEME == "dark"
+        bg = QColor(24, 25, 30, 236) if is_dark else QColor(255, 255, 255, 242)
+        bd = QColor(255, 255, 255, 28) if is_dark else QColor(28, 29, 32, 26)
+        p.setPen(QPen(bd, 1.0))
+        p.setBrush(bg)
+        p.drawRoundedRect(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0), 14.0, 14.0)
+        p.end()
+
+
 class PtzPopupDialog(QDialog):
-    """Compact PTZ direction pad."""
+    """Compact PTZ joystick dialog (legacy wrapper around PtzJoystickWidget)."""
 
     def __init__(self, cam_name: str, on_cmd: Callable[[str], None], parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle(f"云台控制 · {cam_name}")
-        self.setFixedSize(216, 206)
+        self.setWindowTitle(f"云台摇杆 · {cam_name}")
+        self.setFixedSize(196, 206)
         self._on_cmd = on_cmd
-
-        grid = QGridLayout(self)
-        grid.setSpacing(8)
-        grid.setContentsMargins(14, 14, 14, 14)
-
-        for text, direction, r, c in [
-            ("▲ 上", "up", 0, 1),
-            ("◀ 左", "left", 1, 0),
-            ("● 停", "stop", 1, 1),
-            ("▶ 右", "right", 1, 2),
-            ("▼ 下", "down", 2, 1),
-        ]:
-            btn = QPushButton(text)
-            btn.setMinimumHeight(44)
-            if direction == "stop":
-                btn.setProperty("primary", True)
-            btn.clicked.connect(lambda _=False, d=direction: self._on_cmd(d))
-            grid.addWidget(btn, r, c)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(8)
+        self.joystick = PtzJoystickWidget(self)
+        self.joystick.direction_changed.connect(self._on_cmd)
+        lay.addWidget(self.joystick, alignment=Qt.AlignmentFlag.AlignCenter)
+        hint = QLabel("按住拖动控制 · 松手即停")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setStyleSheet(f"color:{tc('ink3')};font-size:11px;background:transparent;")
+        lay.addWidget(hint)
 
 
 class LoginDialog(QDialog):
@@ -1896,7 +2145,7 @@ class LoginDialog(QDialog):
         self.tok_val.setPlaceholderText("V1:...")
         tok_lay.addWidget(self.tok_val)
 
-        self.tok_btn = QPushButton("保存并重载流引擎")
+        self.tok_btn = QPushButton("保存并登录")
         self.tok_btn.setProperty("primary", True)
         self.tok_btn.clicked.connect(self.save_token)
         tok_lay.addWidget(self.tok_btn)
@@ -1935,8 +2184,8 @@ class LoginDialog(QDialog):
         if self.qr_session:
             self.qr_session.stop()
             self.qr_session = None
-        self.qr_status.setText("正在向小米服务器请求二维码...")
-        self.qr_img_label.setText("加载中...")
+        self.qr_status.setText("正在获取二维码…")
+        self.qr_img_label.setText("加载中…")
 
         def _job() -> Dict[str, Any]:
             sess = QRLoginSession()
@@ -1991,14 +2240,14 @@ class LoginDialog(QDialog):
             self._run_bg(
                 _save_and_reload,
                 lambda u: (self.logged_in.emit(u), self.accept()),
-                lambda e: self.qr_status.setText(f"重载失败: {e}"),
+                lambda e: self.qr_status.setText(f"登录失败：{e}"),
             )
         elif st in ("expired", "error"):
             self.qr_timer.stop()
             self.qr_status.setText(info.get("error") or "二维码已过期，请点击刷新重试")
 
     def submit_password(self) -> None:
-        self.pwd_msg.setText("正在提交认证...")
+        self.pwd_msg.setText("正在登录…")
         if self._pwd_challenge_field:
             payload = {self._pwd_challenge_field: self.captcha_input.text().strip()}
         else:
@@ -2231,6 +2480,7 @@ class CameraTileWidget(QFrame):
     close_requested = Signal(str)
     quality_requested = Signal(str, str)
     ptz_requested = Signal(str, str)
+    ptz_open_requested = Signal(str)
     power_requested = Signal(str, bool)
     toast_requested = Signal(str)
     playback_state_changed = Signal(str)
@@ -2495,6 +2745,10 @@ class CameraTileWidget(QFrame):
 
         self.pb_btn = _icon_tile_btn("history", "回看", lambda: self.playback_requested.emit(self.stream_id))
         hl.addWidget(self.pb_btn)
+
+        self.ptz_btn = _icon_tile_btn("ptz", "云台摇杆", self._open_ptz)
+        self.ptz_btn.setVisible(bool(cam.get("ptz", True)))
+        hl.addWidget(self.ptz_btn)
 
         self.snap_btn = _icon_tile_btn("camera", "截图", self.take_snapshot)
         hl.addWidget(self.snap_btn)
@@ -2784,21 +3038,21 @@ class CameraTileWidget(QFrame):
         is_sd = bool(self._sd_playback_mode or self._playback_url)
         if self.state == TileState.WAITING_HWND:
             pct = 12
-            stage = "正在准备画面…"
+            stage = "加载中…"
         elif self.state == TileState.CONNECTING:
             pct = int(18 + 40 * (1.0 - math.exp(-elapsed / 1.8)))
             pct = min(58, pct)
             if is_sd:
-                stage = "正在连接回看…"
+                stage = "加载回看…"
             elif elapsed < 1.2:
-                stage = "正在连接摄像机…"
+                stage = "连接中…"
             else:
-                stage = "正在等待画面…"
+                stage = "加载画面…"
         else:
             base = max(66, self._loading_pct)
             pct = int(base + (95 - base) * (1.0 - math.exp(-elapsed / 0.75)))
             pct = min(95, pct)
-            stage = "已连接，正在解码回看…" if is_sd else "已连接，正在解码…"
+            stage = "加载回看…" if is_sd else "加载画面…"
         self._set_loading_progress(pct, stage, visible=True, monotonic=True)
 
     def _show_standby(self, paused: bool) -> None:
@@ -2918,6 +3172,7 @@ class CameraTileWidget(QFrame):
         self.play_pause_btn.setIcon(make_vec_icon("play" if self.state == TileState.PAUSED or self._mpv_paused else "pause", ic, 13))
         self.mute_btn.setIcon(make_vec_icon("volume-off" if self.muted else "volume-on", ic if self.muted else tc("status_ok"), 13))
         self.pb_btn.setIcon(make_vec_icon("history", ic, 13))
+        self.ptz_btn.setIcon(make_vec_icon("ptz", ic, 13))
         self.snap_btn.setIcon(make_vec_icon("camera", ic, 13))
         if not self.recording:
             self.rec_btn.setIcon(make_vec_icon("record", ic, 13))
@@ -2974,21 +3229,21 @@ class CameraTileWidget(QFrame):
             if not self.isVisible() or self.win_surface.width() < 20 or self.win_surface.height() < 20:
                 gen = self._transition_state(TileState.WAITING_HWND, bump_gen=True)
                 self._phase_started_at = time.time()
-                self._set_loading_progress(10, "正在准备画面…", visible=True, monotonic=False)
+                self._set_loading_progress(10, "加载中…", visible=True, monotonic=False)
                 QTimer.singleShot(30, lambda g=gen: self._guarded_start(g))
                 return
             hwnd = int(self.win_surface.winId())
             if not hwnd:
                 gen = self._transition_state(TileState.WAITING_HWND, bump_gen=True)
                 self._phase_started_at = time.time()
-                self._set_loading_progress(10, "正在准备画面…", visible=True, monotonic=False)
+                self._set_loading_progress(10, "加载中…", visible=True, monotonic=False)
                 QTimer.singleShot(30, lambda g=gen: self._guarded_start(g))
                 return
             if self.player is not None and self.player.wid != hwnd:
                 self.player.destroy()
                 self.player = None
             if self.player is None:
-                self._set_loading_progress(12, "正在准备播放器…", visible=True, monotonic=False)
+                self._set_loading_progress(12, "加载中…", visible=True, monotonic=False)
                 try:
                     self.player = MpvPlayer(backend.BIN_DIR, wid=hwnd, use_opengl_render=False, fit_mode=self.fit_mode)
                     self.player.set_volume(self.volume)
@@ -3028,7 +3283,7 @@ class CameraTileWidget(QFrame):
         self._last_frame_sig = ""
         self._set_loading_progress(
             18,
-            "正在连接回看…" if is_sd else "正在连接摄像机…",
+            "加载回看…" if is_sd else "连接中…",
             visible=True,
             monotonic=False,
         )
@@ -3171,7 +3426,7 @@ class CameraTileWidget(QFrame):
                     is_sd = bool(self._sd_playback_mode or self._playback_url)
                     self._set_loading_progress(
                         max(66, self._loading_pct),
-                        "已连接，正在解码回看…" if is_sd else "已连接，正在解码…",
+                        "加载回看…" if is_sd else "加载画面…",
                         visible=True,
                         monotonic=True,
                     )
@@ -3225,9 +3480,9 @@ class CameraTileWidget(QFrame):
             if saved_ok and self.rec_path and self.rec_path.exists():
                 mb = self.rec_path.stat().st_size / (1024 * 1024)
                 if rec_err:
-                    self.toast_requested.emit(f"录像因流中断提前结束，已保存: {self.rec_path.name} ({mb:.2f} MB)")
+                    self.toast_requested.emit(f"连接中断，录像已提前保存：{self.rec_path.name} ({mb:.2f} MB)")
                 else:
-                    self.toast_requested.emit(f"录像已自动结束并保存: {self.rec_path.name} ({mb:.2f} MB)")
+                    self.toast_requested.emit(f"录像已保存：{self.rec_path.name} ({mb:.2f} MB)")
             elif rec_err:
                 self.toast_requested.emit(f"录像异常中断：{rec_err}")
             else:
@@ -3498,9 +3753,9 @@ class CameraTileWidget(QFrame):
         if saved_ok and rec_path and rec_path.exists():
             mb = rec_path.stat().st_size / (1024 * 1024)
             if rec_err:
-                self.toast_requested.emit(f"录像已保存（流曾中断：{rec_err}）: {rec_path.name} ({mb:.2f} MB)")
+                self.toast_requested.emit(f"录像已保存（期间连接中断：{rec_err}）：{rec_path.name} ({mb:.2f} MB)")
             else:
-                self.toast_requested.emit(f"录像已保存: {rec_path.name} ({mb:.2f} MB)")
+                self.toast_requested.emit(f"录像已保存：{rec_path.name} ({mb:.2f} MB)")
         elif rec_err:
             self.toast_requested.emit(f"录像失败：{rec_err}")
         else:
@@ -3564,11 +3819,7 @@ class CameraTileWidget(QFrame):
             self.toast_requested.emit("启动录像失败：请先连接画面")
 
     def _open_ptz(self) -> None:
-        PtzPopupDialog(
-            self.cam.get("name", self.stream_id),
-            lambda d: self.ptz_requested.emit(self.stream_id, d),
-            self,
-        ).exec()
+        self.ptz_open_requested.emit(self.stream_id)
 
     def shutdown_player(self) -> None:
         self._transition_state(TileState.DESTROYED, bump_gen=True)
@@ -3693,8 +3944,10 @@ class SDTimelineWidget(QWidget):
         self._drag_moved: bool = False
         self._drag_start_x: float = 0.0
         self._drag_start_center: float = 0.0
+        self._scrubbing_playhead: bool = False
+        self._scrub_ts: Optional[float] = None
         self._loading_msg: str = ""
-        self.setMinimumHeight(56)
+        self.setMinimumHeight(48)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -3776,6 +4029,11 @@ class SDTimelineWidget(QWidget):
         if self.zoom_idx < len(self.ZOOM_PRESETS) - 1:
             self._set_zoom_idx(self.zoom_idx + 1, anchor_ts)
         return self.zoom_label()
+
+    def pan_by_fraction(self, frac: float) -> None:
+        self.view_center += float(self.view_span) * float(frac)
+        self._clamp_view()
+        self.update()
 
     def _set_zoom_idx(self, idx: int, anchor_ts: Optional[float] = None) -> None:
         old_span = float(self.view_span)
@@ -3862,8 +4120,8 @@ class SDTimelineWidget(QWidget):
         pad = 6.0
         track_x = pad
         track_w = max(10.0, w - pad * 2.0)
-        track_y = 6.0
-        track_h = max(28.0, h - 12.0)
+        track_y = 4.0
+        track_h = max(28.0, h - 8.0)
         track_rect = QRectF(track_x, track_y, track_w, track_h)
 
         # Recessed well (theme-aware)
@@ -3889,8 +4147,8 @@ class SDTimelineWidget(QWidget):
         clip_path.addRoundedRect(track_rect.adjusted(1, 1, -1, -1), 5.0, 5.0)
         p.setClipPath(clip_path)
 
-        # Dedicated 16px crisp ruler strip at bottom so ticks/labels stay 100% legible in both Dark & Light modes
-        ruler_h = 16.0
+        # Dedicated 15px crisp ruler strip at bottom so ticks/labels stay 100% legible in both Dark & Light modes
+        ruler_h = 15.0
         bar_h = max(12.0, track_h - ruler_h - 1.0)
 
         # Draw recorded segments (bronze continuous + amber motion/alarm stripes)
@@ -3978,8 +4236,8 @@ class SDTimelineWidget(QWidget):
             p.setPen(QPen(QColor(tc("tl_needle")), 2.0))
             p.drawLine(QPointF(px, track_y + 1.0), QPointF(px, track_y + track_h - 1.0))
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(tc("tl_alarm")))
-            p.drawPolygon(QPolygonF([QPointF(px - 5.0, track_y + 1.0), QPointF(px + 5.0, track_y + 1.0), QPointF(px, track_y + 8.0)]))
+            p.setBrush(QColor(tc("tl_needle")))
+            p.drawPolygon(QPolygonF([QPointF(px - 4.5, track_y + 1.0), QPointF(px + 4.5, track_y + 1.0), QPointF(px, track_y + 7.5)]))
 
         if not self.day_segments:
             p.setPen(QColor(tc("ink3")))
@@ -4007,15 +4265,36 @@ class SDTimelineWidget(QWidget):
 
     def mousePressEvent(self, ev: Any) -> None:
         if ev.button() == Qt.MouseButton.LeftButton:
+            x = float(ev.position().x())
+            if self.day_segments and self.playhead_ts > 0:
+                vs, ve = self._view_bounds()
+                if vs <= self.playhead_ts <= ve and abs(x - self._ts_to_x(self.playhead_ts)) <= 14.0:
+                    self._scrubbing_playhead = True
+                    ts = max(float(self.day_start), min(float(self.day_end - 1), self._x_to_ts(x)))
+                    self._scrub_ts = ts
+                    self.playhead_ts = ts
+                    self.hover_ts = ts
+                    self.is_live = False
+                    self.setCursor(Qt.CursorShape.SizeHorCursor)
+                    self.update()
+                    return
             self._dragging = True
             self._drag_moved = False
-            self._drag_start_x = float(ev.position().x())
+            self._drag_start_x = x
             self._drag_start_center = self.view_center
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def mouseMoveEvent(self, ev: Any) -> None:
         x = float(ev.position().x())
         self._hover_x = x
+        if self._scrubbing_playhead:
+            ts = max(float(self.day_start), min(float(self.day_end - 1), self._x_to_ts(x)))
+            self._scrub_ts = ts
+            self.playhead_ts = ts
+            self.hover_ts = ts
+            self.is_live = False
+            self.update()
+            return
         if self._dragging:
             dx = x - self._drag_start_x
             if abs(dx) > 4.0:
@@ -4029,6 +4308,20 @@ class SDTimelineWidget(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, ev: Any) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton and self._scrubbing_playhead:
+            raw_ts = self._scrub_ts if self._scrub_ts is not None else self._x_to_ts(float(ev.position().x()))
+            self._scrubbing_playhead = False
+            self._scrub_ts = None
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            snapped = self.snap_to_recorded(raw_ts)
+            if snapped is not None:
+                self.playhead_ts = float(snapped)
+                self.is_live = False
+                self.update()
+                self.seek_requested.emit(snapped)
+            else:
+                self.update()
+            return
         if ev.button() == Qt.MouseButton.LeftButton and self._dragging:
             moved = self._drag_moved
             self._dragging = False
@@ -4044,8 +4337,9 @@ class SDTimelineWidget(QWidget):
                     self.seek_requested.emit(snapped)
 
     def leaveEvent(self, _ev: Any) -> None:
-        self.hover_ts = None
-        if not self._dragging:
+        if not self._scrubbing_playhead:
+            self.hover_ts = None
+        if not self._dragging and not self._scrubbing_playhead:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.update()
 
@@ -4234,7 +4528,7 @@ class PlaybackDialog(QDialog):
         self.play_btn.clicked.connect(self._toggle_pause)
         cl.addWidget(self.play_btn)
 
-        self.time_lbl = QLabel("缓冲中...")
+        self.time_lbl = QLabel("加载中…")
         self.time_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:11px;background:transparent;")
         cl.addWidget(self.time_lbl)
 
@@ -4419,14 +4713,18 @@ class PlaybackDrawerWidget(_FlutedFrame):
     sd_live_requested = Signal(str)
     sd_pause_toggled = Signal(str, bool)
     sd_mute_toggled = Signal(str)
+    sd_ptz_toggled = Signal(str)
     sd_cam_changed = Signal(str)
     status_hint = Signal(str)
     close_requested = Signal()
 
+    COMPACT_SD_HEIGHT = 96
+    EXPANDED_CLIPS_HEIGHT = 172
+
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(border_side="top", parent=parent)
         self.setObjectName("playbackDrawer")
-        self.setFixedHeight(172)
+        self.setFixedHeight(self.COMPACT_SD_HEIGHT)
         self.source = "sd"
         self.local_clips: List[Dict[str, Any]] = []
         self.cloud_clips: List[Dict[str, Any]] = []
@@ -4440,18 +4738,198 @@ class PlaybackDrawerWidget(_FlutedFrame):
         self._sd_muted: bool = True
         self._sd_speed: int = 1
         self._sd_current_ts: int = 0
+        self._ptz_active: bool = False
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
+        # --- Unified Single-Row Top Bar (always compact, zero wasted height!) ---
         self._drawer_head = QWidget(self)
         self._drawer_head.setObjectName("drawerHead")
-        self._drawer_head.setFixedHeight(34)
+        self._drawer_head.setFixedHeight(32)
         self._drawer_head.setStyleSheet(f"QWidget#drawerHead {{ background: transparent; border-bottom: 1px solid {tc('sep')}; }}")
         hl = QHBoxLayout(self._drawer_head)
-        hl.setContentsMargins(12, 0, 10, 0)
-        hl.setSpacing(6)
+        hl.setContentsMargins(10, 0, 8, 0)
+        hl.setSpacing(4)
+
+        self.cam_combo = TactileComboBox()
+        self.cam_combo.setFixedWidth(148)
+        self.cam_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.cam_combo.setVisible(True)
+        self.cam_combo.currentIndexChanged.connect(self._on_cam_changed)
+        hl.addWidget(self.cam_combo)
+
+        # Inline SD controls right in the top bar (just like the original bottom dock)
+        self._sd_head_controls = QWidget(self._drawer_head)
+        self._sd_head_controls.setObjectName("transparentHost")
+        self._sd_head_controls.setStyleSheet("QWidget#transparentHost { background: transparent; }")
+        sd_bar = QHBoxLayout(self._sd_head_controls)
+        sd_bar.setContentsMargins(2, 0, 0, 0)
+        sd_bar.setSpacing(3)
+
+        self._day_prev_btn = QPushButton()
+        self._day_prev_btn.setIcon(make_vec_icon("chev-left", tc("icon_muted"), 11))
+        self._day_prev_btn.setIconSize(QSize(11, 11))
+        self._day_prev_btn.setFixedSize(20, 22)
+        self._day_prev_btn.setProperty("iconBtn", True)
+        self._day_prev_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._day_prev_btn.setToolTip("前一天")
+        self._day_prev_btn.clicked.connect(lambda: self._step_sd_day(-1))
+        sd_bar.addWidget(self._day_prev_btn)
+
+        self.sd_days_host = QWidget(self._sd_head_controls)
+        self.sd_days_host.setObjectName("transparentHost")
+        self.sd_days_host.setStyleSheet("QWidget#transparentHost { background: transparent; }")
+        self.sd_days_lay = QHBoxLayout(self.sd_days_host)
+        self.sd_days_lay.setContentsMargins(0, 0, 0, 0)
+        self.sd_days_lay.setSpacing(3)
+        sd_bar.addWidget(self.sd_days_host)
+
+        self.sd_live_btn = QPushButton("实时")
+        self.sd_live_btn.setProperty("livePill", True)
+        self.sd_live_btn.setProperty("active", True)
+        self.sd_live_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.sd_live_btn.setToolTip("切回实时画面")
+        self.sd_live_btn.clicked.connect(self._on_live_clicked)
+        sd_bar.addWidget(self.sd_live_btn)
+
+        self._day_next_btn = QPushButton()
+        self._day_next_btn.setIcon(make_vec_icon("chev-right", tc("icon_muted"), 11))
+        self._day_next_btn.setIconSize(QSize(11, 11))
+        self._day_next_btn.setFixedSize(20, 22)
+        self._day_next_btn.setProperty("iconBtn", True)
+        self._day_next_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._day_next_btn.setToolTip("后一天")
+        self._day_next_btn.clicked.connect(lambda: self._step_sd_day(1))
+        sd_bar.addWidget(self._day_next_btn)
+
+        sd_bar.addSpacing(4)
+        self.sd_clock_lbl = QLabel("实时直播")
+        self.sd_clock_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sd_clock_lbl.setToolTip("点击输入精确时间（HH:MM:SS）跳转")
+        self.sd_clock_lbl.mousePressEvent = lambda ev: self._open_exact_time_jump() if ev.button() == Qt.MouseButton.LeftButton else None
+        self.sd_clock_lbl.setStyleSheet(
+            f"background:{tc('live_badge_bg')};color:{tc('live_badge_fg')};border:1px solid {tc('live_badge_border')};"
+            "border-radius:4px;padding:1px 7px;font-size:10.5px;font-weight:600;font-family:'Consolas','SF Mono',monospace;"
+        )
+        sd_bar.addWidget(self.sd_clock_lbl)
+
+        sd_bar.addSpacing(4)
+        self._sd_speed_btns: Dict[int, QPushButton] = {}
+        for rate in PLAYBACK_SPEEDS:
+            sb = QPushButton(f"{rate}×")
+            sb.setFixedHeight(22)
+            sb.setMinimumWidth(28 if rate < 10 else 34)
+            sb.setProperty("seg", True)
+            sb.setProperty("active", rate == self._sd_speed)
+            sb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            sb.setToolTip(f"回看倍速：{rate}×" + ("（含声音）" if rate == 1 else "（快进）"))
+            sb.clicked.connect(lambda _=False, r=rate: self._set_sd_speed(r))
+            self._sd_speed_btns[rate] = sb
+            sd_bar.addWidget(sb)
+
+        sd_bar.addSpacing(4)
+        self.sd_step_back_btn = QPushButton("-10s")
+        self.sd_step_back_btn.setFixedHeight(22)
+        self.sd_step_back_btn.setProperty("seg", True)
+        self.sd_step_back_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.sd_step_back_btn.setToolTip("后退 10 秒（快捷键 ← 后退 5 秒）")
+        self.sd_step_back_btn.clicked.connect(lambda: self.step_sd_seconds(-10))
+        sd_bar.addWidget(self.sd_step_back_btn)
+
+        self.sd_step_fwd_btn = QPushButton("+10s")
+        self.sd_step_fwd_btn.setFixedHeight(22)
+        self.sd_step_fwd_btn.setProperty("seg", True)
+        self.sd_step_fwd_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.sd_step_fwd_btn.setToolTip("前进 10 秒（快捷键 → 前进 5 秒）")
+        self.sd_step_fwd_btn.clicked.connect(lambda: self.step_sd_seconds(10))
+        sd_bar.addWidget(self.sd_step_fwd_btn)
+
+        sd_bar.addSpacing(4)
+        self.sd_prev_ev_btn = QPushButton("上事件")
+        self.sd_prev_ev_btn.setFixedHeight(22)
+        self.sd_prev_ev_btn.setProperty("seg", True)
+        self.sd_prev_ev_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.sd_prev_ev_btn.setToolTip("跳到上一个移动事件")
+        self.sd_prev_ev_btn.clicked.connect(lambda: self._jump_adjacent_event(-1))
+        sd_bar.addWidget(self.sd_prev_ev_btn)
+
+        self.sd_next_ev_btn = QPushButton("下事件")
+        self.sd_next_ev_btn.setFixedHeight(22)
+        self.sd_next_ev_btn.setProperty("seg", True)
+        self.sd_next_ev_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.sd_next_ev_btn.setToolTip("跳到下一个移动事件")
+        self.sd_next_ev_btn.clicked.connect(lambda: self._jump_adjacent_event(1))
+        sd_bar.addWidget(self.sd_next_ev_btn)
+        hl.addWidget(self._sd_head_controls)
+
+        self.range_combo = TactileComboBox()
+        self.range_combo.setFixedWidth(74)
+        self.range_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for hrs, lbl in [(24, "近24h"), (72, "近3天"), (168, "近7天")]:
+            self.range_combo.addItem(lbl, hrs)
+        self.range_combo.setCurrentIndex(1)
+        self.range_combo.setVisible(False)
+        self.range_combo.currentIndexChanged.connect(self._on_cam_changed)
+        hl.addWidget(self.range_combo)
+
+        self.count_lbl = QLabel("")
+        self.count_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10.5px;background:transparent;")
+        self.count_lbl.setVisible(False)
+        hl.addWidget(self.count_lbl)
+
+        self.open_dir_btn = QPushButton("打开目录")
+        self.open_dir_btn.setProperty("seg", True)
+        self.open_dir_btn.setVisible(False)
+        self.open_dir_btn.clicked.connect(self._open_rec_dir)
+        hl.addWidget(self.open_dir_btn)
+
+        hl.addStretch()
+
+        self._sd_zoom_host = QWidget(self._drawer_head)
+        self._sd_zoom_host.setObjectName("transparentHost")
+        self._sd_zoom_host.setStyleSheet("QWidget#transparentHost { background: transparent; }")
+        zl = QHBoxLayout(self._sd_zoom_host)
+        zl.setContentsMargins(0, 0, 2, 0)
+        zl.setSpacing(2)
+
+        self._z_out = QPushButton()
+        self._z_out.setIcon(make_vec_icon("minus", tc("icon"), 11))
+        self._z_out.setIconSize(QSize(11, 11))
+        self._z_out.setFixedSize(22, 22)
+        self._z_out.setProperty("iconBtn", True)
+        self._z_out.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._z_out.setToolTip("缩小时间轴")
+        self._z_out.clicked.connect(lambda: self.sd_zoom_lbl.setText(self.sd_timeline.zoom_out()))
+        zl.addWidget(self._z_out)
+
+        self.sd_zoom_lbl = QLabel("2小时")
+        self.sd_zoom_lbl.setFixedWidth(38)
+        self.sd_zoom_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sd_zoom_lbl.setStyleSheet(f"color:{tc('ink2')};font-size:10px;background:transparent;")
+        zl.addWidget(self.sd_zoom_lbl)
+
+        self._z_in = QPushButton()
+        self._z_in.setIcon(make_vec_icon("plus", tc("icon"), 11))
+        self._z_in.setIconSize(QSize(11, 11))
+        self._z_in.setFixedSize(22, 22)
+        self._z_in.setProperty("iconBtn", True)
+        self._z_in.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._z_in.setToolTip("放大时间轴")
+        self._z_in.clicked.connect(lambda: self.sd_zoom_lbl.setText(self.sd_timeline.zoom_in()))
+        zl.addWidget(self._z_in)
+        hl.addWidget(self._sd_zoom_host)
+
+        self._ref_btn = QPushButton()
+        self._ref_btn.setIcon(make_vec_icon("refresh", tc("icon_muted"), 12))
+        self._ref_btn.setIconSize(QSize(12, 12))
+        self._ref_btn.setFixedSize(24, 22)
+        self._ref_btn.setProperty("iconBtn", True)
+        self._ref_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._ref_btn.setToolTip("刷新时间轴")
+        self._ref_btn.clicked.connect(self.refresh_current)
+        hl.addWidget(self._ref_btn)
 
         self.btn_sd = QPushButton("SD 卡")
         self.btn_sd.setProperty("seg", True)
@@ -4474,206 +4952,71 @@ class PlaybackDrawerWidget(_FlutedFrame):
         self.btn_local.clicked.connect(lambda: self._switch_source("local"))
         hl.addWidget(self.btn_local)
 
-        self.cam_combo = TactileComboBox()
-        self.cam_combo.setFixedWidth(176)
-        self.cam_combo.setVisible(True)
-        self.cam_combo.currentIndexChanged.connect(self._on_cam_changed)
-        hl.addWidget(self.cam_combo)
-
-        self.range_combo = TactileComboBox()
-        self.range_combo.setFixedWidth(78)
-        for hrs, lbl in [(24, "近24h"), (72, "近3天"), (168, "近7天")]:
-            self.range_combo.addItem(lbl, hrs)
-        self.range_combo.setCurrentIndex(1)
-        self.range_combo.setVisible(False)
-        self.range_combo.currentIndexChanged.connect(self._on_cam_changed)
-        hl.addWidget(self.range_combo)
-
-        self.sd_clock_lbl = QLabel("实时直播")
-        self.sd_clock_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.sd_clock_lbl.setToolTip("点击输入精确时间（HH:MM:SS）跳转")
-        self.sd_clock_lbl.mousePressEvent = lambda ev: self._open_exact_time_jump() if ev.button() == Qt.MouseButton.LeftButton else None
-        self.sd_clock_lbl.setStyleSheet(
-            f"background:{tc('live_badge_bg')};color:{tc('live_badge_fg')};border:1px solid {tc('live_badge_border')};"
-            "border-radius:4px;padding:1px 7px;font-size:10.5px;font-weight:600;font-family:'Consolas','SF Mono',monospace;"
-        )
-        hl.addWidget(self.sd_clock_lbl)
-
-        self.count_lbl = QLabel("")
-        self.count_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:11px;background:transparent;")
-        hl.addWidget(self.count_lbl)
-
-        hl.addStretch()
-
-        self._ref_btn = QPushButton()
-        self._ref_btn.setIcon(make_vec_icon("refresh", tc("icon_muted"), 13))
-        self._ref_btn.setIconSize(QSize(13, 13))
-        self._ref_btn.setProperty("seg", True)
-        self._ref_btn.setToolTip("刷新当前时间轴")
-        self._ref_btn.clicked.connect(self.refresh_current)
-        hl.addWidget(self._ref_btn)
-
-        self.open_dir_btn = QPushButton("打开目录")
-        self.open_dir_btn.setProperty("seg", True)
-        self.open_dir_btn.setVisible(False)
-        self.open_dir_btn.clicked.connect(self._open_rec_dir)
-        hl.addWidget(self.open_dir_btn)
-
         self._close_btn = QPushButton()
-        self._close_btn.setIcon(make_vec_icon("close", tc("icon_muted"), 12))
-        self._close_btn.setIconSize(QSize(12, 12))
-        self._close_btn.setProperty("seg", True)
-        self._close_btn.setToolTip("关闭回看并回到实时 (Esc)")
+        self._close_btn.setIcon(make_vec_icon("close", tc("icon_muted"), 11))
+        self._close_btn.setIconSize(QSize(11, 11))
+        self._close_btn.setFixedSize(22, 22)
+        self._close_btn.setProperty("iconBtn", True)
+        self._close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._close_btn.setToolTip("收起底部回看条 (Ctrl+R)")
         self._close_btn.clicked.connect(self.close_requested.emit)
         hl.addWidget(self._close_btn)
         lay.addWidget(self._drawer_head)
 
-        # --- Official-Style Inline SD Card Playback Deck ---
+        # --- Compact Bottom SD Card Scrubber Row (Always Ready!) ---
         self.sd_panel = QWidget(self)
         self.sd_panel.setObjectName("transparentHost")
         self.sd_panel.setStyleSheet("QWidget#transparentHost { background: transparent; }")
-        sdl = QVBoxLayout(self.sd_panel)
-        sdl.setContentsMargins(12, 6, 12, 8)
-        sdl.setSpacing(6)
-
-        # Row 1: < | 11/27 11/28 11/29 11/30 | 实时 | >   legend   - 2小时 +
-        sd_bar = QHBoxLayout()
-        sd_bar.setSpacing(4)
-
-        self._day_prev_btn = QPushButton()
-        self._day_prev_btn.setIcon(make_vec_icon("chev-left", tc("icon_muted"), 11))
-        self._day_prev_btn.setIconSize(QSize(11, 11))
-        self._day_prev_btn.setFixedSize(22, 22)
-        self._day_prev_btn.setProperty("iconBtn", True)
-        self._day_prev_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._day_prev_btn.setToolTip("前一天")
-        self._day_prev_btn.clicked.connect(lambda: self._step_sd_day(-1))
-        sd_bar.addWidget(self._day_prev_btn)
-
-        self.sd_days_host = QWidget(self.sd_panel)
-        self.sd_days_host.setObjectName("transparentHost")
-        self.sd_days_host.setStyleSheet("QWidget#transparentHost { background: transparent; }")
-        self.sd_days_lay = QHBoxLayout(self.sd_days_host)
-        self.sd_days_lay.setContentsMargins(0, 0, 0, 0)
-        self.sd_days_lay.setSpacing(3)
-        sd_bar.addWidget(self.sd_days_host)
-
-        self.sd_live_btn = QPushButton("实时")
-        self.sd_live_btn.setProperty("livePill", True)
-        self.sd_live_btn.setProperty("active", True)
-        self.sd_live_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.sd_live_btn.setToolTip("切回实时画面")
-        self.sd_live_btn.clicked.connect(self._on_live_clicked)
-        sd_bar.addWidget(self.sd_live_btn)
-
-        self._day_next_btn = QPushButton()
-        self._day_next_btn.setIcon(make_vec_icon("chev-right", tc("icon_muted"), 11))
-        self._day_next_btn.setIconSize(QSize(11, 11))
-        self._day_next_btn.setFixedSize(22, 22)
-        self._day_next_btn.setProperty("iconBtn", True)
-        self._day_next_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._day_next_btn.setToolTip("后一天")
-        self._day_next_btn.clicked.connect(lambda: self._step_sd_day(1))
-        sd_bar.addWidget(self._day_next_btn)
-
-        sd_bar.addSpacing(8)
-        self._sd_speed_btns: Dict[int, QPushButton] = {}
-        for rate in PLAYBACK_SPEEDS:
-            sb = QPushButton(f"{rate}×")
-            sb.setFixedHeight(22)
-            sb.setMinimumWidth(30 if rate < 10 else 36)
-            sb.setProperty("seg", True)
-            sb.setProperty("active", rate == self._sd_speed)
-            sb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            sb.setToolTip(f"回看倍速：{rate}×" + ("（含声音）" if rate == 1 else "（快进）"))
-            sb.clicked.connect(lambda _=False, r=rate: self._set_sd_speed(r))
-            self._sd_speed_btns[rate] = sb
-            sd_bar.addWidget(sb)
-
-        sd_bar.addSpacing(8)
-        self.sd_step_back_btn = QPushButton("-10s")
-        self.sd_step_back_btn.setFixedHeight(22)
-        self.sd_step_back_btn.setProperty("seg", True)
-        self.sd_step_back_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.sd_step_back_btn.setToolTip("精确后退 10 秒（快捷键 ← 后退 5 秒）")
-        self.sd_step_back_btn.clicked.connect(lambda: self.step_sd_seconds(-10))
-        sd_bar.addWidget(self.sd_step_back_btn)
-
-        self.sd_step_fwd_btn = QPushButton("+10s")
-        self.sd_step_fwd_btn.setFixedHeight(22)
-        self.sd_step_fwd_btn.setProperty("seg", True)
-        self.sd_step_fwd_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.sd_step_fwd_btn.setToolTip("精确前进 10 秒（快捷键 → 前进 5 秒）")
-        self.sd_step_fwd_btn.clicked.connect(lambda: self.step_sd_seconds(10))
-        sd_bar.addWidget(self.sd_step_fwd_btn)
-
-        sd_bar.addSpacing(6)
-        self.sd_prev_ev_btn = QPushButton("上事件")
-        self.sd_prev_ev_btn.setFixedHeight(22)
-        self.sd_prev_ev_btn.setProperty("seg", True)
-        self.sd_prev_ev_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.sd_prev_ev_btn.setToolTip("跳到上一个移动事件")
-        self.sd_prev_ev_btn.clicked.connect(lambda: self._jump_adjacent_event(-1))
-        sd_bar.addWidget(self.sd_prev_ev_btn)
-
-        self.sd_next_ev_btn = QPushButton("下事件")
-        self.sd_next_ev_btn.setFixedHeight(22)
-        self.sd_next_ev_btn.setProperty("seg", True)
-        self.sd_next_ev_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.sd_next_ev_btn.setToolTip("跳到下一个移动事件")
-        self.sd_next_ev_btn.clicked.connect(lambda: self._jump_adjacent_event(1))
-        sd_bar.addWidget(self.sd_next_ev_btn)
-
-        sd_bar.addStretch()
-
-        self._z_out = QPushButton()
-        self._z_out.setIcon(make_vec_icon("minus", tc("icon"), 12))
-        self._z_out.setIconSize(QSize(12, 12))
-        self._z_out.setFixedSize(24, 22)
-        self._z_out.setProperty("iconBtn", True)
-        self._z_out.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._z_out.setToolTip("缩小时间轴")
-        self._z_out.clicked.connect(lambda: self.sd_zoom_lbl.setText(self.sd_timeline.zoom_out()))
-        sd_bar.addWidget(self._z_out)
-
-        self.sd_zoom_lbl = QLabel("2小时")
-        self.sd_zoom_lbl.setFixedWidth(42)
-        self.sd_zoom_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.sd_zoom_lbl.setStyleSheet(f"color:{tc('ink2')};font-size:10.5px;background:transparent;")
-        sd_bar.addWidget(self.sd_zoom_lbl)
-
-        self._z_in = QPushButton()
-        self._z_in.setIcon(make_vec_icon("plus", tc("icon"), 12))
-        self._z_in.setIconSize(QSize(12, 12))
-        self._z_in.setFixedSize(24, 22)
-        self._z_in.setProperty("iconBtn", True)
-        self._z_in.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._z_in.setToolTip("放大时间轴")
-        self._z_in.clicked.connect(lambda: self.sd_zoom_lbl.setText(self.sd_timeline.zoom_in()))
-        sd_bar.addWidget(self._z_in)
-        sdl.addLayout(sd_bar)
-
-        # Row 2: [Pause/Play Circle] [ ============== Full-width SDTimelineWidget ============== ]
-        sd_main = QHBoxLayout()
-        sd_main.setSpacing(10)
+        sd_main = QHBoxLayout(self.sd_panel)
+        sd_main.setContentsMargins(10, 4, 10, 6)
+        sd_main.setSpacing(6)
 
         self.sd_play_btn = QPushButton()
-        self.sd_play_btn.setFixedSize(36, 36)
+        self.sd_play_btn.setFixedSize(34, 34)
         self.sd_play_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.sd_play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.sd_play_btn.setToolTip("暂停 / 继续当前回看画面")
+        self.sd_play_btn.setToolTip("暂停 / 继续当前画面")
         self.sd_play_btn.clicked.connect(self._on_sd_pause_clicked)
         self._style_sd_play_btn()
         sd_main.addWidget(self.sd_play_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
+        self.sd_ptz_btn = QPushButton()
+        self.sd_ptz_btn.setFixedSize(32, 32)
+        self.sd_ptz_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.sd_ptz_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sd_ptz_btn.setProperty("iconBtn", True)
+        self.sd_ptz_btn.setToolTip("云台摇杆")
+        self.sd_ptz_btn.clicked.connect(lambda: self.sd_ptz_toggled.emit(self.current_sid()))
+        self._style_sd_ptz_btn(False)
+        sd_main.addWidget(self.sd_ptz_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        self._pan_left_btn = QPushButton()
+        self._pan_left_btn.setIcon(make_vec_icon("chev-left", tc("icon_muted"), 11))
+        self._pan_left_btn.setIconSize(QSize(11, 11))
+        self._pan_left_btn.setFixedSize(20, 46)
+        self._pan_left_btn.setProperty("iconBtn", True)
+        self._pan_left_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._pan_left_btn.setToolTip("向左滚动时间轴")
+        self._pan_left_btn.clicked.connect(lambda: self.sd_timeline.pan_by_fraction(-0.4))
+        sd_main.addWidget(self._pan_left_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
+
         self.sd_timeline = SDTimelineWidget(self.sd_panel)
-        self.sd_timeline.setFixedHeight(84)
-        self.sd_timeline.setToolTip("点击时间轴跳转 · 拖动平移 · 滚轮缩放")
+        self.sd_timeline.setFixedHeight(52)
+        self.sd_timeline.setToolTip("点击跳转 · 拖动指针快寻 · 拖动空白平移 · 滚轮缩放")
         self.sd_timeline.seek_requested.connect(self._on_sd_seek_clicked)
         self.sd_timeline.zoom_changed.connect(lambda _s: self.sd_zoom_lbl.setText(self.sd_timeline.zoom_label()))
         sd_main.addWidget(self.sd_timeline, stretch=1)
 
-        sdl.addLayout(sd_main)
+        self._pan_right_btn = QPushButton()
+        self._pan_right_btn.setIcon(make_vec_icon("chev-right", tc("icon_muted"), 11))
+        self._pan_right_btn.setIconSize(QSize(11, 11))
+        self._pan_right_btn.setFixedSize(20, 46)
+        self._pan_right_btn.setProperty("iconBtn", True)
+        self._pan_right_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._pan_right_btn.setToolTip("向右滚动时间轴")
+        self._pan_right_btn.clicked.connect(lambda: self.sd_timeline.pan_by_fraction(0.4))
+        sd_main.addWidget(self._pan_right_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
+
         lay.addWidget(self.sd_panel, stretch=1)
 
         # --- Cloud / Local Events Panel ---
@@ -4710,11 +5053,51 @@ class PlaybackDrawerWidget(_FlutedFrame):
         hov = "#ffffff" if is_dark else "#2d2f35"
         fg = "#18191c" if is_dark else "#ffffff"
         self.sd_play_btn.setStyleSheet(
-            f"QPushButton{{background:{bg};border:none;border-radius:18px;padding:0px;}}"
+            f"QPushButton{{background:{bg};border:none;border-radius:17px;padding:0px;}}"
             f"QPushButton:hover{{background:{hov};}}"
         )
-        self.sd_play_btn.setIcon(make_vec_icon("play" if self._sd_paused else "pause", fg, 14))
-        self.sd_play_btn.setIconSize(QSize(14, 14))
+        self.sd_play_btn.setIcon(make_vec_icon("play" if self._sd_paused else "pause", fg, 13))
+        self.sd_play_btn.setIconSize(QSize(13, 13))
+
+    def _style_sd_ptz_btn(self, active: Optional[bool] = None) -> None:
+        if active is not None:
+            self._ptz_active = bool(active)
+        is_dark = CURRENT_THEME == "dark"
+        if self._ptz_active:
+            bg = tc("accent")
+            hov = "#7ba6ff" if is_dark else "#4f7cf2"
+            bd = tc("accent")
+            fg = "#ffffff"
+        else:
+            bg = "rgba(255,255,255,0.06)" if is_dark else "rgba(28,29,32,0.06)"
+            hov = "rgba(255,255,255,0.12)" if is_dark else "rgba(28,29,32,0.12)"
+            bd = tc("line_strong")
+            fg = tc("icon")
+        self.sd_ptz_btn.setStyleSheet(
+            f"QPushButton{{background:{bg};border:1px solid {bd};border-radius:16px;padding:0px;}}"
+            f"QPushButton:hover{{background:{hov};}}"
+        )
+        self.sd_ptz_btn.setIcon(make_vec_icon("ptz", fg, 14))
+        self.sd_ptz_btn.setIconSize(QSize(14, 14))
+        self.sd_ptz_btn.setToolTip("关闭云台摇杆 (Esc)" if self._ptz_active else "打开云台摇杆")
+
+    def _apply_source_layout(self) -> None:
+        is_sd = self.source == "sd"
+        self.setFixedHeight(self.COMPACT_SD_HEIGHT if is_sd else self.EXPANDED_CLIPS_HEIGHT)
+        self.btn_sd.setProperty("active", is_sd)
+        self.btn_cloud.setProperty("active", self.source == "cloud")
+        self.btn_local.setProperty("active", self.source == "local")
+        for b in (self.btn_sd, self.btn_cloud, self.btn_local):
+            b.style().unpolish(b)
+            b.style().polish(b)
+        self.cam_combo.setVisible(self.source in ("sd", "cloud"))
+        self._sd_head_controls.setVisible(is_sd)
+        self._sd_zoom_host.setVisible(is_sd)
+        self.range_combo.setVisible(self.source == "cloud")
+        self.count_lbl.setVisible(not is_sd)
+        self.open_dir_btn.setVisible(self.source == "local")
+        self.sd_panel.setVisible(is_sd)
+        self.clips_panel.setVisible(not is_sd)
 
     def current_sid(self) -> str:
         return str(self.cam_combo.currentData() or "")
@@ -4722,18 +5105,7 @@ class PlaybackDrawerWidget(_FlutedFrame):
     def select_camera(self, sid: str, switch_to_sd: bool = True) -> None:
         if switch_to_sd and self.source != "sd":
             self.source = "sd"
-            self.btn_sd.setProperty("active", True)
-            self.btn_cloud.setProperty("active", False)
-            self.btn_local.setProperty("active", False)
-            for b in (self.btn_sd, self.btn_cloud, self.btn_local):
-                b.style().unpolish(b)
-                b.style().polish(b)
-            self.cam_combo.setVisible(True)
-            self.range_combo.setVisible(False)
-            self.sd_clock_lbl.setVisible(True)
-            self.open_dir_btn.setVisible(False)
-            self.sd_panel.setVisible(True)
-            self.clips_panel.setVisible(False)
+            self._apply_source_layout()
         idx = self.cam_combo.findData(sid)
         if idx >= 0:
             self.cam_combo.blockSignals(True)
@@ -4780,7 +5152,7 @@ class PlaybackDrawerWidget(_FlutedFrame):
             spd_tag = f" · {self._sd_speed}×" if self._sd_speed > 1 else ""
             self.sd_clock_lbl.setText(time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(ts)) + spd_tag)
             self.sd_clock_lbl.setStyleSheet(
-                "background:#e86b24;color:#ffffff;border:1px solid #f07b38;"
+                f"background:{tc('accent')};color:#ffffff;border:1px solid {tc('accent')};"
                 "border-radius:4px;padding:1px 7px;font-size:10.5px;font-weight:700;font-family:'Consolas','SF Mono',monospace;"
             )
         elif not self._sd_is_playback:
@@ -4810,18 +5182,7 @@ class PlaybackDrawerWidget(_FlutedFrame):
 
     def _switch_source(self, src: str) -> None:
         self.source = src
-        self.btn_sd.setProperty("active", src == "sd")
-        self.btn_cloud.setProperty("active", src == "cloud")
-        self.btn_local.setProperty("active", src == "local")
-        for b in (self.btn_sd, self.btn_cloud, self.btn_local):
-            b.style().unpolish(b)
-            b.style().polish(b)
-        self.cam_combo.setVisible(src in ("sd", "cloud"))
-        self.range_combo.setVisible(src == "cloud")
-        self.sd_clock_lbl.setVisible(src == "sd")
-        self.open_dir_btn.setVisible(src == "local")
-        self.sd_panel.setVisible(src == "sd")
-        self.clips_panel.setVisible(src != "sd")
+        self._apply_source_layout()
         self.refresh_current()
 
     def _on_cam_changed(self) -> None:
@@ -4951,8 +5312,8 @@ class PlaybackDrawerWidget(_FlutedFrame):
         if 0 <= idx < len(self._sd_days):
             self._select_sd_day(self._sd_days[idx])
 
-    def set_sd_loading(self, msg: str = "正在读取回看时间轴…") -> None:
-        self.count_lbl.setText("读取中…")
+    def set_sd_loading(self, msg: str = "正在加载录像…") -> None:
+        self.count_lbl.setText("加载中…")
         self.sd_timeline.set_loading(msg)
 
     def set_sd_timeline(self, data: Optional[Dict[str, Any]], err_msg: str = "") -> None:
@@ -4977,7 +5338,7 @@ class PlaybackDrawerWidget(_FlutedFrame):
             self.sd_timeline.set_loading("该设备未检测到 SD 卡录像（可切换「云端事件」查看）")
             return
 
-        visible_days = days[-7:] if len(days) > 7 else days
+        visible_days = days[-5:] if len(days) > 5 else days
         for d in visible_days:
             short = d[5:].replace("-", "/") if len(d) >= 10 else d
             b = QPushButton(short)
@@ -5016,7 +5377,7 @@ class PlaybackDrawerWidget(_FlutedFrame):
         else:
             sid = self.current_sid()
             if sid:
-                self.count_lbl.setText("拉取云端中…")
+                self.count_lbl.setText("加载中…")
                 self.cloud_refresh_requested.emit(sid)
 
     def refresh_local(self) -> None:
@@ -5046,15 +5407,18 @@ class PlaybackDrawerWidget(_FlutedFrame):
 
     def refresh_theme(self) -> None:
         self._drawer_head.setStyleSheet(f"QWidget#drawerHead {{ background: transparent; border-bottom: 1px solid {tc('sep')}; }}")
-        self.count_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:11px;background:transparent;")
-        self._ref_btn.setIcon(make_vec_icon("refresh", tc("icon_muted"), 13))
-        self._close_btn.setIcon(make_vec_icon("close", tc("icon_muted"), 12))
+        self.count_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10.5px;background:transparent;")
+        self._ref_btn.setIcon(make_vec_icon("refresh", tc("icon_muted"), 12))
+        self._close_btn.setIcon(make_vec_icon("close", tc("icon_muted"), 11))
         self._day_prev_btn.setIcon(make_vec_icon("chev-left", tc("icon_muted"), 11))
         self._day_next_btn.setIcon(make_vec_icon("chev-right", tc("icon_muted"), 11))
-        self._z_out.setIcon(make_vec_icon("minus", tc("icon"), 12))
-        self._z_in.setIcon(make_vec_icon("plus", tc("icon"), 12))
+        self._pan_left_btn.setIcon(make_vec_icon("chev-left", tc("icon_muted"), 11))
+        self._pan_right_btn.setIcon(make_vec_icon("chev-right", tc("icon_muted"), 11))
+        self._z_out.setIcon(make_vec_icon("minus", tc("icon"), 11))
+        self._z_in.setIcon(make_vec_icon("plus", tc("icon"), 11))
         self._style_sd_play_btn()
-        self.sd_zoom_lbl.setStyleSheet(f"color:{tc('ink2')};font-size:10.5px;background:transparent;")
+        self._style_sd_ptz_btn()
+        self.sd_zoom_lbl.setStyleSheet(f"color:{tc('ink2')};font-size:10px;background:transparent;")
         self._sync_speed_buttons()
         if not self._sd_is_playback:
             self.sd_clock_lbl.setStyleSheet(
@@ -5365,7 +5729,7 @@ class SettingsDialog(QDialog):
         self.anim_chk.setChecked(main_win.smooth_anim)
         l_disp.addWidget(self.anim_chk)
 
-        self.smart_chk = TactilePillSwitch("开启智能省流（主屏超清，副屏流畅）")
+        self.smart_chk = TactilePillSwitch("省流模式（主屏超清，副屏流畅）")
         self.smart_chk.setChecked(main_win.smart_quality)
         l_disp.addWidget(self.smart_chk)
 
@@ -5375,9 +5739,9 @@ class SettingsDialog(QDialog):
         root.addWidget(c_disp)
 
         # 5. Engine Diagnostics & About
-        c_diag, l_diag = _make_card("引擎与关于")
+        c_diag, l_diag = _make_card("服务与关于")
         r_dg = QHBoxLayout()
-        btn_go2 = QPushButton("引擎状态页")
+        btn_go2 = QPushButton("运行状态")
         btn_go2.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_go2.clicked.connect(lambda: webbrowser.open(f"http://127.0.0.1:{backend.GO2RTC_PORT}"))
         r_dg.addWidget(btn_go2)
@@ -5558,6 +5922,8 @@ class DragTopBar(QFrame):
         super().mouseDoubleClickEvent(event)
 
 
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -5580,6 +5946,8 @@ class MainWindow(QMainWindow):
         self._sd_control_gen: Dict[str, int] = {}
         self._sd_control_pending: Dict[str, tuple[int, str, int, int]] = {}
         self._sd_control_busy: set[str] = set()
+        self._ptz_pending: Dict[str, str] = {}
+        self._ptz_busy: set[str] = set()
         self._sd_positions: Dict[str, int] = {}
         self._sd_direct_sources: Dict[str, str] = {}
         self._use_direct_sd = IS_WIN
@@ -5666,6 +6034,8 @@ class MainWindow(QMainWindow):
         self._drag_reorder_active: bool = False
         self._drag_cursor_set: bool = False
         self.immersive: bool = False
+        self.playback_bar_visible: bool = bool(ui_prefs.get("playback_bar_visible", True))
+        self._pre_immersive_playback_bar: bool = self.playback_bar_visible
         self.saved_streams: List[str] = list(ui_prefs.get("active_streams", []))
         self.region: str = cfg.get("region", "cn")
 
@@ -5725,7 +6095,8 @@ class MainWindow(QMainWindow):
         for btn, icon_name, icon_size, color_key in self._themed_icons:
             if hasattr(self, "theme_btn") and btn is self.theme_btn:
                 continue
-            btn.setIcon(make_vec_icon(icon_name, tc(color_key), icon_size))
+            else:
+                btn.setIcon(make_vec_icon(icon_name, tc(color_key), icon_size))
         self._sync_theme_btn()
 
         self._brand_lbl.setStyleSheet(f"font-size:14.5px;font-weight:600;letter-spacing:-0.4px;color:{tc('ink')};background:transparent;")
@@ -5748,6 +6119,8 @@ class MainWindow(QMainWindow):
 
         self.stage.refresh_theme()
         self.playback_drawer.refresh_theme()
+        if hasattr(self, "ptz_overlay"):
+            self.ptz_overlay.refresh_theme()
         self.sidebar.update()
         self.topbar.update()
         self.update()
@@ -5978,9 +6351,9 @@ class MainWindow(QMainWindow):
         self.stage = AnimatedStageWidget(lambda: self.render_stage(animate=False), self)
         right_col.addWidget(self.stage, stretch=1)
 
-        # Collapsible Playback Drawer (hidden by default)
+        # Always-Ready Compact Bottom Playback Dock (visible by default; toggleable via Ctrl+R)
         self.playback_drawer = PlaybackDrawerWidget(self)
-        self.playback_drawer.setVisible(False)
+        self.playback_drawer.setVisible(self.playback_bar_visible)
         self.playback_drawer.play_requested.connect(self._play_review_clip)
         self.playback_drawer.cloud_refresh_requested.connect(self._load_cloud_events)
         self.playback_drawer.sd_refresh_requested.connect(self._load_sd_timeline)
@@ -5988,10 +6361,18 @@ class MainWindow(QMainWindow):
         self.playback_drawer.sd_live_requested.connect(self._return_to_live)
         self.playback_drawer.sd_pause_toggled.connect(self._pause_sd_inline)
         self.playback_drawer.sd_mute_toggled.connect(self._mute_sd_inline)
+        self.playback_drawer.sd_ptz_toggled.connect(self._toggle_ptz_overlay)
         self.playback_drawer.sd_cam_changed.connect(self._select_sd_camera)
         self.playback_drawer.status_hint.connect(self.toast)
         self.playback_drawer.close_requested.connect(self._toggle_playback_drawer)
         right_col.addWidget(self.playback_drawer)
+        if self.playback_bar_visible:
+            self._sd_poll_timer.start()
+
+        # Floating translucent PTZ joystick (Tool window so it floats cleanly above native Win32 video HWNDs)
+        self.ptz_overlay = PtzFloatingOverlay(self)
+        self.ptz_overlay.direction_changed.connect(self._send_ptz)
+        self.ptz_overlay.closed.connect(lambda: self.playback_drawer._style_sd_ptz_btn(False))
 
         main_row.addLayout(right_col, stretch=1)
 
@@ -6068,14 +6449,29 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, event: Any) -> None:
         super().changeEvent(event)
-        if event.type() == QEvent.Type.WindowStateChange and not self._syncing_window_mode:
-            if self.isFullScreen():
-                self.window_mode = WindowMode.FULLSCREEN
-            elif self.isMaximized():
-                self.window_mode = WindowMode.MAXIMIZED
-            elif self.window_mode == WindowMode.FULLSCREEN:
-                self.window_mode = WindowMode.NORMAL
-            self._apply_window_chrome_for_mode()
+        if event.type() == QEvent.Type.WindowStateChange:
+            if self.isMinimized():
+                self._close_ptz_overlay()
+            elif hasattr(self, "ptz_overlay") and self.ptz_overlay.isVisible():
+                QTimer.singleShot(0, self._reposition_ptz_overlay)
+            if not self._syncing_window_mode:
+                if self.isFullScreen():
+                    self.window_mode = WindowMode.FULLSCREEN
+                elif self.isMaximized():
+                    self.window_mode = WindowMode.MAXIMIZED
+                elif self.window_mode == WindowMode.FULLSCREEN:
+                    self.window_mode = WindowMode.NORMAL
+                self._apply_window_chrome_for_mode()
+
+    def moveEvent(self, event: Any) -> None:
+        super().moveEvent(event)
+        if hasattr(self, "ptz_overlay") and self.ptz_overlay.isVisible():
+            self._reposition_ptz_overlay()
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "ptz_overlay") and self.ptz_overlay.isVisible():
+            self._reposition_ptz_overlay()
 
     def _toggle_custom_maximize(self) -> None:
         if self.window_mode == WindowMode.MAXIMIZED:
@@ -6305,6 +6701,8 @@ class MainWindow(QMainWindow):
                 hit_sid = self._tile_at_global_pos(event.globalPosition().toPoint())
                 if hit_sid:
                     self._last_interacted_sid = hit_sid
+                    if self.playback_drawer.isVisible() and self.playback_drawer.source == "sd" and hit_sid != self.playback_drawer.current_sid():
+                        self._sync_playback_bar_focus(hit_sid, fetch_if_missing=True)
             except Exception:
                 pass
         # Global Ctrl + Mouse Wheel zoom: works over any visible camera tile regardless of focus
@@ -6440,6 +6838,7 @@ class MainWindow(QMainWindow):
             "auto_play_on_start": self.auto_play_on_start,
             "smooth_anim": self.smooth_anim,
             "volume": self.volume,
+            "playback_bar_visible": self.playback_bar_visible,
             "v3_hd_migrated": True,
             "active_streams": list(self.active_streams),
         }
@@ -6464,18 +6863,10 @@ class MainWindow(QMainWindow):
 
     def _toggle_playback_drawer(self) -> None:
         show = not self.playback_drawer.isVisible()
+        self.playback_bar_visible = show
         self.playback_drawer.setVisible(show)
         if show:
-            self.playback_drawer.set_cameras(self.cameras)
-            if self.active_streams:
-                pidx = self.playback_drawer.cam_combo.findData(self.active_streams[0])
-                if pidx >= 0:
-                    self.playback_drawer.cam_combo.blockSignals(True)
-                    self.playback_drawer.cam_combo.setCurrentIndex(pidx)
-                    self.playback_drawer.cam_combo.blockSignals(False)
-            self._sync_inline_controls(self.playback_drawer.current_sid())
-            self.playback_drawer.refresh_current()
-            self._sd_poll_timer.start()
+            self._ensure_playback_bar_ready(force_refresh=True)
         else:
             self._sd_poll_timer.stop()
             for sid, tile in list(self.tile_map.items()):
@@ -6486,6 +6877,63 @@ class MainWindow(QMainWindow):
                     or bool(self._sd_direct_sources.get(sid))
                 ):
                     self._return_to_live(sid)
+        self._save_prefs()
+        self._sync_topbar()
+
+    def _preferred_playback_sid(self) -> str:
+        valid_ids = {str(c.get("stream_id") or "") for c in self.cameras}
+        for cand in (
+            self.maximized_stream,
+            self._last_interacted_sid,
+            self.active_streams[0] if self.active_streams else None,
+            self.cameras[0].get("stream_id") if self.cameras else None,
+        ):
+            if cand and cand in valid_ids:
+                return str(cand)
+        return ""
+
+    def _sync_playback_bar_focus(self, sid: str, *, fetch_if_missing: bool = True) -> None:
+        if not sid or not any(c.get("stream_id") == sid for c in self.cameras):
+            return
+        self.playback_drawer.set_cameras(self.cameras)
+        self.playback_drawer.select_camera(sid, switch_to_sd=False)
+        self._sync_inline_controls(sid)
+        if hasattr(self, "ptz_overlay") and self.ptz_overlay.isVisible() and self.ptz_overlay.stream_id != sid:
+            cam = next((c for c in self.cameras if c.get("stream_id") == sid), None)
+            self.ptz_overlay.set_target(sid, str((cam or {}).get("name") or sid))
+            self._reposition_ptz_overlay()
+        if self.playback_drawer.source == "sd":
+            cached = self._sd_timeline_cache.get(sid)
+            if cached is not None:
+                self.playback_drawer.set_sd_timeline(cached)
+            elif fetch_if_missing and self.playback_drawer.isVisible():
+                self.playback_drawer.set_sd_loading()
+                self._load_sd_timeline(sid)
+
+    def _ensure_playback_bar_ready(self, *, force_refresh: bool = False) -> None:
+        if not self.cameras:
+            return
+        self.playback_drawer.set_cameras(self.cameras)
+        if not self.playback_bar_visible or self.immersive:
+            return
+        if not self.playback_drawer.isVisible():
+            self.playback_drawer.setVisible(True)
+        target_sid = self.playback_drawer.current_sid()
+        if not target_sid or not any(c.get("stream_id") == target_sid for c in self.cameras):
+            target_sid = self._preferred_playback_sid()
+        if target_sid:
+            self.playback_drawer.select_camera(target_sid, switch_to_sd=False)
+            self._sync_inline_controls(target_sid)
+            if self.playback_drawer.source == "sd":
+                cached = self._sd_timeline_cache.get(target_sid)
+                if cached is not None and not force_refresh:
+                    self.playback_drawer.set_sd_timeline(cached)
+                else:
+                    self.playback_drawer.refresh_current()
+            elif force_refresh:
+                self.playback_drawer.refresh_current()
+        if not self._sd_poll_timer.isActive():
+            self._sd_poll_timer.start()
         self._sync_topbar()
 
     def _load_sd_timeline(self, sid: str) -> None:
@@ -6526,6 +6974,7 @@ class MainWindow(QMainWindow):
     def _open_sd_playback(self, sid: str, target_ts: int = 0) -> None:
         if not any(c["stream_id"] == sid for c in self.cameras):
             return
+        self.playback_bar_visible = True
         self._select_sd_camera(sid)
         self.playback_drawer.set_cameras(self.cameras)
         self.playback_drawer.select_camera(sid)
@@ -6713,7 +7162,7 @@ class MainWindow(QMainWindow):
                     qs = urllib.parse.urlencode({"did": did})
                     code, body, _ = self.go2rtc.api_request(f"/api/xiaomi/playback?{qs}", timeout=2.0)
                     if code == 404:
-                        raise RuntimeError("当前引擎不支持回看，请先更新")
+                        raise RuntimeError("当前版本不支持回看，请先更新")
                     pos = json.loads(body.decode("utf-8")) if code == 200 else {}
                     if pos.get("active"):
                         qs = urllib.parse.urlencode({"did": did, "action": action, "ts": ts, "speed": speed})
@@ -6827,7 +7276,19 @@ class MainWindow(QMainWindow):
             return
         sid = self.playback_drawer.current_sid()
         tile = self.tile_map.get(sid)
-        if not tile or tile.state != TileState.PLAYING or tile._mpv_paused or sid in self._sd_control_busy:
+        if not tile or sid in self._sd_control_busy:
+            return
+        in_sd = bool(
+            tile._sd_playback_mode
+            or sid in self._sd_control_pending
+            or bool(self._sd_direct_sources.get(sid))
+        )
+        if not in_sd:
+            # Keep the live-edge playhead gently current with zero network traffic.
+            if not self.playback_drawer.sd_timeline._scrubbing_playhead and not self.playback_drawer._sd_is_playback:
+                self.playback_drawer.sd_timeline.set_playhead(time.time(), is_live=True, auto_follow=False)
+            return
+        if tile.state != TileState.PLAYING or tile._mpv_paused:
             return
         did = str(tile.cam.get("did", ""))
         if not did:
@@ -6924,7 +7385,7 @@ class MainWindow(QMainWindow):
         did, model, fid = clip.get("did", ""), clip.get("model", ""), clip.get("file_id", "")
         is_alarm = bool(clip.get("is_alarm", True))
         uid = str(self.account_combo.currentData() or "")
-        self.toast("正在缓冲小米云端回看片段...")
+        self.toast("正在加载云端录像…")
 
         def _job() -> CloudHLSProxy:
             cli = backend.get_micloud_client(uid)
@@ -6971,7 +7432,13 @@ class MainWindow(QMainWindow):
     def _toggle_immersive(self) -> None:
         self.immersive = not self.immersive
         if self.immersive:
+            self._pre_immersive_playback_bar = self.playback_drawer.isVisible()
+            self._close_ptz_overlay()
             self.sidebar.setVisible(False)
+            self.playback_drawer.setVisible(False)
+        else:
+            if self._pre_immersive_playback_bar and self.playback_bar_visible:
+                self.playback_drawer.setVisible(True)
         for tile in self.tile_map.values():
             tile.set_immersive(self.immersive)
         self._sync_topbar()
@@ -7021,15 +7488,15 @@ class MainWindow(QMainWindow):
         if self.boot_state == BootState.STARTING_ENGINE:
             target = int(12 + 30 * (1.0 - math.exp(-elapsed / 1.4)))
             pct = min(42, max(self._boot_pct, target))
-            stage = "正在启动引擎…"
+            stage = "正在启动…"
         elif self.boot_state == BootState.FAST_BOOTING:
             target = int(52 + 40 * (1.0 - math.exp(-elapsed / 0.9)))
             pct = min(92, max(self._boot_pct, target))
-            stage = "正在载入摄像机…"
+            stage = "正在加载摄像机…"
         elif self.boot_state == BootState.SYNCING_CLOUD:
             target = int(46 + 46 * (1.0 - math.exp(-elapsed / 1.8)))
             pct = min(92, max(self._boot_pct, target))
-            stage = "正在同步摄像机…"
+            stage = "正在加载摄像机…"
         else:
             self._boot_progress_timer.stop()
             return
@@ -7040,7 +7507,7 @@ class MainWindow(QMainWindow):
     def _apply_boot_progress_ui(self) -> None:
         loading = self.boot_state in (BootState.STARTING_ENGINE, BootState.FAST_BOOTING, BootState.SYNCING_CLOUD)
         if loading and not self.active_streams:
-            self.cam_count_lbl.setText(f"载入中 {self._boot_pct}%")
+            self.cam_count_lbl.setText(f"加载中 {self._boot_pct}%")
         if (
             self._empty_stage_box is not None
             and self._empty_pct_lbl is not None
@@ -7054,8 +7521,8 @@ class MainWindow(QMainWindow):
             if loading:
                 self._empty_pct_lbl.setText(f"{self._boot_pct}%")
                 self._empty_progress_bar.setValue(self._boot_pct)
-                self._empty_message.setText(self._boot_stage_text or "正在载入摄像机…")
-                self._empty_action.setText(f"正在载入 {self._boot_pct}%")
+                self._empty_message.setText(self._boot_stage_text or "正在加载摄像机…")
+                self._empty_action.setText(f"正在加载 {self._boot_pct}%")
                 self._empty_action.setEnabled(False)
 
     def _on_tile_loading_progress(self, _sid: str, _pct: int) -> None:
@@ -7072,11 +7539,11 @@ class MainWindow(QMainWindow):
             if len(active_tiles) == 1:
                 t0 = loading_tiles[0]
                 cname = t0.cam.get("name", t0.stream_id)
-                self.toast(f"正在载入「{cname}」… {t0._loading_pct}%")
+                self.toast(f"正在加载「{cname}」… {t0._loading_pct}%")
             else:
                 ready_n = sum(1 for t in active_tiles if t.state == TileState.PLAYING)
                 avg_pct = sum(100 if t.state == TileState.PLAYING else t._loading_pct for t in active_tiles) // len(active_tiles)
-                self.toast(f"正在载入摄像机 ({ready_n}/{len(active_tiles)} · {avg_pct}%)")
+                self.toast(f"正在加载摄像机 ({ready_n}/{len(active_tiles)} · {avg_pct}%)")
         elif all(t.state == TileState.PLAYING for t in active_tiles):
             if len(active_tiles) == 1:
                 cname = active_tiles[0].cam.get("name", active_tiles[0].stream_id)
@@ -7085,7 +7552,7 @@ class MainWindow(QMainWindow):
                 self.toast(f"已就绪（{len(active_tiles)} 路）")
 
     def _start_engine(self) -> None:
-        self._begin_boot_phase(BootState.STARTING_ENGINE, 12, "正在启动引擎…", reset=True)
+        self._begin_boot_phase(BootState.STARTING_ENGINE, 12, "正在启动…", reset=True)
         self.render_stage(animate=False)
         # Pre-map libmpv DLL/dylib in background while go2rtc starts so first Play has zero DLL stall
         threading.Thread(target=preload_libmpv, args=(backend.BIN_DIR,), daemon=True).start()
@@ -7103,7 +7570,7 @@ class MainWindow(QMainWindow):
             return sorted(set(go_uids) | set(cfg.get("accounts", {}).keys()))
 
         def _ok(uids: List[str]) -> None:
-            self.engine_lbl.setText("● go2rtc 就绪")
+            self.engine_lbl.setText("● 服务正常")
             self.engine_lbl.setStyleSheet(f"color:{tc('status_ok')};font-size:10.5px;background:transparent;")
             self._populate_accounts(uids)
             if uids:
@@ -7117,10 +7584,10 @@ class MainWindow(QMainWindow):
 
         def _err(err: str) -> None:
             self._stop_boot_progress(BootState.ENGINE_FAILED)
-            self.engine_lbl.setText("● 流引擎异常")
+            self.engine_lbl.setText("● 服务异常")
             self.engine_lbl.setStyleSheet(f"color:{tc('status_err')};font-size:11px;background:transparent;")
             self.render_stage(animate=False)
-            QMessageBox.critical(self, "流引擎启动失败", f"go2rtc 64位流引擎启动失败：\n{err}")
+            QMessageBox.critical(self, "启动失败", f"后台服务启动失败：\n{err}")
 
         self._run_bg(_job, _ok, _err)
 
@@ -7159,7 +7626,7 @@ class MainWindow(QMainWindow):
         if uid and uid not in uids:
             uids.append(uid)
         self._populate_accounts(uids, select_uid=uid)
-        self.toast(f"账号 {uid} 登录成功，正在拉取摄像机列表...")
+        self.toast(f"账号 {uid} 登录成功，正在加载摄像机…")
         self.load_cameras()
 
     def _sync_go2rtc_streams(
@@ -7233,7 +7700,7 @@ class MainWindow(QMainWindow):
         cached = cfg.get("cached_cameras") or []
         if not isinstance(cached, list) or not cached:
             return False
-        self._begin_boot_phase(BootState.FAST_BOOTING, 52, "正在载入摄像机…")
+        self._begin_boot_phase(BootState.FAST_BOOTING, 52, "正在加载摄像机…")
         self.cameras = cached
         initial = self._initial_camera_streams(cached)
         is_hero = self.layout_mode in ("hero-lr", "hero-tb")
@@ -7247,6 +7714,7 @@ class MainWindow(QMainWindow):
                     self._add_stream(sid, render=False)
                 self.render_stage()
             self._render_camera_list()
+            self._ensure_playback_bar_ready()
             self._stop_boot_progress(BootState.RUNNING)
             if on_complete is not None:
                 on_complete()
@@ -7270,13 +7738,13 @@ class MainWindow(QMainWindow):
         self._begin_boot_phase(
             BootState.SYNCING_CLOUD,
             46 if not self.active_streams else 80,
-            "正在同步摄像机…",
+            "正在加载摄像机…",
             reset=not bool(self._boot_pct),
         )
 
         if not silent:
-            self.cam_count_lbl.setText(f"载入中 {self._boot_pct}%")
-            self.toast(f"正在同步摄像机… {self._boot_pct}%")
+            self.cam_count_lbl.setText(f"加载中 {self._boot_pct}%")
+            self.toast(f"正在加载摄像机… {self._boot_pct}%")
         saved_streams = list(self.active_streams) if self.active_streams else list(self.saved_streams)
         existing_subtypes = {
             str(c["stream_id"]): str(c.get("subtype") or "")
@@ -7405,13 +7873,14 @@ class MainWindow(QMainWindow):
                 return
             self.cameras = cams
             if not silent:
-                self.toast(f"已同步 {len(cams)} 台摄像机 (100%)")
+                self.toast(f"已加载 {len(cams)} 台摄像机")
             if not self.active_streams and cams:
                 initial = self._initial_camera_streams(cams)
                 for sid in initial:
                     self._add_stream(sid, render=False)
                 self.render_stage()
             self._render_camera_list()
+            self._ensure_playback_bar_ready()
 
         def _err(err: str) -> None:
             self._stop_boot_progress(BootState.RUNNING if self.cameras else BootState.IDLE)
@@ -7510,6 +7979,7 @@ class MainWindow(QMainWindow):
             tile.close_requested.connect(self._remove_stream)
             tile.quality_requested.connect(self._switch_quality)
             tile.ptz_requested.connect(self._send_ptz)
+            tile.ptz_open_requested.connect(self._toggle_ptz_overlay)
             tile.power_requested.connect(self._send_power)
             tile.toast_requested.connect(self.toast)
             tile.loading_progress_changed.connect(self._on_tile_loading_progress)
@@ -7530,6 +8000,8 @@ class MainWindow(QMainWindow):
             self.maximized_stream = None
         if self._last_interacted_sid == sid:
             self._last_interacted_sid = None
+        if hasattr(self, "ptz_overlay") and self.ptz_overlay.isVisible() and self.ptz_overlay.stream_id == sid:
+            self._close_ptz_overlay()
         tile = self.tile_map.pop(sid, None)
         if tile:
             tile.shutdown_player()
@@ -7613,12 +8085,18 @@ class MainWindow(QMainWindow):
         if self.smart_quality:
             self._switch_quality(sid, "hd", notify=False)
             self._switch_quality(old, "sd", notify=False)
+        if self.playback_drawer.isVisible() and self.playback_drawer.source == "sd":
+            self._sync_playback_bar_focus(sid, fetch_if_missing=True)
         cam = next((c for c in self.cameras if c["stream_id"] == sid), None)
         self.toast(f"已将「{cam['name'] if cam else sid}」切到主屏")
 
     def _toggle_maximize(self, sid: str) -> None:
         self.maximized_stream = None if self.maximized_stream == sid else sid
         self.render_stage(animate=True, raise_sid=sid)
+        if self.playback_drawer.isVisible() and self.playback_drawer.source == "sd":
+            target = self.maximized_stream or self._preferred_playback_sid()
+            if target:
+                self._sync_playback_bar_focus(target, fetch_if_missing=True)
 
     def _compute_stage_rects(self, w: int, h: int) -> Dict[str, QRect]:
         rects: Dict[str, QRect] = {}
@@ -7764,12 +8242,12 @@ class MainWindow(QMainWindow):
                 pct = max(0, min(100, self._boot_pct))
                 self._empty_pct_lbl.setText(f"{pct}%")
                 self._empty_progress_bar.setValue(pct)
-                message = self._boot_stage_text or "正在载入摄像机…"
-                action = f"正在载入 {pct}%"
+                message = self._boot_stage_text or "正在加载摄像机…"
+                action = f"正在加载 {pct}%"
             elif self.cameras:
                 message, action = "尚未添加监控画面，点击下方选择摄像机", "显示摄像机画面"
             elif self.boot_state == BootState.ENGINE_FAILED:
-                message, action = "流媒体引擎连接失败，请重试或在设置中查看诊断", "重试连接"
+                message, action = "服务启动失败，请重试", "重试连接"
             elif self.account_combo.currentData():
                 message, action = "当前账号暂无可用摄像机，可重新加载或在设置中检查地区", "重新加载摄像机"
             else:
@@ -7854,6 +8332,8 @@ class MainWindow(QMainWindow):
                         t = self.tile_map.get(sid)
                         if t and t.win_surface is not None:
                             t.ensure_hwnd_synced()
+                if hasattr(self, "ptz_overlay") and self.ptz_overlay.isVisible():
+                    self._reposition_ptz_overlay()
 
             group.finished.connect(_on_anim_done)
             self._stage_anim = group
@@ -7861,6 +8341,8 @@ class MainWindow(QMainWindow):
         elif group is not None:
             group.deleteLater()
         self.stage.update()
+        if hasattr(self, "ptz_overlay") and self.ptz_overlay.isVisible():
+            self._reposition_ptz_overlay()
 
     def _set_layout(self, mode: str) -> None:
         if mode not in ("grid-4", "hero-lr", "hero-tb", "grid-1", "grid-9"):
@@ -7946,19 +8428,106 @@ class MainWindow(QMainWindow):
 
         self._run_bg(_job, _ok, _err)
 
-    def _send_ptz(self, sid: str, direction: str) -> None:
-        uid = str(self.account_combo.currentData() or "")
-        cam = next((c for c in self.cameras if c["stream_id"] == sid), None)
-        if not uid or not cam or not cam.get("did"):
+    def _toggle_ptz_overlay(self, sid: str = "") -> None:
+        target_sid = sid or self.playback_drawer.current_sid() or self._preferred_playback_sid()
+        if not target_sid:
+            self.toast("请先选择一台摄像机")
             return
+        cam = next((c for c in self.cameras if c.get("stream_id") == target_sid), None)
+        if not cam:
+            return
+        if self.ptz_overlay.isVisible() and self.ptz_overlay.stream_id == target_sid:
+            self._close_ptz_overlay()
+            return
+        self.ptz_overlay.set_target(target_sid, str(cam.get("name") or target_sid))
+        self.ptz_overlay.refresh_theme()
+        self._reposition_ptz_overlay()
+        self.ptz_overlay.show()
+        self.ptz_overlay.raise_()
+        self.playback_drawer._style_sd_ptz_btn(True)
+
+    def _close_ptz_overlay(self) -> None:
+        if not hasattr(self, "ptz_overlay"):
+            return
+        if self.ptz_overlay.isVisible():
+            self.ptz_overlay.joystick.reset_to_center()
+            self.ptz_overlay.hide()
+        self.playback_drawer._style_sd_ptz_btn(False)
+
+    def _reposition_ptz_overlay(self) -> None:
+        if not hasattr(self, "ptz_overlay"):
+            return
+        ow, oh = self.ptz_overlay.width(), self.ptz_overlay.height()
+        margin = 14
+        stage_tl = self.stage.mapToGlobal(QPoint(0, 0))
+        stage_w = max(ow + margin * 2, self.stage.width())
+        stage_h = max(oh + margin * 2, self.stage.height())
+        anchor_x = stage_tl.x() + margin
+        anchor_y = stage_tl.y() + stage_h - oh - margin
+        tile = self.tile_map.get(self.ptz_overlay.stream_id)
+        if tile is not None and tile.isVisible() and tile.width() >= ow + 24 and tile.video_holder.height() >= oh + 24:
+            vh_tl = tile.video_holder.mapToGlobal(QPoint(0, 0))
+            anchor_x = vh_tl.x() + margin
+            anchor_y = vh_tl.y() + tile.video_holder.height() - oh - margin
+        min_x = stage_tl.x() + 6
+        max_x = max(min_x, stage_tl.x() + self.stage.width() - ow - 6)
+        min_y = stage_tl.y() + 6
+        max_y = max(min_y, stage_tl.y() + self.stage.height() - oh - 6)
+        self.ptz_overlay.move(
+            max(min_x, min(max_x, int(anchor_x))),
+            max(min_y, min(max_y, int(anchor_y))),
+        )
+
+    def _send_ptz(self, sid: str, direction: str) -> None:
+        if self._closing or not sid or not direction:
+            return
+        self._ptz_pending[sid] = str(direction)
+        self._drain_ptz(sid)
+
+    def _drain_ptz(self, sid: str) -> None:
+        if self._closing or sid in self._ptz_busy:
+            return
+        direction = self._ptz_pending.pop(sid, None)
+        if not direction:
+            return
+        cam = next((c for c in self.cameras if c.get("stream_id") == sid), None)
+        did = str((cam or {}).get("did") or "")
+        if not did:
+            return
+        uid = str(self.account_combo.currentData() or "")
+        region = self.region
+        self._ptz_busy.add(sid)
 
         def _job() -> None:
-            client = backend.get_micloud_client(uid)
-            if not client:
-                raise RuntimeError("请先通过米家扫码登录获取云端控制权限")
-            client.ptz_move(self.region, cam["did"], direction)
+            qs = urllib.parse.urlencode({"did": did, "dir": direction})
+            code, body, _ = self.go2rtc.api_request(f"/api/xiaomi/ptz?{qs}", method="POST", timeout=2.5)
+            if code == 200:
+                return
+            # Fall back to MiCloud if the camera is paused/inactive (409) or an older engine lacks /api/xiaomi/ptz (404).
+            if code in (404, 409) and uid:
+                client = backend.get_micloud_client(uid)
+                if client is not None:
+                    try:
+                        client.ptz_move(region, did, direction)
+                        return
+                    except Exception:
+                        if code == 404:
+                            raise
+            if direction == "stop":
+                return
+            if code == 409:
+                raise RuntimeError("请先播放画面再控制云台")
+            msg = body.decode("utf-8", errors="replace").strip() if body else ""
+            raise RuntimeError(msg or f"云台暂不可用 ({code})")
 
-        self._run_bg(_job, lambda _: None, lambda e: self.toast(f"云台控制失败: {e}"))
+        def _done(_res: Any = None, err: str = "") -> None:
+            self._ptz_busy.discard(sid)
+            if err and not self._closing and direction != "stop":
+                self.toast(err)
+            if not self._closing:
+                self._drain_ptz(sid)
+
+        self._run_bg(_job, lambda r: _done(r, ""), lambda e: _done(None, e))
 
     def _send_power(self, sid: str, on: bool) -> None:
         uid = str(self.account_combo.currentData() or "")
@@ -8001,15 +8570,22 @@ class MainWindow(QMainWindow):
         if self._drag_reorder_sid is not None:
             self._cancel_drag_reorder()
             return
-        if self.playback_drawer.isVisible():
-            self._toggle_playback_drawer()
-        elif self.immersive:
+        if hasattr(self, "ptz_overlay") and self.ptz_overlay.isVisible():
+            self._close_ptz_overlay()
+            return
+        if self.immersive:
             self._toggle_immersive()
         elif self.window_mode == WindowMode.FULLSCREEN:
             self._set_window_mode(self._pre_fullscreen_mode)
         elif self.maximized_stream:
             self.maximized_stream = None
             self.render_stage(animate=True)
+        elif self.playback_drawer.isVisible() and self.playback_drawer.source != "sd":
+            self.playback_drawer._switch_source("sd")
+        elif self.playback_drawer.isVisible() and self.playback_drawer._sd_is_playback:
+            sid = self.playback_drawer.current_sid()
+            if sid:
+                self._return_to_live(sid)
 
     def _finalize_active_recordings_for_close(self) -> bool:
         """Stop and flush all active tile recorders concurrently before waiting on unrelated background workers."""
@@ -8050,6 +8626,8 @@ class MainWindow(QMainWindow):
         # Instant perceived close (<50ms): hide window immediately, finalize any active recording
         # BEFORE waiting on network workers, kill go2rtc so RTSP sockets EOF instantly, and tear down cleanly!
         self._closing = True
+        self._ptz_pending.clear()
+        self._close_ptz_overlay()
         self._cancel_drag_reorder()
         self._boot_progress_timer.stop()
         self._sd_poll_timer.stop()
@@ -8068,7 +8646,6 @@ class MainWindow(QMainWindow):
 
         # Keep Qt's event loop alive briefly until network workers finish, with a 2.5s hard cap
         # so a stalled 30s cloud request never leaves a hidden zombie process behind.
-        # Never force-kill while an atomic LAN hot-update transaction is in progress.
         running_workers = [worker for worker in list(self.workers) if _worker_running(worker)]
         if running_workers and not getattr(self, "_close_force_exit", False):
             if not getattr(self, "_close_wait_connected", False):

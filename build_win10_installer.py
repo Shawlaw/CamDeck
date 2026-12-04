@@ -24,7 +24,7 @@ import zipfile
 from pathlib import Path
 from typing import Set
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 PYTHON_VER = "3.12.10"
 PYTHON_EMBED_ZIP = f"python-{PYTHON_VER}-embed-amd64.zip"
 PYTHON_EMBED_URL = f"https://www.python.org/ftp/python/{PYTHON_VER}/{PYTHON_EMBED_ZIP}"

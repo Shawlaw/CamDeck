@@ -134,7 +134,8 @@ class InlinePlaybackTests(unittest.TestCase):
     def test_startup_waits_for_explicit_play_and_quality_cannot_wake_it(self):
         QTest.qWait(300)
         self.assertTrue(self.window.sidebar.isHidden())
-        self.assertTrue(self.window.playback_drawer.isHidden())
+        self.assertTrue(self.window.playback_drawer.isVisible())
+        self.assertEqual(self.window.playback_drawer.height(), desktop.PlaybackDrawerWidget.COMPACT_SD_HEIGHT)
         for tile in self.window.tile_map.values():
             self.assertTrue(tile.is_paused())
             tile.reconnect()
@@ -419,7 +420,6 @@ class InlinePlaybackTests(unittest.TestCase):
             self.assertFalse(hasattr(self.window, "smart_btn"))
             self.assertTrue(hasattr(self.window, "theme_btn"))
             self.assertFalse(hasattr(tile, "max_btn"))
-            self.assertFalse(hasattr(self.window, "update_btn"))
 
         with patch.object(mpv_player.platform, "system", return_value="Windows"):
             opts = mpv_player._common_high_efficiency_options("fill", Path("/tmp/shader_cache"))
@@ -661,6 +661,7 @@ class InlinePlaybackTests(unittest.TestCase):
             release.set()
             srv.shutdown()
             srv.server_close()
+
 
     def test_playback_dialog_accept_runs_cleanup(self):
         class FakeHLSProxy:
@@ -1084,6 +1085,7 @@ class InlinePlaybackTests(unittest.TestCase):
         self.window._cancel_drag_reorder()
         self.assertTrue(tile_b.is_paused())
 
+
     def test_wildcard_bind_allows_same_origin_lan_post_and_blocks_cross_origin(self):
         import server as srv
         from types import SimpleNamespace
@@ -1180,6 +1182,7 @@ class InlinePlaybackTests(unittest.TestCase):
                 w.wait(1000)
                 if hasattr(self.window, "_close_force_timer"):
                     self.window._close_force_timer.stop()
+
 
     def test_topbar_theme_toggle_soft_light_palette_and_4k_vector_icons(self):
         from PySide6.QtCore import QSize
@@ -1478,6 +1481,7 @@ class InlinePlaybackTests(unittest.TestCase):
         self.assertEqual(len(self.window.workers), 0)
         self.assertEqual(len(self.window.findChildren(desktop.WorkerThread)), before)
 
+
     def test_sd_timeline_d7_live_edge_snap_and_req_gen_cache_and_o12_hls_host_guard(self):
         import urllib.request
         import urllib.error
@@ -1541,8 +1545,169 @@ class InlinePlaybackTests(unittest.TestCase):
             self.assertFalse(dlg.grab().isNull())
             dlg.close()
 
-        self.assertFalse(hasattr(self.window, "update_btn"))
-        self.assertFalse(hasattr(self.window, "update_server_url"))
+
+    def test_always_on_bottom_playback_bar_compact_focus_and_playhead_scrub(self):
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        drawer = self.window.playback_drawer
+        self.assertTrue(drawer.isVisible())
+        self.assertEqual(drawer.height(), desktop.PlaybackDrawerWidget.COMPACT_SD_HEIGHT)
+
+        # Switching to Cloud/Local expands drawer; switching back to SD snaps back to slim compact dock
+        drawer._switch_source("local")
+        self.assertEqual(drawer.height(), desktop.PlaybackDrawerWidget.EXPANDED_CLIPS_HEIGHT)
+        drawer._switch_source("sd")
+        self.assertEqual(drawer.height(), desktop.PlaybackDrawerWidget.COMPACT_SD_HEIGHT)
+
+        # Focusing another camera updates bottom bar without reordering primary or waking paused feeds
+        day_str = "2026-12-04"
+        day_start = drawer.sd_timeline._parse_day_start(day_str)
+        cached_b = {"days": [day_str], "segments": [{"start": day_start + 3600, "end": day_start + 7200, "type": 0}], "raw_count": 60}
+        self.window._sd_timeline_cache["camera_b"] = cached_b
+        self.window._sync_playback_bar_focus("camera_b", fetch_if_missing=False)
+        self.assertEqual(drawer.current_sid(), "camera_b")
+        self.assertEqual(self.window.active_streams[0], "camera_a")
+        self.assertTrue(self.window.tile_map["camera_b"].is_paused())
+
+        # Pan buttons shift view window cleanly
+        tl = drawer.sd_timeline
+        tl.resize(640, 52)
+        old_center = tl.view_center
+        drawer._pan_left_btn.click()
+        self.assertLess(tl.view_center, old_center)
+
+        # Direct playhead drag-scrubbing emits seek_requested on release
+        tl.view_center = float(day_start + 5400)
+        tl._clamp_view()
+        tl.set_playhead(float(day_start + 5400), is_live=False, auto_follow=False)
+        seeks = []
+        tl.seek_requested.connect(seeks.append)
+        px = tl._ts_to_x(tl.playhead_ts)
+        press_ev = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(px, 20.0),
+            QPointF(px, 20.0),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        tl.mousePressEvent(press_ev)
+        self.assertTrue(tl._scrubbing_playhead)
+        target_x = tl._ts_to_x(float(day_start + 4800))
+        move_ev = QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(target_x, 20.0),
+            QPointF(target_x, 20.0),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        tl.mouseMoveEvent(move_ev)
+        rel_ev = QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            QPointF(target_x, 20.0),
+            QPointF(target_x, 20.0),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        tl.mouseReleaseEvent(rel_ev)
+        self.assertFalse(tl._scrubbing_playhead)
+        self.assertEqual(len(seeks), 1)
+        self.assertAlmostEqual(seeks[0], day_start + 4800, delta=60)
+
+        # Immersive hides bottom bar and restores it on exit
+        self.window._toggle_immersive()
+        self.assertTrue(drawer.isHidden())
+        self.window._toggle_immersive()
+        self.assertTrue(drawer.isVisible())
+
+    def test_ptz_joystick_drag_stop_on_release_and_overlay_lifecycle(self):
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        drawer = self.window.playback_drawer
+        drawer.set_cameras(self.window.cameras)
+        drawer.select_camera("camera_a", switch_to_sd=True)
+        self.window.show()
+        self.app.processEvents()
+
+        # Open floating joystick via bottom bar PTZ button
+        self.assertFalse(self.window.ptz_overlay.isVisible())
+        drawer.sd_ptz_btn.click()
+        self.app.processEvents()
+        self.assertTrue(self.window.ptz_overlay.isVisible())
+        self.assertTrue(drawer._ptz_active)
+        self.assertEqual(self.window.ptz_overlay.stream_id, "camera_a")
+
+        # Drag joystick right -> up -> deadzone -> left -> release
+        js = self.window.ptz_overlay.joystick
+        cx, cy = js.width() / 2.0, js.height() / 2.0
+        emitted = []
+        js.direction_changed.connect(emitted.append)
+
+        def _ev(et, x, y, btn, btns):
+            pt = QPointF(x, y)
+            return QMouseEvent(et, pt, pt, btn, btns, Qt.KeyboardModifier.NoModifier)
+
+        js.mousePressEvent(_ev(QEvent.Type.MouseButtonPress, cx + 32.0, cy, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton))
+        js.mouseMoveEvent(_ev(QEvent.Type.MouseMove, cx, cy - 32.0, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton))
+        js.mouseMoveEvent(_ev(QEvent.Type.MouseMove, cx + 2.0, cy + 2.0, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton))
+        js.mouseMoveEvent(_ev(QEvent.Type.MouseMove, cx - 32.0, cy, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton))
+        js.mouseReleaseEvent(_ev(QEvent.Type.MouseButtonRelease, cx - 32.0, cy, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton))
+        self.assertEqual(emitted, ["right", "up", "stop", "left", "stop"])
+        self.assertEqual(js.active_direction(), "")
+
+        # Theme toggle refreshes floating overlay cleanly
+        self.window.apply_theme("light", save=False, notify=False)
+        self.app.processEvents()
+        self.assertTrue(self.window.ptz_overlay.isVisible())
+
+        # Escape dismisses floating joystick first and sends stop if active
+        js.mousePressEvent(_ev(QEvent.Type.MouseButtonPress, cx, cy + 32.0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton))
+        self.assertEqual(emitted[-1], "down")
+        self.window._exit_modes()
+        self.app.processEvents()
+        self.assertFalse(self.window.ptz_overlay.isVisible())
+        self.assertFalse(drawer._ptz_active)
+        self.assertEqual(emitted[-1], "stop")
+
+    def test_ptz_send_prefers_local_p2p_and_orders_stop_cleanly(self):
+        calls = []
+
+        def _fake_api(path, method="GET", **kwargs):
+            calls.append((method, path))
+            return 200, b'{"ok":true}', "application/json"
+
+        with patch.object(self.window.go2rtc, "api_request", side_effect=_fake_api):
+            self.window._send_ptz("camera_a", "left")
+            # Rapid intermediate moves collapse while in-flight so final "stop" is always delivered last
+            self.window._send_ptz("camera_a", "up")
+            self.window._send_ptz("camera_a", "stop")
+            self.finish_job()
+            self.finish_job()
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], "POST")
+        self.assertIn("/api/xiaomi/ptz?", calls[0][1])
+        self.assertIn("did=123", calls[0][1])
+        self.assertIn("dir=left", calls[0][1])
+        self.assertIn("dir=stop", calls[1][1])
+        self.assertFalse(self.window._ptz_busy)
+
+        # 409 inactive shows friendly prompt on move, never on stop
+        toasts = []
+        with patch.object(self.window, "toast", side_effect=toasts.append), \
+             patch.object(self.window.go2rtc, "api_request", return_value=(409, b"camera stream is not active", "text/plain")), \
+             patch.object(desktop.backend, "get_micloud_client", return_value=None):
+            self.window._send_ptz("camera_a", "right")
+            self.finish_job()
+            self.assertEqual(len(toasts), 1)
+            self.assertIn("先播放", toasts[0])
+            self.window._send_ptz("camera_a", "stop")
+            self.finish_job()
+            self.assertEqual(len(toasts), 1)
 
 
 class ServerPersistenceTests(unittest.TestCase):

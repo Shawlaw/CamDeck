@@ -9,7 +9,7 @@ struct CamDeckIOSApp: App {
         WindowGroup {
             IOSContentView(store: store)
         }
-        .onChange(of: scenePhase) { _, newPhase in
+        .onChange(of: scenePhase) { newPhase in
             store.handleScenePhase(newPhase)
         }
     }

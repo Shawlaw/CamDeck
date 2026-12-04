@@ -229,7 +229,7 @@ def write_xcodeproj(team_id: str = "", bundle_id: str = "com.example.camdeck") -
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = {team_val};
 				ENABLE_BITCODE = NO;
-				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -253,7 +253,7 @@ def write_xcodeproj(team_id: str = "", bundle_id: str = "com.example.camdeck") -
 					"$(inherited)",
 					"$(PROJECT_DIR)/Vendor",
 				);
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lgo2rtc",
@@ -304,12 +304,14 @@ def main() -> None:
         pbx_p.write_text(pbx, encoding="utf-8")
 
         derived = ROOT / "build" / "ios_derived"
+        dest = os.environ.get("CAMDECK_IOS_DEST", "").strip()
         cmd = [
             "xcodebuild",
             "-project", str(PROJ_DIR),
-            "-target", "CamDeck",
+            "-scheme" if dest else "-target", "CamDeck",
             "-configuration", "Release",
             "-sdk", "iphoneos",
+            *(["-destination", dest] if dest else []),
             f"SYMROOT={derived}/Products",
             f"OBJROOT={derived}/Intermediates",
             "-allowProvisioningUpdates",

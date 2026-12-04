@@ -59,10 +59,23 @@ final class IOSAppStore: ObservableObject {
     @Published var showHUD: Bool = true
 
     @Published var showPlaybackSheet: Bool = false
+    @Published var showInlineTimeline: Bool = true
+    @Published var showPTZJoystick: Bool = false
     @Published var clips: [RecordingClip] = []
     @Published var selectedClip: RecordingClip? = nil
     @Published var playbackPlayer: AVPlayer? = nil
     @Published var playbackRate: Float = 1.0
+
+    // Inline bottom-bar MicroSD playback state (scrubs the active camera tile directly)
+    @Published var inlineSDCameraID: String = ""
+    @Published var inlineSDSegments: [SDTimelineSegment] = []
+    @Published var inlineSDDays: [String] = []
+    @Published var inlineSDSelectedDay: String = ""
+    @Published var inlineSDLoading: Bool = false
+    @Published var inlineSDError: String = ""
+    @Published var inlineSDPlaying: [String: Bool] = [:]
+    @Published var inlineSDCurrentTS: [String: Int] = [:]
+    @Published var inlineSDSpeed: [String: Int] = [:]
 
     // MicroSD card timeline playback state (powered by embedded libgo2rtc.a)
     @Published var sdCameraID: String = ""
@@ -81,7 +94,7 @@ final class IOSAppStore: ObservableObject {
     @Published var engineReady: Bool = false
     @Published var bootLoading: Bool = true
     @Published var bootProgress: Int = 12
-    @Published var bootStageText: String = "正在启动内置流引擎…"
+    @Published var bootStageText: String = "正在启动…"
     @Published var bootPhaseStartedAt: Double = CFAbsoluteTimeGetCurrent()
     @Published var toastMessage: String = ""
     @Published var showLoginSheet: Bool = false
@@ -94,8 +107,14 @@ final class IOSAppStore: ObservableObject {
     private var sdActiveStreamName: String = ""
     private var sdSeekGen: Int = 0
     private var sdPollTask: Task<Void, Never>? = nil
+    private var sdTimelineCache: [String: (segments: [SDTimelineSegment], days: [String])] = [:]
+    private var inlineSDStreamNames: [String: String] = [:]
+    private var inlineSDSeekGen: [String: Int] = [:]
+    private var inlineSDPollTasks: [String: Task<Void, Never>] = [:]
     private var players: [String: RTSPStreamPlayer] = [:]
     private var qualityGen: [String: Int] = [:]
+    private var ptzPending: [String: String] = [:]
+    private var ptzBusy: Set<String> = []
     private var toastTask: Task<Void, Never>? = nil
     private var engineStarted = false
 
@@ -183,7 +202,7 @@ final class IOSAppStore: ObservableObject {
     func bootstrap() async {
         bootLoading = true
         bootProgress = 12
-        bootStageText = "正在启动内置流引擎…"
+        bootStageText = "正在启动…"
         bootPhaseStartedAt = CFAbsoluteTimeGetCurrent()
         defer { bootLoading = false }
 
@@ -197,18 +216,18 @@ final class IOSAppStore: ObservableObject {
             try? await Task.sleep(nanoseconds: 150_000_000)
         }
         guard engineReady else {
-            showToast("内置流引擎启动超时")
+            showToast("启动超时，请重新打开")
             return
         }
-        updateBootStage(48, "正在读取本地小米账号…")
+        updateBootStage(48, "正在登录…")
         await loadAccounts()
         if !selectedAccount.isEmpty {
-            updateBootStage(70, "正在同步摄像机列表…")
+            updateBootStage(70, "正在加载设备…")
             await loadCameras()
         } else {
             showLoginSheet = true
         }
-        updateBootStage(100, "准备就绪")
+        updateBootStage(100, "加载完成")
         refreshLocalClips()
     }
 
@@ -394,7 +413,7 @@ final class IOSAppStore: ObservableObject {
 
             let existingStreams = await fetchExistingGo2RTCStreams()
             if bootLoading {
-                updateBootStage(86, "正在注册摄像机通道…")
+                updateBootStage(86, "正在加载画面…")
             }
             for i in loaded.indices {
                 let sid = loaded[i].id
@@ -420,6 +439,10 @@ final class IOSAppStore: ObservableObject {
                 }
             }
             savePrefs()
+            let focusID = inlineFocusCameraID
+            if showInlineTimeline && !focusID.isEmpty {
+                Task { await ensureInlineSDTimeline(for: focusID) }
+            }
         } catch {
             showToast("加载设备失败: \(error.localizedDescription)")
         }
@@ -485,13 +508,14 @@ final class IOSAppStore: ObservableObject {
 
     func startStream(_ sid: String) {
         guard let cam = cameras.first(where: { $0.id == sid }) else { return }
+        cleanupInlineSDState(for: sid)
         pausedStreams.remove(sid)
         telemetryBus.telemetry[sid] = StreamTelemetry(
             connected: false,
             statusText: "连接中",
             isError: false,
             progress: 12,
-            stageText: "正在连接摄像机…",
+            stageText: "连接中…",
             phaseStartedAt: CFAbsoluteTimeGetCurrent()
         )
         let p = player(for: sid)
@@ -503,6 +527,7 @@ final class IOSAppStore: ObservableObject {
         if recordingStreams.contains(sid) {
             finishRecording(sid, notifyEmpty: false)
         }
+        cleanupInlineSDState(for: sid)
         players[sid]?.stop()
         players.removeValue(forKey: sid)
         telemetryBus.telemetry.removeValue(forKey: sid)
@@ -513,9 +538,10 @@ final class IOSAppStore: ObservableObject {
         if recordingStreams.contains(sid) {
             finishRecording(sid, notifyEmpty: false)
         }
+        cleanupInlineSDState(for: sid)
         pausedStreams.insert(sid)
         players[sid]?.stop()
-        telemetryBus.telemetry[sid] = StreamTelemetry(connected: false, statusText: "已待机", isError: false)
+        telemetryBus.telemetry[sid] = StreamTelemetry(connected: false, statusText: "已暂停", isError: false)
     }
 
     func playStream(_ sid: String) {
@@ -542,12 +568,12 @@ final class IOSAppStore: ObservableObject {
             for sid in activeStreams {
                 pauseStream(sid)
             }
-            showToast("全部画面已待机")
+            showToast("全部已暂停")
         } else {
             for sid in activeStreams {
                 playStream(sid)
             }
-            showToast("正在播放全部画面")
+            showToast("已开始播放")
         }
     }
 
@@ -576,6 +602,9 @@ final class IOSAppStore: ObservableObject {
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         savePrefs()
+        if showInlineTimeline {
+            Task { await ensureInlineSDTimeline(for: sid) }
+        }
         if notify {
             showToast("已将「\(cam.name)」设为主屏")
         }
@@ -614,9 +643,15 @@ final class IOSAppStore: ObservableObject {
             maximizedStream = nil
         } else {
             maximizedStream = sid
-            if smartQuality {
+            if smartQuality,
+               let cam = cameras.first(where: { $0.id == sid }),
+               cam.subtype != "hd" {
                 Task { await switchQuality(sid, to: "hd", notify: false) }
             }
+        }
+        let focusID = inlineFocusCameraID
+        if showInlineTimeline && !focusID.isEmpty {
+            Task { await ensureInlineSDTimeline(for: focusID) }
         }
     }
 
@@ -637,6 +672,12 @@ final class IOSAppStore: ObservableObject {
 
     func switchQuality(_ sid: String, to subtype: String, notify: Bool = true) async {
         guard let camIdx = cameras.firstIndex(where: { $0.id == sid }) else { return }
+        if cameras[camIdx].subtype == subtype {
+            if notify {
+                showToast("\(cameras[camIdx].name) · 已是 \(subtype.uppercased())")
+            }
+            return
+        }
         let gen = (qualityGen[sid] ?? 0) + 1
         qualityGen[sid] = gen
         let base = cameras[camIdx].baseURL
@@ -645,7 +686,9 @@ final class IOSAppStore: ObservableObject {
         if ok {
             cameras[camIdx].subtype = subtype
             if !pausedStreams.contains(sid) {
-                startStream(sid)
+                let p = player(for: sid)
+                p.setFitMode(fitMode)
+                p.start(url: cameras[camIdx].rtspURL, keepLastFrame: true)
             }
             if notify {
                 showToast("\(cameras[camIdx].name) · \(subtype.uppercased())")
@@ -655,14 +698,14 @@ final class IOSAppStore: ObservableObject {
 
     func reconnect(_ sid: String) {
         startStream(sid)
-        showToast("正在重连...")
+        showToast("正在重连…")
     }
 
     // MARK: - Snapshot to Photos & Zero-CPU Recording
 
     func takeSnapshot(_ sid: String) async {
         guard let p = players[sid] else {
-            showToast("抓拍失败：画面未就绪")
+            showToast("画面还没加载好")
             return
         }
         let camName = cameras.first(where: { $0.id == sid })?.name ?? sid
@@ -670,7 +713,7 @@ final class IOSAppStore: ObservableObject {
             p.captureLatestFrameCGImage()
         }.value
         guard let cgImg else {
-            showToast("抓拍失败：请等待画面出帧")
+            showToast("画面还没加载好")
             return
         }
         let image = UIImage(cgImage: cgImg)
@@ -700,12 +743,12 @@ final class IOSAppStore: ObservableObject {
                         PHAssetChangeRequest.creationRequestForAsset(from: image)
                     }
                 }
-                showToast(localSaved ? "截图已保存（本地 + 相册）" : "截图已保存到相册")
+                showToast("截图已保存到相册")
             } catch {
-                showToast(localSaved ? "截图已存本地（写入相册失败）" : "保存相册失败：\(error.localizedDescription)")
+                showToast(localSaved ? "截图已保存，但未能写入相册" : "保存相册失败：\(error.localizedDescription)")
             }
         } else {
-            showToast(localSaved ? "截图已保存到「文件/CamDeck」（相册未授权）" : "请在系统设置允许写入相册")
+            showToast(localSaved ? "截图已保存到「文件」，未开启相册权限" : "请在系统设置允许访问相册")
         }
     }
 
@@ -730,7 +773,7 @@ final class IOSAppStore: ObservableObject {
                 guard let self else { return }
                 guard let savedURL else {
                     if notifyEmpty {
-                        self.showToast("录像失败：未录到有效画面")
+                        self.showToast("录像失败，请稍后重试")
                     }
                     return
                 }
@@ -741,12 +784,12 @@ final class IOSAppStore: ObservableObject {
                         try await PHPhotoLibrary.shared().performChanges {
                             PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: savedURL)
                         }
-                        self.showToast("录像已保存（本地 + 相册）")
+                        self.showToast("录像已保存到相册")
                     } catch {
-                        self.showToast("录像已存本地（写相册失败）")
+                        self.showToast("录像已保存，但未能写入相册")
                     }
                 } else {
-                    self.showToast("录像已存本地「回看」（相册未授权）")
+                    self.showToast("录像已保存到本地，未开启相册权限")
                 }
             }
         }
@@ -764,7 +807,7 @@ final class IOSAppStore: ObservableObject {
                 recordingStreams.insert(sid)
                 showToast("开始录像")
             } else {
-                showToast("请等待出帧后再录像")
+                showToast("请等画面出来后再录像")
             }
         }
     }
@@ -835,7 +878,7 @@ final class IOSAppStore: ObservableObject {
         sdError = ""
         sdCurrentTS = 0
         guard let cam = cameras.first(where: { $0.id == sid }), !cam.baseURL.isEmpty else {
-            sdError = "未找到该摄像机的连接地址"
+            sdError = "暂无法连接该摄像机"
             return
         }
         sdLoadingTimeline = true
@@ -857,11 +900,11 @@ final class IOSAppStore: ObservableObject {
             sdDays = orderedDays
             sdSelectedDay = orderedDays.first ?? ""
             if segs.isEmpty {
-                sdError = "该摄像机 SD 卡暂无录像片段"
+                sdError = "SD 卡暂无录像"
             }
         } catch {
             guard sdCameraID == sid else { return }
-            sdError = "读取 SD 卡时间轴失败：\(error.localizedDescription)"
+            sdError = "加载录像失败：\(error.localizedDescription)"
         }
     }
 
@@ -899,10 +942,10 @@ final class IOSAppStore: ObservableObject {
         sdError = ""
         sdTelemetry = StreamTelemetry(
             connected: false,
-            statusText: validSpeed > 1 ? "加载回看 (\(validSpeed)×)…" : "加载回看…",
+            statusText: validSpeed > 1 ? "加载回看 (\(validSpeed)×)" : "加载回看",
             isError: false,
             progress: 12,
-            stageText: validSpeed > 1 ? "正在请求回看流 (\(validSpeed)×)…" : "正在请求回看流…",
+            stageText: validSpeed > 1 ? "加载回看 (\(validSpeed)×)…" : "加载回看…",
             phaseStartedAt: CFAbsoluteTimeGetCurrent()
         )
         sdPollTask?.cancel()
@@ -927,7 +970,7 @@ final class IOSAppStore: ObservableObject {
         guard ok else {
             sdPlayer.stop(keepLastFrame: true)
             sdPlaying = false
-            sdError = "无法启动回看流"
+            sdError = "无法加载回看"
             return
         }
         sdActiveStreamName = streamName
@@ -997,6 +1040,254 @@ final class IOSAppStore: ObservableObject {
         }
     }
 
+    // MARK: - Always-Ready Inline Bottom SD Playback (Scrubs Live Tile Directly)
+
+    var inlineFocusCameraID: String {
+        if let m = maximizedStream, cameras.contains(where: { $0.id == m }) { return m }
+        if !inlineSDCameraID.isEmpty, activeStreams.contains(inlineSDCameraID), cameras.contains(where: { $0.id == inlineSDCameraID }) {
+            return inlineSDCameraID
+        }
+        if let first = activeStreams.first, cameras.contains(where: { $0.id == first }) { return first }
+        return cameras.first?.id ?? ""
+    }
+
+    private func cleanupInlineSDState(for sid: String) {
+        inlineSDSeekGen[sid] = (inlineSDSeekGen[sid] ?? 0) + 1
+        inlineSDPollTasks[sid]?.cancel()
+        inlineSDPollTasks.removeValue(forKey: sid)
+        inlineSDPlaying[sid] = false
+        inlineSDCurrentTS.removeValue(forKey: sid)
+        if let prev = inlineSDStreamNames.removeValue(forKey: sid), !prev.isEmpty {
+            let client = go2rtc
+            Task { await client.deleteStream(name: prev) }
+        }
+    }
+
+    func ensureInlineSDTimeline(for sid: String, forceRefresh: Bool = false) async {
+        guard !sid.isEmpty, let cam = cameras.first(where: { $0.id == sid }), !cam.baseURL.isEmpty else { return }
+        let switched = (inlineSDCameraID != sid)
+        inlineSDCameraID = sid
+        inlineSDError = ""
+
+        if !forceRefresh, let cached = sdTimelineCache[sid] {
+            inlineSDSegments = cached.segments
+            inlineSDDays = cached.days
+            if switched || inlineSDSelectedDay.isEmpty || !cached.days.contains(inlineSDSelectedDay) {
+                inlineSDSelectedDay = cached.days.first ?? ""
+            }
+            if cached.segments.isEmpty {
+                inlineSDError = "SD 卡暂无录像"
+            }
+            return
+        }
+
+        if switched {
+            inlineSDSegments = []
+            inlineSDDays = []
+            inlineSDSelectedDay = ""
+        }
+        inlineSDLoading = true
+        defer {
+            if inlineSDCameraID == sid {
+                inlineSDLoading = false
+            }
+        }
+        do {
+            let segs = try await go2rtc.fetchSDTimeline(baseURL: cam.baseURL, timeout: 24)
+            var seenDays = Set<String>()
+            for seg in segs {
+                seenDays.insert(Self.sdDayFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(seg.start))))
+                let endInc = max(seg.start, seg.end - 1)
+                seenDays.insert(Self.sdDayFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(endInc))))
+            }
+            let orderedDays = seenDays.sorted(by: >)
+            sdTimelineCache[sid] = (segments: segs, days: orderedDays)
+            guard inlineSDCameraID == sid else { return }
+            inlineSDSegments = segs
+            inlineSDDays = orderedDays
+            if inlineSDSelectedDay.isEmpty || !orderedDays.contains(inlineSDSelectedDay) {
+                inlineSDSelectedDay = orderedDays.first ?? ""
+            }
+            if segs.isEmpty {
+                inlineSDError = "SD 卡暂无录像"
+            }
+        } catch {
+            guard inlineSDCameraID == sid else { return }
+            inlineSDError = "暂无法加载录像"
+        }
+    }
+
+    func inlineSDSelectedDayBounds() -> (start: Int, end: Int)? {
+        guard !inlineSDSelectedDay.isEmpty,
+              let dayStartDate = Self.sdDayFormatter.date(from: inlineSDSelectedDay) else {
+            return nil
+        }
+        let cal = Calendar.current
+        let startOfDay = cal.startOfDay(for: dayStartDate)
+        let nextDay = cal.date(byAdding: .day, value: 1, to: startOfDay) ?? startOfDay.addingTimeInterval(86400)
+        return (Int(startOfDay.timeIntervalSince1970), Int(nextDay.timeIntervalSince1970))
+    }
+
+    func inlineSDSegmentsForSelectedDay() -> [SDTimelineSegment] {
+        guard let bounds = inlineSDSelectedDayBounds() else { return [] }
+        return inlineSDSegments.filter { $0.end > bounds.start && $0.start < bounds.end }
+    }
+
+    func seekInlineSD(sid: String, to timestamp: Int, speed: Int? = nil) async {
+        guard let cam = cameras.first(where: { $0.id == sid }), !cam.baseURL.isEmpty else { return }
+        if !activeStreams.contains(sid) {
+            activeStreams.append(sid)
+        }
+        let validSpeed: Int
+        if let sp = speed, [1, 4, 16].contains(sp) {
+            validSpeed = sp
+        } else {
+            let cur = inlineSDSpeed[sid] ?? 1
+            validSpeed = [1, 4, 16].contains(cur) ? cur : 1
+        }
+        let nextGen = (inlineSDSeekGen[sid] ?? 0) + 1
+        inlineSDSeekGen[sid] = nextGen
+        inlineSDCameraID = sid
+        inlineSDSpeed[sid] = validSpeed
+        inlineSDCurrentTS[sid] = timestamp
+        inlineSDPlaying[sid] = true
+        pausedStreams.remove(sid)
+        inlineSDPollTasks[sid]?.cancel()
+        inlineSDPollTasks.removeValue(forKey: sid)
+
+        telemetryBus.telemetry[sid] = StreamTelemetry(
+            connected: false,
+            statusText: validSpeed > 1 ? "回看 \(validSpeed)×" : "加载回看",
+            isError: false,
+            progress: 14,
+            stageText: validSpeed > 1 ? "加载回看 (\(validSpeed)×)…" : "加载回看…",
+            phaseStartedAt: CFAbsoluteTimeGetCurrent()
+        )
+
+        let prevName = inlineSDStreamNames.removeValue(forKey: sid) ?? ""
+        if !prevName.isEmpty {
+            await go2rtc.deleteStream(name: prevName)
+            try? await Task.sleep(nanoseconds: 160_000_000)
+        }
+        guard inlineSDSeekGen[sid] == nextGen else { return }
+
+        let srcURL = go2rtc.buildDirectSDSourceURL(base: cam.baseURL, timestamp: timestamp, speed: validSpeed)
+        let streamName = "sd_inline_\(sid)_\(nextGen)"
+        let ok = await go2rtc.patchTransientStream(name: streamName, src: srcURL)
+        guard inlineSDSeekGen[sid] == nextGen else {
+            await go2rtc.deleteStream(name: streamName)
+            return
+        }
+        guard ok else {
+            inlineSDPlaying[sid] = false
+            showToast("无法加载回看")
+            return
+        }
+        inlineSDStreamNames[sid] = streamName
+        let p = player(for: sid)
+        p.setFitMode(fitMode)
+        p.start(url: go2rtc.rtspURL(for: streamName), keepLastFrame: true)
+
+        let did = cam.did
+        inlineSDPollTasks[sid] = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                guard let self, !Task.isCancelled, self.inlineSDSeekGen[sid] == nextGen, self.inlineSDPlaying[sid] == true, !self.pausedStreams.contains(sid) else { break }
+                if let st = await self.go2rtc.fetchSDPlaybackStatus(did: did) {
+                    guard !Task.isCancelled, self.inlineSDSeekGen[sid] == nextGen, self.inlineSDPlaying[sid] == true else { break }
+                    if st.active, st.isPlayback, st.timestamp > 1_000_000_000 {
+                        self.inlineSDCurrentTS[sid] = st.timestamp
+                    }
+                }
+            }
+        }
+    }
+
+    func returnInlineToLive(_ sid: String) async {
+        guard let cam = cameras.first(where: { $0.id == sid }) else { return }
+        inlineSDSeekGen[sid] = (inlineSDSeekGen[sid] ?? 0) + 1
+        inlineSDPollTasks[sid]?.cancel()
+        inlineSDPollTasks.removeValue(forKey: sid)
+        inlineSDPlaying[sid] = false
+        inlineSDCurrentTS.removeValue(forKey: sid)
+        inlineSDSpeed[sid] = 1
+        let prev = inlineSDStreamNames.removeValue(forKey: sid) ?? ""
+        if !prev.isEmpty {
+            await go2rtc.deleteStream(name: prev)
+        }
+        pausedStreams.remove(sid)
+        telemetryBus.telemetry[sid] = StreamTelemetry(
+            connected: false,
+            statusText: "连接中",
+            isError: false,
+            progress: 16,
+            stageText: "切回实时…",
+            phaseStartedAt: CFAbsoluteTimeGetCurrent()
+        )
+        let p = player(for: sid)
+        p.setFitMode(fitMode)
+        p.start(url: cam.rtspURL, keepLastFrame: true)
+        showToast("已返回实时画面")
+    }
+
+    func cycleInlineSDSpeed(for sid: String) async {
+        let cur = inlineSDSpeed[sid] ?? 1
+        let next = (cur == 1) ? 4 : (cur == 4 ? 16 : 1)
+        inlineSDSpeed[sid] = next
+        if inlineSDPlaying[sid] == true, let ts = inlineSDCurrentTS[sid], ts > 1_000_000_000 {
+            await seekInlineSD(sid: sid, to: ts, speed: next)
+        } else {
+            showToast("回看倍速：\(next)×")
+        }
+    }
+
+    // MARK: - Local P2P PTZ Joystick Control
+
+    func togglePTZJoystick() {
+        if !showPTZJoystick && inlineFocusCameraID.isEmpty {
+            showToast("请先选择一台摄像机")
+            return
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showPTZJoystick.toggle()
+    }
+
+    func sendPTZ(_ sid: String, direction: String) {
+        guard !sid.isEmpty, !direction.isEmpty else { return }
+        ptzPending[sid] = direction
+        drainPTZ(sid)
+    }
+
+    private func drainPTZ(_ sid: String) {
+        guard !ptzBusy.contains(sid),
+              let dir = ptzPending.removeValue(forKey: sid),
+              let cam = cameras.first(where: { $0.id == sid }),
+              !cam.did.isEmpty else {
+            return
+        }
+        ptzBusy.insert(sid)
+        let did = cam.did
+        let client = go2rtc
+        Task { [weak self] in
+            let res = await client.sendPTZ(did: did, direction: dir)
+            guard let self else { return }
+            self.ptzBusy.remove(sid)
+            switch res {
+            case .ok:
+                break
+            case .inactive:
+                if dir != "stop" {
+                    self.showToast("请先播放画面再控制云台")
+                }
+            case .failed(let msg):
+                if dir != "stop" {
+                    self.showToast(msg)
+                }
+            }
+            self.drainPTZ(sid)
+        }
+    }
+
     // MARK: - Account Login & Config
 
     func saveTokenAccount(uid: String, passToken: String) async {
@@ -1031,7 +1322,7 @@ final class IOSAppStore: ObservableObject {
         }
         selectedAccount = trimmedUID
         showLoginSheet = false
-        showToast("已保存账号，正在加载设备...")
+        showToast("已保存，正在加载设备…")
         await loadAccounts()
         await loadCameras()
     }
