@@ -505,7 +505,7 @@ index f3b8df0..654234b 100644
  	streamsMu.Lock()
  	names := make([]string, 0, len(streams))
 diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
-index cd26353..4f74bac 100644
+index cd26353..022dfde 100644
 --- a/internal/xiaomi/xiaomi.go
 +++ b/internal/xiaomi/xiaomi.go
 @@ -7,8 +7,11 @@ import (
@@ -528,17 +528,69 @@ index cd26353..4f74bac 100644
  	"github.com/rs/zerolog"
  )
  
-@@ -48,6 +52,9 @@ func Init() {
+@@ -48,6 +52,14 @@ func Init() {
  	})
  
  	api.HandleFunc("api/xiaomi", apiXiaomi)
 +	api.HandleFunc("api/xiaomi/timeline", apiTimeline)
 +	api.HandleFunc("api/xiaomi/playback", apiPlayback)
 +	api.HandleFunc("api/xiaomi/ptz", apiPTZ)
++	api.HandleFunc("api/xiaomi/events", apiCloudEvents)
++	api.HandleFunc("api/xiaomi/events/img", apiCloudEventImg)
++	api.HandleFunc("api/xiaomi/events/clip", apiCloudEventClip)
++	api.HandleFunc("api/xiaomi/events/m3u8", apiCloudEventM3U8)
++	api.HandleFunc("api/xiaomi/events/seg", apiCloudEventSeg)
  }
  
  var log zerolog.Logger
-@@ -224,6 +231,18 @@ func apiXiaomi(w http.ResponseWriter, r *http.Request) {
+@@ -81,7 +93,13 @@ func cloudRequest(userID, region, apiURL, params string) ([]byte, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return cloud.Request(GetBaseURL(region), apiURL, params, nil)
++	res, err := cloud.Request(GetBaseURL(region), apiURL, params, nil)
++	if err != nil && !strings.HasPrefix(err.Error(), "xiaomi:") {
++		// Drop stale keep-alive sockets (e.g. after Wi-Fi <-> 4G/5G handoff) and retry once.
++		cloud.CloseIdleConnections()
++		res, err = cloud.Request(GetBaseURL(region), apiURL, params, nil)
++	}
++	return res, err
+ }
+ 
+ func cloudUserRequest(user *url.Userinfo, apiURL, params string) ([]byte, error) {
+@@ -173,7 +191,9 @@ func getMissURL(url *url.URL) (string, error) {
+ 		Vendor struct {
+ 			ID     byte `json:"vendor"`
+ 			Params struct {
+-				UID string `json:"p2p_id"`
++				UID        string `json:"p2p_id"`
++				InitString string `json:"init_string"`
++				CRCKey     string `json:"crc_key"`
+ 			} `json:"vendor_params"`
+ 		} `json:"vendor"`
+ 		PublicKey string `json:"public_key"`
+@@ -189,8 +209,18 @@ func getMissURL(url *url.URL) (string, error) {
+ 	query.Set("sign", v.Sign)
+ 	query.Set("vendor", getVendorName(v.Vendor.ID))
+ 
+-	if v.Vendor.ID == 1 {
+-		query.Set("uid", v.Vendor.Params.UID)
++	if v.Vendor.ID == 1 || v.Vendor.ID == 4 {
++		if v.Vendor.Params.UID != "" {
++			query.Set("uid", v.Vendor.Params.UID)
++		}
++	}
++	if v.Vendor.ID == 4 {
++		if v.Vendor.Params.InitString != "" {
++			query.Set("init_string", v.Vendor.Params.InitString)
++		}
++		if v.Vendor.Params.CRCKey != "" {
++			query.Set("crc_key", v.Vendor.Params.CRCKey)
++		}
+ 	}
+ 
+ 	url.RawQuery = query.Encode()
+@@ -224,6 +254,18 @@ func apiXiaomi(w http.ResponseWriter, r *http.Request) {
  		apiDeviceList(w, r)
  	case "POST":
  		apiAuth(w, r)
@@ -557,7 +609,7 @@ index cd26353..4f74bac 100644
  	}
  }
  
-@@ -307,6 +326,26 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
+@@ -307,6 +349,26 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
  	password := r.Form.Get("password")
  	captcha := r.Form.Get("captcha")
  	verify := r.Form.Get("verify")
@@ -584,7 +636,7 @@ index cd26353..4f74bac 100644
  
  	var err error
  
-@@ -333,6 +372,7 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
+@@ -333,6 +395,7 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
  		} else {
  			tokens[userID] = token
  		}
@@ -592,7 +644,7 @@ index cd26353..4f74bac 100644
  		cloudsMu.Unlock()
  
  		err = app.PatchConfig([]string{"xiaomi", userID}, token)
-@@ -353,6 +393,198 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
+@@ -353,6 +416,198 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
  
  const AppXiaomiHome = "xiaomiio"
  
@@ -844,8 +896,218 @@ index 06468e1..091f51b 100644
  	// important to send original codec for valid IsRTP check
  	sender.Handler = c.packetWriter(track.Codec, channel, codec.PayloadType)
  
+diff --git a/pkg/xiaomi/cloud.go b/pkg/xiaomi/cloud.go
+index 8f921bc..4ff0926 100644
+--- a/pkg/xiaomi/cloud.go
++++ b/pkg/xiaomi/cloud.go
+@@ -25,9 +25,10 @@ import (
+ type Cloud struct {
+ 	client *http.Client
+ 
+-	sid       string
+-	cookies   string // for auth
+-	ssecurity []byte // for encryption
++	sid          string
++	cookies      string // for auth
++	serviceToken string
++	ssecurity    []byte // for encryption
+ 
+ 	userID    string
+ 	passToken string
+@@ -36,9 +37,24 @@ type Cloud struct {
+ }
+ 
+ func NewCloud(sid string) *Cloud {
++	var tr http.RoundTripper
++	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
++		cloned := dt.Clone()
++		cloned.IdleConnTimeout = 30 * time.Second
++		tr = cloned
++	}
+ 	return &Cloud{
+-		client: &http.Client{Timeout: 15 * time.Second},
+-		sid:    sid,
++		client: &http.Client{
++			Timeout:   15 * time.Second,
++			Transport: tr,
++		},
++		sid: sid,
++	}
++}
++
++func (c *Cloud) CloseIdleConnections() {
++	if c != nil && c.client != nil {
++		c.client.CloseIdleConnections()
+ 	}
+ }
+ 
+@@ -400,6 +416,7 @@ func (c *Cloud) finishAuth(location string, followSkip bool) error {
+ 	}
+ 
+ 	c.cookies = fmt.Sprintf("userId=%s; cUserId=%s; serviceToken=%s", c.userID, cUserId, serviceToken)
++	c.serviceToken = serviceToken
+ 	c.auth = nil
+ 
+ 	return nil
+@@ -448,6 +465,93 @@ func (c *Cloud) UserToken() (string, string) {
+ 	return c.userID, c.passToken
+ }
+ 
++func (c *Cloud) Ssecurity() []byte {
++	return c.ssecurity
++}
++
++func (c *Cloud) Cookies() string {
++	return c.cookies
++}
++
++func (c *Cloud) HTTPClient() *http.Client {
++	return c.client
++}
++
++// SmartCameraSignedURL builds an RC4-signed Xiaomi SmartCamera GET URL (used by /common/app/m3u8 and /miot/camera/app/v1/img).
++func (c *Cloud) SmartCameraSignedURL(fullURL, dataJSON string, includeToken bool) (string, []byte, error) {
++	u, err := url.Parse(fullURL)
++	if err != nil {
++		return "", nil, err
++	}
++	path := u.Path
++	if strings.HasPrefix(path, "/app/") {
++		path = path[4:]
++	}
++
++	nonce := genNonce()
++	nonceB64 := base64.StdEncoding.EncodeToString(nonce)
++	signedNonce := genSignedNonce(c.ssecurity, nonce)
++
++	form := url.Values{"data": {dataJSON}}
++	form.Set("rc4_hash__", genSignature64("GET", path, form, signedNonce))
++
++	for _, v := range form {
++		ct, cerr := crypt(signedNonce, []byte(v[0]))
++		if cerr != nil {
++			return "", nil, cerr
++		}
++		v[0] = base64.StdEncoding.EncodeToString(ct)
++	}
++
++	form.Set("signature", genSignature64("GET", path, form, signedNonce))
++	form.Set("ssecurity", base64.StdEncoding.EncodeToString(c.ssecurity))
++	form.Set("_nonce", nonceB64)
++	if includeToken && c.serviceToken != "" {
++		form.Set("yetAnotherServiceToken", c.serviceToken)
++	}
++
++	return fullURL + "?" + form.Encode(), signedNonce, nil
++}
++
++// SmartCameraGET performs an RC4-encrypted GET call against Xiaomi SmartCamera cloud endpoints
++// (e.g. business.smartcamera.api.io.mi.com/common/app/get/eventlist).
++func (c *Cloud) SmartCameraGET(fullURL, dataJSON string) ([]byte, error) {
++	signedURL, signedNonce, err := c.SmartCameraSignedURL(fullURL, dataJSON, false)
++	if err != nil {
++		return nil, err
++	}
++	req, err := http.NewRequest("GET", signedURL, nil)
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("Cookie", c.cookies)
++	req.Header.Set("MIOT-ENCRYPT-ALGORITHM", "ENCRYPT-RC4")
++	req.Header.Set("Accept-Encoding", "identity")
++
++	res, err := c.client.Do(req)
++	if err != nil {
++		return nil, err
++	}
++	defer res.Body.Close()
++
++	if res.StatusCode != http.StatusOK {
++		return nil, errors.New(res.Status)
++	}
++	body, err := io.ReadAll(res.Body)
++	if err != nil {
++		return nil, err
++	}
++	trimmed := bytes.TrimSpace(body)
++	if bytes.HasPrefix(trimmed, []byte("{")) {
++		return trimmed, nil
++	}
++	ct, err := base64.StdEncoding.DecodeString(string(trimmed))
++	if err != nil {
++		return nil, err
++	}
++	return crypt(signedNonce, ct)
++}
++
+ func (c *Cloud) Request(baseURL, apiURL, params string, headers map[string]string) ([]byte, error) {
+ 	form := url.Values{"data": {params}}
+ 
+diff --git a/pkg/xiaomi/crypto/crypto.go b/pkg/xiaomi/crypto/crypto.go
+index 16d6d1b..854126c 100644
+--- a/pkg/xiaomi/crypto/crypto.go
++++ b/pkg/xiaomi/crypto/crypto.go
+@@ -3,6 +3,7 @@ package crypto
+ import (
+ 	"crypto/rand"
+ 	"encoding/hex"
++	"errors"
+ 
+ 	"golang.org/x/crypto/chacha20"
+ 	"golang.org/x/crypto/nacl/box"
+@@ -35,10 +36,10 @@ func Encode(src, key32 []byte) ([]byte, error) {
+ 		return nil, err
+ 	}
+ 
+-	nonce12 := make([]byte, 12)
++	var nonce12 [12]byte
+ 	copy(nonce12[4:], dst[:8])
+ 
+-	c, err := chacha20.NewUnauthenticatedCipher(key32, nonce12)
++	c, err := chacha20.NewUnauthenticatedCipher(key32, nonce12[:])
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -49,14 +50,35 @@ func Encode(src, key32 []byte) ([]byte, error) {
+ }
+ 
+ func Decode(src, key32 []byte) ([]byte, error) {
++	if len(src) < 8 {
++		return nil, errors.New("crypto: payload too short")
++	}
+ 	return DecodeNonce(src[8:], src[:8], key32)
+ }
+ 
++// DecodeInPlace decrypts src[8:] in place using src[:8] as the nonce, avoiding a full-frame allocation per packet.
++func DecodeInPlace(src, key32 []byte) ([]byte, error) {
++	if len(src) < 8 {
++		return nil, errors.New("crypto: payload too short")
++	}
++	var nonce12 [12]byte
++	copy(nonce12[4:], src[:8])
++
++	c, err := chacha20.NewUnauthenticatedCipher(key32, nonce12[:])
++	if err != nil {
++		return nil, err
++	}
++
++	plain := src[8:]
++	c.XORKeyStream(plain, plain)
++	return plain, nil
++}
++
+ func DecodeNonce(src, nonce8, key32 []byte) ([]byte, error) {
+-	nonce12 := make([]byte, 12)
++	var nonce12 [12]byte
+ 	copy(nonce12[4:], nonce8)
+ 
+-	c, err := chacha20.NewUnauthenticatedCipher(key32, nonce12)
++	c, err := chacha20.NewUnauthenticatedCipher(key32, nonce12[:])
+ 	if err != nil {
+ 		return nil, err
+ 	}
 diff --git a/pkg/xiaomi/miss/client.go b/pkg/xiaomi/miss/client.go
-index 896a1dc..99cf2a1 100644
+index 896a1dc..59ac13f 100644
 --- a/pkg/xiaomi/miss/client.go
 +++ b/pkg/xiaomi/miss/client.go
 @@ -8,6 +8,7 @@ import (
@@ -856,7 +1118,22 @@ index 896a1dc..99cf2a1 100644
  	"time"
  
  	"github.com/AlexxIT/go2rtc/pkg/tutk"
-@@ -80,6 +81,7 @@ type Client struct {
+@@ -55,7 +56,13 @@ func NewClient(rawURL string) (*Client, error) {
+ 	var conn Conn
+ 	switch s := query.Get("vendor"); s {
+ 	case "cs2":
+-		conn, err = cs2.Dial(u.Host, query.Get("transport"))
++		conn, err = cs2.DialOptions(cs2.Options{
++			Host:       u.Host,
++			Transport:  query.Get("transport"),
++			UID:        query.Get("uid"),
++			InitString: query.Get("init_string"),
++			CRCKey:     query.Get("crc_key"),
++		})
+ 	case "tutk":
+ 		conn, err = tutk.Dial(u.Host, query.Get("uid"), "Miss", "client")
+ 	default:
+@@ -80,6 +87,7 @@ type Client struct {
  	key    []byte
  	model  string
  	subdid string // camera DID behind a hub (mxiang.camera.mwc10)
@@ -864,7 +1141,7 @@ index 896a1dc..99cf2a1 100644
  }
  
  const (
-@@ -98,6 +100,7 @@ const (
+@@ -98,6 +106,7 @@ const (
  	cmdGetAudioFormatRes = 0x10C
  	cmdPlaybackReq       = 0x10D
  	cmdPlaybackRes       = 0x10E
@@ -872,7 +1149,7 @@ index 896a1dc..99cf2a1 100644
  	cmdDevInfoReq        = 0x110
  	cmdDevInfoRes        = 0x111
  	cmdMotorReq          = 0x112
-@@ -205,6 +208,230 @@ func (c *Client) StartMedia(channel, quality, audio string) error {
+@@ -205,6 +214,230 @@ func (c *Client) StartMedia(channel, quality, audio string) error {
  	return c.WriteCommand(data)
  }
  
@@ -1103,7 +1380,14 @@ index 896a1dc..99cf2a1 100644
  func (c *Client) StopMedia() error {
  	data := binary.BigEndian.AppendUint32(nil, cmdVideoStop)
  	if c.subdid != "" {
-@@ -252,10 +479,11 @@ func (c *Client) ReadPacket() (*Packet, error) {
+@@ -246,16 +479,17 @@ func (c *Client) ReadPacket() (*Packet, error) {
+ 		return nil, fmt.Errorf("miss: packet header too small")
+ 	}
+ 
+-	payload, err = crypto.Decode(payload, c.key)
++	payload, err = crypto.DecodeInPlace(payload, c.key)
+ 	if err != nil {
+ 		return nil, err
  	}
  
  	pkt := &Packet{
@@ -1119,7 +1403,7 @@ index 896a1dc..99cf2a1 100644
  	}
  
  	switch c.model {
-@@ -290,11 +518,11 @@ func (c *Client) WriteAudio(codecID uint32, payload []byte) error {
+@@ -290,11 +524,11 @@ func (c *Client) WriteAudio(codecID uint32, payload []byte) error {
  
  type Packet struct {
  	//Length    uint32
@@ -1137,10 +1421,10 @@ index 896a1dc..99cf2a1 100644
  	Payload []byte
  }
 diff --git a/pkg/xiaomi/miss/cs2/conn.go b/pkg/xiaomi/miss/cs2/conn.go
-index cf4c4c7..a609dc8 100644
+index cf4c4c7..fb8c111 100644
 --- a/pkg/xiaomi/miss/cs2/conn.go
 +++ b/pkg/xiaomi/miss/cs2/conn.go
-@@ -8,7 +8,6 @@ import (
+@@ -8,20 +8,59 @@ import (
  	"io"
  	"net"
  	"sync"
@@ -1148,7 +1432,52 @@ index cf4c4c7..a609dc8 100644
  	"time"
  )
  
-@@ -20,8 +19,10 @@ func Dial(host, transport string) (*Conn, error) {
+ func Dial(host, transport string) (*Conn, error) {
+-	conn, err := handshake(host, transport)
+-	if err != nil {
+-		return nil, err
++	return DialOptions(Options{Host: host, Transport: transport})
++}
++
++// DialOptions establishes a CS2 connection, preferring fast LAN direct when reachable
++// and falling back seamlessly to WAN direct UDP hole-punching and Xiaomi cloud relay.
++func DialOptions(opts Options) (*Conn, error) {
++	var conn net.Conn
++	var mode string
++	var lanErr error
++
++	servers, _ := DecodeInitString(opts.InitString)
++	_, uidErr := packUID(opts.UID)
++	hasWAN := uidErr == nil && len(servers) > 0
++
++	tryLAN := opts.Host != "" && opts.Transport != "wan" && opts.Transport != "p2p" && opts.Transport != "relay"
++	if tryLAN {
++		if hasWAN {
++			conn, lanErr = handshakeLANFast(opts.Host, opts.Transport, 500*time.Millisecond)
++		} else {
++			conn, lanErr = handshake(opts.Host, opts.Transport)
++		}
++		if lanErr == nil {
++			mode = "lan"
++		}
++	}
++
++	if conn == nil {
++		if hasWAN && opts.Transport != "lan" {
++			var wanErr error
++			conn, mode, wanErr = handshakeWAN(opts)
++			if wanErr != nil {
++				if lanErr != nil {
++					return nil, fmt.Errorf("%v; %w", lanErr, wanErr)
++				}
++				return nil, wanErr
++			}
++		} else if lanErr != nil {
++			return nil, lanErr
++		} else {
++			return nil, fmt.Errorf("cs2: no LAN host or WAN credentials")
++		}
+ 	}
  
  	_, isTCP := conn.(*tcpConn)
  
@@ -1161,9 +1490,11 @@ index cf4c4c7..a609dc8 100644
  	media := newDataChannel(250, 100)
  	audio := newDataChannel(250, -1)
  	audio.popBuf = media.popBuf
-@@ -30,8 +31,9 @@ func Dial(host, transport string) (*Conn, error) {
+@@ -29,9 +68,11 @@ func Dial(host, transport string) (*Conn, error) {
+ 	c := &Conn{
  		Conn:  conn,
  		isTCP: isTCP,
++		mode:  mode,
  		channels: [4]*dataChannel{
 -			newDataChannel(0, 10), nil, media, audio,
 +			newDataChannel(0, 10), rdt, media, audio,
@@ -1172,7 +1503,11 @@ index cf4c4c7..a609dc8 100644
  	}
  	go c.worker()
  	return c, nil
-@@ -45,12 +47,13 @@ type Conn struct {
+@@ -42,15 +83,17 @@ const dataChannels = 4
+ type Conn struct {
+ 	net.Conn
+ 	isTCP bool
++	mode  string
  
  	err    error
  	seqCh0 uint16
@@ -1188,7 +1523,7 @@ index cf4c4c7..a609dc8 100644
  }
  
  const (
-@@ -116,8 +119,12 @@ func handshake(host, transport string) (net.Conn, error) {
+@@ -116,20 +159,54 @@ func handshake(host, transport string) (net.Conn, error) {
  
  func (c *Conn) worker() {
  	defer func() {
@@ -1203,9 +1538,112 @@ index cf4c4c7..a609dc8 100644
  	}()
  
  	var keepaliveTS time.Time
-@@ -181,8 +188,9 @@ func (c *Conn) worker() {
- 			_, _ = c.Conn.Write([]byte{magic, msgPong, 0, 0})
- 		case msgPong, msgP2PRdyUDP, msgP2PRdyTCP, msgClose, msgCloseAck: // skip it
+ 
+-	buf := make([]byte, 1200)
++	const maxAckBatch = 8
++	buf := make([]byte, 1500)
++	var batchAck [8 + 2*maxAckBatch]byte
++	batchAck[0] = magic
++	batchAck[1] = msgDrwAck
++	batchAck[4] = magicDrw
++	var ackCount int
++	var ackCh byte
++	var ackDeadline time.Time
++
++	flushBatchAck := func() {
++		if ackCount == 0 {
++			return
++		}
++		payloadLen := uint16(4 + ackCount*2)
++		batchAck[2] = byte(payloadLen >> 8)
++		batchAck[3] = byte(payloadLen)
++		batchAck[5] = ackCh
++		batchAck[6] = byte(ackCount >> 8)
++		batchAck[7] = byte(ackCount)
++		_, _ = c.Conn.Write(batchAck[:8+ackCount*2])
++		ackCount = 0
++	}
++
++	ackBuf := [10]byte{magic, msgDrwAck, 0, 6, magicDrw, 0, 0, 1, 0, 0}
++	pingBuf := [4]byte{magic, msgPing, 0, 0}
++	pongBuf := [4]byte{magic, msgPong, 0, 0}
+ 
+ 	for {
+ 		n, err := c.Conn.Read(buf)
+ 		if err != nil {
++			flushBatchAck()
+ 			c.err = fmt.Errorf("%s: %w", "cs2", err)
+ 			return
+ 		}
++		if n < 4 || buf[0] != magic {
++			continue
++		}
+ 
+ 		// 0  f1d0  magic
+ 		// 2  005d  size = total size + 4
+@@ -147,8 +224,10 @@ func (c *Conn) worker() {
+ 
+ 			// Send ping every second to keep connection alive (both TCP and UDP).
+ 			// Based on PCAP analysis: official Mi Home app sends PING every ~1s.
+-			if now := time.Now(); now.After(keepaliveTS) {
+-				_, _ = c.Conn.Write([]byte{magic, msgPing, 0, 0})
++			now := time.Now()
++			if now.After(keepaliveTS) {
++				flushBatchAck()
++				_, _ = c.Conn.Write(pingBuf[:])
+ 				keepaliveTS = now.Add(time.Second)
+ 			}
+ 
+@@ -166,23 +245,51 @@ func (c *Conn) worker() {
+ 				}
+ 
+ 				if pushed >= 0 || channel == nil {
+-					// For UDP we should send ACK. Even for an unknown channel.
+-					ack := []byte{magic, msgDrwAck, 0, 6, magicDrw, ch, 0, 1, seqHI, seqLO}
+-					_, _ = c.Conn.Write(ack)
++					// Control/RDT channels (0, 1) and unknown channels ACK immediately.
++					// Media channels (2, 3) batch up to 8 ACKs per UDP packet (flushing immediately
++					// when a frame completes, on out-of-order/dup packets, or after 15ms) to cut
++					// mobile Wi-Fi/5G TX bursts & syscalls by ~6-8x without adding frame latency.
++					if channel == nil || ch < 2 {
++						flushBatchAck()
++						ackBuf[5] = ch
++						ackBuf[8] = seqHI
++						ackBuf[9] = seqLO
++						_, _ = c.Conn.Write(ackBuf[:])
++					} else {
++						if ackCount > 0 && ackCh != ch {
++							flushBatchAck()
++						}
++						if ackCount == 0 {
++							ackCh = ch
++							ackDeadline = now.Add(15 * time.Millisecond)
++						}
++						off := 8 + ackCount*2
++						batchAck[off] = seqHI
++						batchAck[off+1] = seqLO
++						ackCount++
++						if ackCount >= maxAckBatch || pushed == 0 || channel.waitSize == 0 || now.After(ackDeadline) {
++							flushBatchAck()
++						}
++					}
+ 				}
+ 			}
+ 
+ 			if err != nil {
++				flushBatchAck()
+ 				c.err = fmt.Errorf("%s: ch%d (queue %d/%d): %w", "cs2", ch, len(channel.popBuf), cap(channel.popBuf), err)
+ 				return
+ 			}
+ 
+ 		case msgPing:
+-			_, _ = c.Conn.Write([]byte{magic, msgPong, 0, 0})
+-		case msgPong, msgP2PRdyUDP, msgP2PRdyTCP, msgClose, msgCloseAck: // skip it
++			flushBatchAck()
++			_, _ = c.Conn.Write(pongBuf[:])
++		case msgPong, msgPunchPkt, msgP2PRdyUDP, msgP2PRdyTCP,
++			msgRlyPkt, msgRlyRdy, msgRlyByteCount, msgReportSessionRdy, msgSessionInfo,
++			msgClose, msgCloseAck: // skip control/keepalive/relay notices
  		case msgDrwAck: // only for UDP
 -			if c.cmdAck != nil {
 -				c.cmdAck()
@@ -1215,7 +1653,20 @@ index cf4c4c7..a609dc8 100644
  			}
  		default:
  			fmt.Printf("%s: unknown msg: %x\n", "cs2", buf[:n])
-@@ -234,37 +242,100 @@ func (c *Conn) WriteCommand(cmd uint32, data []byte) error {
+@@ -194,6 +301,12 @@ func (c *Conn) Protocol() string {
+ 	if c.isTCP {
+ 		return "cs2+tcp"
+ 	}
++	switch c.mode {
++	case "p2p":
++		return "cs2+p2p"
++	case "relay":
++		return "cs2+relay"
++	}
+ 	return "cs2+udp"
+ }
+ 
+@@ -234,37 +347,100 @@ func (c *Conn) WriteCommand(cmd uint32, data []byte) error {
  	req := marshalCmd(0, c.seqCh0, cmd, data)
  	c.seqCh0++
  
@@ -1331,7 +1782,63 @@ index cf4c4c7..a609dc8 100644
  const hdrSize = 32
  
  func (c *Conn) ReadPacket() (hdr, payload []byte, err error) {
-@@ -475,9 +546,12 @@ type dataChannel struct {
+@@ -348,7 +524,8 @@ func newUDPConn(host string, port int) (net.Conn, error) {
+ 
+ type udpConn struct {
+ 	*net.UDPConn
+-	addr *net.UDPAddr
++	addr       *net.UDPAddr
++	strictAddr bool
+ }
+ 
+ func (c *udpConn) Read(b []byte) (n int, err error) {
+@@ -359,6 +536,13 @@ func (c *udpConn) Read(b []byte) (n int, err error) {
+ 			return 0, err
+ 		}
+ 
++		if c.strictAddr {
++			if addr.IP.Equal(c.addr.IP) && addr.Port == c.addr.Port {
++				return
++			}
++			continue
++		}
++
+ 		if addr.IP.Equal(c.addr.IP) || n >= 8 {
+ 			//log.Printf("<- %x", b[:n])
+ 			return
+@@ -417,25 +601,25 @@ func newTCPConn(addr string) (net.Conn, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return &tcpConn{conn.(*net.TCPConn), bufio.NewReader(conn)}, nil
++	return &tcpConn{TCPConn: conn.(*net.TCPConn), rd: bufio.NewReaderSize(conn, 32*1024)}, nil
+ }
+ 
+ type tcpConn struct {
+ 	*net.TCPConn
+-	rd *bufio.Reader
++	rd      *bufio.Reader
++	readHdr [8]byte
+ }
+ 
+ func (c *tcpConn) Read(p []byte) (n int, err error) {
+-	tmp := make([]byte, 8)
+-	if _, err = io.ReadFull(c.rd, tmp); err != nil {
++	if _, err = io.ReadFull(c.rd, c.readHdr[:]); err != nil {
+ 		return
+ 	}
+-	n = int(binary.BigEndian.Uint16(tmp))
++	n = int(binary.BigEndian.Uint16(c.readHdr[:]))
+ 	if len(p) < n {
+ 		return 0, fmt.Errorf("tcp: buffer too small")
+ 	}
+ 	_, err = io.ReadFull(c.rd, p[:n])
+-	//log.Printf("<- %x%x", tmp, p[:n])
++	//log.Printf("<- %x%x", c.readHdr, p[:n])
+ 	return
+ }
+ 
+@@ -475,9 +659,12 @@ type dataChannel struct {
  func (c *dataChannel) Push(b []byte) error {
  	c.waitData = append(c.waitData, b...)
  
@@ -1345,7 +1852,7 @@ index cf4c4c7..a609dc8 100644
  			c.waitSize = int(binary.BigEndian.Uint32(c.waitData))
  			c.waitData = c.waitData[4:]
  		}
-@@ -485,13 +559,17 @@ func (c *dataChannel) Push(b []byte) error {
+@@ -485,13 +672,18 @@ func (c *dataChannel) Push(b []byte) error {
  			break
  		}
  
@@ -1357,10 +1864,12 @@ index cf4c4c7..a609dc8 100644
  			//return fmt.Errorf("pop buffer is full")
  		}
  
- 		c.waitData = c.waitData[c.waitSize:]
-+		if len(c.waitData) == 0 {
-+			c.waitData = c.waitData[:0]
+-		c.waitData = c.waitData[c.waitSize:]
++		rem := len(c.waitData) - c.waitSize
++		if rem > 0 {
++			copy(c.waitData, c.waitData[c.waitSize:])
 +		}
++		c.waitData = c.waitData[:rem]
  		c.waitSize = 0
  	}
  	return nil
@@ -1385,7 +1894,7 @@ index 85254de..824f5f8 100644
  	_, conn := newTestConn(t, false)
  
 diff --git a/pkg/xiaomi/miss/producer.go b/pkg/xiaomi/miss/producer.go
-index a98808d..6b30181 100644
+index a98808d..447f9a9 100644
 --- a/pkg/xiaomi/miss/producer.go
 +++ b/pkg/xiaomi/miss/producer.go
 @@ -3,6 +3,10 @@ package miss
@@ -1399,7 +1908,7 @@ index a98808d..6b30181 100644
  	"time"
  
  	"github.com/AlexxIT/go2rtc/pkg/core"
-@@ -15,6 +19,293 @@ import (
+@@ -15,6 +19,308 @@ import (
  type Producer struct {
  	core.Connection
  	client *Client
@@ -1435,6 +1944,7 @@ index a98808d..6b30181 100644
 +	lastEmitWall  time.Time
 +	keyFlushCount int
 +	ffKeyFrames   int
++	ffWake        chan struct{}
 +}
 +
 +type PlaybackPos struct {
@@ -1655,7 +2165,20 @@ index a98808d..6b30181 100644
 +		p.seeking.Store(false)
 +		return 0, 0, err
 +	}
++	p.wakeFastForward()
 +	return fileStart, offset, nil
++}
++
++func (p *Producer) wakeFastForward() {
++	p.dispatchMu.Lock()
++	ch := p.ffWake
++	p.dispatchMu.Unlock()
++	if ch != nil {
++		select {
++		case ch <- struct{}{}:
++		default:
++		}
++	}
 +}
 +
 +func (p *Producer) SwitchToLive() error {
@@ -1675,6 +2198,7 @@ index a98808d..6b30181 100644
 +	p.prevPlaybackTS.Store(prevTS)
 +	p.liveSwitchWall.Store(time.Now().UnixNano())
 +	p.resetFastForwardCache()
++	p.wakeFastForward()
 +
 +	_ = p.client.StopMedia()
 +	time.Sleep(40 * time.Millisecond)
@@ -1693,7 +2217,7 @@ index a98808d..6b30181 100644
  }
  
  func Dial(rawURL string) (core.Producer, error) {
-@@ -25,20 +316,80 @@ func Dial(rawURL string) (core.Producer, error) {
+@@ -25,20 +331,80 @@ func Dial(rawURL string) (core.Producer, error) {
  
  	u, _ := url.Parse(rawURL)
  	query := u.Query()
@@ -1784,7 +2308,7 @@ index a98808d..6b30181 100644
  		Connection: core.Connection{
  			ID:         core.NewID(),
  			FormatName: "xiaomi/miss",
-@@ -48,24 +399,41 @@ func Dial(rawURL string) (core.Producer, error) {
+@@ -48,24 +414,41 @@ func Dial(rawURL string) (core.Producer, error) {
  			Medias:     medias,
  			Transport:  client,
  		},
@@ -1834,7 +2358,7 @@ index a98808d..6b30181 100644
  		}
  
  		switch pkt.CodecID {
-@@ -74,27 +442,141 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
+@@ -74,27 +457,141 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
  				buf := annexb.EncodeToAVCC(pkt.Payload)
  				if h264.NALUType(buf) == h264.NALUTypeSPS {
  					vcodec = h264.AVCCToCodec(buf)
@@ -1978,7 +2502,7 @@ index a98808d..6b30181 100644
  		}
  	}
  
-@@ -122,81 +604,333 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
+@@ -122,81 +619,364 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
  		})
  	}
  
@@ -2018,9 +2542,30 @@ index a98808d..6b30181 100644
 +
 +// fastForwardKeepalive flushes low-FPS I-frame-only fast-forward streams (e.g. 16x on 3K/4K cameras
 +// that emit 1 IDR every ~3s) past RTSP demuxer probing and HEVC 1-frame decoder reorder delay.
-+func (p *Producer) fastForwardKeepalive(done <-chan struct{}) {
-+	ticker := time.NewTicker(60 * time.Millisecond)
-+	defer ticker.Stop()
++// Sleeps with zero timer wakeups during normal live / 1x playback to keep mobile CPUs cool.
++func (p *Producer) fastForwardKeepalive(done <-chan struct{}, wake <-chan struct{}) {
++	var ticker *time.Ticker
++	var tickCh <-chan time.Time
++	stopTicker := func() {
++		if ticker != nil {
++			ticker.Stop()
++			ticker = nil
++			tickCh = nil
++		}
++	}
++	defer stopTicker()
++
++	syncTicker := func() {
++		if p.isPlayback.Load() && p.speed.Load() >= 4 {
++			if ticker == nil {
++				ticker = time.NewTicker(60 * time.Millisecond)
++				tickCh = ticker.C
++			}
++		} else {
++			stopTicker()
++		}
++	}
++	syncTicker()
  
  	for {
 -		_ = p.client.SetDeadline(time.Now().Add(10 * time.Second))
@@ -2033,8 +2578,14 @@ index a98808d..6b30181 100644
 +		select {
 +		case <-done:
 +			return
-+		case now := <-ticker.C:
-+			if !p.isPlayback.Load() || p.speed.Load() < 4 || p.seeking.Load() {
++		case <-wake:
++			syncTicker()
++		case now := <-tickCh:
++			if !p.isPlayback.Load() || p.speed.Load() < 4 {
++				stopTicker()
++				continue
++			}
++			if p.seeking.Load() {
 +				continue
 +			}
 +			p.dispatchMu.Lock()
@@ -2324,7 +2875,11 @@ index a98808d..6b30181 100644
 +
 +	done := make(chan struct{})
 +	defer close(done)
-+	go p.fastForwardKeepalive(done)
++	wake := make(chan struct{}, 1)
++	p.dispatchMu.Lock()
++	p.ffWake = wake
++	p.dispatchMu.Unlock()
++	go p.fastForwardKeepalive(done, wake)
 +
 +	var audioTS uint32
 +
@@ -2335,7 +2890,7 @@ index a98808d..6b30181 100644
  				break
  			}
 +			time.Sleep(10 * time.Millisecond)
-+		}
+ 		}
 +		if p.hasActiveVideoSender() {
 +			for _, pkt := range p.initPkts {
 +				p.dispatchPacket(pkt, &audioTS)
@@ -2357,7 +2912,7 @@ index a98808d..6b30181 100644
 +		if err != nil {
 +			_ = p.client.Close()
 +			return err
- 		}
++		}
 +
 +		p.dispatchPacket(pkt, &audioTS)
  	}

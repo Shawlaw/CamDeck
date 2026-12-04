@@ -457,18 +457,21 @@ class MiCloudClient:
         reg = cls._normalize_region(region)
         return "https://business.smartcamera.api.io.mi.com" if reg == "cn" else f"https://{reg}.business.smartcamera.api.io.mi.com"
 
-    def get_cloud_events(self, region: str, did: str, model: str, hours: int = 24, limit: int = 60) -> List[Dict[str, Any]]:
+    def get_cloud_events(self, region: str, did: str, model: str, hours: int = 24, limit: int = 50) -> List[Dict[str, Any]]:
         """Fetch Xiaomi Smart Camera cloud motion/event clips for the last N hours."""
         biz_host = self._smartcamera_biz_host(region)
         now_ms = int(time.time() * 1000)
         begin_ms = now_ms - max(1, hours) * 3600 * 1000
+        is_doorbell = any(k in (model or "").lower() for k in (".cateye.", ".lock.", "doorbell"))
+        safe_limit = min(max(1, int(limit)), 50)
         payload = {
             "did": str(did),
             "model": model,
+            "doorBell": is_doorbell,
             "eventType": "Default",
             "beginTime": begin_ms,
-            "endTime": now_ms,
-            "limit": limit,
+            "endTime": now_ms + 999,
+            "limit": safe_limit,
             "needMerge": True,
             "sortType": "DESC",
             "region": region.upper(),
@@ -476,9 +479,15 @@ class MiCloudClient:
         }
         raw_txt = self._request_rc4_get(region, "/common/app/get/eventlist", payload, biz_host)
         res = json.loads(raw_txt)
+        if res.get("code") not in (None, 0):
+            raise RuntimeError(f"云端录像接口报错: code={res.get('code')} {res.get('description') or ''}".strip())
         data = res.get("data") or res.get("result") or {}
         raw_events = data.get("thirdPartPlayUnits") or data.get("events") or data.get("list") or []
         label_map = {
+            "Pass": "有人经过",
+            "Stay": "有人逗留",
+            "Ring": "有人按铃",
+            "Bell": "有人按铃",
             "PeopleMotion": "有人移动",
             "ObjectMotion": "画面变动",
             "FenceIn": "区域闯入",
@@ -618,7 +627,7 @@ if __name__ == "__main__":
                 acc.get("passToken", ""),
                 on_token_refreshed=_make_persist_cb(cfg_path),
             )
-            events = cli.get_cloud_events(reg, did, model, hours=24, limit=60)
+            events = cli.get_cloud_events(reg, did, model, hours=24, limit=50)
             print(json.dumps(events, ensure_ascii=False))
         except Exception as exc:
             print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)

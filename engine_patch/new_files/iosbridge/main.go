@@ -7,6 +7,8 @@ import "C"
 
 import (
 	"os"
+	"runtime"
+	"runtime/debug"
 	"sync"
 
 	"github.com/AlexxIT/go2rtc/internal/api"
@@ -26,6 +28,11 @@ func Go2RTCStart(configPath *C.char) C.int {
 		cfg = C.GoString(configPath)
 	}
 	startOnce.Do(func() {
+		// Keep embedded iOS engine ultra-cool: 1 Go P avoids dual P-core contention,
+		// while kqueue/netpoll still multiplexes all 4 cameras concurrently with minimal GC churn.
+		runtime.GOMAXPROCS(1)
+		debug.SetGCPercent(250)
+		debug.SetMemoryLimit(48 << 20)
 		app.Version = "1.10.0-ios"
 		if cfg != "" {
 			os.Args = []string{"go2rtc", "-config", cfg}

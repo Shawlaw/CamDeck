@@ -11,6 +11,26 @@ struct CameraItem: Identifiable, Hashable {
     let baseURL: String
     var subtype: String     // "hd" | "sd" | "auto"
     var rtspURL: String
+
+    var isDoorbell: Bool {
+        let m = model.lowercased()
+        return m.contains(".cateye.") || m.contains(".lock.") || m.contains("doorbell")
+    }
+}
+
+struct CloudEventItem: Identifiable, Hashable, Sendable {
+    let fileID: String
+    let createTime: Int64
+    let day: String
+    let timeStr: String
+    let duration: Double
+    let eventType: String
+    let label: String
+    let isAlarm: Bool
+    let imgURL: String
+    let clipURL: String
+
+    var id: String { fileID }
 }
 
 struct SDTimelineSegment: Identifiable, Hashable, Sendable {

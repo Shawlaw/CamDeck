@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import Network
 import Photos
 import SwiftUI
 import UIKit
@@ -49,16 +50,24 @@ final class IOSAppStore: ObservableObject {
     @Published var activeStreams: [String] = []
     @Published var pausedStreams: Set<String> = []
     @Published var recordingStreams: Set<String> = []
+    @Published var unmutedStream: String? = nil
+    @Published var soundEnabled: Bool = false
 
     let telemetryBus = TelemetryBus()
 
     @Published var layoutMode: IOSLayoutMode = .grid4
     @Published var fitMode: VideoFitMode = .fill
-    @Published var smartQuality: Bool = false
+    @Published var smartQuality: Bool = true
     @Published var maximizedStream: String? = nil
     @Published var showHUD: Bool = true
 
     @Published var showPlaybackSheet: Bool = false
+    @Published var showCloudEventsSheet: Bool = false
+    @Published var cloudEventsCamera: CameraItem? = nil
+    @Published var cloudEvents: [CloudEventItem] = []
+    @Published var cloudEventDays: [String] = []
+    @Published var cloudEventsLoading: Bool = false
+    @Published var cloudEventsError: String = ""
     @Published var showInlineTimeline: Bool = true
     @Published var showPTZJoystick: Bool = false
     @Published var clips: [RecordingClip] = []
@@ -113,10 +122,19 @@ final class IOSAppStore: ObservableObject {
     private var inlineSDPollTasks: [String: Task<Void, Never>] = [:]
     private var players: [String: RTSPStreamPlayer] = [:]
     private var qualityGen: [String: Int] = [:]
+    private var streamAudioEnabled: [String: Bool] = [:]
+    private var autoPausedByMaximize: Set<String> = []
+    private var autoPausedByLayout: Set<String> = []
+    private var autoPausedBySheet: Set<String> = []
+    private var thermalThrottled: Bool = false
+    private var thermalObserver: NSObjectProtocol? = nil
     private var ptzPending: [String: String] = [:]
     private var ptzBusy: Set<String> = []
     private var toastTask: Task<Void, Never>? = nil
     private var engineStarted = false
+    private var pathMonitor: NWPathMonitor? = nil
+    private var lastNetworkKind: String? = nil
+    private var networkSwitchTask: Task<Void, Never>? = nil
 
     var anyPlaying: Bool {
         activeStreams.contains { !pausedStreams.contains($0) }
@@ -124,6 +142,48 @@ final class IOSAppStore: ObservableObject {
 
     func isPaused(_ sid: String) -> Bool {
         pausedStreams.contains(sid)
+    }
+
+    func isMuted(_ sid: String) -> Bool {
+        unmutedStream != sid || pausedStreams.contains(sid)
+    }
+
+    private func syncAudioPlayers() {
+        let sheetPlaying = sdPlaying && !sdPaused
+        for (sid, p) in players {
+            let muteThis = sheetPlaying || unmutedStream != sid || pausedStreams.contains(sid)
+            p.setMuted(muteThis)
+        }
+        sdPlayer.setMuted(!sheetPlaying || !soundEnabled)
+    }
+
+    func toggleMute(_ sid: String) {
+        let prevUnmuted = unmutedStream
+        if unmutedStream == sid && !pausedStreams.contains(sid) {
+            unmutedStream = nil
+            soundEnabled = false
+            showToast("已静音")
+        } else {
+            unmutedStream = sid
+            soundEnabled = true
+            if pausedStreams.contains(sid) {
+                playStream(sid)
+            }
+            showToast("已开启声音")
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        syncAudioPlayers()
+        savePrefs()
+        // Dynamically enable audio=1 on the single unmuted camera and drop audio=0 on muted ones
+        // to eliminate continuous wasted Opus/PCMA UDP traffic & ChaCha20 work on muted streams.
+        Task {
+            if let prev = prevUnmuted, prev != unmutedStream {
+                await syncStreamConfigIfNeeded(prev)
+            }
+            if let cur = unmutedStream {
+                await syncStreamConfigIfNeeded(cur)
+            }
+        }
     }
 
     var docsDir: URL {
@@ -149,7 +209,31 @@ final class IOSAppStore: ObservableObject {
     init() {
         migrateLegacyCredentialsIfNeeded()
         loadPrefs()
+        startThermalMonitorIfNeeded()
         Task { await bootstrap() }
+    }
+
+    private func startThermalMonitorIfNeeded() {
+        guard thermalObserver == nil else { return }
+        let curState = ProcessInfo.processInfo.thermalState
+        thermalThrottled = (curState == .serious || curState == .critical)
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let state = ProcessInfo.processInfo.thermalState
+                let hot = (state == .serious || state == .critical)
+                guard hot != self.thermalThrottled else { return }
+                self.thermalThrottled = hot
+                if hot && self.smartQuality {
+                    self.showToast("机身偏热，已自动切至省流降温")
+                }
+                await self.syncQualitiesForCurrentLayout()
+            }
+        }
     }
 
     private func migrateLegacyCredentialsIfNeeded() {
@@ -229,6 +313,48 @@ final class IOSAppStore: ObservableObject {
         }
         updateBootStage(100, "加载完成")
         refreshLocalClips()
+        startNetworkMonitorIfNeeded()
+    }
+
+    private func startNetworkMonitorIfNeeded() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            let kind: String
+            if path.usesInterfaceType(.wifi) {
+                kind = "wifi"
+            } else if path.usesInterfaceType(.cellular) {
+                kind = "cellular"
+            } else {
+                kind = "other"
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard let prev = self.lastNetworkKind else {
+                    self.lastNetworkKind = kind
+                    return
+                }
+                guard prev != kind else { return }
+                self.lastNetworkKind = kind
+                self.networkSwitchTask?.cancel()
+                self.networkSwitchTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    guard let self, !Task.isCancelled else { return }
+                    if self.cameras.isEmpty && !self.selectedAccount.isEmpty && self.engineReady {
+                        await self.loadCameras()
+                    }
+                    let playing = self.activeStreams.filter { !self.pausedStreams.contains($0) }
+                    guard !playing.isEmpty else { return }
+                    self.showToast(kind == "cellular" ? "已切至移动网络，正在重连…" : "网络已切换，正在重连…")
+                    for sid in playing {
+                        self.startStream(sid)
+                    }
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "com.camdeck.netmon", qos: .utility))
+        pathMonitor = monitor
     }
 
     private func yamlQuote(_ s: String) -> String {
@@ -254,18 +380,18 @@ final class IOSAppStore: ObservableObject {
     private func syncYamlFromConfigIfNeeded() {
         let fm = FileManager.default
         if let cfg = readConfigDict(), let accs = cfg["accounts"] as? [String: Any], !accs.isEmpty {
-            var yaml = "api:\n  listen: \"127.0.0.1:\(go2rtcPort)\"\nrtsp:\n  listen: \"127.0.0.1:\(rtspPort)\"\nlog:\n  level: info\nxiaomi:\n"
+            // Omit `streams: {}` so go2rtc's YAML patcher never hits invalid flow-map syntax.
+            var yaml = "api:\n  listen: \"127.0.0.1:\(go2rtcPort)\"\nrtsp:\n  listen: \"127.0.0.1:\(rtspPort)\"\nlog:\n  level: error\nxiaomi:\n"
             for (k, v) in accs {
                 if let d = v as? [String: Any], let pt = d["passToken"] as? String, !pt.isEmpty {
                     yaml += "  \(yamlQuote(k)): \(yamlQuote(pt))\n"
                 }
             }
-            yaml += "streams: {}\n"
             if let data = yaml.data(using: .utf8) {
                 try? data.write(to: go2rtcYamlURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             }
         } else if !fm.fileExists(atPath: go2rtcYamlURL.path) {
-            let emptyYaml = "api:\n  listen: \"127.0.0.1:\(go2rtcPort)\"\nrtsp:\n  listen: \"127.0.0.1:\(rtspPort)\"\nlog:\n  level: info\nstreams: {}\n"
+            let emptyYaml = "api:\n  listen: \"127.0.0.1:\(go2rtcPort)\"\nrtsp:\n  listen: \"127.0.0.1:\(rtspPort)\"\nlog:\n  level: error\n"
             if let data = emptyYaml.data(using: .utf8) {
                 try? data.write(to: go2rtcYamlURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             }
@@ -300,6 +426,9 @@ final class IOSAppStore: ObservableObject {
     func handleScenePhase(_ phase: ScenePhase) {
         switch phase {
         case .background:
+            autoPausedByMaximize.removeAll()
+            autoPausedByLayout.removeAll()
+            autoPausedBySheet.removeAll()
             for sid in activeStreams where !pausedStreams.contains(sid) {
                 pauseStream(sid)
             }
@@ -398,16 +527,17 @@ final class IOSAppStore: ObservableObject {
                 ))
             }
 
-            // Pick up to 4 online cameras (prefer chuangmi.camera models)
-            let saved = savedActiveStreams().filter { id in loaded.contains(where: { $0.id == id }) }
+            // Pick up to 4 online non-doorbell cameras for the live wall; doorbells open recorded clips on tap.
+            let liveOnly = loaded.filter { !$0.isDoorbell }
+            let saved = savedActiveStreams().filter { id in liveOnly.contains(where: { $0.id == id }) }
             let defaultPick: [String]
             if !activeStreams.isEmpty {
-                defaultPick = activeStreams.filter { id in loaded.contains(where: { $0.id == id }) }
+                defaultPick = activeStreams.filter { id in liveOnly.contains(where: { $0.id == id }) }
             } else if !saved.isEmpty {
                 defaultPick = saved
             } else {
-                let camsOnly = loaded.filter { $0.model.contains("camera") }
-                let sourceList = camsOnly.isEmpty ? loaded : camsOnly
+                let camsOnly = liveOnly.filter { $0.model.contains("camera") }
+                let sourceList = camsOnly.isEmpty ? liveOnly : camsOnly
                 defaultPick = Array(sourceList.prefix(4).map(\.id))
             }
 
@@ -415,16 +545,25 @@ final class IOSAppStore: ObservableObject {
             if bootLoading {
                 updateBootStage(86, "正在加载画面…")
             }
+            let primaryPick = defaultPick.first
             for i in loaded.indices {
                 let sid = loaded[i].id
                 let desired: String
-                if smartQuality, let pos = defaultPick.firstIndex(of: sid) {
-                    desired = (pos == 0) ? "hd" : "sd"
-                } else {
+                if !smartQuality {
                     desired = "hd"
+                } else if thermalThrottled {
+                    desired = "sd"
+                } else if layoutMode == .grid4 && UIDevice.current.userInterfaceIdiom == .phone {
+                    desired = "sd"
+                } else if sid == primaryPick {
+                    desired = "hd"
+                } else {
+                    desired = "sd"
                 }
+                let wantAudio = soundEnabled && (unmutedStream == sid)
                 loaded[i].subtype = desired
-                let regURL = buildStreamURL(base: loaded[i].baseURL, subtype: desired)
+                streamAudioEnabled[sid] = wantAudio
+                let regURL = buildStreamURL(base: loaded[i].baseURL, subtype: desired, audio: wantAudio)
                 if existingStreams[sid] != [regURL] {
                     await registerGo2RTCStream(name: sid, src: regURL)
                 }
@@ -448,15 +587,44 @@ final class IOSAppStore: ObservableObject {
         }
     }
 
-    private func buildStreamURL(base: String, subtype: String) -> String {
+    private func buildStreamURL(base: String, subtype: String, audio: Bool = false) -> String {
         guard var comps = URLComponents(string: base) else { return base }
-        var items = (comps.queryItems ?? []).filter { $0.name != "subtype" }
+        var items = (comps.queryItems ?? []).filter { $0.name != "subtype" && $0.name != "audio" }
         let wireSub = (subtype == "hd") ? "4" : subtype
         if wireSub != "auto" {
             items.append(URLQueryItem(name: "subtype", value: wireSub))
         }
+        items.append(URLQueryItem(name: "audio", value: audio ? "1" : "0"))
         comps.queryItems = items
         return comps.string ?? base
+    }
+
+    func desiredQuality(for sid: String) -> String {
+        guard smartQuality else { return "hd" }
+        if maximizedStream == sid || layoutMode == .single {
+            return "hd"
+        }
+        if thermalThrottled {
+            return "sd"
+        }
+        if layoutMode == .grid4 && UIDevice.current.userInterfaceIdiom == .phone {
+            return "sd"
+        }
+        return (activeStreams.first == sid) ? "hd" : "sd"
+    }
+
+    func visibleStreamIDs() -> Set<String> {
+        if let maxID = maximizedStream, activeStreams.contains(maxID) {
+            return [maxID]
+        }
+        switch layoutMode {
+        case .single:
+            return Set(activeStreams.prefix(1))
+        case .stack2:
+            return Set(activeStreams.prefix(2))
+        case .hero, .grid4:
+            return Set(activeStreams.prefix(4))
+        }
     }
 
     private func fetchExistingGo2RTCStreams() async -> [String: [String]] {
@@ -487,14 +655,15 @@ final class IOSAppStore: ObservableObject {
                 _ = try? await URLSession.shared.data(for: delReq)
             }
         }
-        guard var putComps = URLComponents(string: "http://127.0.0.1:\(go2rtcPort)/api/streams") else { return false }
-        putComps.queryItems = [
+        // Use in-memory PATCH instead of PUT to avoid disk YAML rewrites and guarantee 200 OK.
+        guard var patchComps = URLComponents(string: "http://127.0.0.1:\(go2rtcPort)/api/streams") else { return false }
+        patchComps.queryItems = [
             URLQueryItem(name: "name", value: name),
             URLQueryItem(name: "src", value: src),
         ]
-        guard let putURL = putComps.url else { return false }
-        var req = URLRequest(url: putURL, timeoutInterval: 5)
-        req.httpMethod = "PUT"
+        guard let patchURL = patchComps.url else { return false }
+        var req = URLRequest(url: patchURL, timeoutInterval: 5)
+        req.httpMethod = "PATCH"
         do {
             let (_, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -520,6 +689,10 @@ final class IOSAppStore: ObservableObject {
         )
         let p = player(for: sid)
         p.setFitMode(fitMode)
+        if soundEnabled && (unmutedStream == nil || unmutedStream == sid || maximizedStream == sid || activeStreams.first == sid) {
+            unmutedStream = sid
+        }
+        syncAudioPlayers()
         p.start(url: cam.rtspURL)
     }
 
@@ -531,6 +704,10 @@ final class IOSAppStore: ObservableObject {
         players[sid]?.stop()
         players.removeValue(forKey: sid)
         telemetryBus.telemetry.removeValue(forKey: sid)
+        if unmutedStream == sid {
+            unmutedStream = soundEnabled ? activeStreams.first(where: { $0 != sid && !pausedStreams.contains($0) }) : nil
+        }
+        syncAudioPlayers()
     }
 
     func pauseStream(_ sid: String) {
@@ -542,6 +719,10 @@ final class IOSAppStore: ObservableObject {
         pausedStreams.insert(sid)
         players[sid]?.stop()
         telemetryBus.telemetry[sid] = StreamTelemetry(connected: false, statusText: "已暂停", isError: false)
+        if unmutedStream == sid {
+            unmutedStream = soundEnabled ? activeStreams.first(where: { !pausedStreams.contains($0) }) : nil
+        }
+        syncAudioPlayers()
     }
 
     func playStream(_ sid: String) {
@@ -564,13 +745,16 @@ final class IOSAppStore: ObservableObject {
 
     func toggleAllPlayback() {
         guard !activeStreams.isEmpty else { return }
+        let visible = visibleStreamIDs()
         if anyPlaying {
+            autoPausedByLayout.removeAll()
+            autoPausedByMaximize.removeAll()
             for sid in activeStreams {
                 pauseStream(sid)
             }
             showToast("全部已暂停")
         } else {
-            for sid in activeStreams {
+            for sid in activeStreams where visible.contains(sid) {
                 playStream(sid)
             }
             showToast("已开始播放")
@@ -584,12 +768,6 @@ final class IOSAppStore: ObservableObject {
             let oldPrimary = activeStreams[0]
             activeStreams[0] = sid
             activeStreams[idx] = oldPrimary
-            if smartQuality {
-                Task {
-                    await switchQuality(sid, to: "hd", notify: false)
-                    await switchQuality(oldPrimary, to: "sd", notify: false)
-                }
-            }
         } else {
             if layoutMode == .single, let first = activeStreams.first {
                 activeStreams.removeAll()
@@ -601,7 +779,12 @@ final class IOSAppStore: ObservableObject {
             telemetryBus.telemetry[sid] = StreamTelemetry(connected: false, statusText: "点击播放", isError: false)
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if soundEnabled && !pausedStreams.contains(sid) {
+            unmutedStream = sid
+        }
+        syncAudioPlayers()
         savePrefs()
+        Task { await syncQualitiesForCurrentLayout() }
         if showInlineTimeline {
             Task { await ensureInlineSDTimeline(for: sid) }
         }
@@ -611,6 +794,10 @@ final class IOSAppStore: ObservableObject {
     }
 
     func toggleCamera(_ sid: String) {
+        if let cam = cameras.first(where: { $0.id == sid }), cam.isDoorbell {
+            openCloudEvents(for: cam)
+            return
+        }
         if let idx = activeStreams.firstIndex(of: sid) {
             activeStreams.remove(at: idx)
             pausedStreams.remove(sid)
@@ -627,6 +814,7 @@ final class IOSAppStore: ObservableObject {
             telemetryBus.telemetry[sid] = StreamTelemetry(connected: false, statusText: "点击播放", isError: false)
         }
         savePrefs()
+        Task { await syncQualitiesForCurrentLayout() }
     }
 
     func removeCamera(_ sid: String) {
@@ -641,17 +829,33 @@ final class IOSAppStore: ObservableObject {
     func toggleMaximize(_ sid: String) {
         if maximizedStream == sid {
             maximizedStream = nil
+            let visible = visibleStreamIDs()
+            let toResume = autoPausedByMaximize
+            autoPausedByMaximize.removeAll()
+            for other in toResume where visible.contains(other) && pausedStreams.contains(other) {
+                playStream(other)
+            }
         } else {
             maximizedStream = sid
-            if smartQuality,
-               let cam = cameras.first(where: { $0.id == sid }),
-               cam.subtype != "hd" {
-                Task { await switchQuality(sid, to: "hd", notify: false) }
+            // Pause invisible background tiles while maximized so only 1 VideoToolbox decoder runs (saves major heat).
+            for other in activeStreams where other != sid && !pausedStreams.contains(other) {
+                autoPausedByMaximize.insert(other)
+                pauseStream(other)
             }
         }
         let focusID = inlineFocusCameraID
-        if showInlineTimeline && !focusID.isEmpty {
-            Task { await ensureInlineSDTimeline(for: focusID) }
+        if soundEnabled && !focusID.isEmpty && !pausedStreams.contains(focusID) {
+            unmutedStream = focusID
+        }
+        syncAudioPlayers()
+        let shouldLoadTimeline = showInlineTimeline && !focusID.isEmpty
+        Task {
+            // Upgrade the maximized stream FIRST before querying SD timeline so the timeline
+            // reuses the active MISS session instead of racing for a second CS2 slot.
+            await syncQualitiesForCurrentLayout()
+            if shouldLoadTimeline {
+                await ensureInlineSDTimeline(for: focusID)
+            }
         }
     }
 
@@ -665,14 +869,85 @@ final class IOSAppStore: ObservableObject {
     }
 
     func setLayout(_ mode: IOSLayoutMode) {
+        let prevMax = maximizedStream
         layoutMode = mode
         maximizedStream = nil
+        let visible = visibleStreamIDs()
+        // Pause ANY stream no longer visible in the new layout (e.g. tiles 3 & 4 in .stack2, tiles 2..4 in .single)
+        for sid in activeStreams where !visible.contains(sid) && !pausedStreams.contains(sid) {
+            autoPausedByLayout.insert(sid)
+            pauseStream(sid)
+        }
+        // Resume streams that became visible again after leaving maximize or a narrower layout
+        var candidates = autoPausedByLayout
+        if prevMax != nil {
+            candidates.formUnion(autoPausedByMaximize)
+            autoPausedByMaximize.removeAll()
+        }
+        for sid in candidates where visible.contains(sid) && pausedStreams.contains(sid) {
+            autoPausedByLayout.remove(sid)
+            playStream(sid)
+        }
         savePrefs()
+        Task { await syncQualitiesForCurrentLayout() }
+    }
+
+    func pauseLiveForModalSheet() {
+        for sid in activeStreams where !pausedStreams.contains(sid) {
+            autoPausedBySheet.insert(sid)
+            pauseStream(sid)
+        }
+    }
+
+    func resumeLiveAfterModalSheet() {
+        guard !showCloudEventsSheet && !showPlaybackSheet else { return }
+        let visible = visibleStreamIDs()
+        let toResume = autoPausedBySheet
+        autoPausedBySheet.removeAll()
+        for sid in toResume where visible.contains(sid) && pausedStreams.contains(sid) {
+            playStream(sid)
+        }
+    }
+
+    func setSmartQuality(_ enabled: Bool) {
+        guard smartQuality != enabled else { return }
+        smartQuality = enabled
+        savePrefs()
+        Task { await syncQualitiesForCurrentLayout() }
+        showToast(enabled ? "已开启智能省流（更省电不发烫）" : "已关闭智能省流（全部高清）")
+    }
+
+    func syncQualitiesForCurrentLayout() async {
+        // Prioritize the maximized/focused camera first so fullscreen upgrades start immediately.
+        var ordered = activeStreams
+        if let maxID = maximizedStream, let idx = ordered.firstIndex(of: maxID), idx > 0 {
+            ordered.remove(at: idx)
+            ordered.insert(maxID, at: 0)
+        }
+        for sid in ordered {
+            let wantSub = desiredQuality(for: sid)
+            let wantAudio = soundEnabled && (unmutedStream == sid)
+            await syncStreamConfig(sid, subtype: wantSub, audio: wantAudio, notify: false)
+        }
+    }
+
+    func syncStreamConfigIfNeeded(_ sid: String) async {
+        guard let cam = cameras.first(where: { $0.id == sid }) else { return }
+        let wantAudio = soundEnabled && (unmutedStream == sid)
+        await syncStreamConfig(sid, subtype: cam.subtype, audio: wantAudio, notify: false)
     }
 
     func switchQuality(_ sid: String, to subtype: String, notify: Bool = true) async {
+        let wantAudio = soundEnabled && (unmutedStream == sid)
+        await syncStreamConfig(sid, subtype: subtype, audio: wantAudio, notify: notify)
+    }
+
+    private func syncStreamConfig(_ sid: String, subtype: String, audio: Bool, notify: Bool) async {
         guard let camIdx = cameras.firstIndex(where: { $0.id == sid }) else { return }
-        if cameras[camIdx].subtype == subtype {
+        let curAudio = streamAudioEnabled[sid] ?? false
+        let wasPlaying = !pausedStreams.contains(sid)
+        let playerNeedsAudioReconnect = audio && wasPlaying && (players[sid]?.hasActiveAudioTrack == false)
+        if cameras[camIdx].subtype == subtype && curAudio == audio && !playerNeedsAudioReconnect {
             if notify {
                 showToast("\(cameras[camIdx].name) · 已是 \(subtype.uppercased())")
             }
@@ -681,18 +956,34 @@ final class IOSAppStore: ObservableObject {
         let gen = (qualityGen[sid] ?? 0) + 1
         qualityGen[sid] = gen
         let base = cameras[camIdx].baseURL
-        let ok = await registerGo2RTCStream(name: sid, src: buildStreamURL(base: base, subtype: subtype))
+
+        // Release the old CS2 session cleanly (keeping the last frame visible on screen)
+        // before re-registering & dialing the new quality so Xiaomi cameras never hit slot collision.
+        if wasPlaying, let existing = players[sid] {
+            existing.stop(keepLastFrame: true)
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard qualityGen[sid] == gen else { return }
+        }
+
+        let ok = await registerGo2RTCStream(name: sid, src: buildStreamURL(base: base, subtype: subtype, audio: audio))
         guard qualityGen[sid] == gen else { return }
         if ok {
             cameras[camIdx].subtype = subtype
+            streamAudioEnabled[sid] = audio
             if !pausedStreams.contains(sid) {
                 let p = player(for: sid)
                 p.setFitMode(fitMode)
+                p.setMuted(!audio)
                 p.start(url: cameras[camIdx].rtspURL, keepLastFrame: true)
             }
             if notify {
                 showToast("\(cameras[camIdx].name) · \(subtype.uppercased())")
             }
+        } else if wasPlaying && !pausedStreams.contains(sid) {
+            // Fallback: restore playback on previous stream if PATCH ever failed transiently.
+            let p = player(for: sid)
+            p.setFitMode(fitMode)
+            p.start(url: cameras[camIdx].rtspURL, keepLastFrame: true)
         }
     }
 
@@ -975,6 +1266,7 @@ final class IOSAppStore: ObservableObject {
         }
         sdActiveStreamName = streamName
         sdPlayer.setFitMode(.fit)
+        syncAudioPlayers()
         sdPlayer.onTelemetry = { [weak self] t in
             Task { @MainActor [weak self] in
                 guard let self, self.sdSeekGen == myGen else { return }
@@ -1006,6 +1298,7 @@ final class IOSAppStore: ObservableObject {
             sdPollTask?.cancel()
             sdPollTask = nil
             sdPlayer.stop(keepLastFrame: true)
+            syncAudioPlayers()
             let prev = sdActiveStreamName
             sdActiveStreamName = ""
             if !prev.isEmpty {
@@ -1032,6 +1325,7 @@ final class IOSAppStore: ObservableObject {
         sdPlaying = false
         sdPaused = false
         sdPlayer.stop(keepLastFrame: false)
+        syncAudioPlayers()
         sdTelemetry = StreamTelemetry(connected: false, statusText: "选择时间点开始回看", isError: false)
         let prev = sdActiveStreamName
         sdActiveStreamName = ""
@@ -1186,6 +1480,10 @@ final class IOSAppStore: ObservableObject {
         inlineSDStreamNames[sid] = streamName
         let p = player(for: sid)
         p.setFitMode(fitMode)
+        if soundEnabled {
+            unmutedStream = sid
+        }
+        syncAudioPlayers()
         p.start(url: go2rtc.rtspURL(for: streamName), keepLastFrame: true)
 
         let did = cam.did
@@ -1226,6 +1524,10 @@ final class IOSAppStore: ObservableObject {
         )
         let p = player(for: sid)
         p.setFitMode(fitMode)
+        if soundEnabled {
+            unmutedStream = sid
+        }
+        syncAudioPlayers()
         p.start(url: cam.rtspURL, keepLastFrame: true)
         showToast("已返回实时画面")
     }
@@ -1405,7 +1707,11 @@ final class IOSAppStore: ObservableObject {
         if let prefs = cfg["ios_prefs"] as? [String: Any] {
             if let lm = prefs["layout"] as? String, let m = IOSLayoutMode(rawValue: lm) { layoutMode = m }
             if let fm = prefs["fit_mode"] as? String, let m = VideoFitMode(rawValue: fm) { fitMode = m }
-            if let sq = prefs["smart_quality"] as? Bool { smartQuality = sq }
+            if (prefs["ios_thermal_v1"] as? Bool) == true, let sq = prefs["smart_quality"] as? Bool {
+                smartQuality = sq
+            } else {
+                smartQuality = true
+            }
         }
     }
 
@@ -1416,9 +1722,149 @@ final class IOSAppStore: ObservableObject {
             "layout": layoutMode.rawValue,
             "fit_mode": fitMode.rawValue,
             "smart_quality": smartQuality,
+            "ios_thermal_v1": true,
             "active_streams": activeStreams,
         ]
         writeConfigDict(cfg)
+    }
+
+    // MARK: - Cloud Event Clips (Doorbell / Low-Power Event Recordings)
+
+    func openCloudEvents(for cam: CameraItem) {
+        if cloudEventsCamera?.did != cam.did {
+            cloudEvents = []
+            cloudEventDays = []
+            cloudEventsError = ""
+        }
+        cloudEventsCamera = cam
+        showCloudEventsSheet = true
+        Task { await fetchCloudEvents(for: cam) }
+    }
+
+    func fetchCloudEvents(for cam: CameraItem, days: Int = 7, limit: Int = 100) async {
+        guard !selectedAccount.isEmpty, !cam.did.isEmpty else {
+            cloudEventsError = "设备信息不完整"
+            return
+        }
+        cloudEventsLoading = true
+        cloudEventsError = ""
+        defer { cloudEventsLoading = false }
+
+        guard var comps = URLComponents(string: "http://127.0.0.1:\(go2rtcPort)/api/xiaomi/events") else { return }
+        comps.queryItems = [
+            URLQueryItem(name: "id", value: selectedAccount),
+            URLQueryItem(name: "region", value: region),
+            URLQueryItem(name: "did", value: cam.did),
+            URLQueryItem(name: "model", value: cam.model),
+            URLQueryItem(name: "days", value: "\(days)"),
+            URLQueryItem(name: "limit", value: "\(limit)"),
+        ]
+        guard let url = comps.url else { return }
+
+        do {
+            var req = URLRequest(url: url, timeoutInterval: 20)
+            req.httpMethod = "GET"
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200,
+                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                cloudEventsError = "获取录像列表失败，请点左上角刷新重试"
+                return
+            }
+            let rawEvents = root["events"] as? [[String: Any]] ?? []
+            // Format event timestamps in iOS system local timezone (embedded Go runtime defaults to UTC on iOS).
+            let dayFmt = DateFormatter()
+            dayFmt.locale = Locale(identifier: "en_US_POSIX")
+            dayFmt.timeZone = .current
+            dayFmt.dateFormat = "yyyy-MM-dd"
+            let timeFmt = DateFormatter()
+            timeFmt.locale = Locale(identifier: "en_US_POSIX")
+            timeFmt.timeZone = .current
+            timeFmt.dateFormat = "HH:mm:ss"
+
+            var localDays = Set<String>()
+            let parsed: [CloudEventItem] = rawEvents.compactMap { e in
+                guard let fid = e["file_id"] as? String, !fid.isEmpty else { return nil }
+                let ts = (e["create_time"] as? NSNumber)?.int64Value ?? 0
+                let day: String
+                let timeStr: String
+                if ts > 0 {
+                    let dt = Date(timeIntervalSince1970: Double(ts) / 1000.0)
+                    day = dayFmt.string(from: dt)
+                    timeStr = timeFmt.string(from: dt)
+                } else {
+                    day = e["day"] as? String ?? ""
+                    timeStr = e["time_str"] as? String ?? ""
+                }
+                if !day.isEmpty { localDays.insert(day) }
+                let dur = (e["duration"] as? NSNumber)?.doubleValue ?? 0
+                let evType = e["event_type"] as? String ?? ""
+                let label = e["label"] as? String ?? "门前动态"
+                let isAlarm = (e["is_alarm"] as? Bool) ?? true
+                let imgPath = e["img_url"] as? String ?? ""
+                let clipPath = e["clip_url"] as? String ?? ""
+                return CloudEventItem(
+                    fileID: fid,
+                    createTime: ts,
+                    day: day,
+                    timeStr: timeStr,
+                    duration: dur,
+                    eventType: evType,
+                    label: label,
+                    isAlarm: isAlarm,
+                    imgURL: imgPath.isEmpty ? "" : "http://127.0.0.1:\(go2rtcPort)\(imgPath)",
+                    clipURL: clipPath.isEmpty ? "" : "http://127.0.0.1:\(go2rtcPort)\(clipPath)"
+                )
+            }
+            cloudEventDays = localDays.sorted(by: >)
+            cloudEvents = parsed
+            if parsed.isEmpty {
+                cloudEventsError = "近 \(days) 天暂无录制视频"
+            }
+        } catch {
+            cloudEventsError = "加载录像失败：\(error.localizedDescription)"
+        }
+    }
+
+    func fetchCloudEventSegmentURLs(clipURL: String) async throws -> [URL] {
+        guard let url = URL(string: clipURL) else {
+            throw NSError(domain: "CamDeck", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效录像地址"])
+        }
+        var req = URLRequest(url: url, timeoutInterval: 18)
+        req.httpMethod = "GET"
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200,
+              let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let segs = root["segments"] as? [[String: Any]] else {
+            throw NSError(domain: "CamDeck", code: -2, userInfo: [NSLocalizedDescriptionKey: "获取录像分段失败"])
+        }
+        let urls: [URL] = segs.compactMap { s in
+            guard let path = s["url"] as? String, !path.isEmpty else { return nil }
+            if path.hasPrefix("http") { return URL(string: path) }
+            return URL(string: "http://127.0.0.1:\(go2rtcPort)\(path)")
+        }
+        guard !urls.isEmpty else {
+            throw NSError(domain: "CamDeck", code: -3, userInfo: [NSLocalizedDescriptionKey: "录像为空"])
+        }
+        return urls
+    }
+
+    func saveCloudVideoFileToPhotos(_ fileURL: URL) async -> Bool {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            showToast("请在系统设置中允许访问相册")
+            return false
+        }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
+            }
+            showToast("已保存到相册")
+            return true
+        } catch {
+            showToast("保存失败：\(error.localizedDescription)")
+            return false
+        }
     }
 
     private func sanitizeName(_ s: String) -> String {

@@ -147,23 +147,38 @@ struct IOSTileLoadingOverlay: View {
 
     var body: some View {
         if !stats.connected {
-            TimelineView(.periodic(from: .now, by: 0.15)) { _ in
-                let pct = smoothLoadingPercent(
-                    base: stats.progress,
-                    phaseStartedAt: stats.phaseStartedAt,
-                    isError: stats.isError,
-                    now: CFAbsoluteTimeGetCurrent()
-                )
-                let stage = stats.stageText.isEmpty ? stats.statusText : stats.stageText
-                ZStack {
-                    Color.black.opacity(0.76)
-                    IOSLoadingProgressCard(
-                        percent: pct,
-                        title: camName,
-                        stageText: stage,
-                        isError: stats.isError,
-                        isCompact: isCompact
-                    )
+            let stage = stats.stageText.isEmpty ? stats.statusText : stats.stageText
+            Group {
+                if !stats.isError && stats.progress > 0 && stats.progress < 100 {
+                    TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+                        let pct = smoothLoadingPercent(
+                            base: stats.progress,
+                            phaseStartedAt: stats.phaseStartedAt,
+                            isError: false,
+                            now: CFAbsoluteTimeGetCurrent()
+                        )
+                        ZStack {
+                            Color.black.opacity(0.76)
+                            IOSLoadingProgressCard(
+                                percent: pct,
+                                title: camName,
+                                stageText: stage,
+                                isError: false,
+                                isCompact: isCompact
+                            )
+                        }
+                    }
+                } else {
+                    ZStack {
+                        Color.black.opacity(0.76)
+                        IOSLoadingProgressCard(
+                            percent: stats.isError ? 0 : stats.progress,
+                            title: camName,
+                            stageText: stage,
+                            isError: stats.isError,
+                            isCompact: isCompact
+                        )
+                    }
                 }
             }
             .allowsHitTesting(false)
@@ -178,23 +193,38 @@ struct IOSDirectLoadingOverlay: View {
 
     var body: some View {
         if !telemetry.connected {
-            TimelineView(.periodic(from: .now, by: 0.15)) { _ in
-                let pct = smoothLoadingPercent(
-                    base: telemetry.progress,
-                    phaseStartedAt: telemetry.phaseStartedAt,
-                    isError: telemetry.isError,
-                    now: CFAbsoluteTimeGetCurrent()
-                )
-                let stage = telemetry.stageText.isEmpty ? telemetry.statusText : telemetry.stageText
-                ZStack {
-                    Color.black.opacity(0.74)
-                    IOSLoadingProgressCard(
-                        percent: pct,
-                        title: title,
-                        stageText: stage,
-                        isError: telemetry.isError,
-                        isCompact: isCompact
-                    )
+            let stage = telemetry.stageText.isEmpty ? telemetry.statusText : telemetry.stageText
+            Group {
+                if !telemetry.isError && telemetry.progress > 0 && telemetry.progress < 100 {
+                    TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+                        let pct = smoothLoadingPercent(
+                            base: telemetry.progress,
+                            phaseStartedAt: telemetry.phaseStartedAt,
+                            isError: false,
+                            now: CFAbsoluteTimeGetCurrent()
+                        )
+                        ZStack {
+                            Color.black.opacity(0.74)
+                            IOSLoadingProgressCard(
+                                percent: pct,
+                                title: title,
+                                stageText: stage,
+                                isError: false,
+                                isCompact: isCompact
+                            )
+                        }
+                    }
+                } else {
+                    ZStack {
+                        Color.black.opacity(0.74)
+                        IOSLoadingProgressCard(
+                            percent: telemetry.isError ? 0 : telemetry.progress,
+                            title: title,
+                            stageText: stage,
+                            isError: telemetry.isError,
+                            isCompact: isCompact
+                        )
+                    }
                 }
             }
             .allowsHitTesting(false)
@@ -244,6 +274,8 @@ struct IOSCameraTileView: View {
     let isMaximized: Bool
     var isPrimary: Bool = false
     var isSubTile: Bool = false
+    var floatingTopInset: CGFloat = 0
+    var floatingBottomInset: CGFloat = 0
 
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
@@ -252,6 +284,7 @@ struct IOSCameraTileView: View {
 
     private var isRec: Bool { store.recordingStreams.contains(cam.id) }
     private var isPaused: Bool { store.isPaused(cam.id) }
+    private var isMuted: Bool { store.isMuted(cam.id) }
 
     private func clampedOffset(_ proposed: CGSize, scale: CGFloat, in size: CGSize) -> CGSize {
         guard scale > 1.01 else { return .zero }
@@ -407,7 +440,8 @@ struct IOSCameraTileView: View {
                             }
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
-                            .background(.ultraThinMaterial, in: Capsule())
+                            .background(Color.black.opacity(0.68), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6))
                         }
                         Spacer()
                         if store.showHUD && isMaximized {
@@ -421,8 +455,13 @@ struct IOSCameraTileView: View {
                                         .foregroundColor(.white)
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 5)
-                                        .background(.ultraThinMaterial, in: Capsule())
+                                        .background(Color.black.opacity(0.68), in: Capsule())
+                                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
                                 }
+                                tileBtn(
+                                    isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                                    tint: isMuted ? .white.opacity(0.85) : Color(red: 0.22, green: 0.80, blue: 0.46)
+                                ) { store.toggleMute(cam.id) }
                                 tileBtn("pause.fill") { store.pauseStream(cam.id) }
                                 tileBtn("camera") { Task { await store.takeSnapshot(cam.id) } }
                                 tileBtn(isRec ? "stop.circle.fill" : "record.circle", tint: isRec ? .red : .white) {
@@ -452,9 +491,8 @@ struct IOSCameraTileView: View {
                                         .font(.system(size: 13, weight: .semibold))
                                         .foregroundColor(.white)
                                         .frame(width: 32, height: 32)
-                                        .background(Color.black.opacity(0.60), in: Circle())
-                                        .background(.ultraThinMaterial, in: Circle())
-                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.32), lineWidth: 1))
+                                        .background(Color.black.opacity(0.68), in: Circle())
+                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.9))
                                 }
                                 .buttonStyle(.plain)
 
@@ -467,9 +505,8 @@ struct IOSCameraTileView: View {
                                         .font(.system(size: 11.5, weight: .medium))
                                         .foregroundColor(.white.opacity(0.92))
                                         .frame(width: 30, height: 30)
-                                        .background(Color.black.opacity(0.55), in: Circle())
-                                        .background(.ultraThinMaterial, in: Circle())
-                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8))
+                                        .background(Color.black.opacity(0.65), in: Circle())
+                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8))
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -482,9 +519,8 @@ struct IOSCameraTileView: View {
                                         .font(.system(size: 13, weight: .semibold))
                                         .foregroundColor(.white)
                                         .frame(width: 32, height: 32)
-                                        .background(Color.black.opacity(0.60), in: Circle())
-                                        .background(.ultraThinMaterial, in: Circle())
-                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.32), lineWidth: 1))
+                                        .background(Color.black.opacity(0.68), in: Circle())
+                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.9))
                                 }
                                 .buttonStyle(.plain)
 
@@ -497,9 +533,8 @@ struct IOSCameraTileView: View {
                                         .font(.system(size: 11.5, weight: .medium))
                                         .foregroundColor(.white.opacity(0.92))
                                         .frame(width: 30, height: 30)
-                                        .background(Color.black.opacity(0.55), in: Circle())
-                                        .background(.ultraThinMaterial, in: Circle())
-                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8))
+                                        .background(Color.black.opacity(0.65), in: Circle())
+                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8))
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -507,7 +542,7 @@ struct IOSCameraTileView: View {
                     }
                     .padding(.horizontal, isSubTile ? 6 : 8)
                     .padding(.bottom, 8)
-                    .padding(.top, (isMaximized && store.showHUD) ? 46 : (isSubTile ? 6 : 8))
+                    .padding(.top, floatingTopInset > 0 ? floatingTopInset : (isSubTile ? 6 : 8))
 
                     Spacer()
 
@@ -522,6 +557,12 @@ struct IOSCameraTileView: View {
                             Spacer(minLength: 4)
                             if !isMaximized && !isSubTile {
                                 HStack(spacing: 4) {
+                                    tileBtn(
+                                        isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                                        tint: isMuted ? .white.opacity(0.85) : Color(red: 0.22, green: 0.80, blue: 0.46)
+                                    ) {
+                                        store.toggleMute(cam.id)
+                                    }
                                     if store.layoutMode != .grid4 {
                                         tileBtn("pause.fill", tint: .white) {
                                             store.pauseStream(cam.id)
@@ -542,7 +583,7 @@ struct IOSCameraTileView: View {
                             }
                         }
                         .padding(.horizontal, isSubTile ? 6 : 8)
-                        .padding(.bottom, (isMaximized && store.showInlineTimeline) ? 90 : 7)
+                        .padding(.bottom, floatingBottomInset > 0 ? floatingBottomInset : 7)
                     }
                 }
             }
@@ -575,6 +616,11 @@ struct IOSCameraTileView: View {
                 store.toggleStreamPause(cam.id)
             } label: {
                 Label(isPaused ? "继续播放" : "暂停播放", systemImage: isPaused ? "play.fill" : "pause.fill")
+            }
+            Button {
+                store.toggleMute(cam.id)
+            } label: {
+                Label(isMuted ? "开启声音" : "静音", systemImage: isMuted ? "speaker.wave.2.fill" : "speaker.slash.fill")
             }
             Button {
                 if !isPrimary && store.maximizedStream == nil {
@@ -610,7 +656,8 @@ struct IOSCameraTileView: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundColor(tint)
                 .frame(width: 28, height: 28)
-                .background(.ultraThinMaterial, in: Circle())
+                .background(Color(red: 0.08, green: 0.09, blue: 0.11).opacity(0.76), in: Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.7))
         }
         .buttonStyle(.plain)
     }
@@ -637,13 +684,17 @@ struct IOSContentView: View {
     var body: some View {
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
-            let floatingHUD = isLandscape || store.maximizedStream != nil || store.layoutMode == .single
+            let isPad = UIDevice.current.userInterfaceIdiom == .pad
+            let isCompactLandscape = isLandscape && !isPad
+            let floatingHUD = isCompactLandscape || store.maximizedStream != nil || store.layoutMode == .single
             let showInlineBar = store.showHUD && store.showInlineTimeline && !store.cameras.isEmpty
-            let showCamStrip = store.showHUD && !isLandscape && !store.cameras.isEmpty && store.maximizedStream == nil
-            let topInset: CGFloat = (!floatingHUD && store.showHUD) ? 42 : 0
+            let showCamStrip = store.showHUD && !isCompactLandscape && !store.cameras.isEmpty && store.maximizedStream == nil
+            let topInset: CGFloat = (!floatingHUD && store.showHUD) ? (isLandscape ? 38 : 42) : 0
             let bottomInset: CGFloat = !floatingHUD
-                ? ((showInlineBar ? 82 : 0) + (showCamStrip ? 42 : 0))
+                ? ((showInlineBar ? 80 : 0) + (showCamStrip ? 44 : 0))
                 : 0
+            let floatingTop: CGFloat = (floatingHUD && store.showHUD) ? (isLandscape ? 42 : 46) : 0
+            let floatingBottom: CGFloat = (floatingHUD && showInlineBar) ? 88 : 0
             let stageSize = CGSize(
                 width: max(1, geo.size.width),
                 height: max(1, geo.size.height - topInset - bottomInset)
@@ -656,7 +707,12 @@ struct IOSContentView: View {
                 // rotating, or toggling HUD NEVER destroys IOSLayerHostView or detaches AVSampleBufferDisplayLayer!
                 ZStack(alignment: .topLeading) {
                     Color.black
-                    persistentStage(size: stageSize, isLandscape: isLandscape)
+                    persistentStage(
+                        size: stageSize,
+                        isLandscape: isLandscape,
+                        floatingTop: floatingTop,
+                        floatingBottom: floatingBottom
+                    )
                         .frame(width: stageSize.width, height: stageSize.height)
                         .offset(y: topInset)
                 }
@@ -694,7 +750,8 @@ struct IOSContentView: View {
                         .foregroundColor(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .background(Color(red: 0.10, green: 0.11, blue: 0.13).opacity(0.92), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.7))
                         .padding(.bottom, showInlineBar ? (showCamStrip ? 132 : 94) : (isLandscape ? 16 : 64))
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
@@ -707,6 +764,15 @@ struct IOSContentView: View {
         }
         .sheet(isPresented: $store.showPlaybackSheet) {
             IOSPlaybackSheet(store: store)
+        }
+        .sheet(isPresented: $store.showCloudEventsSheet) {
+            IOSCloudEventsSheet(store: store)
+        }
+        .onChange(of: store.showPlaybackSheet) { shown in
+            if shown { store.pauseLiveForModalSheet() } else { store.resumeLiveAfterModalSheet() }
+        }
+        .onChange(of: store.showCloudEventsSheet) { shown in
+            if shown { store.pauseLiveForModalSheet() } else { store.resumeLiveAfterModalSheet() }
         }
     }
 
@@ -829,7 +895,7 @@ struct IOSContentView: View {
     }
 
     @ViewBuilder
-    private func persistentStage(size: CGSize, isLandscape: Bool) -> some View {
+    private func persistentStage(size: CGSize, isLandscape: Bool, floatingTop: CGFloat, floatingBottom: CGFloat) -> some View {
         if activeCams.isEmpty {
             emptyState
         } else {
@@ -844,12 +910,16 @@ struct IOSContentView: View {
                         isSubTile: false,
                         zIndex: 0
                     )
+                    let tileTopInset: CGFloat = (p.rect.minY <= 2) ? floatingTop : 0
+                    let tileBottomInset: CGFloat = (p.rect.maxY >= size.height - 2) ? floatingBottom : 0
                     IOSCameraTileView(
                         store: store,
                         cam: cam,
                         isMaximized: p.isMaximized,
                         isPrimary: p.isPrimary,
-                        isSubTile: p.isSubTile
+                        isSubTile: p.isSubTile,
+                        floatingTopInset: tileTopInset,
+                        floatingBottomInset: tileBottomInset
                     )
                     .frame(width: max(1, p.rect.width), height: max(1, p.rect.height))
                     .position(x: p.rect.midX, y: p.rect.midY)
@@ -962,57 +1032,98 @@ struct IOSContentView: View {
                     let isMain = store.activeStreams.first == cam.id
                     let paused = store.isPaused(cam.id)
                     Button {
-                        store.toggleCamera(cam.id)
+                        if cam.isDoorbell {
+                            store.openCloudEvents(for: cam)
+                        } else {
+                            store.toggleCamera(cam.id)
+                        }
                     } label: {
                         HStack(spacing: 5) {
-                            Circle()
-                                .fill(on ? (paused ? Color.orange : Color(red: 0.22, green: 0.80, blue: 0.46)) : Color.white.opacity(0.25))
-                                .frame(width: 6, height: 6)
-                            if isMain && on {
-                                Text("主")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .foregroundColor(.black)
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 1)
-                                    .background(Color.white.opacity(0.9), in: RoundedRectangle(cornerRadius: 3))
+                            if cam.isDoorbell {
+                                Image(systemName: "bell.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(Color(red: 0.96, green: 0.65, blue: 0.14))
+                            } else {
+                                Circle()
+                                    .fill(on ? (paused ? Color.orange : Color(red: 0.22, green: 0.80, blue: 0.46)) : Color.white.opacity(0.25))
+                                    .frame(width: 6, height: 6)
+                                if isMain && on {
+                                    Text("主")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.white.opacity(0.9), in: RoundedRectangle(cornerRadius: 3))
+                                }
                             }
                             Text(cam.name)
-                                .font(.system(size: 11.5, weight: on ? .semibold : .regular))
-                                .foregroundColor(on ? .white : .white.opacity(0.55))
+                                .font(.system(size: 11.5, weight: (on || cam.isDoorbell) ? .semibold : .regular))
+                                .foregroundColor(cam.isDoorbell ? .white.opacity(0.92) : (on ? .white : .white.opacity(0.55)))
                                 .lineLimit(1)
+                            if cam.isDoorbell {
+                                Text("录像")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundColor(Color(red: 0.96, green: 0.65, blue: 0.14))
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color(red: 0.96, green: 0.65, blue: 0.14).opacity(0.16), in: RoundedRectangle(cornerRadius: 3))
+                            }
                         }
                         .padding(.horizontal, 11)
                         .padding(.vertical, 7)
-                        .background(on ? Color.white.opacity(0.14) : Color.white.opacity(0.05), in: Capsule())
+                        .background(
+                            cam.isDoorbell
+                                ? Color(red: 0.96, green: 0.65, blue: 0.14).opacity(0.12)
+                                : (on ? Color.white.opacity(0.14) : Color.white.opacity(0.05)),
+                            in: Capsule()
+                        )
                         .overlay(
-                            Capsule().strokeBorder(isMain && on ? Color.white.opacity(0.45) : Color.clear, lineWidth: 0.8)
+                            Capsule().strokeBorder(
+                                cam.isDoorbell
+                                    ? Color(red: 0.96, green: 0.65, blue: 0.14).opacity(0.35)
+                                    : (isMain && on ? Color.white.opacity(0.45) : Color.clear),
+                                lineWidth: 0.8
+                            )
                         )
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
-                        if !isMain {
+                        if cam.isDoorbell {
                             Button {
-                                withAnimation(.easeOut(duration: 0.2)) { store.promotePrimary(cam.id) }
+                                store.openCloudEvents(for: cam)
                             } label: {
-                                Label("设为主屏", systemImage: "star.fill")
-                            }
-                        }
-                        if on {
-                            Button {
-                                store.toggleStreamPause(cam.id)
-                            } label: {
-                                Label(paused ? "继续播放" : "暂停播放", systemImage: paused ? "play.fill" : "pause.fill")
-                            }
-                            Button(role: .destructive) {
-                                store.removeCamera(cam.id)
-                            } label: {
-                                Label("移出画面", systemImage: "xmark.circle")
+                                Label("查看门铃录像", systemImage: "bell.badge.fill")
                             }
                         } else {
+                            if !isMain {
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.2)) { store.promotePrimary(cam.id) }
+                                } label: {
+                                    Label("设为主屏", systemImage: "star.fill")
+                                }
+                            }
+                            if on {
+                                Button {
+                                    store.toggleStreamPause(cam.id)
+                                } label: {
+                                    Label(paused ? "继续播放" : "暂停播放", systemImage: paused ? "play.fill" : "pause.fill")
+                                }
+                                Button(role: .destructive) {
+                                    store.removeCamera(cam.id)
+                                } label: {
+                                    Label("移出画面", systemImage: "xmark.circle")
+                                }
+                            } else {
+                                Button {
+                                    store.promotePrimary(cam.id)
+                                } label: {
+                                    Label("加入并设为主屏", systemImage: "plus.circle")
+                                }
+                            }
                             Button {
-                                store.promotePrimary(cam.id)
+                                store.openCloudEvents(for: cam)
                             } label: {
-                                Label("加入并设为主屏", systemImage: "plus.circle")
+                                Label("查看云端事件录像", systemImage: "film.stack")
                             }
                         }
                     }
@@ -1098,6 +1209,19 @@ struct IOSLoginSheet: View {
                         Task { await store.saveTokenAccount(uid: uid, passToken: token) }
                     }
                     .frame(maxWidth: .infinity)
+                }
+                Section("播放与省电") {
+                    Toggle(isOn: Binding(
+                        get: { store.smartQuality },
+                        set: { store.setSmartQuality($0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("智能省流降温（推荐）")
+                            Text("全屏与主屏保持超清，四宫格与小窗自动流畅清晰度，静音时停传音频，显著降低发烫与耗电")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
                 }
                 Section("服务器地区") {
                     Picker("小米云地区", selection: Binding(
@@ -1407,7 +1531,8 @@ struct IOSPlaybackSheet: View {
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
-                                .background(.ultraThinMaterial, in: Capsule())
+                                .background(Color.black.opacity(0.72), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6))
                             }
                             .buttonStyle(.plain)
                         }
@@ -1418,7 +1543,8 @@ struct IOSPlaybackSheet: View {
                                 .foregroundColor(store.sdTelemetry.isError ? .red : .white.opacity(0.9))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
-                                .background(.ultraThinMaterial, in: Capsule())
+                                .background(Color.black.opacity(0.72), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6))
                         }
                     }
                     .padding(8)
@@ -2480,11 +2606,10 @@ struct IOSPTZJoystickOverlay: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .frame(width: 154)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
-        .background(Color.black.opacity(0.52), in: RoundedRectangle(cornerRadius: 16))
+        .background(Color(red: 0.09, green: 0.10, blue: 0.12).opacity(0.92), in: RoundedRectangle(cornerRadius: 16))
         .overlay(
             RoundedRectangle(cornerRadius: 16)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8)
         )
         .onChange(of: focusID) { _ in
             resetToCenter(sendStop: true)
@@ -2492,5 +2617,492 @@ struct IOSPTZJoystickOverlay: View {
         .onDisappear {
             resetToCenter(sendStop: true)
         }
+    }
+}
+
+// MARK: - Cloud Event Video Viewer (Doorbell & Event Clips)
+
+struct IOSCloudEventsSheet: View {
+    @ObservedObject var store: IOSAppStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedDay: String = ""
+    @State private var activeEvent: CloudEventItem? = nil
+    @State private var player: AVPlayer? = nil
+    @State private var currentAsset: AVAsset? = nil
+    @State private var currentSingleFile: URL? = nil
+    @State private var tempFiles: [URL] = []
+    @State private var loadingClip: Bool = false
+    @State private var clipError: String = ""
+    @State private var isMuted: Bool = true
+    @State private var savingToPhotos: Bool = false
+    @State private var loadTask: Task<Void, Never>? = nil
+
+    private var filteredEvents: [CloudEventItem] {
+        if selectedDay.isEmpty { return store.cloudEvents }
+        return store.cloudEvents.filter { $0.day == selectedDay }
+    }
+
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 0) {
+                playerStage
+                if let ev = activeEvent {
+                    activeEventBar(ev)
+                }
+                if !store.cloudEventDays.isEmpty {
+                    dayFilterStrip
+                }
+                eventListBody
+            }
+            .background(Color(red: 0.04, green: 0.045, blue: 0.055))
+            .navigationTitle(store.cloudEventsCamera?.name ?? "门铃录像")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button {
+                        if let cam = store.cloudEventsCamera {
+                            Task { await store.fetchCloudEvents(for: cam) }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 14, weight: .medium))
+                    }
+                    .disabled(store.cloudEventsLoading)
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onChange(of: store.cloudEvents) { events in
+            if let first = events.first,
+               (activeEvent == nil || !events.contains(where: { $0.fileID == activeEvent?.fileID })) {
+                selectAndPlay(first)
+            }
+        }
+        .onAppear {
+            if let first = store.cloudEvents.first, activeEvent == nil {
+                selectAndPlay(first)
+            }
+        }
+        .onDisappear {
+            cleanupPlayback()
+        }
+    }
+
+    private var playerStage: some View {
+        ZStack {
+            Color.black
+            if let player {
+                VideoPlayer(player: player)
+            } else if let ev = activeEvent, !ev.imgURL.isEmpty, let url = URL(string: ev.imgURL) {
+                AsyncImage(url: url) { phase in
+                    if case .success(let img) = phase {
+                        img.resizable().aspectRatio(contentMode: .fit)
+                    } else {
+                        Color.black
+                    }
+                }
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "bell.badge.fill")
+                        .font(.system(size: 28))
+                        .foregroundColor(Color(red: 0.96, green: 0.65, blue: 0.14).opacity(0.8))
+                    Text(store.cloudEventsLoading ? "正在加载录像列表…" : "选择下方录像开始播放")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(.white.opacity(0.6))
+                }
+            }
+
+            if loadingClip {
+                ZStack {
+                    Color.black.opacity(0.55)
+                    VStack(spacing: 8) {
+                        ProgressView()
+                            .tint(.white)
+                        Text("正在加载录像…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.white.opacity(0.85))
+                    }
+                }
+            } else if !clipError.isEmpty {
+                ZStack {
+                    Color.black.opacity(0.68)
+                    VStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(.orange)
+                        Text(clipError)
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(0.85))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
+                        if let ev = activeEvent {
+                            Button("重试") {
+                                selectAndPlay(ev)
+                            }
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.18), in: Capsule())
+                        }
+                    }
+                }
+            }
+        }
+        .aspectRatio(16 / 9, contentMode: .fit)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func activeEventBar(_ ev: CloudEventItem) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(ev.label)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Text("\(shortDay(ev.day)) \(ev.timeStr) · \(formatDur(ev.duration))")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.58))
+            }
+            Spacer()
+            Button {
+                isMuted.toggle()
+                player?.isMuted = isMuted
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text(isMuted ? "静音" : "有声")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundColor(isMuted ? .white.opacity(0.75) : Color(red: 0.22, green: 0.85, blue: 0.56))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.10), in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                exportCurrentClipToPhotos()
+            } label: {
+                HStack(spacing: 4) {
+                    if savingToPhotos {
+                        ProgressView().scaleEffect(0.7).tint(.white)
+                    } else {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    Text("保存")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.12), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(savingToPhotos || loadingClip || (currentAsset == nil && currentSingleFile == nil))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color(red: 0.08, green: 0.088, blue: 0.105))
+    }
+
+    private var dayFilterStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                dayPill(title: "全部 (\(store.cloudEvents.count))", day: "")
+                ForEach(store.cloudEventDays, id: \.self) { day in
+                    dayPill(title: shortDay(day), day: day)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+        }
+        .background(Color(red: 0.055, green: 0.06, blue: 0.072))
+    }
+
+    private func dayPill(title: String, day: String) -> some View {
+        let active = selectedDay == day
+        return Button {
+            selectedDay = day
+        } label: {
+            Text(title)
+                .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                .foregroundColor(active ? .black : .white.opacity(0.75))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(active ? Color.white : Color.white.opacity(0.09), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var eventListBody: some View {
+        Group {
+            if store.cloudEventsLoading && store.cloudEvents.isEmpty {
+                VStack(spacing: 10) {
+                    Spacer()
+                    ProgressView().tint(.white)
+                    Text("正在拉取门铃录制记录…")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(.white.opacity(0.6))
+                    Spacer()
+                }
+            } else if filteredEvents.isEmpty {
+                VStack(spacing: 10) {
+                    Spacer()
+                    Image(systemName: "film.stack")
+                        .font(.system(size: 26))
+                        .foregroundColor(.white.opacity(0.35))
+                    Text(store.cloudEventsError.isEmpty ? "当天暂无录像" : store.cloudEventsError)
+                        .font(.system(size: 13))
+                        .foregroundColor(.white.opacity(0.55))
+                    Spacer()
+                }
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(filteredEvents) { ev in
+                            eventRow(ev)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                }
+            }
+        }
+    }
+
+    private func eventRow(_ ev: CloudEventItem) -> some View {
+        let isSelected = activeEvent?.fileID == ev.fileID
+        return Button {
+            selectAndPlay(ev)
+        } label: {
+            HStack(spacing: 11) {
+                ZStack(alignment: .bottomTrailing) {
+                    if !ev.imgURL.isEmpty, let url = URL(string: ev.imgURL) {
+                        AsyncImage(url: url) { phase in
+                            switch phase {
+                            case .success(let img):
+                                img.resizable().aspectRatio(contentMode: .fill)
+                            default:
+                                Color.white.opacity(0.08)
+                            }
+                        }
+                    } else {
+                        Color.white.opacity(0.08)
+                    }
+                    Text(formatDur(ev.duration))
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
+                        .padding(4)
+                }
+                .frame(width: 104, height: 60)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(ev.label)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        if isSelected {
+                            Text("播放中")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color(red: 0.22, green: 0.85, blue: 0.56), in: Capsule())
+                        }
+                    }
+                    Text("\(shortDay(ev.day))  \(ev.timeStr)")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.55))
+                }
+                Spacer()
+                Image(systemName: isSelected ? "play.circle.fill" : "play.circle")
+                    .font(.system(size: 20))
+                    .foregroundColor(isSelected ? Color(red: 0.22, green: 0.85, blue: 0.56) : .white.opacity(0.35))
+            }
+            .padding(8)
+            .background(
+                isSelected ? Color.white.opacity(0.11) : Color.white.opacity(0.045),
+                in: RoundedRectangle(cornerRadius: 11)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11)
+                    .strokeBorder(isSelected ? Color(red: 0.22, green: 0.85, blue: 0.56).opacity(0.55) : Color.white.opacity(0.06), lineWidth: 0.9)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func selectAndPlay(_ ev: CloudEventItem) {
+        loadTask?.cancel()
+        activeEvent = ev
+        clipError = ""
+        loadingClip = true
+        player?.pause()
+
+        loadTask = Task {
+            do {
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+                try? AVAudioSession.sharedInstance().setActive(true)
+
+                let segURLs = try await store.fetchCloudEventSegmentURLs(clipURL: ev.clipURL)
+                try Task.checkCancellation()
+
+                // Download decrypted hvc1 MP4 segments from local go2rtc in parallel to temp files so
+                // AVMutableComposition stitches multi-segment clips rapidly with unified scrubbing & Photo export.
+                let tmpDir = FileManager.default.temporaryDirectory
+                let prefix = "camdeck_ev_\(ev.fileID)_\(UUID().uuidString.prefix(6))"
+                var indexedFiles = Array<URL?>(repeating: nil, count: segURLs.count)
+                try await withThrowingTaskGroup(of: (Int, URL).self) { group in
+                    for (idx, segURL) in segURLs.enumerated() {
+                        group.addTask {
+                            try Task.checkCancellation()
+                            let (data, resp) = try await URLSession.shared.data(from: segURL)
+                            guard (resp as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty else {
+                                throw NSError(domain: "CamDeck", code: -4, userInfo: [NSLocalizedDescriptionKey: "下载视频分段失败"])
+                            }
+                            let dst = tmpDir.appendingPathComponent("\(prefix)_\(idx).mp4")
+                            try data.write(to: dst, options: .atomic)
+                            return (idx, dst)
+                        }
+                    }
+                    for try await (idx, dst) in group {
+                        indexedFiles[idx] = dst
+                    }
+                }
+                let localFiles = indexedFiles.compactMap { $0 }
+                guard !localFiles.isEmpty else {
+                    throw NSError(domain: "CamDeck", code: -5, userInfo: [NSLocalizedDescriptionKey: "录像内容为空"])
+                }
+
+                let (item, asset, singleFile) = try await buildPlayableItem(from: localFiles)
+                try Task.checkCancellation()
+
+                await MainActor.run {
+                    let oldFiles = self.tempFiles
+                    self.tempFiles = localFiles
+                    self.currentAsset = asset
+                    self.currentSingleFile = singleFile
+                    if let existing = self.player {
+                        existing.replaceCurrentItem(with: item)
+                        existing.isMuted = self.isMuted
+                        existing.play()
+                    } else {
+                        let p = AVPlayer(playerItem: item)
+                        p.isMuted = self.isMuted
+                        p.play()
+                        self.player = p
+                    }
+                    for f in oldFiles {
+                        try? FileManager.default.removeItem(at: f)
+                    }
+                    self.loadingClip = false
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                await MainActor.run {
+                    self.loadingClip = false
+                    self.clipError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func buildPlayableItem(from files: [URL]) async throws -> (AVPlayerItem, AVAsset, URL?) {
+        if files.count == 1, let first = files.first {
+            let asset = AVURLAsset(url: first)
+            return (AVPlayerItem(asset: asset), asset, first)
+        }
+        let comp = AVMutableComposition()
+        let compVideo = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+        let compAudio = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        var cursor = CMTime.zero
+        for f in files {
+            let asset = AVURLAsset(url: f)
+            let dur = try await asset.load(.duration)
+            guard dur.isValid && dur.seconds > 0.01 else { continue }
+            let range = CMTimeRange(start: .zero, duration: dur)
+            if let vTrack = try await asset.loadTracks(withMediaType: .video).first {
+                try compVideo?.insertTimeRange(range, of: vTrack, at: cursor)
+            }
+            if let aTrack = try await asset.loadTracks(withMediaType: .audio).first {
+                try? compAudio?.insertTimeRange(range, of: aTrack, at: cursor)
+            }
+            cursor = CMTimeAdd(cursor, dur)
+        }
+        return (AVPlayerItem(asset: comp), comp, nil)
+    }
+
+    private func exportCurrentClipToPhotos() {
+        guard !savingToPhotos else { return }
+        if let single = currentSingleFile {
+            savingToPhotos = true
+            Task {
+                _ = await store.saveCloudVideoFileToPhotos(single)
+                await MainActor.run { savingToPhotos = false }
+            }
+            return
+        }
+        guard let asset = currentAsset else { return }
+        savingToPhotos = true
+        Task {
+            let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("camdeck_export_\(UUID().uuidString.prefix(8)).mp4")
+            try? FileManager.default.removeItem(at: outURL)
+            if let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) {
+                exporter.outputURL = outURL
+                exporter.outputFileType = .mp4
+                await exporter.export()
+                if exporter.status == .completed {
+                    _ = await store.saveCloudVideoFileToPhotos(outURL)
+                } else {
+                    store.showToast("导出视频失败")
+                }
+            }
+            try? FileManager.default.removeItem(at: outURL)
+            await MainActor.run { savingToPhotos = false }
+        }
+    }
+
+    private func clearTempFiles() {
+        for f in tempFiles {
+            try? FileManager.default.removeItem(at: f)
+        }
+        tempFiles.removeAll()
+    }
+
+    private func cleanupPlayback() {
+        loadTask?.cancel()
+        loadTask = nil
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        currentAsset = nil
+        currentSingleFile = nil
+        clearTempFiles()
+    }
+
+    private func shortDay(_ day: String) -> String {
+        let parts = day.split(separator: "-")
+        if parts.count == 3 { return "\(parts[1])/\(parts[2])" }
+        return day
+    }
+
+    private func formatDur(_ sec: Double) -> String {
+        let s = max(1, Int(round(sec)))
+        if s >= 60 { return String(format: "%d:%02d", s / 60, s % 60) }
+        return "\(s)s"
     }
 }

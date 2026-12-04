@@ -1,4 +1,5 @@
 import AVFoundation
+import AudioToolbox
 import CoreGraphics
 import CoreImage
 import CoreMedia
@@ -52,9 +53,9 @@ struct StreamTelemetry: Sendable {
     var phaseStartedAt: Double = 0
 }
 
-/// Zero-copy Apple Silicon hardware video pipeline:
+/// Zero-copy Apple Silicon hardware video pipeline + optional low-latency RTSP audio output:
 /// Local go2rtc RTSP/TCP -> RFC 7798 (HEVC) / RFC 6184 (H264) -> CMBlockBuffer -> AVSampleBufferDisplayLayer.
-/// Video-only RTSP SETUP eliminates all audio decoding & CoreAudio threads when muted.
+/// Audio track (Opus / PCMA / PCMU / AAC / L16) decodes on demand only when unmuted (zero CoreAudio overhead when muted).
 final class RTSPStreamPlayer: @unchecked Sendable {
     enum CodecKind {
         case unknown
@@ -62,19 +63,35 @@ final class RTSPStreamPlayer: @unchecked Sendable {
         case h264
     }
 
+    enum AudioCodecKind: Equatable {
+        case none
+        case pcma(sampleRate: Double, channels: UInt32)
+        case pcmu(sampleRate: Double, channels: UInt32)
+        case opus(sampleRate: Double, channels: UInt32)
+        case aac(sampleRate: Double, channels: UInt32, sizeLength: Int, indexLength: Int)
+        case l16(sampleRate: Double, channels: UInt32, littleEndian: Bool)
+    }
+
     let displayLayer: AVSampleBufferDisplayLayer
     private let queue: DispatchQueue
+    private let audioOutput: RTSPAudioOutput
     private let stateLock = NSLock()
     private let retryWakeSem = DispatchSemaphore(value: 0)
 
     private var streamURL: String = ""
     private var sockFD: Int32 = -1
     private var isStopped: Bool = true
+    private var audioMuted: Bool = true
     private var generation: UInt64 = 0
 
     // SDP & Codec state
     private var codec: CodecKind = .unknown
     private var videoPayloadType: UInt8 = 96
+    private var videoChannel: UInt8 = 0
+    private var audioCodec: AudioCodecKind = .none
+    private var audioPayloadType: UInt8 = 0
+    private var audioChannel: UInt8 = 2
+    private var hasAudioChannel: Bool = false
     private var vpsData: Data?
     private var spsData: Data?
     private var ppsData: Data?
@@ -97,6 +114,9 @@ final class RTSPStreamPlayer: @unchecked Sendable {
     private var byteCountWindow: Int = 0
     private var lastStatsTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var lastFrameTime: CFAbsoluteTime = 0
+    private var hasEverDisplayedFrame: Bool = false
+    private var silentSwitchActive: Bool = false
+    private var needsFlushBeforeNextFrame: Bool = false
     private var currentWidth: Int = 0
     private var currentHeight: Int = 0
 
@@ -132,9 +152,36 @@ final class RTSPStreamPlayer: @unchecked Sendable {
         self.displayLayer = AVSampleBufferDisplayLayer()
         self.displayLayer.backgroundColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
         self.displayLayer.videoGravity = .resizeAspectFill
-        self.queue = DispatchQueue(label: "com.camdeck.rtsp.\(label)", qos: .userInitiated)
+        // Use .utility QoS so continuous RTP socket/NAL processing runs on Apple Silicon Efficiency Cores
+        // instead of pinning high-wattage Performance Cores across 4 live streams.
+        self.queue = DispatchQueue(label: "com.camdeck.rtsp.\(label)", qos: .utility)
+        self.audioOutput = RTSPAudioOutput(label: label)
         self.fuBuffer.reserveCapacity(131072)
         self.auBuffer.reserveCapacity(262144)
+    }
+
+    var isMuted: Bool {
+        stateLock.lock()
+        let v = audioMuted
+        stateLock.unlock()
+        return v
+    }
+
+    var hasActiveAudioTrack: Bool {
+        stateLock.lock()
+        let v = hasAudioChannel
+        stateLock.unlock()
+        return v
+    }
+
+    func setMuted(_ muted: Bool) {
+        stateLock.lock()
+        let changed = (audioMuted != muted)
+        audioMuted = muted
+        stateLock.unlock()
+        if muted && changed {
+            audioOutput.stop()
+        }
     }
 
     func setFitMode(_ mode: VideoFitMode) {
@@ -161,8 +208,18 @@ final class RTSPStreamPlayer: @unchecked Sendable {
 
         queue.async { [weak self] in
             guard let self else { return }
-            if changedURL && !keepLastFrame {
-                self.displayLayer.flushAndRemoveImage()
+            if keepLastFrame && self.hasEverDisplayedFrame {
+                // Keep the previous decoded frame cleanly visible during quality/audio switches
+                // and flush the layer queue right before the new format's first IDR arrives.
+                self.silentSwitchActive = true
+                self.needsFlushBeforeNextFrame = true
+            } else {
+                self.silentSwitchActive = false
+                self.needsFlushBeforeNextFrame = false
+                if changedURL && !keepLastFrame {
+                    self.displayLayer.flushAndRemoveImage()
+                    self.hasEverDisplayedFrame = false
+                }
             }
             self.runLoop(url: url, gen: myGen)
         }
@@ -178,10 +235,14 @@ final class RTSPStreamPlayer: @unchecked Sendable {
         }
         stateLock.unlock()
         retryWakeSem.signal()
+        audioOutput.stop()
 
         if !keepLastFrame {
             // Serialize layer flush onto self.queue so it never races with enqueue().
             queue.async { [weak self] in
+                self?.hasEverDisplayedFrame = false
+                self?.silentSwitchActive = false
+                self?.needsFlushBeforeNextFrame = false
                 self?.displayLayer.flushAndRemoveImage()
             }
         }
@@ -405,8 +466,8 @@ final class RTSPStreamPlayer: @unchecked Sendable {
            prev.isError == t.isError &&
            prev.progress == t.progress &&
            prev.stageText == t.stageText &&
-           prev.fps == t.fps &&
-           abs(prev.kbps - t.kbps) < 30 {
+           abs(prev.fps - t.fps) <= 2 &&
+           abs(prev.kbps - t.kbps) < 250 {
             return
         }
         lastEmittedTelemetry = t
@@ -414,6 +475,26 @@ final class RTSPStreamPlayer: @unchecked Sendable {
     }
 
     private func emitLoadingStage(progress: Int, statusText: String, stageText: String, isError: Bool = false) {
+        if silentSwitchActive && !isError {
+            // Seamless quality/audio upgrade: keep connected=true so the fullscreen image
+            // stays visible with zero black loading overlay while the new stream hands off.
+            if progress <= 20 {
+                emitTelemetry(StreamTelemetry(
+                    connected: true,
+                    codec: codec == .h265 ? "HEVC" : (codec == .h264 ? "H264" : ""),
+                    width: currentWidth,
+                    height: currentHeight,
+                    fps: 0,
+                    kbps: 0,
+                    statusText: "切换中…",
+                    isError: false,
+                    progress: 100,
+                    stageText: "",
+                    phaseStartedAt: CFAbsoluteTimeGetCurrent()
+                ))
+            }
+            return
+        }
         emitTelemetry(StreamTelemetry(
             connected: false,
             statusText: statusText,
@@ -451,6 +532,7 @@ final class RTSPStreamPlayer: @unchecked Sendable {
                 try streamOnce(url: url, gen: gen)
             } catch {
                 if !isCurrent(gen) { break }
+                silentSwitchActive = false
                 if retryResetFlag {
                     retryAttempt = 0
                 }
@@ -470,10 +552,17 @@ final class RTSPStreamPlayer: @unchecked Sendable {
 
     private func resetDecoderState() {
         codec = .unknown
+        videoPayloadType = 96
+        videoChannel = 0
+        audioCodec = .none
+        audioPayloadType = 0
+        audioChannel = 2
+        audioOutput.stop()
         vpsData = nil
         spsData = nil
         ppsData = nil
         stateLock.lock()
+        hasAudioChannel = false
         formatDesc = nil
         latestKeyframeSample = nil
         latestKeyframeFmt = nil
@@ -536,32 +625,55 @@ final class RTSPStreamPlayer: @unchecked Sendable {
             throw NSError(domain: "RTSP", code: -2, userInfo: [NSLocalizedDescriptionKey: "DESCRIBE failed"])
         }
 
-        let trackControl = parseSDP(String(decoding: sdpBody, as: UTF8.self))
+        let (trackControl, audioTrackControl) = parseSDP(String(decoding: sdpBody, as: UTF8.self))
         guard codec != .unknown else {
             throw NSError(domain: "RTSP", code: -3, userInfo: [NSLocalizedDescriptionKey: "No H265/H264 video track"])
         }
 
-        // 2. SETUP (video track ONLY — zero audio overhead!)
+        // 2. SETUP video track — honor server-assigned interleaved channel (RFC 2326 §12.39)
         emitLoadingStage(progress: 58, statusText: "加载中", stageText: isSD ? "加载回看…" : "加载画面…")
-        let setupURL: String
-        if trackControl.hasPrefix("rtsp://") {
-            setupURL = trackControl
-        } else if url.hasSuffix("/") {
-            setupURL = url + trackControl
-        } else {
-            setupURL = url + "/" + trackControl
-        }
+        let setupURL = resolveTrackURL(base: url, control: trackControl)
         let setupReq = "SETUP \(setupURL) RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
         try sendAll(fd: fd, data: Data(setupReq.utf8))
         let (setupHead, _) = try readRTSPResponse(fd: fd, buffer: &readBuf)
         guard setupHead.contains(" 200 ") else {
             throw NSError(domain: "RTSP", code: -4, userInfo: [NSLocalizedDescriptionKey: "SETUP failed"])
         }
-        let sessionId = extractHeader("Session", from: setupHead)?.split(separator: ";").first.map(String.init) ?? ""
+        videoChannel = Self.parseInterleavedChannel(from: setupHead, fallback: 0)
+        var sessionId = extractHeader("Session", from: setupHead)?.split(separator: ";").first.map(String.init) ?? ""
+        var nextCSeq = 3
+
+        // 2b. Optional SETUP audio track ONLY when unmuted — avoids wasted audio RTP over loopback while muted.
+        stateLock.lock()
+        hasAudioChannel = false
+        let wantAudioSetup = !audioMuted
+        stateLock.unlock()
+        if wantAudioSetup, audioCodec != .none, let aCtrl = audioTrackControl, !aCtrl.isEmpty {
+            let aSetupURL = resolveTrackURL(base: url, control: aCtrl)
+            let proposedAudioCh: UInt8 = (videoChannel == 0) ? 2 : 0
+            var aSetupReq = "SETUP \(aSetupURL) RTSP/1.0\r\nCSeq: \(nextCSeq)\r\nTransport: RTP/AVP/TCP;unicast;interleaved=\(proposedAudioCh)-\(proposedAudioCh + 1)\r\n"
+            if !sessionId.isEmpty { aSetupReq += "Session: \(sessionId)\r\n" }
+            aSetupReq += "\r\n"
+            nextCSeq += 1
+            try sendAll(fd: fd, data: Data(aSetupReq.utf8))
+            let (aSetupHead, _) = try readRTSPResponse(fd: fd, buffer: &readBuf)
+            if aSetupHead.contains(" 200 ") {
+                let assignedAudioCh = Self.parseInterleavedChannel(from: aSetupHead, fallback: proposedAudioCh)
+                if assignedAudioCh != videoChannel {
+                    audioChannel = assignedAudioCh
+                    stateLock.lock()
+                    hasAudioChannel = true
+                    stateLock.unlock()
+                }
+                if sessionId.isEmpty {
+                    sessionId = extractHeader("Session", from: aSetupHead)?.split(separator: ";").first.map(String.init) ?? ""
+                }
+            }
+        }
 
         // 3. PLAY
         emitLoadingStage(progress: 76, statusText: "加载中", stageText: isSD ? "加载回看…" : "加载画面…")
-        var playReq = "PLAY \(url) RTSP/1.0\r\nCSeq: 3\r\n"
+        var playReq = "PLAY \(url) RTSP/1.0\r\nCSeq: \(nextCSeq)\r\n"
         if !sessionId.isEmpty { playReq += "Session: \(sessionId)\r\n" }
         playReq += "Range: npt=0.000-\r\n\r\n"
         try sendAll(fd: fd, data: Data(playReq.utf8))
@@ -577,7 +689,7 @@ final class RTSPStreamPlayer: @unchecked Sendable {
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &liveTV, socklen_t(MemoryLayout<timeval>.size))
 
         currentSessionId = sessionId
-        rtspCSeq = 3
+        rtspCSeq = nextCSeq
         streamStartTime = CFAbsoluteTimeGetCurrent()
         lastKeepaliveTime = streamStartTime
 
@@ -589,7 +701,12 @@ final class RTSPStreamPlayer: @unchecked Sendable {
         var offset = 0
         var notifiedDecodingFirstFrame = false
 
+        let firstFrameLimit: Double = isSD ? 15.0 : 12.0
+
         while isCurrent(gen) {
+            if lastFrameTime == 0 && (CFAbsoluteTimeGetCurrent() - streamStartTime >= firstFrameLimit) {
+                throw NSError(domain: "RTSP", code: -7, userInfo: [NSLocalizedDescriptionKey: "No video keyframe received"])
+            }
             autoreleasepool {
                 let now = CFAbsoluteTimeGetCurrent()
                 if !retryResetFlag && lastFrameTime > 0 && (now - streamStartTime >= 10.0) {
@@ -629,13 +746,16 @@ final class RTSPStreamPlayer: @unchecked Sendable {
                         let ch = ring[offset + 1]
                         let pktLen = (Int(ring[offset + 2]) << 8) | Int(ring[offset + 3])
                         guard ring.count - offset >= 4 + pktLen else { break }
-                        if ch == 0 && pktLen >= 12 {
+                        if ch == videoChannel && pktLen >= 12 {
                             if !notifiedDecodingFirstFrame && lastFrameTime == 0 {
                                 notifiedDecodingFirstFrame = true
                                 emitLoadingStage(progress: 92, statusText: "加载中", stageText: isSD ? "加载回看…" : "加载画面…")
                             }
                             let start = offset + 4
                             processRTPPacket(ring, start: start, length: pktLen)
+                        } else if hasAudioChannel && ch == audioChannel && pktLen >= 12 {
+                            let start = offset + 4
+                            processAudioRTPPacket(ring, start: start, length: pktLen)
                         }
                         offset += 4 + pktLen
                     } else {
@@ -670,16 +790,73 @@ final class RTSPStreamPlayer: @unchecked Sendable {
         }
     }
 
-    private func parseSDP(_ sdp: String) -> String {
-        var inVideo = false
+    private func resolveTrackURL(base: String, control: String) -> String {
+        if control.hasPrefix("rtsp://") {
+            return control
+        }
+        if base.hasSuffix("/") {
+            return base + control
+        }
+        return base + "/" + control
+    }
+
+    private func parseSDP(_ sdp: String) -> (videoControl: String, audioControl: String?) {
+        enum Section { case session, video, audio, other }
+        struct AudioSection {
+            var codec: AudioCodecKind = .none
+            var payloadType: UInt8 = 0
+            var control: String? = nil
+            var isSendOnly: Bool = false
+            var aacSizeLen: Int = 13
+            var aacIndexLen: Int = 3
+        }
+
+        var section: Section = .session
         var matchedVideoCodec = false
-        var control = "trackID=0"
+        var matchedAudio = false
+        var videoControl = "trackID=0"
+        var audioControl: String? = nil
+        var curAudio = AudioSection()
+
+        func commitAudioIfValid() {
+            guard !matchedAudio, !curAudio.isSendOnly, curAudio.codec != .none else { return }
+            if case let .aac(sr, ch, _, _) = curAudio.codec {
+                audioCodec = .aac(sampleRate: sr, channels: ch, sizeLength: curAudio.aacSizeLen, indexLength: curAudio.aacIndexLen)
+            } else {
+                audioCodec = curAudio.codec
+            }
+            audioPayloadType = curAudio.payloadType
+            audioControl = curAudio.control
+            matchedAudio = true
+        }
+
         let lines = sdp.components(separatedBy: CharacterSet.newlines)
         for raw in lines {
             let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.hasPrefix("m=") {
-                inVideo = line.hasPrefix("m=video")
-            } else if inVideo {
+                if section == .audio {
+                    commitAudioIfValid()
+                }
+                if line.hasPrefix("m=video") {
+                    section = .video
+                } else if line.hasPrefix("m=audio") {
+                    section = .audio
+                    curAudio = AudioSection()
+                    // Static RTP payload types (RFC 3551): 8 = PCMA/8000, 0 = PCMU/8000
+                    let parts = line.split(separator: " ")
+                    if parts.count >= 4, let pt = UInt8(parts[3]) {
+                        if pt == 8 {
+                            curAudio.codec = .pcma(sampleRate: 8000, channels: 1)
+                            curAudio.payloadType = 8
+                        } else if pt == 0 {
+                            curAudio.codec = .pcmu(sampleRate: 8000, channels: 1)
+                            curAudio.payloadType = 0
+                        }
+                    }
+                } else {
+                    section = .other
+                }
+            } else if section == .video {
                 if line.hasPrefix("a=rtpmap:") {
                     // a=rtpmap:96 H265/90000 — ignore auxiliary rtx/red/ulpfec payload types
                     let body = line.dropFirst("a=rtpmap:".count)
@@ -697,14 +874,63 @@ final class RTSPStreamPlayer: @unchecked Sendable {
                         }
                     }
                 } else if line.hasPrefix("a=control:") {
-                    control = String(line.dropFirst("a=control:".count))
+                    videoControl = String(line.dropFirst("a=control:".count))
                 } else if line.hasPrefix("a=fmtp:") {
                     parseFMTP(String(line.dropFirst("a=fmtp:".count)))
                 }
+            } else if section == .audio {
+                if line == "a=sendonly" {
+                    // Skip two-way talk backchannel audio tracks (client -> camera)
+                    curAudio.isSendOnly = true
+                } else if line.hasPrefix("a=rtpmap:") {
+                    let body = line.dropFirst("a=rtpmap:".count)
+                    let parts = body.split(separator: " ")
+                    if parts.count >= 2, let pt = UInt8(parts[0]) {
+                        let codecFields = parts[1].split(separator: "/")
+                        let encName = codecFields.first.map { $0.uppercased() } ?? ""
+                        let rate = (codecFields.count >= 2 ? Double(codecFields[1]) : nil) ?? 8000
+                        let ch = (codecFields.count >= 3 ? UInt32(codecFields[2]) : nil) ?? (encName == "OPUS" ? 2 : 1)
+                        let safeCh = max(1, min(2, ch))
+                        if encName == "OPUS" {
+                            curAudio.codec = .opus(sampleRate: rate > 0 ? rate : 48000, channels: safeCh)
+                            curAudio.payloadType = pt
+                        } else if encName == "PCMA" {
+                            curAudio.codec = .pcma(sampleRate: rate > 0 ? rate : 8000, channels: safeCh)
+                            curAudio.payloadType = pt
+                        } else if encName == "PCMU" {
+                            curAudio.codec = .pcmu(sampleRate: rate > 0 ? rate : 8000, channels: safeCh)
+                            curAudio.payloadType = pt
+                        } else if encName == "MPEG4-GENERIC" || encName == "AAC" {
+                            curAudio.codec = .aac(sampleRate: rate > 0 ? rate : 16000, channels: safeCh, sizeLength: curAudio.aacSizeLen, indexLength: curAudio.aacIndexLen)
+                            curAudio.payloadType = pt
+                        } else if encName == "L16" {
+                            curAudio.codec = .l16(sampleRate: rate > 0 ? rate : 8000, channels: safeCh, littleEndian: false)
+                            curAudio.payloadType = pt
+                        } else if encName == "PCML" {
+                            curAudio.codec = .l16(sampleRate: rate > 0 ? rate : 8000, channels: safeCh, littleEndian: true)
+                            curAudio.payloadType = pt
+                        }
+                    }
+                } else if line.hasPrefix("a=control:") {
+                    curAudio.control = String(line.dropFirst("a=control:".count))
+                } else if line.hasPrefix("a=fmtp:") {
+                    let body = line.dropFirst("a=fmtp:".count)
+                    for tok in body.split(whereSeparator: { $0 == ";" || $0 == " " }) {
+                        let lower = tok.lowercased()
+                        if lower.hasPrefix("sizelength="), let v = Int(lower.dropFirst("sizelength=".count)) {
+                            curAudio.aacSizeLen = v
+                        } else if lower.hasPrefix("indexlength="), let v = Int(lower.dropFirst("indexlength=".count)) {
+                            curAudio.aacIndexLen = v
+                        }
+                    }
+                }
             }
         }
+        if section == .audio {
+            commitAudioIfValid()
+        }
         rebuildFormatDescriptionIfReady()
-        return control
+        return (videoControl, audioControl)
     }
 
     private func parseFMTP(_ fmtp: String) {
@@ -865,6 +1091,41 @@ final class RTSPStreamPlayer: @unchecked Sendable {
         if marker && !auBuffer.isEmpty {
             flushAccessUnit(timestamp: currentTimestamp)
         }
+    }
+
+    private func processAudioRTPPacket(_ buf: [UInt8], start: Int, length: Int) {
+        guard !isMuted, audioCodec != .none else { return }
+        let b0 = buf[start]
+        let b1 = buf[start + 1]
+        let pt = b1 & 0x7F
+        guard pt == audioPayloadType else { return }
+
+        let csrcCount = Int(b0 & 0x0F)
+        let hasExt = (b0 & 0x10) != 0
+        let hasPad = (b0 & 0x20) != 0
+
+        var hdrLen = 12 + csrcCount * 4
+        guard length > hdrLen else { return }
+
+        if hasExt {
+            guard length >= hdrLen + 4 else { return }
+            let extWords = (Int(buf[start + hdrLen + 2]) << 8) | Int(buf[start + hdrLen + 3])
+            hdrLen += 4 + extWords * 4
+            guard length > hdrLen else { return }
+        }
+
+        var payloadEnd = start + length
+        if hasPad {
+            let padLen = Int(buf[payloadEnd - 1])
+            if padLen < (payloadEnd - (start + hdrLen)) {
+                payloadEnd -= padLen
+            }
+        }
+
+        let payloadStart = start + hdrLen
+        guard payloadEnd > payloadStart else { return }
+        let payload = Data(buf[payloadStart..<payloadEnd])
+        audioOutput.enqueue(payload: payload, codec: audioCodec)
     }
 
     private func appendLengthPrefixedNAL(_ slice: ArraySlice<UInt8>) {
@@ -1081,15 +1342,25 @@ final class RTSPStreamPlayer: @unchecked Sendable {
         }
 
         // Feed Apple Media Engine / WindowServer directly!
+        if needsFlushBeforeNextFrame {
+            // Flush queued old-format buffers without removing the currently displayed image
+            // so SD -> HD resolution/PTS transitions never wedge AVSampleBufferDisplayLayer.
+            displayLayer.flush()
+            needsFlushBeforeNextFrame = false
+        }
         if displayLayer.isReadyForMoreMediaData {
             displayLayer.enqueue(sampleBuf)
+            hasEverDisplayedFrame = true
         }
 
-        // Optional zero-CPU passthrough recording & maintain 1-GOP ring buffer + latest IDR for VideoToolbox snapshots
+        // Optional zero-CPU passthrough recording & latest IDR for VideoToolbox snapshots.
+        // On iOS, skip continuous 8 MB GOP ring-buffer retention while idle to minimize RAM churn & heat;
+        // recording still starts cleanly on the next IDR keyframe (~1-2s).
         stateLock.lock()
         if auHasKeyframe {
             latestKeyframeSample = sampleBuf
             latestKeyframeFmt = fmt
+            #if !os(iOS)
             gopSamples.removeAll(keepingCapacity: true)
             if totalSize <= maxGOPBytes {
                 gopSamples.append(GOPSample(sample: sampleBuf, rtpTS: timestamp, isKey: true, bytes: totalSize))
@@ -1099,16 +1370,21 @@ final class RTSPStreamPlayer: @unchecked Sendable {
                 gopBytes = 0
                 gopComplete = false
             }
-        } else if gopComplete {
-            if gopSamples.count < maxGOPFrames && (gopBytes + totalSize) <= maxGOPBytes {
-                gopSamples.append(GOPSample(sample: sampleBuf, rtpTS: timestamp, isKey: false, bytes: totalSize))
-                gopBytes += totalSize
-            } else {
-                // GOP exceeded cap: invalidate entire prefix so we never splice live P-frames onto a gap.
-                gopSamples.removeAll(keepingCapacity: true)
-                gopBytes = 0
-                gopComplete = false
+            #endif
+        } else {
+            #if !os(iOS)
+            if gopComplete {
+                if gopSamples.count < maxGOPFrames && (gopBytes + totalSize) <= maxGOPBytes {
+                    gopSamples.append(GOPSample(sample: sampleBuf, rtpTS: timestamp, isKey: false, bytes: totalSize))
+                    gopBytes += totalSize
+                } else {
+                    // GOP exceeded cap: invalidate entire prefix so we never splice live P-frames onto a gap.
+                    gopSamples.removeAll(keepingCapacity: true)
+                    gopBytes = 0
+                    gopComplete = false
+                }
             }
+            #endif
         }
         if isRecording, let writer = assetWriter, let input = writerInput, writer.status == .writing {
             if !writerStarted {
@@ -1129,13 +1405,16 @@ final class RTSPStreamPlayer: @unchecked Sendable {
         }
         stateLock.unlock()
 
-        // Emit immediate connected telemetry on the very first decoded frame, then every 3s
+        // Emit immediate connected telemetry on the very first decoded frame, then every 10s
         frameCountWindow += 1
         let now = CFAbsoluteTimeGetCurrent()
         let isFirstFrame = (lastFrameTime == 0)
         lastFrameTime = now
+        if isFirstFrame {
+            silentSwitchActive = false
+        }
         let elapsed = now - lastStatsTime
-        if isFirstFrame || elapsed >= 3.0 {
+        if isFirstFrame || elapsed >= 10.0 {
             let fps = isFirstFrame ? 0 : Int(round(Double(frameCountWindow) / max(0.1, elapsed)))
             let kbps = isFirstFrame ? 0 : Int(round(Double(byteCountWindow * 8) / 1000.0 / max(0.1, elapsed)))
             if !isFirstFrame {
@@ -1245,6 +1524,10 @@ final class RTSPStreamPlayer: @unchecked Sendable {
     }
 
     private func extractHeader(_ key: String, from headers: String) -> String? {
+        Self.extractHeaderValue(key, from: headers)
+    }
+
+    private static func extractHeaderValue(_ key: String, from headers: String) -> String? {
         let lowKey = key.lowercased() + ":"
         for line in headers.components(separatedBy: CharacterSet.newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1253,5 +1536,410 @@ final class RTSPStreamPlayer: @unchecked Sendable {
             }
         }
         return nil
+    }
+
+    static func parseInterleavedChannel(from headers: String, fallback: UInt8) -> UInt8 {
+        guard let transport = extractHeaderValue("Transport", from: headers) else { return fallback }
+        for part in transport.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("interleaved=") {
+                let val = trimmed.dropFirst("interleaved=".count)
+                let first = val.split(separator: "-", maxSplits: 1).first ?? val
+                if let ch = UInt8(first.trimmingCharacters(in: .whitespaces)) {
+                    return ch
+                }
+            }
+        }
+        return fallback
+    }
+}
+
+/// Low-latency live audio renderer for RTSP audio tracks (Opus / PCMA / PCMU / AAC / L16).
+/// Lazily spins up AVAudioEngine on unmute and tears it down immediately on mute/stop for zero idle overhead.
+private final class RTSPAudioOutput: @unchecked Sendable {
+    private let queue: DispatchQueue
+    private let pendingLock = NSLock()
+    private var pendingBuffers: Int = 0
+
+    private var engine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var pcmFormat: AVAudioFormat?
+    private var converter: AVAudioConverter?
+    private var compressedFormat: AVAudioFormat?
+    private var activeCodec: RTSPStreamPlayer.AudioCodecKind = .none
+    private var configObserver: NSObjectProtocol?
+    private var interruptObserver: NSObjectProtocol?
+    private var needsRestart: Bool = false
+
+    private static let alawTable: [Float] = (0..<256).map { i in
+        let v = UInt8(i) ^ 0x55
+        var t = Int32(v & 0x0F) << 4
+        let seg = Int32((v & 0x70) >> 4)
+        switch seg {
+        case 0: t += 8
+        case 1: t += 0x108
+        default: t += 0x108; t <<= (seg - 1)
+        }
+        let sample = (v & 0x80) != 0 ? t : -t
+        return Float(sample) / 32768.0
+    }
+
+    private static let ulawTable: [Float] = (0..<256).map { i in
+        let v = ~UInt8(i)
+        var t = (Int32(v & 0x0F) << 3) + 0x84
+        t <<= Int32((v & 0x70) >> 4)
+        let sample = (v & 0x80) != 0 ? (0x84 - t) : (t - 0x84)
+        return Float(sample) / 32768.0
+    }
+
+    init(label: String) {
+        self.queue = DispatchQueue(label: "com.camdeck.audio.\(label)", qos: .userInteractive)
+    }
+
+    deinit {
+        teardownLocked()
+    }
+
+    func enqueue(payload: Data, codec: RTSPStreamPlayer.AudioCodecKind) {
+        guard !payload.isEmpty, codec != .none else { return }
+        pendingLock.lock()
+        let backlog = pendingBuffers
+        pendingLock.unlock()
+        if backlog >= 10 {
+            return
+        }
+        queue.async { [weak self] in
+            self?.processPacketLocked(payload: payload, codec: codec)
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            self?.teardownLocked()
+        }
+    }
+
+    private func configureAudioSessionIfNeeded() {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+        } catch {
+            // Keep going; AVAudioEngine may still recover on route change.
+        }
+        #endif
+    }
+
+    private func ensureEngineLocked(for codec: RTSPStreamPlayer.AudioCodecKind) -> Bool {
+        if !needsRestart, activeCodec == codec, let eng = engine, let node = playerNode {
+            if !eng.isRunning {
+                configureAudioSessionIfNeeded()
+                do {
+                    try eng.start()
+                } catch {
+                    return false
+                }
+            }
+            if !node.isPlaying {
+                node.play()
+            }
+            return true
+        }
+
+        teardownLocked()
+        needsRestart = false
+
+        let sampleRate: Double
+        let channels: UInt32
+        var inASBD: AudioStreamBasicDescription? = nil
+        switch codec {
+        case .none:
+            return false
+        case .pcma(let sr, let ch), .pcmu(let sr, let ch), .l16(let sr, let ch, _):
+            sampleRate = sr > 0 ? sr : 8000
+            channels = max(1, min(2, ch))
+        case .opus(let sr, let ch):
+            sampleRate = sr > 0 ? sr : 48000
+            channels = max(1, min(2, ch))
+            // mFramesPerPacket = 0 is critical: Xiaomi cameras send 40ms (1920-sample) or 20ms (960-sample) Opus frames.
+            inASBD = AudioStreamBasicDescription(
+                mSampleRate: sampleRate,
+                mFormatID: kAudioFormatOpus,
+                mFormatFlags: 0,
+                mBytesPerPacket: 0,
+                mFramesPerPacket: 0,
+                mBytesPerFrame: 0,
+                mChannelsPerFrame: channels,
+                mBitsPerChannel: 0,
+                mReserved: 0
+            )
+        case .aac(let sr, let ch, _, _):
+            sampleRate = sr > 0 ? sr : 16000
+            channels = max(1, min(2, ch))
+            inASBD = AudioStreamBasicDescription(
+                mSampleRate: sampleRate,
+                mFormatID: kAudioFormatMPEG4AAC,
+                mFormatFlags: 0,
+                mBytesPerPacket: 0,
+                mFramesPerPacket: 1024,
+                mBytesPerFrame: 0,
+                mChannelsPerFrame: channels,
+                mBitsPerChannel: 0,
+                mReserved: 0
+            )
+        }
+
+        guard let outFmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: channels,
+            interleaved: false
+        ) else {
+            return false
+        }
+
+        if var asbd = inASBD {
+            guard let inFmt = AVAudioFormat(streamDescription: &asbd),
+                  let conv = AVAudioConverter(from: inFmt, to: outFmt) else {
+                return false
+            }
+            self.compressedFormat = inFmt
+            self.converter = conv
+        }
+
+        configureAudioSessionIfNeeded()
+
+        let eng = AVAudioEngine()
+        let node = AVAudioPlayerNode()
+        eng.attach(node)
+        eng.connect(node, to: eng.mainMixerNode, format: outFmt)
+        eng.prepare()
+
+        self.configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: eng,
+            queue: nil
+        ) { [weak self] _ in
+            self?.queue.async {
+                self?.needsRestart = true
+            }
+        }
+        #if os(iOS)
+        self.interruptObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { [weak self] note in
+            let typeVal = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
+            if typeVal == AVAudioSession.InterruptionType.ended.rawValue {
+                self?.queue.async {
+                    self?.needsRestart = true
+                }
+            }
+        }
+        #endif
+
+        do {
+            try eng.start()
+            node.play()
+        } catch {
+            teardownLocked()
+            return false
+        }
+
+        self.engine = eng
+        self.playerNode = node
+        self.pcmFormat = outFmt
+        self.activeCodec = codec
+        return true
+    }
+
+    private func teardownLocked() {
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configObserver = nil
+        }
+        if let obs = interruptObserver {
+            NotificationCenter.default.removeObserver(obs)
+            interruptObserver = nil
+        }
+        playerNode?.stop()
+        engine?.stop()
+        engine?.reset()
+        playerNode = nil
+        engine = nil
+        pcmFormat = nil
+        converter = nil
+        compressedFormat = nil
+        activeCodec = .none
+        needsRestart = false
+        pendingLock.lock()
+        pendingBuffers = 0
+        pendingLock.unlock()
+    }
+
+    private func processPacketLocked(payload: Data, codec: RTSPStreamPlayer.AudioCodecKind) {
+        guard ensureEngineLocked(for: codec),
+              let node = playerNode,
+              let outFmt = pcmFormat else {
+            return
+        }
+
+        let buffers: [AVAudioPCMBuffer]
+        switch codec {
+        case .none:
+            return
+        case .pcma(_, let ch):
+            buffers = decodeG711(payload: payload, table: Self.alawTable, format: outFmt, channels: Int(ch)).map { [$0] } ?? []
+        case .pcmu(_, let ch):
+            buffers = decodeG711(payload: payload, table: Self.ulawTable, format: outFmt, channels: Int(ch)).map { [$0] } ?? []
+        case .l16(_, let ch, let littleEndian):
+            buffers = decodeL16(payload: payload, format: outFmt, channels: Int(ch), littleEndian: littleEndian).map { [$0] } ?? []
+        case .opus:
+            buffers = decodeCompressed(packet: payload, format: outFmt, maxFrames: 5760).map { [$0] } ?? []
+        case .aac(_, _, let sizeLen, let indexLen):
+            buffers = decodeRFC3640AAC(payload: payload, sizeLen: sizeLen, indexLen: indexLen, format: outFmt)
+        }
+
+        for buf in buffers where buf.frameLength > 0 {
+            pendingLock.lock()
+            let cur = pendingBuffers
+            if cur >= 10 {
+                pendingLock.unlock()
+                break
+            }
+            pendingBuffers = cur + 1
+            pendingLock.unlock()
+            node.scheduleBuffer(buf) { [weak self] in
+                guard let self else { return }
+                self.pendingLock.lock()
+                if self.pendingBuffers > 0 { self.pendingBuffers -= 1 }
+                self.pendingLock.unlock()
+            }
+        }
+    }
+
+    private func decodeG711(payload: Data, table: [Float], format: AVAudioFormat, channels: Int) -> AVAudioPCMBuffer? {
+        let ch = max(1, channels)
+        let frameCount = payload.count / ch
+        guard frameCount > 0,
+              let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
+              let chData = buf.floatChannelData else {
+            return nil
+        }
+        buf.frameLength = AVAudioFrameCount(frameCount)
+        payload.withUnsafeBytes { raw in
+            guard let src = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            if ch == 1 {
+                let dst = chData[0]
+                for i in 0..<frameCount {
+                    dst[i] = table[Int(src[i])]
+                }
+            } else {
+                let dst0 = chData[0]
+                let dst1 = chData[1]
+                for i in 0..<frameCount {
+                    dst0[i] = table[Int(src[i * 2])]
+                    dst1[i] = table[Int(src[i * 2 + 1])]
+                }
+            }
+        }
+        return buf
+    }
+
+    private func decodeL16(payload: Data, format: AVAudioFormat, channels: Int, littleEndian: Bool) -> AVAudioPCMBuffer? {
+        let ch = max(1, channels)
+        let frameCount = payload.count / (2 * ch)
+        guard frameCount > 0,
+              let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
+              let chData = buf.floatChannelData else {
+            return nil
+        }
+        buf.frameLength = AVAudioFrameCount(frameCount)
+        payload.withUnsafeBytes { raw in
+            guard let src = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            for i in 0..<frameCount {
+                for c in 0..<ch {
+                    let off = (i * ch + c) * 2
+                    let sample: Int16 = littleEndian
+                        ? Int16(bitPattern: UInt16(src[off]) | (UInt16(src[off + 1]) << 8))
+                        : Int16(bitPattern: (UInt16(src[off]) << 8) | UInt16(src[off + 1]))
+                    chData[c][i] = Float(sample) / 32768.0
+                }
+            }
+        }
+        return buf
+    }
+
+    private func decodeCompressed(packet: Data, format: AVAudioFormat, maxFrames: AVAudioFrameCount) -> AVAudioPCMBuffer? {
+        guard !packet.isEmpty,
+              let inFmt = compressedFormat,
+              let conv = converter,
+              let outBuf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: maxFrames) else {
+            return nil
+        }
+        let comp = AVAudioCompressedBuffer(format: inFmt, packetCapacity: 1, maximumPacketSize: max(64, packet.count))
+        comp.packetCount = 1
+        comp.byteLength = UInt32(packet.count)
+        packet.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                memcpy(comp.data, base, packet.count)
+            }
+        }
+        comp.packetDescriptions?.pointee = AudioStreamPacketDescription(
+            mStartOffset: 0,
+            mVariableFramesInPacket: 0,
+            mDataByteSize: UInt32(packet.count)
+        )
+        var fed = false
+        var err: NSError?
+        let status = conv.convert(to: outBuf, error: &err) { _, outStatus in
+            if fed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            fed = true
+            outStatus.pointee = .haveData
+            return comp
+        }
+        if status == .error || err != nil {
+            conv.reset()
+            return nil
+        }
+        return outBuf.frameLength > 0 ? outBuf : nil
+    }
+
+    private func decodeRFC3640AAC(payload: Data, sizeLen: Int, indexLen: Int, format: AVAudioFormat) -> [AVAudioPCMBuffer] {
+        guard payload.count > 2 else { return [] }
+        let bytes = [UInt8](payload)
+        let auHeadersBits = (Int(bytes[0]) << 8) | Int(bytes[1])
+        let auHeadersBytes = (auHeadersBits + 7) / 8
+        let hdrBits = max(1, sizeLen + indexLen)
+        guard auHeadersBytes > 0, 2 + auHeadersBytes <= bytes.count, hdrBits == 16 else {
+            if let b = decodeCompressed(packet: payload, format: format, maxFrames: 2048) {
+                return [b]
+            }
+            return []
+        }
+        let auCount = auHeadersBits / 16
+        var sizes: [Int] = []
+        sizes.reserveCapacity(auCount)
+        for i in 0..<auCount {
+            let off = 2 + i * 2
+            guard off + 1 < bytes.count else { break }
+            let word = (Int(bytes[off]) << 8) | Int(bytes[off + 1])
+            sizes.append(word >> indexLen)
+        }
+        var dataOff = 2 + auHeadersBytes
+        var out: [AVAudioPCMBuffer] = []
+        for sz in sizes where sz > 0 && dataOff + sz <= bytes.count {
+            let au = Data(bytes[dataOff..<(dataOff + sz)])
+            dataOff += sz
+            if let b = decodeCompressed(packet: au, format: format, maxFrames: 2048) {
+                out.append(b)
+            }
+        }
+        return out
     }
 }

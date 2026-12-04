@@ -73,7 +73,7 @@ if str(BASE_DIR) not in sys.path:
 
 IS_MAC = platform.system() == "Darwin"
 IS_WIN = platform.system() == "Windows"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 # Xiaomi MISS hardware playback natively supports 1x (with audio), 4x, and 16x across camera models.
 PLAYBACK_SPEEDS = (1, 4, 16)
 
@@ -472,13 +472,39 @@ def make_vec_icon(name: str, color: str = "#cbd5e1", size: int = 16) -> QIcon:
     return ico
 
 
+def _resolve_brand_icon_path() -> Optional[Path]:
+    """Pick the newest canonical brand icon from assets."""
+    png = BASE_DIR / "assets" / "app_icon.png"
+    ico = BASE_DIR / "assets" / "app.ico"
+    if png.exists() and ico.exists():
+        try:
+            pst = png.stat()
+            ist = ico.stat()
+            if IS_WIN and (ist.st_mtime > pst.st_mtime or pst.st_size < 30_000):
+                return ico
+        except OSError:
+            pass
+        return png
+    if png.exists():
+        return png
+    if ico.exists():
+        return ico
+    return None
+
+
 def _load_hidpi_pixmap(path: Path, logical_w: int, logical_h: int) -> QPixmap:
     """Load a high-res PNG/ICO asset at native HiDPI pixel ratio (3x-4x) so logos never blur on 4K monitors."""
     app_inst = QGuiApplication.instance()
     dpr = 3.0
     if app_inst is not None and app_inst.primaryScreen() is not None:
         dpr = max(3.0, float(app_inst.primaryScreen().devicePixelRatio()))
-    raw = QPixmap(str(path))
+    if path.suffix.lower() == ".ico":
+        ico = QIcon(str(path))
+        avail = ico.availableSizes()
+        best_sz = max(avail, key=lambda s: s.width() * s.height()) if avail else QSize(256, 256)
+        raw = ico.pixmap(best_sz)
+    else:
+        raw = QPixmap(str(path))
     if raw.isNull():
         return raw
     tw = max(1, int(round(logical_w * dpr)))
@@ -489,18 +515,18 @@ def _load_hidpi_pixmap(path: Path, logical_w: int, logical_h: int) -> QPixmap:
 
 
 def _build_app_window_icon() -> QIcon:
-    """Build a crisp multi-resolution window/taskbar icon from 1024px app_icon.png (fallback app.ico)."""
-    png = BASE_DIR / "assets" / "app_icon.png"
-    ico_path = BASE_DIR / "assets" / "app.ico"
-    if png.exists():
-        raw = QPixmap(str(png))
-        if not raw.isNull():
-            ico = QIcon()
-            for sz in (16, 24, 32, 48, 64, 128, 256):
-                ico.addPixmap(raw.scaled(sz, sz, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-            return ico
-    if ico_path.exists():
-        return QIcon(str(ico_path))
+    """Build a crisp multi-resolution window/taskbar icon from canonical app_icon.png / app.ico."""
+    src = _resolve_brand_icon_path()
+    if src is None:
+        return QIcon()
+    if src.suffix.lower() == ".ico":
+        return QIcon(str(src))
+    raw = QPixmap(str(src))
+    if not raw.isNull():
+        ico = QIcon()
+        for sz in (16, 24, 32, 48, 64, 128, 256):
+            ico.addPixmap(raw.scaled(sz, sz, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        return ico
     return QIcon()
 
 
@@ -2137,7 +2163,7 @@ class LoginDialog(QDialog):
 
         tok_lay.addWidget(QLabel("小米 User ID"))
         self.tok_uid = QLineEdit()
-        self.tok_uid.setPlaceholderText("例如 2180799642")
+        self.tok_uid.setPlaceholderText("例如 1234567890")
         tok_lay.addWidget(self.tok_uid)
 
         tok_lay.addWidget(QLabel("passToken（通常以 V1: 开头）"))
@@ -4666,6 +4692,7 @@ class PlaybackDialog(QDialog):
         if not self.player or self._closed:
             return
         try:
+            self.player.poll_events()
             dur = float(self.player.get_property("duration") or 0)
             pos = float(self.player.get_property("time-pos") or 0)
             if dur > 0:
@@ -4697,6 +4724,470 @@ class PlaybackDialog(QDialog):
         if self._hls_proxy is not None:
             self._hls_proxy.stop()
             self._hls_proxy = None
+
+    def closeEvent(self, ev: Any) -> None:
+        self._cleanup()
+        super().closeEvent(ev)
+
+
+def _is_doorbell_camera(cam: Optional[Dict[str, Any]]) -> bool:
+    if not cam:
+        return False
+    m = str(cam.get("model") or "").lower()
+    return ".cateye." in m or ".lock." in m or "doorbell" in m
+
+
+class CloudEventsDialog(QDialog):
+    """Doorbell & cloud event video browser with embedded libmpv player and decrypted thumbnails."""
+
+    _events_loaded = Signal(list, list, str)  # (events, days, error)
+    _thumb_loaded = Signal(str, bytes)        # (file_id, jpeg_bytes)
+
+    def __init__(
+        self,
+        cam: Dict[str, Any],
+        uid: str,
+        region: str,
+        volume: int = 80,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.cam = cam
+        self.uid = uid
+        self.region = region or "cn"
+        self.base_http = f"http://127.0.0.1:{backend.GO2RTC_PORT}"
+        self.setWindowTitle(f"CamDeck · {cam.get('name', '门铃录像')}")
+        self.resize(1040, 620)
+        if IS_WIN:
+            QTimer.singleShot(0, lambda: _apply_win_dark_titlebar(int(self.winId())))
+
+        self.player: Optional[MpvPlayer] = None
+        self.gl_surface: Optional[Any] = None
+        self._paused: bool = False
+        self._muted: bool = True
+        self._volume: int = max(0, min(100, int(volume)))
+        self._last_nonzero_volume: int = self._volume if self._volume > 0 else 80
+        self._seeking: bool = False
+        self._duration: float = 0.0
+        self._closed: bool = False
+        self._events: List[Dict[str, Any]] = []
+        self._days: List[str] = []
+        self._selected_day: str = ""
+        self._active_file_id: str = ""
+        self._pending_url: str = ""
+        self._thumb_labels: Dict[str, QLabel] = {}
+        self._thumb_cache: Dict[str, QPixmap] = {}
+        self._day_btns: Dict[str, QPushButton] = {}
+        self._row_cards: Dict[str, QFrame] = {}
+
+        self._events_loaded.connect(self._on_events_loaded)
+        self._thumb_loaded.connect(self._on_thumb_loaded)
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # --- Left: Embedded libmpv player + scrubber ---
+        left = QWidget(self)
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(0)
+
+        self.surface_holder = QWidget(left)
+        self.surface_holder.setStyleSheet("background:#000000;")
+        shl = QVBoxLayout(self.surface_holder)
+        shl.setContentsMargins(0, 0, 0, 0)
+        if IS_MAC and MpvGLSurface is not None:
+            self.player = MpvPlayer(backend.BIN_DIR, use_opengl_render=True, fit_mode="fit")
+            self.player.set_volume(self._volume)
+            self.player.set_mute(self._muted)
+            self.gl_surface = MpvGLSurface(self.player, self.surface_holder)
+            shl.addWidget(self.gl_surface)
+        else:
+            self.win_surface = QWidget(self.surface_holder)
+            self.win_surface.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+            self.win_surface.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
+            self.win_surface.setStyleSheet("background:#000000;")
+            shl.addWidget(self.win_surface)
+        ll.addWidget(self.surface_holder, stretch=1)
+
+        ctrl = QFrame(left)
+        ctrl.setFixedHeight(66)
+        ctrl.setStyleSheet(f"background:{tc('chrome')};border-top:1px solid {tc('sep')};")
+        cv = QVBoxLayout(ctrl)
+        cv.setContentsMargins(12, 6, 12, 6)
+        cv.setSpacing(4)
+
+        self.seek_slider = QSlider(Qt.Orientation.Horizontal)
+        self.seek_slider.setRange(0, 1000)
+        self.seek_slider.setValue(0)
+        self.seek_slider.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
+        self.seek_slider.sliderReleased.connect(self._on_seek_commit)
+        cv.addWidget(self.seek_slider)
+
+        cl = QHBoxLayout()
+        cl.setSpacing(6)
+        self.play_btn = QPushButton("暂停")
+        self.play_btn.setProperty("seg", True)
+        self.play_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.play_btn.clicked.connect(self._toggle_pause)
+        cl.addWidget(self.play_btn)
+
+        self.time_lbl = QLabel("加载中…")
+        self.time_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:11px;background:transparent;")
+        cl.addWidget(self.time_lbl)
+
+        self.now_lbl = QLabel(cam.get("name", "门铃录像"))
+        self.now_lbl.setStyleSheet(f"color:{tc('ink')};font-size:11.5px;background:transparent;padding-left:6px;")
+        cl.addWidget(self.now_lbl, stretch=1)
+
+        self._speed_btns: Dict[int, QPushButton] = {}
+        for rate in (1, 2):
+            b = QPushButton(f"{rate}×")
+            b.setProperty("seg", True)
+            b.setProperty("active", rate == 1)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.clicked.connect(lambda _=False, r=rate: self._set_speed(r))
+            self._speed_btns[rate] = b
+            cl.addWidget(b)
+
+        self.mute_btn = QPushButton()
+        self.mute_btn.setProperty("iconBtn", True)
+        self.mute_btn.setFixedSize(26, 24)
+        self.mute_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.mute_btn.setIcon(make_vec_icon("volume-off", tc("icon"), 13))
+        self.mute_btn.setToolTip("静音 / 取消静音（快捷键 M）")
+        self.mute_btn.clicked.connect(self._toggle_mute)
+        cl.addWidget(self.mute_btn)
+
+        close_b = QPushButton("关闭")
+        close_b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        close_b.clicked.connect(self.accept)
+        cl.addWidget(close_b)
+        cv.addLayout(cl)
+        ll.addWidget(ctrl)
+        root.addWidget(left, stretch=3)
+
+        # --- Right: Date filter + Thumbnail Event List ---
+        right = QFrame(self)
+        right.setFixedWidth(320)
+        right.setStyleSheet(f"background:{tc('well')};border-left:1px solid {tc('sep')};")
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(0)
+
+        head = QFrame(right)
+        head.setFixedHeight(44)
+        head.setStyleSheet(f"background:{tc('chrome')};border-bottom:1px solid {tc('sep')};")
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(12, 0, 10, 0)
+        htitle = QLabel("录制记录")
+        htitle.setStyleSheet(f"color:{tc('ink')};font-size:12.5px;font-weight:700;background:transparent;")
+        hl.addWidget(htitle, stretch=1)
+        self.refresh_btn = QPushButton("刷新")
+        self.refresh_btn.setProperty("seg", True)
+        self.refresh_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.refresh_btn.clicked.connect(self._load_events)
+        hl.addWidget(self.refresh_btn)
+        rl.addWidget(head)
+
+        self.day_bar = QWidget(right)
+        self.day_bar.setStyleSheet(f"background:{tc('chrome')};border-bottom:1px solid {tc('sep')};")
+        self.day_layout = QHBoxLayout(self.day_bar)
+        self.day_layout.setContentsMargins(8, 6, 8, 6)
+        self.day_layout.setSpacing(5)
+        self.day_layout.addStretch()
+        rl.addWidget(self.day_bar)
+
+        self.scroll = QScrollArea(right)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.list_container = QWidget()
+        self.list_layout = QVBoxLayout(self.list_container)
+        self.list_layout.setContentsMargins(8, 8, 8, 8)
+        self.list_layout.setSpacing(7)
+        self.list_layout.addStretch()
+        self.scroll.setWidget(self.list_container)
+        rl.addWidget(self.scroll, stretch=1)
+
+        root.addWidget(right)
+
+        QShortcut(QKeySequence("Space"), self, activated=self._toggle_pause)
+        QShortcut(QKeySequence("M"), self, activated=self._toggle_mute)
+        self._pos_timer = QTimer(self)
+        self._pos_timer.setInterval(250)
+        self._pos_timer.timeout.connect(self._sync_progress)
+        self.finished.connect(lambda _r: self._cleanup())
+        QTimer.singleShot(80, self._init_win_player_and_load)
+
+    def _init_win_player_and_load(self) -> None:
+        if self._closed:
+            return
+        if self.player is None and not IS_MAC:
+            if not self.isVisible() or self.win_surface.width() < 20 or self.win_surface.height() < 20:
+                QTimer.singleShot(80, self._init_win_player_and_load)
+                return
+            hwnd = int(self.win_surface.winId())
+            if not hwnd:
+                QTimer.singleShot(80, self._init_win_player_and_load)
+                return
+            self.player = MpvPlayer(backend.BIN_DIR, wid=hwnd, fit_mode="fit")
+            self.player.set_volume(self._volume)
+            self.player.set_mute(self._muted)
+        self._load_events()
+
+    def _load_events(self) -> None:
+        self.refresh_btn.setEnabled(False)
+        self.time_lbl.setText("正在拉取门铃录像…")
+
+        def _work() -> None:
+            try:
+                qs = urllib.parse.urlencode({
+                    "id": self.uid,
+                    "region": self.region,
+                    "did": str(self.cam.get("did", "")),
+                    "model": str(self.cam.get("model", "")),
+                    "days": "7",
+                    "limit": "100",
+                })
+                with urllib.request.urlopen(f"{self.base_http}/api/xiaomi/events?{qs}", timeout=18) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                self._events_loaded.emit(data.get("events") or [], data.get("days") or [], "")
+            except Exception as exc:
+                self._events_loaded.emit([], [], str(exc))
+
+        threading.Thread(target=_work, name="doorbell-events", daemon=True).start()
+
+    def _on_events_loaded(self, events: List[Dict[str, Any]], days: List[str], err: str) -> None:
+        if self._closed:
+            return
+        self.refresh_btn.setEnabled(True)
+        self._events = events
+        self._days = days
+        self._render_day_pills()
+        self._render_event_rows()
+        if err:
+            self.time_lbl.setText(f"加载失败：{err}")
+            return
+        if not events:
+            self.time_lbl.setText("近 7 天暂无录制视频")
+            return
+        if not self._active_file_id:
+            self._play_event(events[0])
+
+    def _render_day_pills(self) -> None:
+        while self.day_layout.count():
+            it = self.day_layout.takeAt(0)
+            if it and it.widget():
+                it.widget().deleteLater()
+        self._day_btns.clear()
+
+        def _add_pill(label: str, day_val: str) -> None:
+            b = QPushButton(label)
+            b.setProperty("seg", True)
+            b.setProperty("active", self._selected_day == day_val)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.clicked.connect(lambda _=False, d=day_val: self._select_day(d))
+            self._day_btns[day_val] = b
+            self.day_layout.addWidget(b)
+
+        _add_pill("全部", "")
+        for d in self._days[:4]:
+            parts = d.split("-")
+            short = f"{parts[1]}/{parts[2]}" if len(parts) == 3 else d
+            _add_pill(short, d)
+        self.day_layout.addStretch()
+
+    def _select_day(self, day_val: str) -> None:
+        self._selected_day = day_val
+        for k, b in self._day_btns.items():
+            b.setProperty("active", k == day_val)
+            b.style().unpolish(b)
+            b.style().polish(b)
+        self._render_event_rows()
+
+    def _render_event_rows(self) -> None:
+        while self.list_layout.count() > 1:
+            it = self.list_layout.takeAt(0)
+            if it and it.widget():
+                it.widget().deleteLater()
+        self._thumb_labels.clear()
+        self._row_cards.clear()
+
+        shown = [e for e in self._events if not self._selected_day or e.get("day") == self._selected_day]
+        if not shown:
+            empty = QLabel("当天暂无录像")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setStyleSheet(f"color:{tc('ink3')};padding:28px 8px;background:transparent;")
+            self.list_layout.insertWidget(0, empty)
+            return
+
+        to_fetch: List[tuple[str, str]] = []
+        for ev in shown:
+            fid = str(ev.get("file_id", ""))
+            active = fid == self._active_file_id
+            card = QFrame()
+            card.setCursor(Qt.CursorShape.PointingHandCursor)
+            card.setStyleSheet(
+                f"QFrame {{ background:{tc('card_hover') if active else tc('card')};"
+                f"border:1px solid {tc('accent') if active else tc('sep')};border-radius:8px; }}"
+            )
+            card.mousePressEvent = lambda _e, item=ev: self._play_event(item)
+            self._row_cards[fid] = card
+
+            hl = QHBoxLayout(card)
+            hl.setContentsMargins(7, 7, 8, 7)
+            hl.setSpacing(9)
+
+            thumb = QLabel()
+            thumb.setFixedSize(96, 54)
+            thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            thumb.setStyleSheet("background:#111318;border-radius:6px;border:none;")
+            if fid in self._thumb_cache:
+                thumb.setPixmap(self._thumb_cache[fid])
+            else:
+                img_path = str(ev.get("img_url") or "")
+                if img_path:
+                    to_fetch.append((fid, f"{self.base_http}{img_path}"))
+            self._thumb_labels[fid] = thumb
+            hl.addWidget(thumb)
+
+            vl = QVBoxLayout()
+            vl.setSpacing(3)
+            lbl = QLabel(str(ev.get("label") or "门前动态"))
+            lbl.setStyleSheet(f"color:{tc('ink')};font-size:12px;font-weight:600;border:none;background:transparent;")
+            vl.addWidget(lbl)
+            day_s = str(ev.get("day") or "")
+            dp = day_s.split("-")
+            short_d = f"{dp[1]}/{dp[2]}" if len(dp) == 3 else day_s
+            dur_s = max(1, int(round(float(ev.get("duration") or 0))))
+            sub = QLabel(f"{short_d} {ev.get('time_str', '')}  ·  {dur_s}s")
+            sub.setStyleSheet(f"color:{tc('ink3')};font-size:10.5px;border:none;background:transparent;")
+            vl.addWidget(sub)
+            vl.addStretch()
+            hl.addLayout(vl, stretch=1)
+            self.list_layout.insertWidget(self.list_layout.count() - 1, card)
+
+        if to_fetch:
+            def _load_thumbs(batch: List[tuple[str, str]]) -> None:
+                for fid, img_url in batch:
+                    if self._closed:
+                        return
+                    try:
+                        with urllib.request.urlopen(img_url, timeout=12) as resp:
+                            raw = resp.read()
+                        if raw:
+                            self._thumb_loaded.emit(fid, raw)
+                    except Exception:
+                        continue
+
+            threading.Thread(target=_load_thumbs, args=(to_fetch,), name="doorbell-thumbs", daemon=True).start()
+
+    def _on_thumb_loaded(self, fid: str, raw: bytes) -> None:
+        if self._closed:
+            return
+        pm = QPixmap()
+        if pm.loadFromData(raw):
+            scaled = pm.scaled(96, 54, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            self._thumb_cache[fid] = scaled
+            lbl = self._thumb_labels.get(fid)
+            if lbl is not None:
+                lbl.setPixmap(scaled)
+
+    def _play_event(self, ev: Dict[str, Any]) -> None:
+        fid = str(ev.get("file_id", ""))
+        if not fid:
+            return
+        self._active_file_id = fid
+        for k, card in self._row_cards.items():
+            act = k == fid
+            card.setStyleSheet(
+                f"QFrame {{ background:{tc('card_hover') if act else tc('card')};"
+                f"border:1px solid {tc('accent') if act else tc('sep')};border-radius:8px; }}"
+            )
+        qs = urllib.parse.urlencode({
+            "id": self.uid,
+            "region": self.region,
+            "did": str(self.cam.get("did", "")),
+            "model": str(self.cam.get("model", "")),
+            "fileId": fid,
+            "isAlarm": "1" if ev.get("is_alarm", True) else "0",
+        })
+        m3u8_url = f"{self.base_http}/api/xiaomi/events/m3u8?{qs}"
+        self._paused = False
+        self.play_btn.setText("暂停")
+        self.now_lbl.setText(f"{ev.get('label', '门前动态')} · {ev.get('day', '')} {ev.get('time_str', '')}")
+        self.time_lbl.setText("加载中…")
+        if self.player:
+            self.player.set_property("demuxer-lavf-o", "")
+            self.player.set_property("cache", "yes")
+            self.player.set_property("demuxer-readahead-secs", "10")
+            self.player.set_property("video-sync", "audio")
+            self.player.set_property("keep-open", "yes")
+            self.player.set_property("pause", "no")
+            self.player.set_mute(self._muted)
+            self.player.set_volume(self._volume)
+            self.player.play(m3u8_url)
+            self._pos_timer.start()
+
+    def _toggle_pause(self) -> None:
+        if not self.player:
+            return
+        self._paused = not self._paused
+        self.player.set_property("pause", "yes" if self._paused else "no")
+        self.play_btn.setText("播放" if self._paused else "暂停")
+
+    def _toggle_mute(self) -> None:
+        self._muted = not self._muted
+        if not self._muted and self._volume <= 0:
+            self._volume = self._last_nonzero_volume
+        if self.player:
+            try:
+                self.player.set_volume(self._volume)
+                self.player.set_mute(self._muted)
+            except Exception:
+                pass
+        self.mute_btn.setIcon(make_vec_icon("volume-off" if self._muted else "volume-on", tc("icon") if self._muted else tc("status_ok"), 13))
+
+    def _set_speed(self, rate: int) -> None:
+        if self.player:
+            self.player.set_property("speed", str(rate))
+        for r, b in self._speed_btns.items():
+            b.setProperty("active", r == rate)
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+    def _on_seek_commit(self) -> None:
+        self._seeking = False
+        if self.player and self._duration > 0:
+            target = (self.seek_slider.value() / 1000.0) * self._duration
+            self.player.command("seek", f"{target:.2f}", "absolute")
+
+    def _sync_progress(self) -> None:
+        if not self.player or self._closed:
+            return
+        try:
+            self.player.poll_events()
+            dur = float(self.player.get_property("duration") or 0)
+            pos = float(self.player.get_property("time-pos") or 0)
+            if dur > 0:
+                self._duration = dur
+                if not self._seeking:
+                    self.seek_slider.setValue(max(0, min(1000, int((pos / dur) * 1000))))
+                self.time_lbl.setText(f"{int(pos)//60:02d}:{int(pos)%60:02d} / {int(dur)//60:02d}:{int(dur)%60:02d}")
+        except Exception:
+            pass
+
+    def _cleanup(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._pos_timer.stop()
+        if self.gl_surface is not None:
+            self.gl_surface.cleanup_gl()
+        if self.player:
+            self.player.destroy()
+            self.player = None
 
     def closeEvent(self, ev: Any) -> None:
         self._cleanup()
@@ -6168,9 +6659,8 @@ class MainWindow(QMainWindow):
         brand_row.setSpacing(8)
         logo_lbl = QLabel()
         logo_lbl.setFixedSize(24, 24)
-        png_file = BASE_DIR / "assets" / "app_icon.png"
-        ico_file = png_file if png_file.exists() else (BASE_DIR / "assets" / "app.ico")
-        if ico_file.exists():
+        ico_file = _resolve_brand_icon_path()
+        if ico_file is not None and ico_file.exists():
             logo_lbl.setPixmap(_load_hidpi_pixmap(ico_file, 24, 24))
         logo_lbl.setStyleSheet("background:transparent;")
         brand_row.addWidget(logo_lbl)
@@ -7336,7 +7826,7 @@ class MainWindow(QMainWindow):
             cli = backend.get_micloud_client(uid)
             if not cli:
                 raise RuntimeError("请先用米家扫码登录获取云端权限")
-            raw = cli.get_cloud_events(region, did, model, hours=hours, limit=60)
+            raw = cli.get_cloud_events(region, did, model, hours=hours, limit=50)
             out: List[Dict[str, Any]] = []
             for ev in raw:
                 out.append({
@@ -7912,7 +8402,8 @@ class MainWindow(QMainWindow):
 
         for cam in self.cameras:
             sid = cam["stream_id"]
-            playing = sid in self.active_streams
+            is_doorbell = _is_doorbell_camera(cam)
+            playing = (not is_doorbell) and (sid in self.active_streams)
             is_primary = playing and self.active_streams[0] == sid
 
             card = QFrame()
@@ -7920,7 +8411,7 @@ class MainWindow(QMainWindow):
             card.setProperty("playing", playing)
             card.setProperty("primaryCard", is_primary)
             card.setCursor(Qt.CursorShape.PointingHandCursor)
-            card.setToolTip("左键加入/定位画面 · 右键设为主屏或移出")
+            card.setToolTip("点击查看门铃录制的事件视频" if is_doorbell else "左键加入/定位画面 · 右键设为主屏或移出")
             card.mousePressEvent = lambda ev, s=sid: self._on_cam_card_click(ev, s)
 
             cl = QVBoxLayout(card)
@@ -7929,16 +8420,24 @@ class MainWindow(QMainWindow):
 
             top = QHBoxLayout()
             name_lbl = QLabel(cam.get("name", sid))
-            name_lbl.setStyleSheet(f"font-weight:600;font-size:12px;color:{tc('ink') if playing else tc('ink2')};background:transparent;")
+            name_lbl.setStyleSheet(f"font-weight:600;font-size:12px;color:{tc('ink') if (playing or is_doorbell) else tc('ink2')};background:transparent;")
             top.addWidget(name_lbl, stretch=1)
             dot = QLabel("●")
-            dot.setStyleSheet(f"color:{tc('online_dot') if cam.get('online', True) else tc('offline_dot')};font-size:8.5px;background:transparent;")
+            dot_col = "#f59e0b" if is_doorbell else (tc('online_dot') if cam.get('online', True) else tc('offline_dot'))
+            dot.setStyleSheet(f"color:{dot_col};font-size:8.5px;background:transparent;")
             top.addWidget(dot)
             cl.addLayout(top)
 
             meta = QHBoxLayout()
             meta.setSpacing(6)
-            if is_primary:
+            if is_doorbell:
+                b = QLabel("门铃录像")
+                b.setStyleSheet(
+                    "background:rgba(245,158,11,0.16);color:#f59e0b;border:1px solid rgba(245,158,11,0.40);"
+                    "border-radius:4px;padding:0px 5px;font-size:8.5px;font-weight:700;"
+                )
+                meta.addWidget(b)
+            elif is_primary:
                 b = QLabel("主屏")
                 b.setStyleSheet(
                     f"background:{tc('badge_bg')};color:{tc('badge_fg')};border:1px solid {tc('badge_border')};"
@@ -8013,20 +8512,46 @@ class MainWindow(QMainWindow):
         self.render_stage()
         self._render_camera_list()
 
+    def _open_cloud_events_dialog(self, cam: Dict[str, Any]) -> None:
+        uid = str(self.account_combo.currentData() or "")
+        if not uid:
+            self.toast("请先登录小米账号")
+            return
+        dlg = CloudEventsDialog(cam, uid=uid, region=self.region, volume=self.volume, parent=self)
+        try:
+            dlg.exec()
+        finally:
+            dlg._cleanup()
+            dlg.deleteLater()
+
     def _on_cam_card_click(self, ev: Any, sid: str) -> None:
+        cam = next((c for c in self.cameras if c["stream_id"] == sid), None)
+        if _is_doorbell_camera(cam):
+            if ev.button() == Qt.MouseButton.RightButton:
+                menu = QMenu(self)
+                a_ev = menu.addAction("查看门铃录像")
+                if menu.exec(ev.globalPosition().toPoint()) == a_ev and cam:
+                    self._open_cloud_events_dialog(cam)
+            elif ev.button() == Qt.MouseButton.LeftButton and cam:
+                self._open_cloud_events_dialog(cam)
+            return
         if ev.button() == Qt.MouseButton.RightButton:
             menu = QMenu(self)
             if sid in self.active_streams:
                 a_main = menu.addAction("设为主屏") if self.active_streams[0] != sid else None
+                a_ev = menu.addAction("查看云端事件录像") if cam else None
                 a_rem = menu.addAction("移出监控画面")
                 chosen = menu.exec(ev.globalPosition().toPoint())
                 if a_main is not None and chosen == a_main:
                     self._promote_primary(sid)
+                elif a_ev is not None and chosen == a_ev and cam:
+                    self._open_cloud_events_dialog(cam)
                 elif chosen == a_rem:
                     self._remove_stream(sid)
             else:
                 a_add = menu.addAction("加入监控画面")
                 a_main = menu.addAction("加入并设为主屏")
+                a_ev = menu.addAction("查看云端事件录像") if cam else None
                 chosen = menu.exec(ev.globalPosition().toPoint())
                 if chosen == a_add:
                     if self.layout_mode == "grid-1" and self.active_streams:
@@ -8034,6 +8559,8 @@ class MainWindow(QMainWindow):
                     self._add_stream(sid)
                 elif chosen == a_main:
                     self._select_as_primary(sid)
+                elif a_ev is not None and chosen == a_ev and cam:
+                    self._open_cloud_events_dialog(cam)
             return
         if ev.button() == Qt.MouseButton.LeftButton:
             if sid not in self.active_streams:
@@ -8169,12 +8696,13 @@ class MainWindow(QMainWindow):
         return rects
 
     def _initial_camera_streams(self, cams: List[Dict[str, Any]], saved: Optional[List[str]] = None) -> List[str]:
-        available = {c["stream_id"] for c in cams}
+        live_cams = [c for c in cams if not _is_doorbell_camera(c)] or cams
+        available = {c["stream_id"] for c in live_cams}
         valid_saved = [sid for sid in (self.saved_streams if saved is None else saved) if sid in available]
         if valid_saved:
             return valid_saved
         # Cloud online flags can be stale; still show standby cards when all say offline.
-        candidates = [c for c in cams if c.get("online", True)] or cams
+        candidates = [c for c in live_cams if c.get("online", True)] or live_cams
         return [c["stream_id"] for c in candidates][:4]
 
     def _empty_stage_action(self) -> None:

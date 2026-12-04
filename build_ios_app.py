@@ -253,7 +253,7 @@ def write_xcodeproj(team_id: str = "", bundle_id: str = "com.example.camdeck") -
 					"$(inherited)",
 					"$(PROJECT_DIR)/Vendor",
 				);
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.3.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lgo2rtc",
