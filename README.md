@@ -91,8 +91,8 @@
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| **Windows 10 / 11 (64 位 x64)** | `CamDeck-0.4.3-Win10-x64-Setup.exe`<br>`CamDeck-0.4.3-Win10-x64-Portable.zip` | 64 位推荐，Qt6 + 64 位硬解，安装版或绿色便携版（内置老显卡/无 Vulkan 兜底库） |
-| **Windows 10 / 11 (32 位 x86)** | `CamDeck-0.4.3-Win10-x86-Setup.exe`<br>`CamDeck-0.4.3-Win10-x86-Portable.zip` | 适配 32 位 Windows 10 / 11 电脑（Qt5 + 32 位硬解，零依赖） |
+| **Windows 10 / 11 (64 位 x64)** | `CamDeck-0.4.3-Win10-x64-Setup.exe`<br>`CamDeck-0.4.3-Win10-x64-Portable.zip` | 64 位推荐，Qt6 + 64 位硬解；便携版解压后直接双击 `CamDeck.exe` 即可运行（内置老显卡/无 Vulkan 兜底库） |
+| **Windows 10 / 11 (32 位 x86)** | `CamDeck-0.4.3-Win10-x86-Setup.exe`<br>`CamDeck-0.4.3-Win10-x86-Portable.zip` | 适配 32 位 Windows 10 / 11 电脑（Qt5 + 32 位硬解，便携版解压双击 `CamDeck.exe` 即用） |
 | **macOS 15+ (Apple Silicon)** | `CamDeck-0.4.3-macOS-arm64.dmg` | Apple Silicon 独立版（支持 macOS 15 Sequoia 及以上全系系统；更早系统可从源码运行） |
 
 ### Windows 首次运行提示

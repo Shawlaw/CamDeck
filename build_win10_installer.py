@@ -588,12 +588,39 @@ def build_nsis_installer(spec: ArchSpec) -> Path:
     return out_exe
 
 
+def build_portable_launcher_exe(spec: ArchSpec) -> Path:
+    """Compile a tiny icon-bearing Windows GUI launcher CamDeck.exe via NSIS."""
+    makensis = shutil.which("makensis")
+    if not makensis:
+        raise RuntimeError("makensis not found. Install via: brew install makensis")
+
+    launcher_nsi = INSTALLER_DIR / "camdeck_launcher.nsi"
+    out_exe = spec.stage_dir.parent / f"CamDeck_launcher_{spec.arch}.exe"
+    if out_exe.exists():
+        out_exe.unlink()
+
+    cmd = [
+        makensis,
+        "-V2",
+        f"-DAPP_VERSION={APP_VERSION}",
+        f"-DTARGET_ARCH={spec.arch}",
+        f"-DICON_PATH={spec.stage_dir / 'assets' / 'app.ico'}",
+        f"-DOUTPUT_EXE={out_exe}",
+        str(launcher_nsi),
+    ]
+    subprocess.run(cmd, check=True)
+    if not out_exe.exists():
+        raise RuntimeError(f"Expected portable launcher exe not created: {out_exe}")
+    return out_exe
+
+
 def build_portable_zip(spec: ArchSpec) -> Path:
     print(f"[6/6] Building Native Windows 10 {spec.arch} Portable (.zip) ...")
     out_zip = DIST_DIR / f"CamDeck-{APP_VERSION}-{spec.label}-Portable.zip"
     if out_zip.exists():
         out_zip.unlink()
 
+    launcher_exe = build_portable_launcher_exe(spec)
     root_prefix = f"CamDeck-{APP_VERSION}-{spec.label}"
     silent_bat = (
         "@echo off\r\n"
@@ -601,6 +628,7 @@ def build_portable_zip(spec: ArchSpec) -> Path:
     )
 
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.write(launcher_exe, f"{root_prefix}/CamDeck.exe")
         for path in sorted(spec.stage_dir.rglob("*")):
             if path.is_file():
                 rel = path.relative_to(spec.stage_dir).as_posix()
