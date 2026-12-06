@@ -505,7 +505,7 @@ index f3b8df0..654234b 100644
  	streamsMu.Lock()
  	names := make([]string, 0, len(streams))
 diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
-index cd26353..022dfde 100644
+index cd26353..e4e5702 100644
 --- a/internal/xiaomi/xiaomi.go
 +++ b/internal/xiaomi/xiaomi.go
 @@ -7,8 +7,11 @@ import (
@@ -644,7 +644,7 @@ index cd26353..022dfde 100644
  		cloudsMu.Unlock()
  
  		err = app.PatchConfig([]string{"xiaomi", userID}, token)
-@@ -353,6 +416,198 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
+@@ -353,6 +416,201 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
  
  const AppXiaomiHome = "xiaomiio"
  
@@ -670,11 +670,12 @@ index cd26353..022dfde 100644
 +
 +	t0 := time.Now()
 +	did := u.Query().Get("did")
++	channel := u.Query().Get("channel")
 +
 +	// Fast path: reuse an already-connected live MISS session's RDT channel (~60ms, ZERO extra camera slot!)
 +	var segs []miss.SDRecordSegment
 +	var proto string
-+	if liveSegs, liveProto, usedLive, liveErr := miss.GetActiveSDTimeline(did); usedLive && liveErr == nil {
++	if liveSegs, liveProto, usedLive, liveErr := miss.GetActiveSDTimeline(did, channel); usedLive && liveErr == nil {
 +		segs = liveSegs
 +		proto = liveProto + "+reuse"
 +	} else {
@@ -694,14 +695,14 @@ index cd26353..022dfde 100644
 +		}
 +		defer client.Close()
 +
-+		segs, err = client.GetSDTimeline()
++		segs, err = client.GetSDTimeline(channel)
 +		if err != nil {
 +			http.Error(w, err.Error(), http.StatusBadGateway)
 +			return
 +		}
 +		proto = client.Protocol()
 +		if did != "" {
-+			miss.CacheSDTimeline(did, segs)
++			miss.CacheSDTimeline(did, segs, channel)
 +		}
 +	}
 +
@@ -756,6 +757,7 @@ index cd26353..022dfde 100644
 +func apiPlayback(w http.ResponseWriter, r *http.Request) {
 +	q := r.URL.Query()
 +	did := q.Get("did")
++	channel := q.Get("channel")
 +	if did == "" {
 +		http.Error(w, "missing did parameter", http.StatusBadRequest)
 +		return
@@ -774,7 +776,7 @@ index cd26353..022dfde 100644
 +			if s, e := strconv.Atoi(q.Get("speed")); e == nil && s > 0 {
 +				speed = s
 +			}
-+			fileStart, offset, err := miss.SeekActive(did, ts, speed)
++			fileStart, offset, err := miss.SeekActive(did, ts, speed, channel)
 +			if err != nil {
 +				http.Error(w, err.Error(), http.StatusBadGateway)
 +				return
@@ -782,17 +784,18 @@ index cd26353..022dfde 100644
 +			api.ResponseJSON(w, map[string]any{
 +				"ok":         true,
 +				"did":        did,
++				"channel":    channel,
 +				"file_start": fileStart,
 +				"offset":     offset,
 +				"speed":      speed,
 +			})
 +			return
 +		case "live":
-+			if err := miss.LiveActive(did); err != nil {
++			if err := miss.LiveActive(did, channel); err != nil {
 +				http.Error(w, err.Error(), http.StatusBadGateway)
 +				return
 +			}
-+			api.ResponseJSON(w, map[string]any{"ok": true, "did": did, "mode": "live"})
++			api.ResponseJSON(w, map[string]any{"ok": true, "did": did, "channel": channel, "mode": "live"})
 +			return
 +		default:
 +			http.Error(w, "unknown action", http.StatusBadRequest)
@@ -800,7 +803,7 @@ index cd26353..022dfde 100644
 +		}
 +	}
 +
-+	api.ResponseJSON(w, miss.GetPlaybackPos(did))
++	api.ResponseJSON(w, miss.GetPlaybackPos(did, channel))
 +}
 +
 +func apiPTZ(w http.ResponseWriter, r *http.Request) {
@@ -884,6 +887,28 @@ index 052f5e1..a6d9544 100644
  func (n *Node) WithParent(parent *Node) *Node {
  	parent.AppendChild(n)
  	return n
+diff --git a/pkg/h265/rtp.go b/pkg/h265/rtp.go
+index cf522b0..46cb45d 100644
+--- a/pkg/h265/rtp.go
++++ b/pkg/h265/rtp.go
+@@ -186,12 +186,16 @@ func hasVCL(avcc []byte) bool {
+ 	return false
+ }
+ 
++// DefaultSkipAggregation disables RFC 7798 AP (type 48) packetization when true,
++// emitting single-NALU RTP packets for maximum compatibility (e.g. Android Media3 RtpH265Reader).
++var DefaultSkipAggregation bool
++
+ func RTPPay(mtu uint16, handler core.HandlerFunc) core.HandlerFunc {
+ 	if mtu == 0 {
+ 		mtu = 1472
+ 	}
+ 
+-	payloader := &Payloader{}
++	payloader := &Payloader{SkipAggregation: DefaultSkipAggregation}
+ 	sequencer := rtp.NewRandomSequencer()
+ 	mtu -= 12 // rtp.Header size
+ 
 diff --git a/pkg/rtsp/consumer.go b/pkg/rtsp/consumer.go
 index 06468e1..091f51b 100644
 --- a/pkg/rtsp/consumer.go
@@ -1107,18 +1132,19 @@ index 16d6d1b..854126c 100644
  		return nil, err
  	}
 diff --git a/pkg/xiaomi/miss/client.go b/pkg/xiaomi/miss/client.go
-index 896a1dc..59ac13f 100644
+index 896a1dc..805ab72 100644
 --- a/pkg/xiaomi/miss/client.go
 +++ b/pkg/xiaomi/miss/client.go
-@@ -8,6 +8,7 @@ import (
+@@ -8,6 +8,8 @@ import (
  	"fmt"
  	"net"
  	"net/url"
++	"strconv"
 +	"sync"
  	"time"
  
  	"github.com/AlexxIT/go2rtc/pkg/tutk"
-@@ -55,7 +56,13 @@ func NewClient(rawURL string) (*Client, error) {
+@@ -55,7 +57,13 @@ func NewClient(rawURL string) (*Client, error) {
  	var conn Conn
  	switch s := query.Get("vendor"); s {
  	case "cs2":
@@ -1133,7 +1159,7 @@ index 896a1dc..59ac13f 100644
  	case "tutk":
  		conn, err = tutk.Dial(u.Host, query.Get("uid"), "Miss", "client")
  	default:
-@@ -80,6 +87,7 @@ type Client struct {
+@@ -80,6 +88,7 @@ type Client struct {
  	key    []byte
  	model  string
  	subdid string // camera DID behind a hub (mxiang.camera.mwc10)
@@ -1141,7 +1167,7 @@ index 896a1dc..59ac13f 100644
  }
  
  const (
-@@ -98,6 +106,7 @@ const (
+@@ -98,6 +107,7 @@ const (
  	cmdGetAudioFormatRes = 0x10C
  	cmdPlaybackReq       = 0x10D
  	cmdPlaybackRes       = 0x10E
@@ -1149,7 +1175,7 @@ index 896a1dc..59ac13f 100644
  	cmdDevInfoReq        = 0x110
  	cmdDevInfoRes        = 0x111
  	cmdMotorReq          = 0x112
-@@ -205,6 +214,230 @@ func (c *Client) StartMedia(channel, quality, audio string) error {
+@@ -205,6 +215,314 @@ func (c *Client) StartMedia(channel, quality, audio string) error {
  	return c.WriteCommand(data)
  }
  
@@ -1207,9 +1233,73 @@ index 896a1dc..59ac13f 100644
 +	return c.ReadRDT()
 +}
 +
++// sdStorageChannel maps a go2rtc stream channel parameter (e.g. "2" for a dual-lens
++// camera's fixed lens) to Xiaomi's MISS SD recording storage channel ID (0 = main/PTZ,
++// 10 = secondary/fixed lens on CW500/C500/C300/Cam4 dual-lens models).
++func sdStorageChannel(channel string) uint32 {
++	switch channel {
++	case "", "0", "1":
++		return 0
++	case "2", "10":
++		return 10
++	default:
++		if n, err := strconv.Atoi(channel); err == nil && n > 0 {
++			return uint32(n)
++		}
++		return 0
++	}
++}
++
++func buildSDTimelineRequest(storageCh uint32, totalLen int) []byte {
++	if storageCh == 0 {
++		req := make([]byte, 4)
++		binary.LittleEndian.PutUint32(req, 6) // RDT_CMD_GET_TIMELINE = 6
++		return req
++	}
++	if totalLen < 24 {
++		totalLen = 24
++	}
++	req := make([]byte, totalLen)
++	binary.LittleEndian.PutUint32(req[0:4], 6)         // RDT_CMD_GET_TIMELINE = 6
++	binary.LittleEndian.PutUint32(req[4:8], 0)         // declared length word = 0 (official SDK form)
++	binary.LittleEndian.PutUint32(req[16:20], storageCh) // storage channel at payload[8..11]
++	return req
++}
++
++func prefers24ByteSDIndex(model string) bool {
++	switch model {
++	case "xiaomi.camera.082ac1", "xiaomi.camera.082ae2", "xiaomi.camera.odc302", "xiaomi.camera.odg301":
++		return true
++	}
++	return false
++}
++
 +// GetSDTimeline requests the camera's MicroSD recording index over CS2 RDT (Channel 1).
 +// Safe to call even while Channel 2 is actively streaming live video (never mutates socket deadlines).
-+func (c *Client) GetSDTimeline() ([]SDRecordSegment, error) {
++func (c *Client) GetSDTimeline(channel ...string) ([]SDRecordSegment, error) {
++	ch := uint32(0)
++	if len(channel) > 0 {
++		ch = sdStorageChannel(channel[0])
++	}
++	if ch == 0 {
++		return c.getSDTimelineWithReq(buildSDTimelineRequest(0, 4))
++	}
++	primaryLen, fallbackLen := 32, 24
++	if prefers24ByteSDIndex(c.model) {
++		primaryLen, fallbackLen = 24, 32
++	}
++	segs, err := c.getSDTimelineWithReq(buildSDTimelineRequest(ch, primaryLen))
++	if err == nil && len(segs) > 0 {
++		return segs, nil
++	}
++	altSegs, altErr := c.getSDTimelineWithReq(buildSDTimelineRequest(ch, fallbackLen))
++	if altErr == nil && (len(altSegs) > 0 || err != nil) {
++		return altSegs, nil
++	}
++	return segs, err
++}
++
++func (c *Client) getSDTimelineWithReq(req []byte) ([]SDRecordSegment, error) {
 +	c.rdtMu.Lock()
 +	defer c.rdtMu.Unlock()
 +
@@ -1218,8 +1308,6 @@ index 896a1dc..59ac13f 100644
 +		drainer.DrainRDT()
 +	}
 +
-+	req := make([]byte, 4)
-+	binary.LittleEndian.PutUint32(req, 6) // RDT_CMD_GET_TIMELINE = 6
 +	if err := c.WriteRDT(req); err != nil {
 +		return nil, fmt.Errorf("miss: timeline send: %w", err)
 +	}
@@ -1275,8 +1363,15 @@ index 896a1dc..59ac13f 100644
 +		}
 +		start := binary.LittleEndian.Uint32(e[0:4])
 +		dur := uint32(e[4])
-+		if start == 0 || dur == 0 {
++		if start < 1577836800 || start > 2524608000 {
 +			continue
++		}
++		if dur == 0 {
++			if e[5] == 1 || e[6] == 1 {
++				dur = 60
++			} else {
++				continue
++			}
 +		}
 +		var typ uint8
 +		if e[6] == 1 {
@@ -1293,7 +1388,7 @@ index 896a1dc..59ac13f 100644
 +	return out, nil
 +}
 +
-+func (c *Client) StartPlayback(startTime, endTime, offset, speed int) error {
++func (c *Client) StartPlayback(startTime, endTime, offset, speed int, channel ...string) error {
 +	if speed <= 0 {
 +		speed = 1
 +	}
@@ -1305,12 +1400,27 @@ index 896a1dc..59ac13f 100644
 +		endTime = 0
 +		autoSwitch = 1
 +	}
++	storageCh := uint32(0)
++	if len(channel) > 0 {
++		storageCh = sdStorageChannel(channel[0])
++	}
 +	data := binary.BigEndian.AppendUint32(nil, cmdPlaybackReq)
-+	data = fmt.Appendf(
-+		data,
-+		`{"sessionid":%d,"starttime":%d,"endtime":%d,"autoswitchtolive":%d,"offset":%d,"speed":%d}`,
-+		startTime, startTime, endTime, autoSwitch, offset, speed,
-+	)
++	if storageCh > 0 {
++		// Dual-lens firmware (e.g. isa.camera.hlmax / CW500 Dual / C500 Dual / C300 Dual)
++		// switches to its array parser when "channel" is present and requires all five of
++		// starttime, endtime, offset, speed, and channel to be matching JSON integer arrays.
++		data = fmt.Appendf(
++			data,
++			`{"sessionid":%d,"starttime":[%d],"endtime":[%d],"offset":[%d],"speed":[%d],"channel":[%d],"avchannelmerge":1,"autoswitchtolive":%d}`,
++			startTime, startTime, endTime, offset, speed, storageCh, autoSwitch,
++		)
++	} else {
++		data = fmt.Appendf(
++			data,
++			`{"sessionid":%d,"starttime":%d,"endtime":%d,"autoswitchtolive":%d,"offset":%d,"speed":%d}`,
++			startTime, startTime, endTime, autoSwitch, offset, speed,
++		)
++	}
 +	return c.WriteCommand(data)
 +}
 +
@@ -1380,7 +1490,7 @@ index 896a1dc..59ac13f 100644
  func (c *Client) StopMedia() error {
  	data := binary.BigEndian.AppendUint32(nil, cmdVideoStop)
  	if c.subdid != "" {
-@@ -246,16 +479,17 @@ func (c *Client) ReadPacket() (*Packet, error) {
+@@ -246,16 +564,17 @@ func (c *Client) ReadPacket() (*Packet, error) {
  		return nil, fmt.Errorf("miss: packet header too small")
  	}
  
@@ -1403,7 +1513,7 @@ index 896a1dc..59ac13f 100644
  	}
  
  	switch c.model {
-@@ -290,11 +524,11 @@ func (c *Client) WriteAudio(codecID uint32, payload []byte) error {
+@@ -290,11 +609,11 @@ func (c *Client) WriteAudio(codecID uint32, payload []byte) error {
  
  type Packet struct {
  	//Length    uint32
@@ -1894,7 +2004,7 @@ index 85254de..824f5f8 100644
  	_, conn := newTestConn(t, false)
  
 diff --git a/pkg/xiaomi/miss/producer.go b/pkg/xiaomi/miss/producer.go
-index a98808d..3b92f64 100644
+index a98808d..e8206ed 100644
 --- a/pkg/xiaomi/miss/producer.go
 +++ b/pkg/xiaomi/miss/producer.go
 @@ -3,6 +3,10 @@ package miss
@@ -1908,7 +2018,7 @@ index a98808d..3b92f64 100644
  	"time"
  
  	"github.com/AlexxIT/go2rtc/pkg/core"
-@@ -15,6 +19,350 @@ import (
+@@ -15,6 +19,398 @@ import (
  type Producer struct {
  	core.Connection
  	client *Client
@@ -2007,11 +2117,16 @@ index a98808d..3b92f64 100644
 +	}
 +}
 +
-+// CacheSDTimeline stores sorted raw 1-minute SD file headers for a camera DID
++// CacheSDTimeline stores sorted raw 1-minute SD file headers for a camera (did, channel)
 +// so arbitrary playback seek timestamps can be snapped to exact (fileStart, offset).
 +// Passing an empty slice explicitly records a known-empty card and clears stale entries.
-+func CacheSDTimeline(did string, segs []SDRecordSegment) {
-+	if did == "" {
++func CacheSDTimeline(did string, segs []SDRecordSegment, channel ...string) {
++	ch := ""
++	if len(channel) > 0 {
++		ch = channel[0]
++	}
++	key := sessionKey(did, ch)
++	if key == "" {
 +		return
 +	}
 +	cp := make([]SDRecordSegment, len(segs))
@@ -2020,18 +2135,23 @@ index a98808d..3b92f64 100644
 +		return cp[i].Start < cp[j].Start
 +	})
 +	timelineMu.Lock()
-+	timelineCache[did] = cp
++	timelineCache[key] = cp
 +	timelineMu.Unlock()
 +}
 +
 +// resolvePlaybackTarget maps an arbitrary Unix timestamp to the exact SD file
 +// start_time and intra-file second offset required by MISS_CMD_PLAYBACK_REQ.
-+func resolvePlaybackTarget(did string, target int) (fileStart, offset int, cachedEmpty bool, ok bool) {
-+	if did == "" || target <= 0 {
++func resolvePlaybackTarget(did string, target int, channel ...string) (fileStart, offset int, cachedEmpty bool, ok bool) {
++	ch := ""
++	if len(channel) > 0 {
++		ch = channel[0]
++	}
++	key := sessionKey(did, ch)
++	if key == "" || target <= 0 {
 +		return 0, 0, false, false
 +	}
 +	timelineMu.RLock()
-+	segs, cached := timelineCache[did]
++	segs, cached := timelineCache[key]
 +	timelineMu.RUnlock()
 +	if !cached {
 +		return 0, 0, false, false
@@ -2066,34 +2186,72 @@ index a98808d..3b92f64 100644
 +	return int(last.Start), off, false, true
 +}
 +
++func sessionKey(did, channel string) string {
++	if did == "" {
++		return ""
++	}
++	switch channel {
++	case "", "0", "1":
++		return did
++	default:
++		return did + "#" + channel
++	}
++}
++
++func lookupSessionLocked(did string, channel ...string) *Producer {
++	if did == "" {
++		return nil
++	}
++	ch := ""
++	if len(channel) > 0 {
++		ch = channel[0]
++	}
++	return activeSessions[sessionKey(did, ch)]
++}
++
++func lookupAnySessionForDIDLocked(did string, channel ...string) *Producer {
++	if p := lookupSessionLocked(did, channel...); p != nil {
++		return p
++	}
++	if p := activeSessions[did]; p != nil {
++		return p
++	}
++	for _, p := range activeSessions {
++		if p != nil && p.did == did {
++			return p
++		}
++	}
++	return nil
++}
++
 +// GetActiveSDTimeline reuses an already-connected MISS session's CS2 Channel 1 (RDT)
 +// to fetch the MicroSD timeline in ~100ms with ZERO extra camera P2P slot consumption.
-+func GetActiveSDTimeline(did string) ([]SDRecordSegment, string, bool, error) {
++func GetActiveSDTimeline(did string, channel ...string) ([]SDRecordSegment, string, bool, error) {
 +	if did == "" {
 +		return nil, "", false, nil
 +	}
 +	sessionMu.RLock()
-+	p := activeSessions[did]
++	p := lookupAnySessionForDIDLocked(did, channel...)
 +	sessionMu.RUnlock()
 +	if p == nil || p.client == nil {
 +		return nil, "", false, nil
 +	}
-+	segs, err := p.client.GetSDTimeline()
++	segs, err := p.client.GetSDTimeline(channel...)
 +	if err != nil {
 +		return nil, p.client.Protocol(), true, err
 +	}
-+	CacheSDTimeline(did, segs)
++	CacheSDTimeline(did, segs, channel...)
 +	return segs, p.client.Protocol(), true, nil
 +}
 +
 +// SeekActive performs an instant (~400ms) in-place SD playback seek on the camera's
 +// ALREADY-CONNECTED MISS session without reconnecting CS2 or RTSP!
-+func SeekActive(did string, targetTS, speed int) (int, int, error) {
++func SeekActive(did string, targetTS, speed int, channel ...string) (int, int, error) {
 +	if did == "" || targetTS <= 0 {
 +		return 0, 0, fmt.Errorf("miss: invalid seek params")
 +	}
 +	sessionMu.RLock()
-+	p := activeSessions[did]
++	p := lookupSessionLocked(did, channel...)
 +	sessionMu.RUnlock()
 +	if p == nil || p.client == nil {
 +		return 0, 0, fmt.Errorf("miss: no active stream for did %s", did)
@@ -2103,12 +2261,12 @@ index a98808d..3b92f64 100644
 +
 +// LiveActive performs an instant (~90ms) in-place switch back from SD playback to live
 +// on the camera's ALREADY-CONNECTED MISS session without reconnecting CS2 or RTSP!
-+func LiveActive(did string) error {
++func LiveActive(did string, channel ...string) error {
 +	if did == "" {
 +		return fmt.Errorf("miss: missing did")
 +	}
 +	sessionMu.RLock()
-+	p := activeSessions[did]
++	p := lookupSessionLocked(did, channel...)
 +	sessionMu.RUnlock()
 +	if p == nil || p.client == nil {
 +		return fmt.Errorf("miss: no active stream for did %s", did)
@@ -2122,7 +2280,7 @@ index a98808d..3b92f64 100644
 +		return fmt.Errorf("miss: missing did")
 +	}
 +	sessionMu.RLock()
-+	p := activeSessions[did]
++	p := lookupAnySessionForDIDLocked(did)
 +	sessionMu.RUnlock()
 +	if p == nil || p.client == nil {
 +		return fmt.Errorf("miss: no active stream for did %s", did)
@@ -2139,9 +2297,9 @@ index a98808d..3b92f64 100644
 +	return p.client.MoveMotor(direction)
 +}
 +
-+func GetPlaybackPos(did string) PlaybackPos {
++func GetPlaybackPos(did string, channel ...string) PlaybackPos {
 +	sessionMu.RLock()
-+	p := activeSessions[did]
++	p := lookupSessionLocked(did, channel...)
 +	sessionMu.RUnlock()
 +	if p == nil {
 +		return PlaybackPos{DID: did, Active: false}
@@ -2169,14 +2327,14 @@ index a98808d..3b92f64 100644
 +	if speed <= 0 {
 +		speed = 1
 +	}
-+	fileStart, offset, cachedEmpty, ok := resolvePlaybackTarget(p.did, targetTS)
++	fileStart, offset, cachedEmpty, ok := resolvePlaybackTarget(p.did, targetTS, p.channel)
 +	if cachedEmpty {
 +		return 0, 0, fmt.Errorf("miss: SD card has no recordings")
 +	}
 +	if !ok {
-+		if segs, err := p.client.GetSDTimeline(); err == nil {
-+			CacheSDTimeline(p.did, segs)
-+			fileStart, offset, cachedEmpty, ok = resolvePlaybackTarget(p.did, targetTS)
++		if segs, err := p.client.GetSDTimeline(p.channel); err == nil {
++			CacheSDTimeline(p.did, segs, p.channel)
++			fileStart, offset, cachedEmpty, ok = resolvePlaybackTarget(p.did, targetTS, p.channel)
 +			if cachedEmpty {
 +				return 0, 0, fmt.Errorf("miss: SD card has no recordings")
 +			}
@@ -2199,7 +2357,7 @@ index a98808d..3b92f64 100644
 +	p.currentTS.Store(uint32(actualTS))
 +	p.resetFastForwardCache()
 +
-+	if err := p.client.StartPlayback(fileStart, 0, offset, speed); err != nil {
++	if err := p.client.StartPlayback(fileStart, 0, offset, speed, p.channel); err != nil {
 +		p.isPlayback.Store(prevPB)
 +		p.speed.Store(prevSpd)
 +		p.startTime.Store(prevStart)
@@ -2259,7 +2417,7 @@ index a98808d..3b92f64 100644
  }
  
  func Dial(rawURL string) (core.Producer, error) {
-@@ -25,20 +373,109 @@ func Dial(rawURL string) (core.Producer, error) {
+@@ -25,20 +421,109 @@ func Dial(rawURL string) (core.Producer, error) {
  
  	u, _ := url.Parse(rawURL)
  	query := u.Query()
@@ -2299,15 +2457,15 @@ index a98808d..3b92f64 100644
 +		}
 +		isPlayback = true
 +
-+		fileStart, offset, cachedEmpty, ok := resolvePlaybackTarget(did, pbStart)
++		fileStart, offset, cachedEmpty, ok := resolvePlaybackTarget(did, pbStart, channel)
 +		if cachedEmpty {
 +			_ = client.Close()
 +			return nil, fmt.Errorf("miss: SD card has no recordings")
 +		}
 +		if !ok {
-+			if segs, tlErr := client.GetSDTimeline(); tlErr == nil {
-+				CacheSDTimeline(did, segs)
-+				fileStart, offset, cachedEmpty, ok = resolvePlaybackTarget(did, pbStart)
++			if segs, tlErr := client.GetSDTimeline(channel); tlErr == nil {
++				CacheSDTimeline(did, segs, channel)
++				fileStart, offset, cachedEmpty, ok = resolvePlaybackTarget(did, pbStart, channel)
 +				if cachedEmpty {
 +					_ = client.Close()
 +					return nil, fmt.Errorf("miss: SD card has no recordings")
@@ -2318,7 +2476,7 @@ index a98808d..3b92f64 100644
 +			fileStart, offset = pbStart, 0
 +		}
 +
-+		err = client.StartPlayback(fileStart, pbEnd, offset, pbSpeed)
++		err = client.StartPlayback(fileStart, pbEnd, offset, pbSpeed, channel)
 +		if err != nil {
 +			_ = client.Close()
 +			return nil, err
@@ -2379,7 +2537,7 @@ index a98808d..3b92f64 100644
  		Connection: core.Connection{
  			ID:         core.NewID(),
  			FormatName: "xiaomi/miss",
-@@ -48,24 +485,45 @@ func Dial(rawURL string) (core.Producer, error) {
+@@ -48,24 +533,45 @@ func Dial(rawURL string) (core.Producer, error) {
  			Medias:     medias,
  			Transport:  client,
  		},
@@ -2398,9 +2556,9 @@ index a98808d..3b92f64 100644
 +	if isPlayback && pbStart > 0 {
 +		p.currentTS.Store(uint32(pbStart))
 +	}
-+	if did != "" {
++	if key := sessionKey(did, channel); key != "" {
 +		sessionMu.Lock()
-+		activeSessions[did] = p
++		activeSessions[key] = p
 +		sessionMu.Unlock()
 +	}
 +	return p, nil
@@ -2433,7 +2591,7 @@ index a98808d..3b92f64 100644
  		}
  
  		switch pkt.CodecID {
-@@ -74,32 +532,158 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
+@@ -74,32 +580,158 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
  				buf := annexb.EncodeToAVCC(pkt.Payload)
  				if h264.NALUType(buf) == h264.NALUTypeSPS {
  					vcodec = h264.AVCCToCodec(buf)
@@ -2594,7 +2752,7 @@ index a98808d..3b92f64 100644
  	medias := []*core.Media{
  		{
  			Kind:      core.KindVideo,
-@@ -122,81 +706,372 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
+@@ -122,81 +754,373 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
  		})
  	}
  
@@ -2939,12 +3097,13 @@ index a98808d..3b92f64 100644
 +}
 +
 +func (p *Producer) unregisterSession() {
-+	if p.did == "" {
++	key := sessionKey(p.did, p.channel)
++	if key == "" {
 +		return
 +	}
 +	sessionMu.Lock()
-+	if activeSessions[p.did] == p {
-+		delete(activeSessions, p.did)
++	if activeSessions[key] == p {
++		delete(activeSessions, key)
 +	}
 +	sessionMu.Unlock()
 +}
@@ -2990,7 +3149,7 @@ index a98808d..3b92f64 100644
  				break
  			}
 +			time.Sleep(10 * time.Millisecond)
- 		}
++		}
 +		if p.hasActiveVideoSender() {
 +			for _, pkt := range p.initPkts {
 +				p.dispatchPacket(pkt, &audioTS)
@@ -2998,7 +3157,7 @@ index a98808d..3b92f64 100644
 +		} else if p.isPlayback.Load() {
 +			_ = p.client.Close()
 +			return fmt.Errorf("miss: SD playback consumer did not finish its media handshake")
-+		}
+ 		}
 +		p.initPkts = nil
 +	}
 +

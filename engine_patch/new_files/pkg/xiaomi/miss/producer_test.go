@@ -436,3 +436,174 @@ func TestProbeWithAudioHintReturnsImmediatelyOnFirstKeyframe(t *testing.T) {
 		t.Fatalf("expected audio media in SDP when cachedAudio hint provided, got %+v", medias)
 	}
 }
+
+func TestDualChannelSessionIsolation(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 3)
+	}
+	conn1 := &captureCmdConn{}
+	conn2 := &captureCmdConn{}
+	cli1 := &Client{Conn: conn1, key: key, model: "isa.camera.hlmax"}
+	cli2 := &Client{Conn: conn2, key: key, model: "isa.camera.hlmax"}
+
+	did := "test_dual_did_hlmax"
+	p1 := &Producer{client: cli1, did: did, channel: "", quality: "4", audio: "1"}
+	p2 := &Producer{client: cli2, did: did, channel: "2", quality: "4", audio: "1"}
+	p1.isPlayback.Store(true)
+	p1.currentTS.Store(1700000100)
+	p1.speed.Store(4)
+	p2.isPlayback.Store(false)
+	p2.speed.Store(1)
+
+	k1 := sessionKey(did, p1.channel)
+	k2 := sessionKey(did, p2.channel)
+	if k1 != did || k2 != did+"#2" {
+		t.Fatalf("unexpected session keys: k1=%q k2=%q", k1, k2)
+	}
+
+	sessionMu.Lock()
+	activeSessions[k1] = p1
+	activeSessions[k2] = p2
+	sessionMu.Unlock()
+	t.Cleanup(func() {
+		sessionMu.Lock()
+		delete(activeSessions, k1)
+		delete(activeSessions, k2)
+		sessionMu.Unlock()
+	})
+
+	pos1 := GetPlaybackPos(did)
+	pos2 := GetPlaybackPos(did, "2")
+	if !pos1.Active || !pos1.IsPlayback || pos1.Timestamp != 1700000100 || pos1.Speed != 4 {
+		t.Fatalf("unexpected ch1 pos: %+v", pos1)
+	}
+	if !pos2.Active || pos2.IsPlayback || pos2.Speed != 1 {
+		t.Fatalf("unexpected ch2 pos: %+v", pos2)
+	}
+
+	// Verify LiveActive on channel 2 sends videoquality2 without touching channel 1
+	if err := LiveActive(did, "2"); err != nil {
+		t.Fatalf("LiveActive ch2 failed: %v", err)
+	}
+	if len(conn1.cmds) != 0 {
+		t.Fatalf("expected ch1 untouched when ch2 switches to live, got %d cmds", len(conn1.cmds))
+	}
+	if len(conn2.cmds) == 0 {
+		t.Fatal("expected StartMedia command on ch2")
+	}
+	lastCh2, err := crypto.Decode(conn2.cmds[len(conn2.cmds)-1].data, key)
+	if err != nil {
+		t.Fatalf("decode ch2 cmd failed: %v", err)
+	}
+	if got := string(lastCh2[4:]); got != `{"videoquality":-1,"videoquality2":4,"enableaudio":1}` {
+		t.Fatalf("ch2 StartMedia payload=%q, want videoquality2=4", got)
+	}
+
+	// MoveActive prefers primary PTZ channel when both are active
+	if err := MoveActive(did, "left"); err != nil {
+		t.Fatalf("MoveActive with primary active failed: %v", err)
+	}
+	if len(conn1.cmds) != 1 {
+		t.Fatalf("expected PTZ sent on primary ch1, got ch1=%d", len(conn1.cmds))
+	}
+
+	// Unregistering ch1 must keep ch2 alive and let MoveActive fall back to ch2
+	p1.unregisterSession()
+	if GetPlaybackPos(did).Active {
+		t.Fatal("expected ch1 inactive after unregister")
+	}
+	if !GetPlaybackPos(did, "2").Active {
+		t.Fatal("expected ch2 still active after ch1 unregister")
+	}
+	prevCh2 := len(conn2.cmds)
+	if err := MoveActive(did, "right"); err != nil {
+		t.Fatalf("MoveActive fallback to ch2 failed: %v", err)
+	}
+	if len(conn2.cmds) != prevCh2+1 {
+		t.Fatalf("expected PTZ fallback on ch2, got %d -> %d", prevCh2, len(conn2.cmds))
+	}
+
+	p2.unregisterSession()
+	if GetPlaybackPos(did, "2").Active {
+		t.Fatal("expected ch2 inactive after unregister")
+	}
+}
+
+func TestDualChannelSDTimelineAndPlaybackPayloads(t *testing.T) {
+	req0 := buildSDTimelineRequest(0, 4)
+	if len(req0) != 4 || binary.LittleEndian.Uint32(req0[:4]) != 6 {
+		t.Fatalf("unexpected ch0 RDT-6 request: %x", req0)
+	}
+	req32 := buildSDTimelineRequest(10, 32)
+	if len(req32) != 32 ||
+		binary.LittleEndian.Uint32(req32[0:4]) != 6 ||
+		binary.LittleEndian.Uint32(req32[4:8]) != 0 ||
+		binary.LittleEndian.Uint32(req32[16:20]) != 10 {
+		t.Fatalf("unexpected ch10 32B RDT-6 request: %x", req32)
+	}
+	req24 := buildSDTimelineRequest(10, 24)
+	if len(req24) != 24 ||
+		binary.LittleEndian.Uint32(req24[0:4]) != 6 ||
+		binary.LittleEndian.Uint32(req24[4:8]) != 0 ||
+		binary.LittleEndian.Uint32(req24[16:20]) != 10 {
+		t.Fatalf("unexpected ch10 24B RDT-6 request: %x", req24)
+	}
+
+	did := "test_dual_sd_did"
+	// Channel 0 and Channel 10 have different clip start boundaries on dual-lens SD cards
+	CacheSDTimeline(did, []SDRecordSegment{{Start: 1796550005, Duration: 60, Type: 0}})
+	CacheSDTimeline(did, []SDRecordSegment{{Start: 1796550018, Duration: 60, Type: 1}}, "2")
+
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 11)
+	}
+	conn0 := &captureCmdConn{}
+	conn2 := &captureCmdConn{}
+	p0 := &Producer{client: &Client{Conn: conn0, key: key, model: "isa.camera.hlmax"}, did: did, channel: ""}
+	p2 := &Producer{client: &Client{Conn: conn2, key: key, model: "isa.camera.hlmax"}, did: did, channel: "2"}
+
+	sessionMu.Lock()
+	activeSessions[sessionKey(did, "")] = p0
+	activeSessions[sessionKey(did, "2")] = p2
+	sessionMu.Unlock()
+	t.Cleanup(func() {
+		sessionMu.Lock()
+		delete(activeSessions, sessionKey(did, ""))
+		delete(activeSessions, sessionKey(did, "2"))
+		sessionMu.Unlock()
+	})
+
+	fs0, off0, err := SeekActive(did, 1796550030, 1)
+	if err != nil {
+		t.Fatalf("SeekActive ch0 failed: %v", err)
+	}
+	if fs0 != 1796550005 || off0 != 25 {
+		t.Fatalf("ch0 snapped to (%d, %d), want (1796550005, 25)", fs0, off0)
+	}
+	dec0, err := crypto.Decode(conn0.cmds[len(conn0.cmds)-1].data, key)
+	if err != nil {
+		t.Fatalf("decode ch0 playback cmd failed: %v", err)
+	}
+	want0 := `{"sessionid":1796550005,"starttime":1796550005,"endtime":0,"autoswitchtolive":1,"offset":25,"speed":1}`
+	if got := string(dec0[4:]); got != want0 {
+		t.Fatalf("ch0 playback json=%s, want %s", got, want0)
+	}
+
+	fs2, off2, err := SeekActive(did, 1796550030, 4, "2")
+	if err != nil {
+		t.Fatalf("SeekActive ch2 failed: %v", err)
+	}
+	if fs2 != 1796550018 || off2 != 12 {
+		t.Fatalf("ch2 snapped to (%d, %d), want (1796550018, 12)", fs2, off2)
+	}
+	dec2, err := crypto.Decode(conn2.cmds[len(conn2.cmds)-1].data, key)
+	if err != nil {
+		t.Fatalf("decode ch2 playback cmd failed: %v", err)
+	}
+	want2 := `{"sessionid":1796550018,"starttime":[1796550018],"endtime":[0],"offset":[12],"speed":[4],"channel":[10],"avchannelmerge":1,"autoswitchtolive":1}`
+	if got := string(dec2[4:]); got != want2 {
+		t.Fatalf("ch2 playback json=%s, want %s", got, want2)
+	}
+}

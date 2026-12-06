@@ -77,7 +77,7 @@ IS_WIN = platform.system() == "Windows"
 DISPLAY_VERSION = "0.4.2"
 _ARCH_LABEL = ("32位" if struct.calcsize("P") == 4 else "64位") if IS_WIN else ("macOS" if IS_MAC else "Linux")
 _MONO_FONT = "'Menlo'" if IS_MAC else "'Consolas','SF Mono','Menlo',monospace"
-APP_VERSION = "0.4.2"
+APP_VERSION = "0.4.3"
 # Xiaomi MISS hardware playback natively supports 1x (with audio), 4x, and 16x across camera models.
 PLAYBACK_SPEEDS = (1, 4, 16)
 
@@ -4136,6 +4136,18 @@ class CameraTileWidget(QFrame):
     def _open_ptz(self) -> None:
         self.ptz_open_requested.emit(self.stream_id)
 
+    def update_camera_meta(self, cam: Dict[str, Any]) -> None:
+        self.cam = cam
+        name = cam.get("name", self.stream_id)
+        self.name_lbl.setText(name)
+        self.name_lbl.setToolTip(name)
+        self._loading_name_lbl.setText(name)
+        self._standby_name.setText(name)
+        self.ptz_btn.setVisible(bool(cam.get("ptz", True)))
+        self.online_dot.setStyleSheet(
+            f"color:{tc('online_dot') if cam.get('online', True) else tc('offline_dot')};font-size:8px;background:transparent;"
+        )
+
     def shutdown_player(self) -> None:
         self._transition_state(TileState.DESTROYED, bump_gen=True)
         self._hide_loading_overlay()
@@ -5683,6 +5695,7 @@ class PlaybackDrawerWidget(_FlutedFrame):
         self.sd_live_btn = QPushButton("实时")
         self.sd_live_btn.setProperty("livePill", True)
         self.sd_live_btn.setProperty("active", True)
+        self.sd_live_btn.setMinimumWidth(38)
         self.sd_live_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.sd_live_btn.setToolTip("切回实时画面")
         self.sd_live_btn.clicked.connect(self._on_live_clicked)
@@ -5700,6 +5713,8 @@ class PlaybackDrawerWidget(_FlutedFrame):
 
         sd_bar.addSpacing(4)
         self.sd_clock_lbl = QLabel("实时直播")
+        self.sd_clock_lbl.setMinimumWidth(136)
+        self.sd_clock_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.sd_clock_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sd_clock_lbl.setToolTip("点击输入精确时间（HH:MM:SS）跳转")
         self.sd_clock_lbl.mousePressEvent = lambda ev: self._open_exact_time_jump() if ev.button() == Qt.MouseButton.LeftButton else None
@@ -6232,24 +6247,43 @@ class PlaybackDrawerWidget(_FlutedFrame):
             self.sd_timeline.set_loading("该设备未检测到 SD 卡录像（可切换「云端事件」查看）")
             return
 
-        visible_days = days[-5:] if len(days) > 5 else days
-        for d in visible_days:
-            short = d[5:].replace("-", "/") if len(d) >= 10 else d
-            b = QPushButton(short)
-            b.setProperty("dayTab", True)
-            b.setProperty("active", False)
-            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.clicked.connect(lambda _=False, day=d: self._select_sd_day(day))
-            self._sd_day_btns[d] = b
-            self.sd_days_lay.addWidget(b)
-
+        self._rebuild_sd_day_buttons(days[-1])
         self.count_lbl.setText(f"{len(days)} 天 · {raw_cnt} 分钟")
         self._select_sd_day(days[-1], segs=segs)
         if not self._sd_is_playback:
             self.sd_timeline.set_playhead(time.time(), is_live=True, auto_follow=False)
 
+    def _rebuild_sd_day_buttons(self, focus_day: str) -> None:
+        while self.sd_days_lay.count():
+            it = self.sd_days_lay.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        self._sd_day_btns.clear()
+        days = self._sd_days
+        if not days:
+            return
+        max_pills = 3
+        if len(days) <= max_pills:
+            visible_days = days
+        else:
+            idx = days.index(focus_day) if focus_day in days else len(days) - 1
+            start = max(0, min(len(days) - max_pills, idx - 1))
+            visible_days = days[start : start + max_pills]
+        for d in visible_days:
+            short = d[5:].replace("-", "/") if len(d) >= 10 else d
+            b = QPushButton(short)
+            b.setProperty("dayTab", True)
+            b.setProperty("active", d == focus_day)
+            b.setMinimumWidth(44)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.clicked.connect(lambda _=False, day=d: self._select_sd_day(day))
+            self._sd_day_btns[d] = b
+            self.sd_days_lay.addWidget(b)
+
     def _select_sd_day(self, day_str: str, segs: Optional[List[Dict[str, Any]]] = None) -> None:
         self._sd_selected_day = day_str
+        if day_str not in self._sd_day_btns and day_str in self._sd_days:
+            self._rebuild_sd_day_buttons(day_str)
         for d, b in self._sd_day_btns.items():
             b.setProperty("active", d == day_str)
             b.style().unpolish(b)
@@ -8032,11 +8066,19 @@ class MainWindow(QMainWindow):
             return
         gen, action, ts, speed = request
         did = str(tile.cam["did"])
+        channel = str(tile.cam.get("channel") or "")
         base_url = str(tile.cam.get("base_url") or "")
         direct_seek = self._use_direct_sd and action == "seek"
         direct_live = action == "live" and bool(self._sd_direct_sources.get(sid))
         self._sd_control_busy.add(sid)
         self.toast("正在跳转回看…" if action == "seek" else "正在切回实时…")
+
+        def _pb_qs(**extra: Any) -> str:
+            params: Dict[str, Any] = {"did": did}
+            if channel:
+                params["channel"] = channel
+            params.update(extra)
+            return urllib.parse.urlencode(params)
 
         def _job() -> Optional[Dict[str, Any]]:
             if direct_seek:
@@ -8053,7 +8095,7 @@ class MainWindow(QMainWindow):
                 min_wait_until = time.monotonic() + 0.18
                 while not self._closing and self._sd_control_gen.get(sid) == gen:
                     try:
-                        p_qs = urllib.parse.urlencode({"did": did})
+                        p_qs = _pb_qs()
                         p_code, p_body, _ = self.go2rtc.api_request(f"/api/xiaomi/playback?{p_qs}", timeout=1.0)
                         p_info = json.loads(p_body.decode("utf-8")) if p_code == 200 else {}
                         if not p_info.get("active") and time.monotonic() >= min_wait_until:
@@ -8090,13 +8132,13 @@ class MainWindow(QMainWindow):
                 with self._stream_reg_lock:
                     if self._closing or self._sd_control_gen.get(sid) != gen:
                         return None
-                    qs = urllib.parse.urlencode({"did": did})
+                    qs = _pb_qs()
                     code, body, _ = self.go2rtc.api_request(f"/api/xiaomi/playback?{qs}", timeout=2.0)
                     if code == 404:
                         raise RuntimeError("当前版本不支持回看，请先更新")
                     pos = json.loads(body.decode("utf-8")) if code == 200 else {}
                     if pos.get("active"):
-                        qs = urllib.parse.urlencode({"did": did, "action": action, "ts": ts, "speed": speed})
+                        qs = _pb_qs(action=action, ts=ts, speed=speed)
                         code, body, _ = self.go2rtc.api_request(
                             f"/api/xiaomi/playback?{qs}", method="POST", timeout=8.0,
                         )
@@ -8113,7 +8155,7 @@ class MainWindow(QMainWindow):
                                 if self._closing or self._sd_control_gen.get(sid) != gen:
                                     return None
                                 try:
-                                    pos_qs = urllib.parse.urlencode({"did": did})
+                                    pos_qs = _pb_qs()
                                     pos_code, pos_body, _ = self.go2rtc.api_request(
                                         f"/api/xiaomi/playback?{pos_qs}", timeout=1.0,
                                     )
@@ -8222,13 +8264,17 @@ class MainWindow(QMainWindow):
         if tile.state != TileState.PLAYING or tile._mpv_paused:
             return
         did = str(tile.cam.get("did", ""))
+        channel = str(tile.cam.get("channel") or "")
         if not did:
             return
         gen = self._sd_control_gen.get(sid, 0)
         self._sd_poll_busy = True
 
         def _job() -> Dict[str, Any]:
-            qs = urllib.parse.urlencode({"did": did})
+            params: Dict[str, Any] = {"did": did}
+            if channel:
+                params["channel"] = channel
+            qs = urllib.parse.urlencode(params)
             code, body, _ = self.go2rtc.api_request(f"/api/xiaomi/playback?{qs}", timeout=1.5)
             return json.loads(body.decode("utf-8")) if code == 200 else {}
 
@@ -8635,9 +8681,11 @@ class MainWindow(QMainWindow):
     def _boot_from_cached_cameras(self, on_complete: Optional[Callable[[], None]] = None) -> bool:
         """Immediately display & start playing cached cameras on boot without waiting for cloud RTT."""
         cfg = backend.load_config()
-        cached = cfg.get("cached_cameras") or []
-        if not isinstance(cached, list) or not cached:
+        raw_cached = cfg.get("cached_cameras") or []
+        if not isinstance(raw_cached, list) or not raw_cached:
             return False
+        cam_meta = cfg.get("camera_meta") if isinstance(cfg.get("camera_meta"), dict) else {}
+        cached = backend.expand_dual_lens_cameras(raw_cached, cam_meta)
         self._begin_boot_phase(BootState.FAST_BOOTING, 52, "正在加载摄像机…")
         self.cameras = cached
         initial = self._initial_camera_streams(cached)
@@ -8795,6 +8843,8 @@ class MainWindow(QMainWindow):
                     cam_entry2["acodec"] = ac_saved
                 cams.append(cam_entry2)
 
+            cams = backend.expand_dual_lens_cameras(cams, cam_meta)
+
             # Pre-assign smart quality (Main HD / Sub SD) BEFORE registering streams!
             initial = self._initial_camera_streams(cams, saved_streams)
             is_hero = layout_m in ("hero-lr", "hero-tb")
@@ -8822,8 +8872,13 @@ class MainWindow(QMainWindow):
             if not cams and self.cameras:
                 return
             self.cameras = cams
+            cam_by_sid = {c["stream_id"]: c for c in cams if c.get("stream_id")}
+            for sid, tile in list(self.tile_map.items()):
+                fresh = cam_by_sid.get(sid)
+                if fresh is not None:
+                    tile.update_camera_meta(fresh)
             if not silent:
-                self.toast(f"已加载 {len(cams)} 台摄像机")
+                self.toast(f"已加载 {len(cams)} 路画面")
             if not self.active_streams and cams:
                 initial = self._initial_camera_streams(cams)
                 for sid in initial:
@@ -8911,6 +8966,14 @@ class MainWindow(QMainWindow):
                     "border-radius:4px;padding:0px 5px;font-size:8.5px;font-weight:600;"
                 )
                 meta.addWidget(b)
+            lens_role = str(cam.get("lens_role") or "")
+            if lens_role in ("ptz", "fixed"):
+                lb = QLabel("云台" if lens_role == "ptz" else "固定")
+                lb.setStyleSheet(
+                    f"background:{tc('live_badge_bg')};color:{tc('live_badge_fg')};border:1px solid {tc('live_badge_border')};"
+                    "border-radius:4px;padding:0px 5px;font-size:8.5px;font-weight:600;"
+                )
+                meta.addWidget(lb)
             m_lbl = QLabel(cam.get("model", "camera").split(".")[-1])
             m_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10px;font-family:{_MONO_FONT};background:transparent;")
             meta.addWidget(m_lbl)
@@ -9009,21 +9072,33 @@ class MainWindow(QMainWindow):
             return
         if ev.button() == Qt.MouseButton.RightButton:
             menu = QMenu(self)
+            did = str((cam or {}).get("did") or "")
+            is_dual = bool((cam or {}).get("dual_lens"))
+            a_dual = None
             if sid in self.active_streams:
                 a_main = menu.addAction("设为主屏") if self.active_streams[0] != sid else None
                 a_ev = menu.addAction("查看云端事件录像") if cam else None
+                if did:
+                    menu.addSeparator()
+                    a_dual = menu.addAction("隐藏双摄第 2 镜头" if is_dual else "启用双摄第 2 镜头（固定通道）")
+                menu.addSeparator()
                 a_rem = menu.addAction("移出监控画面")
                 chosen = qt_exec(menu, event_global_pos(ev).toPoint())
                 if a_main is not None and chosen == a_main:
                     self._promote_primary(sid)
                 elif a_ev is not None and chosen == a_ev and cam:
                     self._open_cloud_events_dialog(cam)
+                elif a_dual is not None and chosen == a_dual and did:
+                    self._toggle_dual_lens(did, not is_dual)
                 elif chosen == a_rem:
                     self._remove_stream(sid)
             else:
                 a_add = menu.addAction("加入监控画面")
                 a_main = menu.addAction("加入并设为主屏")
                 a_ev = menu.addAction("查看云端事件录像") if cam else None
+                if did:
+                    menu.addSeparator()
+                    a_dual = menu.addAction("隐藏双摄第 2 镜头" if is_dual else "启用双摄第 2 镜头（固定通道）")
                 chosen = qt_exec(menu, event_global_pos(ev).toPoint())
                 if chosen == a_add:
                     if self.layout_mode == "grid-1" and self.active_streams:
@@ -9033,6 +9108,8 @@ class MainWindow(QMainWindow):
                     self._select_as_primary(sid)
                 elif a_ev is not None and chosen == a_ev and cam:
                     self._open_cloud_events_dialog(cam)
+                elif a_dual is not None and chosen == a_dual and did:
+                    self._toggle_dual_lens(did, not is_dual)
             return
         if ev.button() == Qt.MouseButton.LeftButton:
             if sid not in self.active_streams:
@@ -9432,6 +9509,55 @@ class MainWindow(QMainWindow):
 
         self._run_bg(_job, _ok, _err)
 
+    def _toggle_dual_lens(self, did: str, enable: bool) -> None:
+        if self._closing or not did:
+            return
+        with backend._CONFIG_LOCK:
+            cfg = backend.load_config()
+            meta = cfg.setdefault("camera_meta", {})
+            entry = meta.setdefault(did, {})
+            entry["dual_lens"] = bool(enable)
+            new_cams = backend.expand_dual_lens_cameras(self.cameras, meta)
+            cfg["cached_cameras"] = new_cams
+            backend.save_config(cfg)
+
+        ch2_sid = f"cam_{did}_ch2"
+        if not enable and ch2_sid in self.active_streams:
+            self._remove_stream(ch2_sid)
+
+        self.cameras = new_cams
+        cam_by_sid = {c["stream_id"]: c for c in new_cams if c.get("stream_id")}
+        for s, tile in list(self.tile_map.items()):
+            fresh = cam_by_sid.get(s)
+            if fresh is not None:
+                tile.update_camera_meta(fresh)
+        self._render_camera_list()
+
+        if enable:
+            ch2_cam = cam_by_sid.get(ch2_sid)
+            if ch2_cam is not None:
+                smart_q = self.smart_quality
+                is_hero = self.layout_mode in ("hero-lr", "hero-tb")
+
+                def _reg_ch2() -> None:
+                    self._sync_go2rtc_streams([ch2_cam], list(self.active_streams) + [ch2_sid], smart_q, is_hero)
+
+                def _after_reg(_: Any) -> None:
+                    if self._closing:
+                        return
+                    if ch2_sid not in self.active_streams and self.layout_mode != "grid-1":
+                        self._add_stream(ch2_sid)
+                    self.toast("已启用双摄第 2 镜头（固定通道）")
+
+                self._run_bg(_reg_ch2, _after_reg, lambda e: self.toast(f"启用第 2 镜头失败: {e}"))
+        else:
+            def _del_ch2() -> None:
+                qs = urllib.parse.urlencode({"src": ch2_sid})
+                self.go2rtc.api_request(f"/api/streams?{qs}", method="DELETE", timeout=3)
+
+            self._run_bg(_del_ch2, lambda _: None, lambda _: None)
+            self.toast("已隐藏双摄第 2 镜头")
+
     def _toggle_ptz_overlay(self, sid: str = "") -> None:
         target_sid = sid or self.playback_drawer.current_sid() or self._preferred_playback_sid()
         if not target_sid:
@@ -9440,6 +9566,17 @@ class MainWindow(QMainWindow):
         cam = next((c for c in self.cameras if c.get("stream_id") == target_sid), None)
         if not cam:
             return
+        if cam.get("ptz") is False and cam.get("did"):
+            ptz_mate = next(
+                (c for c in self.cameras if c.get("did") == cam.get("did") and c.get("ptz", True)),
+                None,
+            )
+            if ptz_mate is not None:
+                target_sid = str(ptz_mate["stream_id"])
+                cam = ptz_mate
+            else:
+                self.toast("该镜头为固定镜头，不支持云台转动")
+                return
         if self.ptz_overlay.isVisible() and self.ptz_overlay.stream_id == target_sid:
             self._close_ptz_overlay()
             return

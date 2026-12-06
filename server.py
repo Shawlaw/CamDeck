@@ -122,6 +122,110 @@ def load_device_profiles() -> Dict[str, Dict[str, Any]]:
 DEVICE_PROFILES = load_device_profiles()
 _CONFIG_LOCK = threading.RLock()
 
+KNOWN_DUAL_LENS_MODELS = frozenset({
+    "isa.camera.hlmax",        # 小米室外摄像机 CW500 双摄版 / C500 双摄版
+    "isa.camera.500dh",        # 小米室外摄像机 CW500 双摄版
+    "isa.camera.cw300d",       # 小米室外摄像机 CW300 双摄版
+    "isa.camera.cw501d",       # 小米室外摄像机 CW500 双摄升级版
+    "xiaomi.camera.cw501d",    # 小米室外摄像机 CW500 双摄版
+    "xiaomi.camera.cw5014",    # 小米室外摄像机 CW500 4G 双摄版
+    "xiaomi.camera.cw701",     # 小米室外摄像机 CW700S / 双摄版
+    "xiaomi.camera.hl4g",      # 小米室外摄像机 4 4G 双摄版
+    "xiaomi.camera.501dh",     # 小米室外双摄版
+    "xiaomi.camera.72ac1",     # 小米智能摄像机 C300 双摄版
+    "xiaomi.camera.082ac1",    # 小米智能摄像机 4 双摄版
+    "xiaomi.camera.082ae2",    # 小米智能摄像机 4 双摄版
+    "xiaomi.camera.odc302",    # 小米室外摄像机双摄版
+    "xiaomi.camera.odg301",    # 小米室外摄像机 4G 双摄版
+    "xiaomi.camera.bw701a",    # 小米太阳能摄像机 4 Pro 4G 双摄版
+    "xiaomi.camera.qp2c",      # 小米智能摄像机双摄版
+    "xiaomi.camera.4dc304",    # 小米智能摄像机双摄版
+    "chuangmi.camera.72ac1",   # 小米智能摄像机 C300 双摄版
+    "chuangmi.camera.072ae2",  # 小米智能摄像机 C300 双摄版
+    "chuangmi.camera.068ac1",  # 小米智能摄像机 C500 双摄版
+    "chuangmi.camera.111ae1",  # 小白智能摄像机双摄版
+    "chuangmi.camera.111ac1",  # 小白智能摄像机 A2 双摄版
+    "chuangmi.camera.075ae1",  # 创米双摄摄像机
+    "mxiang.camera.c500ch",    # 小米智能摄像机 C500 双摄版
+    "mxiang.camera.c500os",    # 小米智能摄像机 C500 双摄版（海外）
+    "xiaovv.camera.xvvc10",    # 小白 / xiaovv 双摄摄像机
+})
+
+
+def append_query_params(url: str, extra: Dict[str, str]) -> str:
+    """Return URL with extra query parameters cleanly set (idempotent, no duplicates)."""
+    if not url or not extra:
+        return url
+    u = urllib.parse.urlparse(url)
+    q = urllib.parse.parse_qs(u.query, keep_blank_values=True)
+    for k, v in extra.items():
+        if v == "":
+            q.pop(k, None)
+        else:
+            q[k] = [str(v)]
+    return urllib.parse.urlunparse((u.scheme, u.netloc, u.path, u.params, urllib.parse.urlencode(q, doseq=True), u.fragment))
+
+
+def is_dual_lens_camera(model: str, did: str = "", camera_meta: Optional[Dict[str, Any]] = None) -> bool:
+    """Determine whether a Xiaomi camera exposes a second lens via go2rtc channel=2."""
+    if did and isinstance(camera_meta, dict):
+        meta = camera_meta.get(did)
+        if isinstance(meta, dict) and "dual_lens" in meta and meta["dual_lens"] is not None:
+            return bool(meta["dual_lens"])
+    m = (model or "").strip().lower()
+    if not m or ".cateye." in m or "doorbell" in m:
+        return False
+    return (m in KNOWN_DUAL_LENS_MODELS) or ("dual" in m)
+
+
+def expand_dual_lens_cameras(
+    cams: List[Dict[str, Any]],
+    camera_meta: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Idempotently expand dual-lens cameras into primary (PTZ) + secondary (channel=2 fixed) entries."""
+    out: List[Dict[str, Any]] = []
+    for raw in cams:
+        if not isinstance(raw, dict):
+            continue
+        sid = str(raw.get("stream_id") or "")
+        ch = str(raw.get("channel") or "").strip()
+        if ch == "2" or sid.endswith("_ch2"):
+            continue
+        did = str(raw.get("did") or "")
+        model = str(raw.get("model") or "")
+        raw_name = str(raw.get("base_name") or raw.get("name") or sid)
+        if raw_name.endswith(" · 云台") and (raw.get("dual_lens") or raw.get("lens_role") == "ptz"):
+            raw_name = raw_name[:-5]
+        dual = bool(did and is_dual_lens_camera(model, did, camera_meta))
+
+        primary = dict(raw)
+        primary["base_name"] = raw_name
+        primary["channel"] = ""
+        primary["dual_lens"] = dual
+        if dual:
+            primary["name"] = f"{raw_name} · 云台" if raw_name else "云台"
+            primary["lens_role"] = "ptz"
+        else:
+            primary["name"] = raw_name
+            primary["lens_role"] = ""
+        out.append(primary)
+
+        if dual:
+            ch2_sid = f"cam_{did}_ch2"
+            fixed = dict(primary)
+            fixed["stream_id"] = ch2_sid
+            fixed["name"] = f"{raw_name} · 固定" if raw_name else "固定"
+            fixed["channel"] = "2"
+            fixed["lens_role"] = "fixed"
+            fixed["ptz"] = False
+            if fixed.get("base_url"):
+                fixed["base_url"] = append_query_params(str(fixed["base_url"]), {"channel": "2"})
+            if fixed.get("current_url"):
+                fixed["current_url"] = append_query_params(str(fixed["current_url"]), {"channel": "2"})
+            fixed["rtsp_url"] = f"rtsp://127.0.0.1:{GO2RTC_RTSP_PORT}/{ch2_sid}"
+            out.append(fixed)
+    return out
+
 
 def _write_private_atomic(path: Path, text: str) -> None:
     """Atomically write sensitive UTF-8 text with 0600 permissions from creation and fsync."""
@@ -1530,6 +1634,12 @@ class AppHandler(BaseHTTPRequestHandler):
                     "has_cloud_control": True,
                     "rtsp_url": f"rtsp://127.0.0.1:{GO2RTC_RTSP_PORT}/{stream_id}",
                 })
+
+            cam_meta = cfg.get("camera_meta") if isinstance(cfg.get("camera_meta"), dict) else {}
+            cameras = expand_dual_lens_cameras(cameras, cam_meta)
+            for cam in cameras:
+                if cam.get("channel") == "2" and cam.get("current_url"):
+                    register_go2rtc_stream(cam["stream_id"], cam["current_url"], replace=True)
 
             self._send_json({
                 "ok": True,
