@@ -74,9 +74,10 @@ if str(BASE_DIR) not in sys.path:
 
 IS_MAC = platform.system() == "Darwin"
 IS_WIN = platform.system() == "Windows"
-DISPLAY_VERSION = "0.4.0"
+DISPLAY_VERSION = "0.4.1"
 _ARCH_LABEL = ("32位" if struct.calcsize("P") == 4 else "64位") if IS_WIN else ("macOS" if IS_MAC else "Linux")
-APP_VERSION = "0.4.0"
+_MONO_FONT = "'Menlo'" if IS_MAC else "'Consolas','SF Mono','Menlo',monospace"
+APP_VERSION = "0.4.1"
 # Xiaomi MISS hardware playback natively supports 1x (with audio), 4x, and 16x across camera models.
 PLAYBACK_SPEEDS = (1, 4, 16)
 
@@ -778,7 +779,7 @@ def tc(key: str) -> Any:
 
 def _platform_font_stack() -> str:
     if IS_MAC:
-        return '"SF Pro Text", "PingFang SC", "Helvetica Neue", Arial'
+        return '"PingFang SC", "Helvetica Neue", Arial'
     return '"Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", Arial'
 
 
@@ -2845,7 +2846,7 @@ class CameraTileWidget(QFrame):
         self.zoom_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.zoom_btn.setStyleSheet(
             f"background:{tc('badge_bg')};color:{tc('badge_fg')};border:1px solid {tc('badge_border')};"
-            "border-radius:4px;padding:0px 5px;font-size:9.5px;font-weight:600;font-family:'Consolas','SF Mono',monospace;"
+            f"border-radius:4px;padding:0px 5px;font-size:9.5px;font-weight:600;font-family:{_MONO_FONT};"
         )
         self.zoom_btn.setToolTip("当前画面缩放倍率（点击还原 1.0×，Ctrl+滚轮缩放，放大后可拖动）")
         self.zoom_btn.setVisible(False)
@@ -3140,7 +3141,7 @@ class CameraTileWidget(QFrame):
         self._loading_overlay.set_bg_hex(bg, fluted=True)
         self._loading_pct_lbl.setStyleSheet(
             f"color:{tc('ink')};font-size:24px;font-weight:700;background:transparent;"
-            "font-family:'Consolas','SF Mono','Menlo',monospace;"
+            f"font-family:{_MONO_FONT};"
         )
         self._loading_bar.setStyleSheet(
             f"QProgressBar{{background:{track};border:none;border-radius:2px;}}"
@@ -3294,7 +3295,7 @@ class CameraTileWidget(QFrame):
                 self.status_lbl.setText(badge_txt)
                 self.status_lbl.setStyleSheet(
                     "background:#e86b24;color:#ffffff;border:1px solid #f07b38;"
-                    "border-radius:4px;padding:0px 5px;font-size:9.5px;font-weight:700;font-family:'Consolas','SF Mono',monospace;"
+                    f"border-radius:4px;padding:0px 5px;font-size:9.5px;font-weight:700;font-family:{_MONO_FONT};"
                 )
             self.status_lbl.setToolTip(f"正在回看 ({self._sd_speed}×)")
         elif self.state == TileState.PLAYING:
@@ -3311,13 +3312,13 @@ class CameraTileWidget(QFrame):
         self.main_tag.setStyleSheet(
             f"background:{tc('badge_bg')};color:{tc('badge_fg')};border:1px solid {tc('badge_border')};"
             "border-radius:4px;padding:0px 5px;font-size:8.5px;font-weight:700;letter-spacing:0.3px;"
-            "font-family:'Consolas','SF Mono',monospace;"
+            f"font-family:{_MONO_FONT};"
         )
         self.name_lbl.setStyleSheet(f"font-weight:500;font-size:11.5px;color:{tc('ink')};background:transparent;")
         self.zoom_btn.setStyleSheet(
             f"background:{tc('badge_bg')};color:{tc('badge_fg')};border:1px solid {tc('badge_border')};"
             "border-radius:4px;padding:0px 5px;font-size:9.5px;font-weight:600;"
-            "font-family:'Consolas','SF Mono',monospace;"
+            f"font-family:{_MONO_FONT};"
         )
         ic = tc("icon")
         self.play_pause_btn.setIcon(make_vec_icon("play" if self.state == TileState.PAUSED or self._mpv_paused else "pause", ic, 13))
@@ -3333,7 +3334,7 @@ class CameraTileWidget(QFrame):
         elif self.state == TileState.PLAYING:
             self.status_lbl.setStyleSheet(
                 f"background:{tc('live_badge_bg')};color:{tc('live_badge_fg')};border:1px solid {tc('live_badge_border')};"
-                "border-radius:4px;padding:0px 5px;font-size:9.5px;font-weight:600;font-family:'Consolas','SF Mono',monospace;"
+                f"border-radius:4px;padding:0px 5px;font-size:9.5px;font-weight:600;font-family:{_MONO_FONT};"
             )
         else:
             self.status_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10px;background:transparent;")
@@ -3715,7 +3716,7 @@ class CameraTileWidget(QFrame):
                     self.status_lbl.setText(res_short)
                     self.status_lbl.setStyleSheet(
                         f"background:{tc('live_badge_bg')};color:{tc('live_badge_fg')};border:1px solid {tc('live_badge_border')};"
-                        "border-radius:4px;padding:0px 5px;font-size:9.5px;font-weight:600;font-family:'Consolas','SF Mono',monospace;"
+                        f"border-radius:4px;padding:0px 5px;font-size:9.5px;font-weight:600;font-family:{_MONO_FONT};"
                     )
                     self.status_lbl.setToolTip(f"{codec or 'LIVE'} {w}×{h} · {hw_short}")
             elif self._first_frame_at and (now - self._last_progress_at > 20.0):
@@ -4877,6 +4878,10 @@ class CloudEventsDialog(QDialog):
     _events_loaded = Signal(list, list, str)  # (events, days, error)
     _thumb_loaded = Signal(str, object)        # (file_id, jpeg_bytes)
 
+    @property
+    def base_http(self) -> str:
+        return f"http://127.0.0.1:{backend.GO2RTC_PORT}"
+
     def __init__(
         self,
         cam: Dict[str, Any],
@@ -4889,7 +4894,6 @@ class CloudEventsDialog(QDialog):
         self.cam = cam
         self.uid = uid
         self.region = region or "cn"
-        self.base_http = f"http://127.0.0.1:{backend.GO2RTC_PORT}"
         self.setWindowTitle(f"CamDeck · {cam.get('name', '门铃录像')}")
         self.resize(1040, 620)
         if IS_WIN:
@@ -5436,7 +5440,7 @@ class PlaybackDrawerWidget(_FlutedFrame):
         self.sd_clock_lbl.mousePressEvent = lambda ev: self._open_exact_time_jump() if ev.button() == Qt.MouseButton.LeftButton else None
         self.sd_clock_lbl.setStyleSheet(
             f"background:{tc('live_badge_bg')};color:{tc('live_badge_fg')};border:1px solid {tc('live_badge_border')};"
-            "border-radius:4px;padding:1px 7px;font-size:10.5px;font-weight:600;font-family:'Consolas','SF Mono',monospace;"
+            f"border-radius:4px;padding:1px 7px;font-size:10.5px;font-weight:600;font-family:{_MONO_FONT};"
         )
         sd_bar.addWidget(self.sd_clock_lbl)
 
@@ -5778,7 +5782,7 @@ class PlaybackDrawerWidget(_FlutedFrame):
             self.sd_clock_lbl.setText(time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(ts)) + spd_tag)
             self.sd_clock_lbl.setStyleSheet(
                 f"background:{tc('accent')};color:#ffffff;border:1px solid {tc('accent')};"
-                "border-radius:4px;padding:1px 7px;font-size:10.5px;font-weight:700;font-family:'Consolas','SF Mono',monospace;"
+                f"border-radius:4px;padding:1px 7px;font-size:10.5px;font-weight:700;font-family:{_MONO_FONT};"
             )
         elif not self._sd_is_playback:
             self._sd_current_ts = 0
@@ -5787,7 +5791,7 @@ class PlaybackDrawerWidget(_FlutedFrame):
             self.sd_clock_lbl.setText("实时直播")
             self.sd_clock_lbl.setStyleSheet(
                 f"background:{tc('live_badge_bg')};color:{tc('live_badge_fg')};border:1px solid {tc('live_badge_border')};"
-                "border-radius:4px;padding:1px 7px;font-size:10.5px;font-weight:600;font-family:'Consolas','SF Mono',monospace;"
+                f"border-radius:4px;padding:1px 7px;font-size:10.5px;font-weight:600;font-family:{_MONO_FONT};"
             )
 
     def set_cameras(self, cams: List[Dict[str, Any]]) -> None:
@@ -6048,7 +6052,7 @@ class PlaybackDrawerWidget(_FlutedFrame):
         if not self._sd_is_playback:
             self.sd_clock_lbl.setStyleSheet(
                 f"background:{tc('live_badge_bg')};color:{tc('live_badge_fg')};border:1px solid {tc('live_badge_border')};"
-                "border-radius:4px;padding:1px 7px;font-size:10.5px;font-weight:600;font-family:'Consolas','SF Mono',monospace;"
+                f"border-radius:4px;padding:1px 7px;font-size:10.5px;font-weight:600;font-family:{_MONO_FONT};"
             )
         self.sd_timeline.update()
         self.timeline.update()
@@ -6177,7 +6181,7 @@ class SettingsDialog(QDialog):
         self._cur_rec_path: Path = rec_dir
 
         self.setWindowTitle("CamDeck 设置")
-        self.resize(540, 620)
+        self.setMinimumWidth(540)
         self.setModal(True)
 
         root = QVBoxLayout(self)
@@ -6342,6 +6346,7 @@ class SettingsDialog(QDialog):
         lbl_fit.setStyleSheet("background:transparent;")
         r_fit.addWidget(lbl_fit)
         self.fit_combo = TactileComboBox()
+        self.fit_combo.setMinimumHeight(30)
         for mode, lbl in [("fill", "铺满（无黑边）"), ("fit", "完整 16:9"), ("stretch", "拉伸")]:
             self.fit_combo.addItem(lbl, mode)
         fidx = self.fit_combo.findData(main_win.fit_mode)
@@ -6373,7 +6378,7 @@ class SettingsDialog(QDialog):
 
         r_dg.addStretch()
         self._ver_lbl = QLabel(f"CamDeck v{DISPLAY_VERSION} ({_ARCH_LABEL})")
-        self._ver_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:11px;font-family:'Consolas','SF Mono',monospace;background:transparent;")
+        self._ver_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:11px;font-family:{_MONO_FONT};background:transparent;")
         r_dg.addWidget(self._ver_lbl)
         l_diag.addLayout(r_dg)
         root.addWidget(c_diag)
@@ -6397,6 +6402,8 @@ class SettingsDialog(QDialog):
         foot.addWidget(btn_cancel)
         foot.addWidget(btn_save)
         root.addLayout(foot)
+        self.adjustSize()
+        self.resize(max(540, self.width()), max(680, self.sizeHint().height() + 12))
 
     def _preview_theme(self, theme: str) -> None:
         self._chosen_theme = theme
@@ -6412,7 +6419,7 @@ class SettingsDialog(QDialog):
         if hasattr(self, "_shortcut_hint"):
             self._shortcut_hint.setStyleSheet(f"color:{tc('ink3')};font-size:10.5px;background:transparent;padding:2px 2px 0 2px;")
         if hasattr(self, "_ver_lbl"):
-            self._ver_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:11px;font-family:'Consolas','SF Mono',monospace;background:transparent;")
+            self._ver_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:11px;font-family:{_MONO_FONT};background:transparent;")
         if IS_WIN:
             _apply_win_dark_titlebar(int(self.winId()))
         for chk in (self.anim_chk, self.smart_chk, self.autoplay_chk):
@@ -6660,6 +6667,7 @@ class MainWindow(QMainWindow):
         self._drag_cursor_set: bool = False
         self.immersive: bool = False
         self.playback_bar_visible: bool = bool(ui_prefs.get("playback_bar_visible", True))
+        self._has_saved_accounts: bool = bool(cfg.get("accounts"))
         self._pre_immersive_playback_bar: bool = self.playback_bar_visible
         self.saved_streams: List[str] = list(ui_prefs.get("active_streams", []))
         self.region: str = cfg.get("region", "cn")
@@ -6728,7 +6736,7 @@ class MainWindow(QMainWindow):
         self.cam_count_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:11px;font-weight:600;letter-spacing:0.2px;background:transparent;")
         self._foot_sep.setStyleSheet(f"background:{tc('line_soft')};")
         if hasattr(self, "_ver_foot_lbl"):
-            self._ver_foot_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10px;font-family:'Consolas','SF Mono',monospace;background:transparent;")
+            self._ver_foot_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10px;font-family:{_MONO_FONT};background:transparent;")
         if self.boot_state == BootState.ENGINE_FAILED:
             self.engine_lbl.setStyleSheet(f"color:{tc('status_err')};font-size:11px;background:transparent;")
         elif self.boot_state in (BootState.RUNNING, BootState.FAST_BOOTING, BootState.SYNCING_CLOUD, BootState.NO_ACCOUNT):
@@ -6858,7 +6866,7 @@ class MainWindow(QMainWindow):
         foot_row.addStretch()
         self._ver_foot_lbl = QLabel(f"v{DISPLAY_VERSION}")
         self._ver_foot_lbl.setToolTip(f"CamDeck v{DISPLAY_VERSION} ({_ARCH_LABEL})")
-        self._ver_foot_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10px;font-family:'Consolas','SF Mono',monospace;background:transparent;")
+        self._ver_foot_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10px;font-family:{_MONO_FONT};background:transparent;")
         foot_row.addWidget(self._ver_foot_lbl)
         sb.addLayout(foot_row)
 
@@ -6981,9 +6989,10 @@ class MainWindow(QMainWindow):
         self.stage = AnimatedStageWidget(lambda: self.render_stage(animate=False), self)
         right_col.addWidget(self.stage, stretch=1)
 
-        # Always-Ready Compact Bottom Playback Dock (visible by default; toggleable via Ctrl+R)
+        # Always-Ready Compact Bottom Playback Dock (hidden until an account/camera exists for a clean first-run welcome)
         self.playback_drawer = PlaybackDrawerWidget(self)
-        self.playback_drawer.setVisible(self.playback_bar_visible)
+        _initial_pb_visible = self.playback_bar_visible and self._has_saved_accounts
+        self.playback_drawer.setVisible(_initial_pb_visible)
         self.playback_drawer.play_requested.connect(self._play_review_clip)
         self.playback_drawer.cloud_refresh_requested.connect(self._load_cloud_events)
         self.playback_drawer.sd_refresh_requested.connect(self._load_sd_timeline)
@@ -6996,7 +7005,7 @@ class MainWindow(QMainWindow):
         self.playback_drawer.status_hint.connect(self.toast)
         self.playback_drawer.close_requested.connect(self._toggle_playback_drawer)
         right_col.addWidget(self.playback_drawer)
-        if self.playback_bar_visible:
+        if _initial_pb_visible:
             self._sd_poll_timer.start()
 
         # Floating translucent PTZ joystick (Tool window so it floats cleanly above native Win32 video HWNDs)
@@ -8087,7 +8096,7 @@ class MainWindow(QMainWindow):
         chunk = tc("accent")
         self._empty_pct_lbl.setStyleSheet(
             f"color:{tc('ink')};font-size:20px;font-weight:700;background:transparent;"
-            "font-family:'Consolas','SF Mono','Menlo',monospace;"
+            f"font-family:{_MONO_FONT};"
         )
         self._empty_progress_bar.setStyleSheet(
             f"QProgressBar{{background:{track};border:none;border-radius:2px;}}"
@@ -8209,6 +8218,9 @@ class MainWindow(QMainWindow):
                     self.load_cameras(silent=False)
             else:
                 self._stop_boot_progress(BootState.NO_ACCOUNT)
+                self.playback_drawer.setVisible(False)
+                self._sd_poll_timer.stop()
+                self._sync_topbar()
                 self.render_stage(animate=False)
                 self.toast("请点击登录按钮或在设置中登录小米账号")
 
@@ -8370,6 +8382,9 @@ class MainWindow(QMainWindow):
         if not uid:
             self._stop_boot_progress(BootState.NO_ACCOUNT)
             self.cameras = []
+            self.playback_drawer.setVisible(False)
+            self._sd_poll_timer.stop()
+            self._sync_topbar()
             self._render_camera_list()
             return
         self._begin_boot_phase(
@@ -8599,7 +8614,7 @@ class MainWindow(QMainWindow):
                 )
                 meta.addWidget(b)
             m_lbl = QLabel(cam.get("model", "camera").split(".")[-1])
-            m_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10px;font-family:'Consolas','SF Mono',monospace;background:transparent;")
+            m_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10px;font-family:{_MONO_FONT};background:transparent;")
             meta.addWidget(m_lbl)
             meta.addStretch()
             cl.addLayout(meta)
@@ -8631,6 +8646,11 @@ class MainWindow(QMainWindow):
             tile.toast_requested.connect(self.toast)
             tile.loading_progress_changed.connect(self._on_tile_loading_progress)
             self.tile_map[sid] = tile
+        if self.playback_bar_visible and not self.immersive and not self.playback_drawer.isVisible():
+            self.playback_drawer.setVisible(True)
+            if not self._sd_poll_timer.isActive():
+                self._sd_poll_timer.start()
+            self._sync_topbar()
         if render:
             self._save_prefs()
             self.render_stage()

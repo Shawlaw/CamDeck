@@ -14,11 +14,11 @@ open-source components. Their respective licenses apply to those components:
    - CamDeck modifications: engine_patch/go2rtc_camdeck.patch and
      engine_patch/new_files/ (reproducible via engine_patch/build_engine.py).
 
-2. Qt / PySide6 (GNU Lesser General Public License v3, LGPLv3)
+2. Qt / PySide6 / PySide2 (GNU Lesser General Public License v3, LGPLv3)
    - Website: https://www.qt.io/
    - Source: https://code.qt.io/
    - Dynamically linked via shared libraries / frameworks in standalone builds.
-     Users may replace the bundled Qt/PySide6 shared libraries with compatible
+     Users may replace the bundled Qt/PySide shared libraries with compatible
      builds in accordance with LGPLv3.
 
 3. mpv / libmpv (GNU GPLv2+ / LGPLv2.1+)
@@ -26,7 +26,7 @@ open-source components. Their respective licenses apply to those components:
    - Source: https://github.com/mpv-player/mpv
    - Dynamically loaded at runtime via libmpv-2.dll (Windows) or
      libmpv.2.dylib (macOS).
-   - Windows binary origin: community shinchiro/mpv-winbuild-cmake x86_64
+   - Windows binary origin: community shinchiro/mpv-winbuild-cmake x86_64 & i686
      releases (https://github.com/shinchiro/mpv-winbuild-cmake).
    - macOS binary origin: Homebrew `mpv` formula
      (https://formulae.brew.sh/formula/mpv).
@@ -55,6 +55,12 @@ open-source components. Their respective licenses apply to those components:
 6. OpenSSL (Apache License 2.0 / OpenSSL License)
    - Website: https://www.openssl.org/
    - Source: https://github.com/openssl/openssl
+
+7. Khronos Vulkan Loader (`vulkan-1.dll`, Apache License 2.0 / MIT License)
+   - Website: https://www.khronos.org/vulkan/
+   - Source: https://github.com/KhronosGroup/Vulkan-Loader
+   - Bundled in `bin/fallback/` on Windows solely as a compatibility fallback
+     for systems whose GPU driver does not provide a system `vulkan-1.dll`.
 
 All trademarks (including Xiaomi, Mi Home, Imilab, Apple, macOS, Windows)
 belong to their respective owners. CamDeck is an independent open-source

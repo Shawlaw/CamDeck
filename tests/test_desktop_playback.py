@@ -1839,6 +1839,104 @@ class Win32CompatTests(unittest.TestCase):
             opts64 = mpv_player._common_high_efficiency_options()
             self.assertEqual(opts64["vd-lavc-threads"], "2")
 
+    def test_go2rtc_port_fallback_avoids_busy_ports(self):
+        import socket
+        import server as srv
+
+        # Hold a real local TCP listener on an ephemeral port and verify Go2RTCManager skips it
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        busy_port = blocker.getsockname()[1]
+        orig_ports = (srv.GO2RTC_PORT, srv.GO2RTC_RTSP_PORT, srv.GO2RTC_WEBRTC_PORT)
+        try:
+            self.assertFalse(srv.Go2RTCManager._is_local_port_free(busy_port))
+            picked = srv.Go2RTCManager._pick_free_port(busy_port)
+            self.assertNotEqual(picked, busy_port)
+            self.assertTrue(srv.Go2RTCManager._is_local_port_free(picked))
+
+            srv.GO2RTC_PORT = busy_port
+            mgr = srv.Go2RTCManager()
+            api_p, rtsp_p, webrtc_p = mgr._select_available_ports()
+            self.assertNotEqual(api_p, busy_port)
+            self.assertEqual(srv.GO2RTC_PORT, api_p)
+            self.assertEqual(len({api_p, rtsp_p, webrtc_p}), 3)
+
+            # Go2RTCStreamRecorder must dynamically pick up the updated GO2RTC_PORT
+            rec = srv.Go2RTCStreamRecorder("cam_x", Path("/tmp/dummy.mp4"))
+            self.assertEqual(rec.port, api_p)
+        finally:
+            blocker.close()
+            srv.GO2RTC_PORT, srv.GO2RTC_RTSP_PORT, srv.GO2RTC_WEBRTC_PORT = orig_ports
+
+    def test_mpv_loader_uses_windows_fallback_dir_only_on_failure(self):
+        import tempfile
+        import mpv_player
+
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = Path(td)
+            (bin_dir / "libmpv-2.dll").write_bytes(b"fake")
+            fb_dir = bin_dir / "fallback"
+            fb_dir.mkdir()
+            (fb_dir / "vulkan-1.dll").write_bytes(b"fake")
+
+            added_dirs = []
+            calls = []
+
+            class _FakeLib:
+                def __getattr__(self, _name):
+                    class _Fn:
+                        argtypes = None
+                        restype = None
+                        def __call__(self, *a, **kw):
+                            return 0x00020006
+                    return _Fn()
+
+            def _fake_cdll(path):
+                calls.append((path, list(added_dirs)))
+                if str(fb_dir) in added_dirs:
+                    return _FakeLib()
+                raise FileNotFoundError("missing vulkan-1.dll")
+
+            orig_cache = mpv_player._LIB_CACHE
+            orig_path = os.environ.get("PATH", "")
+            try:
+                mpv_player._LIB_CACHE = None
+                with patch.object(mpv_player.platform, "system", return_value="Windows"), \
+                     patch.object(mpv_player.os, "add_dll_directory", side_effect=lambda d: added_dirs.append(d), create=True), \
+                     patch.object(mpv_player.ctypes, "CDLL", side_effect=_fake_cdll):
+                    lib = mpv_player._load_libmpv_unlocked(bin_dir)
+                self.assertIsNotNone(lib)
+                # First pass tried without fallback dir; fallback dir added only after failure
+                self.assertNotIn(str(fb_dir), calls[0][1])
+                self.assertIn(str(fb_dir), added_dirs)
+            finally:
+                mpv_player._LIB_CACHE = orig_cache
+                os.environ["PATH"] = orig_path
+
+    def test_first_run_no_account_hides_playback_drawer_and_restores_on_stream(self):
+        app = QApplication.instance() or QApplication([])
+        with patch.object(desktop.backend, "load_config", return_value={}), \
+             patch.object(desktop.backend, "save_config"), \
+             patch.object(desktop.MainWindow, "_start_engine"):
+            win = desktop.MainWindow()
+            try:
+                win.show()
+                app.processEvents()
+                self.assertTrue(win.playback_bar_visible)
+                self.assertTrue(win.playback_drawer.isHidden())
+
+                win.cameras = [{"stream_id": "cam_1", "did": "999", "name": "Cam 1", "base_url": "xiaomi://localhost?did=999"}]
+                win._add_stream("cam_1")
+                app.processEvents()
+                self.assertTrue(win.playback_drawer.isVisible())
+            finally:
+                win._closing = True
+                win._sd_poll_timer.stop()
+                win.close()
+                win.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -408,6 +408,109 @@ class Go2RTCManager:
         except Exception:
             return False
 
+    def _is_own_go2rtc_on_port(self, port: int) -> bool:
+        """Return True only if the go2rtc instance on `port` belongs to this CamDeck data dir."""
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api", timeout=0.35) as r:
+                if r.status != 200:
+                    return False
+                info = json.loads(r.read().decode("utf-8", errors="ignore"))
+            cfg_path = str(info.get("config_path") or "").strip()
+            if not cfg_path:
+                return False
+            try:
+                if GO2RTC_YAML.exists() and Path(cfg_path).exists():
+                    return os.path.samefile(cfg_path, str(GO2RTC_YAML))
+            except Exception:
+                pass
+            return os.path.normcase(os.path.realpath(cfg_path)) == os.path.normcase(
+                os.path.realpath(str(GO2RTC_YAML))
+            )
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_local_port_free(port: int, *, host: str = "127.0.0.1", check_udp: bool = False) -> bool:
+        """Check whether a local TCP (and optionally UDP) port can be bound without conflict."""
+        # Probe active TCP listeners on both 127.0.0.1 and wildcard 0.0.0.0 first.
+        probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe_sock.settimeout(0.05)
+            if probe_sock.connect_ex(("127.0.0.1", port)) == 0:
+                return False
+        except Exception:
+            pass
+        finally:
+            probe_sock.close()
+
+        bind_host = "127.0.0.1" if not host or host == "0.0.0.0" else host
+        tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                try:
+                    tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                except Exception:
+                    pass
+            tcp_sock.bind((bind_host, port))
+        except OSError:
+            return False
+        finally:
+            tcp_sock.close()
+
+        if check_udp:
+            udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                udp_sock.bind((bind_host, port))
+            except OSError:
+                return False
+            finally:
+                udp_sock.close()
+        return True
+
+    @classmethod
+    def _pick_free_port(
+        cls,
+        preferred: int,
+        *,
+        host: str = "127.0.0.1",
+        check_udp: bool = False,
+        exclude: Optional[set[int]] = None,
+    ) -> int:
+        blocked = exclude or set()
+        for cand in range(preferred, preferred + 65):
+            if cand in blocked:
+                continue
+            if cls._is_local_port_free(cand, host=host, check_udp=check_udp):
+                return cand
+        # Last resort: ask OS for an ephemeral port
+        for _ in range(16):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.bind(("127.0.0.1", 0))
+                cand = int(s.getsockname()[1])
+            finally:
+                s.close()
+            if cand not in blocked and cls._is_local_port_free(cand, host=host, check_udp=check_udp):
+                return cand
+        return preferred
+
+    def _select_available_ports(self) -> Tuple[int, int, int]:
+        global GO2RTC_PORT, GO2RTC_RTSP_PORT, GO2RTC_WEBRTC_PORT
+        orig = (GO2RTC_PORT, GO2RTC_RTSP_PORT, GO2RTC_WEBRTC_PORT)
+        used: set[int] = set()
+        api_p = self._pick_free_port(GO2RTC_PORT, host="127.0.0.1", check_udp=False, exclude=used)
+        used.add(api_p)
+        rtsp_p = self._pick_free_port(GO2RTC_RTSP_PORT, host=self.bind_host, check_udp=False, exclude=used)
+        used.add(rtsp_p)
+        webrtc_p = self._pick_free_port(GO2RTC_WEBRTC_PORT, host=self.bind_host, check_udp=True, exclude=used)
+        GO2RTC_PORT, GO2RTC_RTSP_PORT, GO2RTC_WEBRTC_PORT = api_p, rtsp_p, webrtc_p
+        if (api_p, rtsp_p, webrtc_p) != orig:
+            print(
+                f"[go2rtc] Port conflict detected on {orig}; "
+                f"using free local ports api={api_p} rtsp={rtsp_p} webrtc={webrtc_p}"
+            )
+        return api_p, rtsp_p, webrtc_p
+
     def supports_sd_playback(self) -> bool:
         try:
             with urllib.request.urlopen(
@@ -475,11 +578,17 @@ class Go2RTCManager:
         with self.lock:
             self.binary_path = self._resolve_binary_path()
             if self.is_ready():
-                if self.supports_sd_playback() and self._is_expected_win_binary_running():
-                    return
-                # Older go2rtc binary is holding port 1984 — upgrade it cleanly!
-                self._kill_all_go2rtc_unlocked()
+                if self._is_own_go2rtc_on_port(GO2RTC_PORT):
+                    if self.supports_sd_playback() and self._is_expected_win_binary_running():
+                        return
+                    # Older CamDeck go2rtc binary is holding our port — upgrade it cleanly!
+                    self._kill_all_go2rtc_unlocked()
+                else:
+                    # Another app (e.g. Home Assistant / Frigate) holds GO2RTC_PORT — never kill it;
+                    # fall back cleanly to free local ports below.
+                    print(f"[go2rtc] Port {GO2RTC_PORT} is used by another application; selecting fallback ports.")
             self.stop_unlocked()
+            self._select_available_ports()
             exe = self.ensure_binary()
             cfg = load_config()
             yaml_accounts = parse_go2rtc_xiaomi_yaml()
@@ -646,10 +755,10 @@ class Go2RTCStreamRecorder:
     mid-connect can never race with the writer or leave behind a 0-byte corrupt file.
     """
 
-    def __init__(self, stream_name: str, out_path: Path, port: int = GO2RTC_PORT) -> None:
+    def __init__(self, stream_name: str, out_path: Path, port: Optional[int] = None) -> None:
         self.stream_name = stream_name
         self.out_path = Path(out_path)
-        self.port = int(port)
+        self.port = int(GO2RTC_PORT if port is None else port)
         self._stop_ev = threading.Event()
         self.done_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None

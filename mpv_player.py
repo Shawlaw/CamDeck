@@ -237,6 +237,28 @@ def _load_libmpv_unlocked(bin_dir: Path) -> ctypes.CDLL:
         except Exception as exc:
             last_err = exc
 
+    # Windows fallback for older GPUs / VMs / 32-bit PCs lacking System32\vulkan-1.dll:
+    # Keep system GPU driver's vulkan-1.dll preferred (first pass above), and only enable
+    # bundled bin/fallback/vulkan-1.dll when initial load fails.
+    if lib is None and sys_name == "Windows":
+        fallback_dir = bin_dir / "fallback"
+        if fallback_dir.is_dir():
+            if hasattr(os, "add_dll_directory"):
+                try:
+                    _DLL_DIR_HANDLES.append(os.add_dll_directory(str(fallback_dir)))
+                except Exception:
+                    pass
+            os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + str(fallback_dir)
+            for path in candidates:
+                if os.path.isabs(path) and not os.path.exists(path):
+                    continue
+                try:
+                    lib = ctypes.CDLL(path)
+                    print(f"[mpv] Loaded {path} using bundled fallback DLLs from {fallback_dir}")
+                    break
+                except Exception as exc:
+                    last_err = exc
+
     if lib is None:
         _LIB_ERROR = f"无法加载 libmpv 动态库 ({last_err})"
         raise RuntimeError(_LIB_ERROR)

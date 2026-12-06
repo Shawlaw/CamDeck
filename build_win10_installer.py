@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Set
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 
 ROOT = Path(__file__).resolve().parent
 BUILD_DIR = ROOT / "build"
@@ -152,9 +152,12 @@ WINDOWS_SYSTEM_DLL_PREFIXES = (
     "authz", "setupapi", "wtsapi32", "d3d", "dxgi", "dwrite", "d2d1", "shcore",
     "cfgmgr32", "powrprof", "crypt32", "bcrypt", "secur32", "ncrypt", "ntdll",
     "rpcrt4", "comctl32", "uiautomationcore", "icuuc", "mscms", "avrt",
-    "opengl32", "wldap32", "avicap32", "iphlpapi", "normaliz", "vulkan-1",
+    "opengl32", "wldap32", "avicap32", "iphlpapi", "normaliz",
     "dnsapi",
 )
+
+VULKAN_RT_URL = "https://sdk.lunarg.com/sdk/download/1.4.363.0/windows/VulkanRT-X64-1.4.363.0-Components.zip"
+VULKAN_RT_ARCHIVE = CACHE_DIR / "VulkanRT-X64-1.4.363.0-Components.zip"
 
 
 @dataclass(frozen=True)
@@ -169,6 +172,7 @@ class ArchSpec:
     wheels_dir: Path
     mpv_cache_dir: Path
     mpv_archive: Path
+    vulkan_cache_dir: Path
     go2rtc_name: str
     go2rtc_build_target: str
     stage_dir: Path
@@ -190,6 +194,7 @@ ARCH_SPECS = {
         wheels_dir=CACHE_DIR / "wheels",
         mpv_cache_dir=CACHE_DIR / "mpv",
         mpv_archive=CACHE_DIR / "mpv-dev-x86_64.7z",
+        vulkan_cache_dir=CACHE_DIR / "vulkan_x64",
         go2rtc_name="go2rtc_sd4.exe",
         go2rtc_build_target="win",
         stage_dir=BUILD_DIR / "stage_win64",
@@ -209,6 +214,7 @@ ARCH_SPECS = {
         wheels_dir=CACHE_DIR / "wheels_win32",
         mpv_cache_dir=CACHE_DIR / "mpv_win32",
         mpv_archive=CACHE_DIR / "mpv-dev-i686.7z",
+        vulkan_cache_dir=CACHE_DIR / "vulkan_x86",
         go2rtc_name="go2rtc_win32.exe",
         go2rtc_build_target="win32",
         stage_dir=BUILD_DIR / "stage_win32",
@@ -309,6 +315,32 @@ def ensure_libmpv(spec: ArchSpec) -> Path:
     if not dll.exists():
         raise RuntimeError(f"Failed to extract libmpv-2.dll from {arc}")
     return dll
+
+
+def ensure_vulkan_fallback(spec: ArchSpec) -> Path:
+    """Cache official Khronos/LunarG Vulkan ICD Loader (Apache-2.0) as fallback for older Windows GPUs/VMs."""
+    dll = spec.vulkan_cache_dir / "vulkan-1.dll"
+    if dll.exists() and get_pe_machine(dll.read_bytes()) == spec.pe_machine:
+        print(f"[3b/6] Using cached vulkan-1.dll fallback ({spec.arch}): {dll}")
+        return dll
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    if not VULKAN_RT_ARCHIVE.exists():
+        print(f"[3b/6] Downloading {VULKAN_RT_URL} ...")
+        urllib.request.urlretrieve(VULKAN_RT_URL, VULKAN_RT_ARCHIVE)
+    spec.vulkan_cache_dir.mkdir(parents=True, exist_ok=True)
+    want_subdir = f"/{spec.arch}/vulkan-1.dll"
+    with zipfile.ZipFile(VULKAN_RT_ARCHIVE, "r") as zf:
+        for info in zf.infolist():
+            if info.filename.lower().endswith(want_subdir):
+                data = zf.read(info)
+                if get_pe_machine(data) != spec.pe_machine:
+                    raise RuntimeError(
+                        f"Unexpected PE arch in {info.filename}: {hex(get_pe_machine(data))} != {hex(spec.pe_machine)}"
+                    )
+                dll.write_bytes(data)
+                print(f"[3b/6] Extracted {info.filename} -> {dll}")
+                return dll
+    raise RuntimeError(f"Could not find {want_subdir} inside {VULKAN_RT_ARCHIVE}")
 
 
 def extract_trimmed_qt(spec: ArchSpec, site_packages: Path) -> None:
@@ -424,7 +456,10 @@ def verify_staged_payload(spec: ArchSpec) -> None:
     if wrong_arch:
         raise RuntimeError(f"PE architecture mismatch (expected {hex(spec.pe_machine)}): {wrong_arch}")
 
-    # 3. Verify all non-system PE DLL dependencies for Qt, shiboken, and libmpv
+    # 3. Verify all non-system PE DLL dependencies for Qt, shiboken, libmpv, and fallback DLLs
+    vk_fallback = stage_dir / "bin" / "fallback" / "vulkan-1.dll"
+    if not vk_fallback.exists():
+        raise RuntimeError(f"Missing fallback Vulkan loader in staged {spec.arch} package: {vk_fallback}")
     staged_dlls = {p.name.lower() for p in stage_dir.rglob("*.dll")}
     missing_dlls = set()
     check_files = (
@@ -432,7 +467,7 @@ def verify_staged_payload(spec: ArchSpec) -> None:
         + list((site_packages / spec.qt_pkg).rglob("*.dll"))
         + list((site_packages / spec.shiboken_pkg).rglob("*.pyd"))
         + list((site_packages / spec.shiboken_pkg).rglob("*.dll"))
-        + [stage_dir / "bin" / "libmpv-2.dll"]
+        + [stage_dir / "bin" / "libmpv-2.dll", vk_fallback]
     )
     for check_file in check_files:
         for imp in get_pe_imports(check_file.read_bytes()):
@@ -452,7 +487,7 @@ def verify_staged_payload(spec: ArchSpec) -> None:
     )
 
 
-def stage_payload(spec: ArchSpec, py_zip: Path, libmpv_dll: Path) -> None:
+def stage_payload(spec: ArchSpec, py_zip: Path, libmpv_dll: Path, vulkan_dll: Path) -> None:
     print(f"[4/6] Staging native Windows {spec.desc} payload ({spec.qt_pkg} + libmpv + go2rtc) ...")
     go2rtc_exe = ROOT / "bin" / spec.go2rtc_name
     if not go2rtc_exe.exists():
@@ -492,9 +527,10 @@ def stage_payload(spec: ArchSpec, py_zip: Path, libmpv_dll: Path) -> None:
         shutil.copytree(ROOT / "camdeck_ui", camdeck_ui_dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     else:
         camdeck_ui_dst.mkdir(parents=True, exist_ok=True)
-    (stage_dir / "bin").mkdir(parents=True, exist_ok=True)
+    (stage_dir / "bin" / "fallback").mkdir(parents=True, exist_ok=True)
     shutil.copy2(go2rtc_exe, stage_dir / "bin" / go2rtc_exe.name)
     shutil.copy2(libmpv_dll, stage_dir / "bin" / "libmpv-2.dll")
+    shutil.copy2(vulkan_dll, stage_dir / "bin" / "fallback" / "vulkan-1.dll")
 
     py_dir = stage_dir / "runtime" / "python"
     py_dir.mkdir(parents=True, exist_ok=True)
@@ -576,7 +612,8 @@ def build_arch(arch: str) -> list[Path]:
     spec = ARCH_SPECS[arch]
     py_zip = ensure_python_embed(spec)
     libmpv_dll = ensure_libmpv(spec)
-    stage_payload(spec, py_zip, libmpv_dll)
+    vulkan_dll = ensure_vulkan_fallback(spec)
+    stage_payload(spec, py_zip, libmpv_dll, vulkan_dll)
     exe_path = build_nsis_installer(spec)
     zip_path = build_portable_zip(spec)
 

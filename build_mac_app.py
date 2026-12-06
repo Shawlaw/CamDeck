@@ -2,7 +2,7 @@
 """
 Build a 100% self-contained macOS ARM64 application bundle & DMG:
   - dist/CamDeck.app
-  - dist/CamDeck-0.4.0-macOS-arm64.dmg
+  - dist/CamDeck-0.4.1-macOS-arm64.dmg
 
 Bundles inside CamDeck.app (zero external Homebrew / repo / venv dependency):
   - Compiled ARM64 Mach-O launcher (Contents/MacOS/CamDeck)
@@ -27,7 +27,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
 BUILD = ROOT / "build"
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 MIN_MACOS_VERSION = "14.0"
 APP_NAME = "CamDeck.app"
 APP_BUNDLE = DIST / APP_NAME
@@ -638,6 +638,18 @@ def build_dmg(bundle: Path, out_dmg: Path) -> None:
         stage = Path(td)
         shutil.copytree(bundle, stage / bundle.name, symlinks=True)
         os.symlink("/Applications", stage / "Applications")
+        guide_txt = (
+            f"CamDeck v{APP_VERSION} macOS 安装说明\n"
+            "====================================\n\n"
+            "1. 将 CamDeck.app 拖到旁边的 Applications（应用程序）文件夹。\n\n"
+            "2. 因为免费开源版未购买 Apple 公证签名，首次打开如果提示\n"
+            "   「已损坏，无法打开」或「无法验证开发者」，只需打开「终端」\n"
+            "   粘贴执行下面这一行命令即可正常打开：\n\n"
+            "   xattr -cr /Applications/CamDeck.app\n\n"
+            "开源主页与最新版下载：\n"
+            "https://github.com/lovemelong1/CamDeck\n"
+        )
+        (stage / "首次打开打不开看这里.txt").write_text(guide_txt, encoding="utf-8")
         if out_dmg.exists():
             out_dmg.unlink()
         run_quiet([
