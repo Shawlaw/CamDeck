@@ -78,7 +78,7 @@
 |---|---|---|
 | **Windows 10 / 11 (64 位 x64)** | `CamDeck-0.4.2-Win10-x64-Setup.exe`<br>`CamDeck-0.4.2-Win10-x64-Portable.zip` | 主力推荐，Qt6 + 64 位硬解，安装版或绿色便携版（内置老显卡/无 Vulkan 兜底库） |
 | **Windows 10 / 11 (32 位 x86)** | `CamDeck-0.4.2-Win10-x86-Setup.exe`<br>`CamDeck-0.4.2-Win10-x86-Portable.zip` | 适配 32 位 Windows 10 / 11 电脑（Qt5 + 32 位硬解，零依赖） |
-| **macOS (Apple Silicon)** | `CamDeck-0.4.2-macOS-arm64.dmg` | Apple Silicon 独立版（仅适配当前最新 macOS；旧系统可从源码运行） |
+| **macOS 15+ (Apple Silicon)** | `CamDeck-0.4.2-macOS-arm64.dmg` | Apple Silicon 独立版（支持 macOS 15 Sequoia 及以上全系系统；更早系统可从源码运行） |
 
 ### Windows 首次运行提示
 免费开源版未购买商业代码签名证书，首次运行 `Setup.exe` 时若 Windows Defender SmartScreen 弹出「Windows 已保护你的电脑」，点击 **「更多信息」→「仍要运行」** 即可（也可先核对 Release 里的 `SHA256SUMS.txt` 校验值或直接自行从源码编译）。
