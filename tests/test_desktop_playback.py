@@ -401,18 +401,26 @@ class InlinePlaybackTests(unittest.TestCase):
             self.assertEqual(tile.player.properties["demuxer-lavf-probesize"], "32768")
             self.assertEqual(tile.player.properties["vd-lavc-threads"], "1")
             self.assertEqual(tile.player.properties["hwdec"], "d3d11va,dxva2,auto-safe")
+            self.assertEqual(tile.player.properties["cache"], "no")
+            self.assertEqual(tile.player.properties["video-latency-hacks"], "yes")
 
             tile.load_sd_source("rtsp://127.0.0.1:8554/pb_test", 1)
             self.assertEqual(tile.player.properties["demuxer-lavf-analyzeduration"], "0.25")
             self.assertEqual(tile.player.properties["demuxer-lavf-probesize"], "131072")
             self.assertEqual(tile.player.properties["vd-lavc-threads"], "1")
             self.assertEqual(tile.player.properties["hwdec"], "auto-copy")
+            self.assertEqual(tile.player.properties["cache"], "no")
+            self.assertEqual(tile.player.properties["video-latency-hacks"], "yes")
 
             tile.load_sd_source("rtsp://127.0.0.1:8554/pb_test_16x", 16)
             self.assertEqual(tile.player.properties["demuxer-lavf-analyzeduration"], "0.1")
             self.assertEqual(tile.player.properties["demuxer-lavf-probesize"], "32768")
             self.assertEqual(tile.player.properties["vd-lavc-threads"], "1")
             self.assertEqual(tile.player.properties["hwdec"], "auto-copy")
+            self.assertEqual(tile.player.properties["cache"], "yes")
+            self.assertEqual(tile.player.properties["cache-secs"], "0.5")
+            self.assertEqual(tile.player.properties["demuxer-readahead-secs"], "0.35")
+            self.assertEqual(tile.player.properties["video-latency-hacks"], "no")
 
             # Simplified UI: no duplicate speed/fit/smart/max buttons, theme toggle in top-right, visible version label
             self.assertFalse(hasattr(self.window.playback_drawer, "sd_speed_btn"))

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -92,14 +93,14 @@ type fakeConn struct {
 	idx int
 }
 
-func (f *fakeConn) Protocol() string                              { return "fake" }
-func (f *fakeConn) Version() string                               { return "fake" }
-func (f *fakeConn) ReadCommand() (uint32, []byte, error)          { return 0, nil, io.EOF }
-func (f *fakeConn) WriteCommand(uint32, []byte) error             { return nil }
-func (f *fakeConn) WritePacket([]byte, []byte) error              { return nil }
-func (f *fakeConn) RemoteAddr() net.Addr                          { return &net.TCPAddr{} }
-func (f *fakeConn) SetDeadline(time.Time) error                   { return nil }
-func (f *fakeConn) Close() error                                  { return nil }
+func (f *fakeConn) Protocol() string                     { return "fake" }
+func (f *fakeConn) Version() string                      { return "fake" }
+func (f *fakeConn) ReadCommand() (uint32, []byte, error) { return 0, nil, io.EOF }
+func (f *fakeConn) WriteCommand(uint32, []byte) error    { return nil }
+func (f *fakeConn) WritePacket([]byte, []byte) error     { return nil }
+func (f *fakeConn) RemoteAddr() net.Addr                 { return &net.TCPAddr{} }
+func (f *fakeConn) SetDeadline(time.Time) error          { return nil }
+func (f *fakeConn) Close() error                         { return nil }
 func (f *fakeConn) ReadPacket() ([]byte, []byte, error) {
 	if f.idx >= len(f.packets) {
 		return nil, nil, io.EOF
@@ -605,5 +606,84 @@ func TestDualChannelSDTimelineAndPlaybackPayloads(t *testing.T) {
 	want2 := `{"sessionid":1796550018,"starttime":[1796550018],"endtime":[0],"offset":[12],"speed":[4],"channel":[10],"avchannelmerge":1,"autoswitchtolive":1}`
 	if got := string(dec2[4:]); got != want2 {
 		t.Fatalf("ch2 playback json=%s, want %s", got, want2)
+	}
+}
+
+func TestFastForwardWallClockPacingEliminatesGopFreezes(t *testing.T) {
+	vcodec := &core.Codec{Name: core.CodecH265, ClockRate: 90000}
+	vmedia := &core.Media{Kind: core.KindVideo, Codecs: []*core.Codec{vcodec}}
+	receiver := core.NewReceiver(vmedia, vcodec)
+
+	var rtpTS []uint32
+	var mu sync.Mutex
+	var ready atomic.Bool
+	ready.Store(true)
+	sender := core.NewSender(vmedia, vcodec)
+	sender.Ready = ready.Load
+	sender.Handler = func(pkt *core.Packet) {
+		mu.Lock()
+		rtpTS = append(rtpTS, pkt.Timestamp)
+		mu.Unlock()
+	}
+	sender.Bind(receiver)
+	sender.Start()
+	t.Cleanup(sender.Close)
+
+	p := &Producer{Connection: core.Connection{Receivers: []*core.Receiver{receiver}}}
+	p.isPlayback.Store(true)
+	p.speed.Store(4)
+
+	keyPayload := []byte{0, 0, 0, 1, h265.NALUTypeIFrame << 1, 1, 0xAF}
+	pPayload := []byte{0, 0, 0, 1, 1 << 1, 1, 0xAA}
+	var audioTS uint32
+
+	// Simulate Chuangmi 4x GOP-skipping stream: steady 40ms arrival, 50ms raw TS in-GOP, +4000ms jump at GOP boundary
+	rawTS := uint64(10000)
+	for i := 0; i < 12; i++ {
+		if i > 0 {
+			time.Sleep(40 * time.Millisecond)
+		}
+		payload := pPayload
+		if i == 0 || i == 6 {
+			payload = keyPayload
+			if i == 6 {
+				rawTS += 4000 // +4s recording skip at GOP jump!
+			}
+		} else {
+			rawTS += 50
+		}
+		p.dispatchPacket(&Packet{
+			CodecID:    codecH265,
+			Payload:    payload,
+			TimestampS: 1796570000 + uint32(rawTS/1000),
+			Timestamp:  rawTS,
+		}, &audioTS)
+	}
+
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(rtpTS)
+		mu.Unlock()
+		if n >= 12 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(rtpTS) != 12 {
+		t.Fatalf("expected 12 video packets, got %d", len(rtpTS))
+	}
+	if !p.ffHasPFrames {
+		t.Fatal("expected ffHasPFrames=true after continuous P-frames")
+	}
+	// Verify NO giant 500ms-1000ms PTS jump at the GOP boundary (i=6) and smooth ~40ms cadence
+	for i := 1; i < len(rtpTS); i++ {
+		deltaMS := float64(rtpTS[i]-rtpTS[i-1]) / 90.0
+		if deltaMS < 15.0 || deltaMS > 100.0 {
+			t.Fatalf("frame %d dPTS=%.1fms out of smooth [15..100]ms range (GOP freeze bug!)", i, deltaMS)
+		}
 	}
 }

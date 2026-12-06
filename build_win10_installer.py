@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Set
 
-APP_VERSION = "0.4.3"
+APP_VERSION = "0.4.4"
 
 ROOT = Path(__file__).resolve().parent
 BUILD_DIR = ROOT / "build"

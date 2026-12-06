@@ -109,6 +109,15 @@ final class IOSAppStore: ObservableObject {
     @Published var showLoginSheet: Bool = false
     @Published var showCameraPicker: Bool = false
 
+    // Official Xiaomi Web + QR long-polling login state
+    @Published var qrLoginLoading: Bool = false
+    @Published var qrImage: UIImage? = nil
+    @Published var qrLoginURL: URL? = nil
+    @Published var qrStatusText: String = ""
+    @Published var qrErrorText: String = ""
+    @Published var showXiaomiWebAuth: Bool = false
+    private var qrPollTask: Task<Void, Never>? = nil
+
     let go2rtcPort = 1984
     let rtspPort = 8554
     let go2rtc = Go2RTCClient(port: 1984, rtspPort: 8554)
@@ -523,9 +532,11 @@ final class IOSAppStore: ObservableObject {
                     online: true,
                     baseURL: rawURL,
                     subtype: "sd",
-                    rtspURL: "rtsp://127.0.0.1:\(rtspPort)/\(sid)"
+                    rtspURL: "rtsp://127.0.0.1:\(rtspPort)/\(sid)",
+                    baseName: name
                 ))
             }
+            loaded = CamDeckDualLens.expand(loaded, rtspPort: rtspPort)
 
             // Pick up to 4 online non-doorbell cameras for the live wall; doorbells open recorded clips on tap.
             let liveOnly = loaded.filter { !$0.isDoorbell }
@@ -1273,7 +1284,7 @@ final class IOSAppStore: ObservableObject {
                 self.sdTelemetry = t
             }
         }
-        sdPlayer.start(url: go2rtc.rtspURL(for: streamName), keepLastFrame: hadPrevious)
+        sdPlayer.start(url: go2rtc.rtspURL(for: streamName), keepLastFrame: hadPrevious, pacedPlayback: validSpeed >= 4)
 
         // Poll engine playback position every 700ms to keep timeline cursor synced
         let did = cam.did
@@ -1484,7 +1495,7 @@ final class IOSAppStore: ObservableObject {
             unmutedStream = sid
         }
         syncAudioPlayers()
-        p.start(url: go2rtc.rtspURL(for: streamName), keepLastFrame: true)
+        p.start(url: go2rtc.rtspURL(for: streamName), keepLastFrame: true, pacedPlayback: validSpeed >= 4)
 
         let did = cam.did
         inlineSDPollTasks[sid] = Task { [weak self] in
@@ -1591,6 +1602,169 @@ final class IOSAppStore: ObservableObject {
     }
 
     // MARK: - Account Login & Config
+
+    private static let xiaomiQRUserAgent = "APP/com.xiaomi.mihome APPV/6.0.103 iosPassportSDK/3.9.0 iOS/14.4 miHSTS"
+
+    private static func stripXiaomiPrefix(_ text: String) -> String {
+        let prefix = "&&&START&&&"
+        return text.hasPrefix(prefix) ? String(text.dropFirst(prefix.count)) : text
+    }
+
+    func cancelXiaomiOfficialLogin() {
+        qrPollTask?.cancel()
+        qrPollTask = nil
+        qrLoginLoading = false
+        showXiaomiWebAuth = false
+    }
+
+    func startXiaomiOfficialLogin() {
+        qrPollTask?.cancel()
+        qrPollTask = nil
+        qrLoginLoading = true
+        qrErrorText = ""
+        qrStatusText = "正在向小米官方申请登录会话…"
+        qrImage = nil
+        qrLoginURL = nil
+
+        qrPollTask = Task { [weak self] in
+            guard let self else { return }
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 70
+            cfg.timeoutIntervalForResource = 260
+            let session = URLSession(configuration: cfg)
+            defer { session.invalidateAndCancel() }
+
+            let alphabet = Array("abcdefghijklmnopqrstuvwxyz0123456789")
+            let deviceID = String((0..<16).map { _ in alphabet.randomElement()! })
+
+            var comps = URLComponents(string: "https://account.xiaomi.com/longPolling/loginUrl")!
+            comps.queryItems = [
+                URLQueryItem(name: "_group", value: "DEFAULT"),
+                URLQueryItem(name: "_qrsize", value: "280"),
+                URLQueryItem(name: "qs", value: "?sid=xiaomiio&_json=true"),
+                URLQueryItem(name: "bizDeviceType", value: ""),
+                URLQueryItem(name: "callback", value: "https://sts.api.io.mi.com/sts"),
+                URLQueryItem(name: "_hasLogo", value: "false"),
+                URLQueryItem(name: "theme", value: ""),
+                URLQueryItem(name: "sid", value: "xiaomiio"),
+                URLQueryItem(name: "needTheme", value: "false"),
+                URLQueryItem(name: "showActiveX", value: "false"),
+                URLQueryItem(name: "serviceParam", value: "{\"checkSafePhone\":false,\"checkSafeAddress\":false,\"lsrp_score\":0.0}"),
+                URLQueryItem(name: "_locale", value: "zh_CN"),
+                URLQueryItem(name: "_sign", value: ""),
+                URLQueryItem(name: "_dc", value: String(Int64(Date().timeIntervalSince1970 * 1000))),
+            ]
+
+            guard let url = comps.url else {
+                self.qrLoginLoading = false
+                self.qrErrorText = "无法构建小米登录地址"
+                return
+            }
+
+            var req = URLRequest(url: url, timeoutInterval: 15)
+            req.setValue(Self.xiaomiQRUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue("deviceId=\(deviceID); sdkVersion=3.9", forHTTPHeaderField: "Cookie")
+
+            let lpURLString: String
+            let qrURLString: String
+            let loginURLString: String
+            do {
+                let (data, resp) = try await session.data(for: req)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                    self.qrLoginLoading = false
+                    self.qrErrorText = "小米登录服务暂不可用"
+                    return
+                }
+                let raw = Self.stripXiaomiPrefix(String(data: data, encoding: .utf8) ?? "")
+                guard let jsonData = raw.data(using: .utf8),
+                      let obj = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+                      (obj["code"] as? Int) == 0 else {
+                    self.qrLoginLoading = false
+                    self.qrErrorText = "创建小米登录会话失败"
+                    return
+                }
+                qrURLString = obj["qr"] as? String ?? ""
+                loginURLString = obj["loginUrl"] as? String ?? ""
+                lpURLString = obj["lp"] as? String ?? ""
+            } catch {
+                if Task.isCancelled { return }
+                self.qrLoginLoading = false
+                self.qrErrorText = "连接小米官方服务失败：\(error.localizedDescription)"
+                return
+            }
+
+            guard !lpURLString.isEmpty, let lpURL = URL(string: lpURLString) else {
+                self.qrLoginLoading = false
+                self.qrErrorText = "小米返回会话缺少轮询地址"
+                return
+            }
+
+            var fetchedImage: UIImage? = nil
+            if let qURL = URL(string: qrURLString), !qrURLString.isEmpty {
+                var qReq = URLRequest(url: qURL, timeoutInterval: 10)
+                qReq.setValue(Self.xiaomiQRUserAgent, forHTTPHeaderField: "User-Agent")
+                if let (imgData, _) = try? await session.data(for: qReq) {
+                    fetchedImage = UIImage(data: imgData)
+                }
+            }
+            if Task.isCancelled { return }
+
+            self.qrImage = fetchedImage
+            self.qrLoginURL = URL(string: loginURLString)
+            self.qrLoginLoading = false
+            self.qrStatusText = "等待在小米官方页确认授权或扫码…"
+
+            let deadline = Date().timeIntervalSince1970 + 240
+            while !Task.isCancelled && Date().timeIntervalSince1970 < deadline {
+                do {
+                    var lpReq = URLRequest(url: lpURL, timeoutInterval: 65)
+                    lpReq.setValue(Self.xiaomiQRUserAgent, forHTTPHeaderField: "User-Agent")
+                    let (data, _) = try await session.data(for: lpReq)
+                    let raw = Self.stripXiaomiPrefix(String(data: data, encoding: .utf8) ?? "")
+                    guard let jsonData = raw.data(using: .utf8),
+                          let obj = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        continue
+                    }
+                    let code = obj["code"] as? Int ?? -1
+                    if code == 0 {
+                        let uid = "\(obj["userId"] ?? "")"
+                        let pt = obj["passToken"] as? String ?? ""
+                        if !uid.isEmpty && !pt.isEmpty {
+                            self.showXiaomiWebAuth = false
+                            await self.saveTokenAccount(uid: uid, passToken: pt)
+                            return
+                        }
+                        self.qrErrorText = "授权成功但未返回完整凭证，请重试"
+                        return
+                    }
+                    if code == 70016 || code == 70022 || code == 87001 {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        continue
+                    }
+                    let desc = obj["desc"] as? String ?? ""
+                    if desc.lowercased().contains("timeout") {
+                        continue
+                    }
+                    self.showXiaomiWebAuth = false
+                    self.qrErrorText = desc.isEmpty ? "登录失败 (code=\(code))" : desc
+                    return
+                } catch {
+                    if Task.isCancelled { return }
+                    let nsErr = error as NSError
+                    if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorTimedOut {
+                        continue
+                    }
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                }
+            }
+            if !Task.isCancelled {
+                self.showXiaomiWebAuth = false
+                self.qrStatusText = ""
+                self.qrErrorText = "会话已过期，请点击刷新重试"
+            }
+        }
+    }
 
     func saveTokenAccount(uid: String, passToken: String) async {
         let trimmedUID = uid.trimmingCharacters(in: .whitespacesAndNewlines)

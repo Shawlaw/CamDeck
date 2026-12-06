@@ -500,7 +500,7 @@ struct SidebarView: View {
                         .font(.system(size: 9.5, design: .monospaced))
                         .foregroundColor(.white.opacity(0.32))
                 }
-                Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0")")
+                Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.4")")
                     .font(.system(size: 9.5, design: .monospaced))
                     .foregroundColor(.white.opacity(0.38))
             }

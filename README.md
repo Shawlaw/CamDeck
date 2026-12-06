@@ -71,7 +71,7 @@
   - `Ctrl + 左键拖动`：多宫格下直接拖动交换画面位置；双击任意画面单屏放大或还原
 - **悬浮云台摇杆与外网远程查看**：支持局域网低延迟直连云台控制；外出使用蜂窝网络或异地 Wi-Fi 时自动通过 P2P 打洞与云中继远程连接家中摄像机。
 - **回看与录制**：
-  - **常驻底部 SD 卡时间轴**：默认常驻底部直接拖拽快寻与点击跳转，支持按天切换、缩放、`1× / 4× / 16×` 倍速与一键「实时」回播。
+  - **常驻底部 SD 卡时间轴**：默认常驻底部直接拖拽快寻与点击跳转，支持按天切换、缩放、`1× / 4× / 16×` 倍速与一键「实时」回播；`v0.4.4+` 引擎采用壁钟锁相环（EMA+PLL）平滑 PTS 节拍并配合播放器硬件定时缓冲，彻底消除 4× / 16× 倍速在 GOP 跳段处的周期性冻结与跳帧。
   - **门铃与云端事件录像**：支持叮零门铃/猫眼及小米摄像头云端事件分页拉取、缩略图解密预览与全平台 HEVC 播放（附 [门铃云端录像定时导出文档](docs/doorbell_cloud_video_export_guide.md)）。
   - **本地录像与截图**：零转码直录原画质 MP4，支持一键按原分辨率截图。
 - **平台支持与实测数据**：
@@ -91,9 +91,9 @@
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| **Windows 10 / 11 (64 位 x64)** | `CamDeck-0.4.3-Win10-x64-Setup.exe`<br>`CamDeck-0.4.3-Win10-x64-Portable.zip` | 64 位推荐，Qt6 + 64 位硬解；便携版解压后直接双击 `CamDeck.exe` 即可运行（内置老显卡/无 Vulkan 兜底库） |
-| **Windows 10 / 11 (32 位 x86)** | `CamDeck-0.4.3-Win10-x86-Setup.exe`<br>`CamDeck-0.4.3-Win10-x86-Portable.zip` | 适配 32 位 Windows 10 / 11 电脑（Qt5 + 32 位硬解，便携版解压双击 `CamDeck.exe` 即用） |
-| **macOS 15+ (Apple Silicon)** | `CamDeck-0.4.3-macOS-arm64.dmg` | Apple Silicon 独立版（支持 macOS 15 Sequoia 及以上全系系统；更早系统可从源码运行） |
+| **Windows 10 / 11 (64 位 x64)** | `CamDeck-0.4.4-Win10-x64-Setup.exe`<br>`CamDeck-0.4.4-Win10-x64-Portable.zip` | 64 位推荐，Qt6 + 64 位硬解；便携版解压后直接双击 `CamDeck.exe` 即可运行（内置老显卡/无 Vulkan 兜底库） |
+| **Windows 10 / 11 (32 位 x86)** | `CamDeck-0.4.4-Win10-x86-Setup.exe`<br>`CamDeck-0.4.4-Win10-x86-Portable.zip` | 适配 32 位 Windows 10 / 11 电脑（Qt5 + 32 位硬解，便携版解压双击 `CamDeck.exe` 即用） |
+| **macOS 15+ (Apple Silicon)** | `CamDeck-0.4.4-macOS-arm64.dmg` | Apple Silicon 独立版（支持 macOS 15 Sequoia 及以上全系系统；更早系统可从源码运行） |
 
 ### Windows 首次运行提示
 免费开源版未购买商业代码签名证书，首次运行 `Setup.exe` 时若 Windows Defender SmartScreen 弹出「Windows 已保护你的电脑」，点击 **「更多信息」→「仍要运行」** 即可（也可先核对 Release 里的 `SHA256SUMS.txt` 校验值或直接自行从源码编译）。

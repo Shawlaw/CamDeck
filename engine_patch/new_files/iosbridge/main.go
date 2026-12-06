@@ -14,6 +14,7 @@ import (
 	"github.com/AlexxIT/go2rtc/internal/api"
 	"github.com/AlexxIT/go2rtc/internal/app"
 	"github.com/AlexxIT/go2rtc/internal/mjpeg"
+	"github.com/AlexxIT/go2rtc/internal/onvif"
 	"github.com/AlexxIT/go2rtc/internal/rtsp"
 	"github.com/AlexxIT/go2rtc/internal/streams"
 	"github.com/AlexxIT/go2rtc/internal/xiaomi"
@@ -43,6 +44,7 @@ func Go2RTCStart(configPath *C.char) C.int {
 		api.Init()
 		streams.Init()
 		rtsp.Init()
+		onvif.Init()
 		mjpeg.Init()
 		xiaomi.Init()
 	})

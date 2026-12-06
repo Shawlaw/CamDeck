@@ -1,4 +1,5 @@
 import AVKit
+import SafariServices
 import SwiftUI
 import UIKit
 
@@ -1213,13 +1214,152 @@ struct IOSContentView: View {
 
 // MARK: - Login & Playback Sheets
 
+private struct IOSSafariAuthSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let vc = SFSafariViewController(url: url)
+        vc.dismissButtonStyle = .close
+        vc.preferredBarTintColor = UIColor(red: 0.10, green: 0.11, blue: 0.13, alpha: 1.0)
+        vc.preferredControlTintColor = UIColor(red: 0.41, green: 0.60, blue: 1.0, alpha: 1.0)
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
+}
+
+private struct IOSXiaomiAuthSection: View {
+    @ObservedObject var store: IOSAppStore
+    @Binding var loginTab: Int
+    @Binding var uid: String
+    @Binding var token: String
+    var onSubmitManual: () -> Void
+
+    var body: some View {
+        Section("登录小米账号") {
+            Picker("登录方式", selection: $loginTab) {
+                Text("本机一键登录").tag(0)
+                Text("扫码登录").tag(1)
+                Text("手动 Token").tag(2)
+            }
+            .pickerStyle(.segmented)
+
+            if loginTab == 0 {
+                webTab
+            } else if loginTab == 1 {
+                qrTab
+            } else {
+                manualTab
+            }
+
+            if loginTab != 2 {
+                statusFooter
+            }
+        }
+    }
+
+    private var webTab: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("点击下方按钮在系统安全浏览器中打开小米官方 account.xiaomi.com 授权页，登录并点击「确认登录」即可自动同步摄像机，密码绝不经过任何第三方服务器。")
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            if store.qrLoginLoading {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(store.qrStatusText.isEmpty ? "正在准备小米官方授权页…" : store.qrStatusText)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 6)
+            } else {
+                Button {
+                    if store.qrLoginURL != nil {
+                        store.showXiaomiWebAuth = true
+                    } else {
+                        store.startXiaomiOfficialLogin()
+                    }
+                } label: {
+                    Label("打开小米官方登录页", systemImage: "lock.shield.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(store.qrLoginURL == nil)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var qrTab: some View {
+        VStack(spacing: 10) {
+            Text("适合 iPad 或使用另一台手机的米家 / 浏览器扫码")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+            ZStack {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color.white)
+                    .frame(width: 200, height: 200)
+                if store.qrLoginLoading {
+                    ProgressView().tint(.blue)
+                } else if let img = store.qrImage {
+                    Image(uiImage: img)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 180, height: 180)
+                } else {
+                    Image(systemName: "qrcode")
+                        .font(.system(size: 48))
+                        .foregroundColor(.gray)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
+    }
+
+    @ViewBuilder
+    private var manualTab: some View {
+        TextField("小米 User ID", text: $uid)
+            .keyboardType(.numberPad)
+        SecureField("passToken (V1:...)", text: $token)
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+        Button("保存并加载") {
+            onSubmitManual()
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private var statusFooter: some View {
+        if !store.qrErrorText.isEmpty {
+            Text(store.qrErrorText)
+                .font(.caption)
+                .foregroundColor(.red)
+        } else if !store.qrStatusText.isEmpty && !store.qrLoginLoading {
+            Text(store.qrStatusText)
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+        Button {
+            store.startXiaomiOfficialLogin()
+        } label: {
+            Label("刷新登录会话 / 二维码", systemImage: "arrow.clockwise")
+                .font(.caption)
+                .frame(maxWidth: .infinity)
+        }
+    }
+}
+
 struct IOSLoginSheet: View {
     @ObservedObject var store: IOSAppStore
+    @State private var loginTab = 0 // 0 = Official Web, 1 = QR Code, 2 = Manual Token
     @State private var uid = ""
     @State private var token = ""
-    @FocusState private var focusedField: Field?
-
-    private enum Field { case uid, token }
 
     private let regions: [(code: String, label: String)] = [
         ("cn", "中国大陆 (CN)"),
@@ -1233,22 +1373,15 @@ struct IOSLoginSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("添加小米账号") {
-                    TextField("小米 User ID", text: $uid)
-                        .keyboardType(.numberPad)
-                        .focused($focusedField, equals: .uid)
-                    SecureField("passToken (V1:...)", text: $token)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .focused($focusedField, equals: .token)
-                }
-                Section {
-                    Button("保存并加载") {
-                        focusedField = nil
+                IOSXiaomiAuthSection(
+                    store: store,
+                    loginTab: $loginTab,
+                    uid: $uid,
+                    token: $token,
+                    onSubmitManual: {
                         Task { await store.saveTokenAccount(uid: uid, passToken: token) }
                     }
-                    .frame(maxWidth: .infinity)
-                }
+                )
                 Section("播放与省电") {
                     Toggle(isOn: Binding(
                         get: { store.smartQuality },
@@ -1312,7 +1445,7 @@ struct IOSLoginSheet: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("CamDeck v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0")")
+                        Text("CamDeck v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.4")")
                             .foregroundColor(.secondary)
                             .font(.system(.subheadline, design: .monospaced))
                     }
@@ -1324,9 +1457,19 @@ struct IOSLoginSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { store.showLoginSheet = false }
                 }
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("完成") { focusedField = nil }
+            }
+            .onAppear {
+                if store.qrLoginURL == nil && !store.qrLoginLoading {
+                    store.startXiaomiOfficialLogin()
+                }
+            }
+            .onDisappear {
+                store.cancelXiaomiOfficialLogin()
+            }
+            .sheet(isPresented: $store.showXiaomiWebAuth) {
+                if let url = store.qrLoginURL {
+                    IOSSafariAuthSheet(url: url)
+                        .ignoresSafeArea()
                 }
             }
         }

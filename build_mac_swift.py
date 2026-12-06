@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -43,6 +44,11 @@ def main() -> None:
     if logo_png.exists():
         build_icns(logo_png, res_dir / "AppIcon.icns")
 
+    dev_root_xml = (
+        f"    <key>ImiProjectRoot</key>\n    <string>{ROOT}</string>\n"
+        if os.environ.get("CAMDECK_DEV_ROOT") == "1"
+        else ""
+    )
     info_plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -54,22 +60,22 @@ def main() -> None:
     <key>CFBundleIdentifier</key>
     <string>com.camdeck.app</string>
     <key>CFBundleVersion</key>
-    <string>0.4.3</string>
+    <string>0.4.4</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.4.3</string>
+    <string>0.4.4</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>
     <string>CamDeck</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
+    <key>ITSAppUsesNonExemptEncryption</key>
+    <false/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>CamDeck 需要访问本地局域网以直连您的小米/创米摄像机实时视频流。</string>
-    <key>ImiProjectRoot</key>
-    <string>{ROOT}</string>
-</dict>
+    <string>CamDeck 需要访问本地局域网以发现并连接局域网摄像机（RTSP / ONVIF / 智能摄像机）实时视频流。</string>
+{dev_root_xml}</dict>
 </plist>
 """
     (contents / "Info.plist").write_text(info_plist, encoding="utf-8")

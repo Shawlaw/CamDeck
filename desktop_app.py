@@ -74,10 +74,10 @@ if str(BASE_DIR) not in sys.path:
 
 IS_MAC = platform.system() == "Darwin"
 IS_WIN = platform.system() == "Windows"
-DISPLAY_VERSION = "0.4.2"
+DISPLAY_VERSION = "0.4.4"
 _ARCH_LABEL = ("32位" if struct.calcsize("P") == 4 else "64位") if IS_WIN else ("macOS" if IS_MAC else "Linux")
 _MONO_FONT = "'Menlo'" if IS_MAC else "'Consolas','SF Mono','Menlo',monospace"
-APP_VERSION = "0.4.3"
+APP_VERSION = "0.4.4"
 # Xiaomi MISS hardware playback natively supports 1x (with audio), 4x, and 16x across camera models.
 PLAYBACK_SPEEDS = (1, 4, 16)
 
@@ -3520,14 +3520,26 @@ class CameraTileWidget(QFrame):
             self.player.set_property("demuxer-lavf-analyzeduration", "0.1")
             self.player.set_property("demuxer-lavf-probesize", "32768")
             self.player.set_property("vd-lavc-threads", "1")
+            # Give fast-forward SD playback a small 350ms jitter buffer and disable
+            # aggressive frame-drop latency hacks so Wi-Fi/P2P burst jitter glides smoothly.
+            self.player.set_property("cache", "yes")
+            self.player.set_property("cache-secs", "0.5")
+            self.player.set_property("demuxer-readahead-secs", "0.35")
+            self.player.set_property("video-latency-hacks", "no")
         elif is_sd:
             self.player.set_property("demuxer-lavf-analyzeduration", "0.25")
             self.player.set_property("demuxer-lavf-probesize", "131072")
             self.player.set_property("vd-lavc-threads", "1")
+            self.player.set_property("cache", "no")
+            self.player.set_property("demuxer-readahead-secs", "0.2")
+            self.player.set_property("video-latency-hacks", "yes")
         else:
             self.player.set_property("demuxer-lavf-analyzeduration", "0.1")
             self.player.set_property("demuxer-lavf-probesize", "32768")
             self.player.set_property("vd-lavc-threads", "1")
+            self.player.set_property("cache", "no")
+            self.player.set_property("demuxer-readahead-secs", "0.2")
+            self.player.set_property("video-latency-hacks", "yes")
         now = time.time()
         self._connect_started_at = now
         self._phase_started_at = now

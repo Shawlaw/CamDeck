@@ -120,6 +120,15 @@ final class RTSPStreamPlayer: @unchecked Sendable {
     private var currentWidth: Int = 0
     private var currentHeight: Int = 0
 
+    // Hardware CMTimebase PTS pacing for >=4x fast-forward SD playback (absorbs 200ms+ SD seek bursts)
+    private var pacedPlayback: Bool = false
+    private var pacedTimebase: CMTimebase?
+    private var pacedHasRTPTS: Bool = false
+    private var pacedLastRTPTS: UInt32 = 0
+    private var pacedAccum90k: Int64 = 0
+    private var pacedFrameCount: Int = 0
+    private let pacedTargetBuffer90k: Int64 = 19_800 // 220ms jitter cushion at 90kHz
+
     // Optional zero-CPU passthrough MP4 recording via AVAssetWriter
     private struct GOPSample {
         let sample: CMSampleBuffer
@@ -193,7 +202,7 @@ final class RTSPStreamPlayer: @unchecked Sendable {
         }
     }
 
-    func start(url: String, keepLastFrame: Bool = false) {
+    func start(url: String, keepLastFrame: Bool = false, pacedPlayback: Bool = false) {
         stateLock.lock()
         generation &+= 1
         let myGen = generation
@@ -208,14 +217,19 @@ final class RTSPStreamPlayer: @unchecked Sendable {
 
         queue.async { [weak self] in
             guard let self else { return }
+            let pacingChanged = (self.pacedPlayback != pacedPlayback)
+            self.pacedPlayback = pacedPlayback
+            if !pacedPlayback {
+                self.clearPacedTimebase()
+            }
             if keepLastFrame && self.hasEverDisplayedFrame {
-                // Keep the previous decoded frame cleanly visible during quality/audio switches
+                // Keep the previous decoded frame cleanly visible during quality/audio/speed switches
                 // and flush the layer queue right before the new format's first IDR arrives.
                 self.silentSwitchActive = true
                 self.needsFlushBeforeNextFrame = true
             } else {
                 self.silentSwitchActive = false
-                self.needsFlushBeforeNextFrame = false
+                self.needsFlushBeforeNextFrame = pacingChanged
                 if changedURL && !keepLastFrame {
                     self.displayLayer.flushAndRemoveImage()
                     self.hasEverDisplayedFrame = false
@@ -243,9 +257,89 @@ final class RTSPStreamPlayer: @unchecked Sendable {
                 self?.hasEverDisplayedFrame = false
                 self?.silentSwitchActive = false
                 self?.needsFlushBeforeNextFrame = false
+                self?.pacedPlayback = false
+                self?.clearPacedTimebase()
                 self?.displayLayer.flushAndRemoveImage()
             }
         }
+    }
+
+    private func clearPacedTimebase() {
+        pacedHasRTPTS = false
+        pacedLastRTPTS = 0
+        pacedAccum90k = 0
+        pacedFrameCount = 0
+        if pacedTimebase != nil || displayLayer.controlTimebase != nil {
+            displayLayer.controlTimebase = nil
+            pacedTimebase = nil
+        }
+    }
+
+    private func ensurePacedTimebase() -> CMTimebase? {
+        if let tb = pacedTimebase {
+            if displayLayer.controlTimebase !== tb {
+                displayLayer.controlTimebase = tb
+            }
+            return tb
+        }
+        var tb: CMTimebase?
+        let status = CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &tb
+        )
+        guard status == noErr, let tb else { return nil }
+        pacedTimebase = tb
+        displayLayer.controlTimebase = tb
+        return tb
+    }
+
+    private func nextPacedPresentationTime(rtpTS: UInt32) -> CMTime {
+        if !pacedHasRTPTS {
+            pacedHasRTPTS = true
+            pacedLastRTPTS = rtpTS
+            pacedAccum90k = 0
+            pacedFrameCount = 1
+            if let tb = ensurePacedTimebase() {
+                CMTimebaseSetTime(tb, time: .zero)
+                CMTimebaseSetRate(tb, rate: 1.0)
+            }
+            return .zero
+        }
+        let rawDelta = Int64(UInt32(truncatingIfNeeded: rtpTS &- pacedLastRTPTS))
+        pacedLastRTPTS = rtpTS
+        let step: Int64
+        if rawDelta <= 0 {
+            step = 1_800 // 20ms minimum monotonic advance
+        } else if rawDelta > 360_000 {
+            step = 360_000 // 4000ms cap so 16x I-frame-only gaps (~2.8-3.1s) never fall behind
+        } else {
+            step = rawDelta
+        }
+        if pacedFrameCount == 1 {
+            // Frame 0 displayed immediately at t=0; build a 220ms jitter cushion starting at frame 1.
+            pacedAccum90k += pacedTargetBuffer90k + step
+        } else {
+            pacedAccum90k += step
+        }
+        pacedFrameCount += 1
+
+        if let tb = ensurePacedTimebase() {
+            let now90k = Int64(CMTimeConvertScale(CMTimebaseGetTime(tb), timescale: 90000, method: .default).value)
+            let lead90k = pacedAccum90k - now90k
+            if lead90k < -9_000 || lead90k > 72_000 {
+                let targetNow = max(Int64(0), pacedAccum90k - pacedTargetBuffer90k)
+                CMTimebaseSetTime(tb, time: CMTime(value: targetNow, timescale: 90000))
+                CMTimebaseSetRate(tb, rate: 1.0)
+            } else if lead90k < 10_800 {
+                CMTimebaseSetRate(tb, rate: 0.95)
+            } else if lead90k > 32_400 {
+                CMTimebaseSetRate(tb, rate: 1.06)
+            } else {
+                CMTimebaseSetRate(tb, rate: 1.0)
+            }
+        }
+        return CMTime(value: pacedAccum90k, timescale: 90000)
     }
 
     private func makeRetimedSample(from sample: CMSampleBuffer, pts90k: Int64, isKey: Bool) -> CMSampleBuffer? {
@@ -585,6 +679,13 @@ final class RTSPStreamPlayer: @unchecked Sendable {
         currentWidth = 0
         currentHeight = 0
         lastEmittedTelemetry = nil
+        pacedHasRTPTS = false
+        pacedLastRTPTS = 0
+        pacedAccum90k = 0
+        pacedFrameCount = 0
+        if !pacedPlayback {
+            clearPacedTimebase()
+        }
     }
 
     private func streamOnce(url: String, gen: UInt64) throws {
@@ -1271,6 +1372,8 @@ final class RTSPStreamPlayer: @unchecked Sendable {
             // Flush synchronously on self.queue (serialized with enqueue) so we never enqueue
             // an IDR into a failed layer before an async main-thread flush runs.
             displayLayer.flush()
+            pacedHasRTPTS = false
+            pacedFrameCount = 0
             waitingForKeyframe = true
             if displayLayer.status == .failed {
                 return
@@ -1308,7 +1411,24 @@ final class RTSPStreamPlayer: @unchecked Sendable {
             )
         }
 
-        let pts = CMTime(value: Int64(timestamp), timescale: 90000)
+        // Flush queued old-format/old-speed buffers BEFORE configuring the new PTS timebase
+        // so live <-> 4x/16x transitions never carry stale timestamps into AVSampleBufferDisplayLayer.
+        if needsFlushBeforeNextFrame {
+            displayLayer.flush()
+            needsFlushBeforeNextFrame = false
+            pacedHasRTPTS = false
+            pacedFrameCount = 0
+            if !pacedPlayback {
+                clearPacedTimebase()
+            }
+        }
+
+        let pts: CMTime
+        if pacedPlayback {
+            pts = nextPacedPresentationTime(rtpTS: timestamp)
+        } else {
+            pts = CMTime(value: Int64(timestamp), timescale: 90000)
+        }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: pts, decodeTimeStamp: .invalid)
         var sampleSize = totalSize
         var sampleBuf: CMSampleBuffer?
@@ -1327,11 +1447,13 @@ final class RTSPStreamPlayer: @unchecked Sendable {
 
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuf, createIfNecessary: true) {
             let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(
-                dict,
-                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
-            )
+            if !pacedPlayback {
+                CFDictionarySetValue(
+                    dict,
+                    Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                    Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+                )
+            }
             if !auHasKeyframe {
                 CFDictionarySetValue(
                     dict,
@@ -1342,15 +1464,19 @@ final class RTSPStreamPlayer: @unchecked Sendable {
         }
 
         // Feed Apple Media Engine / WindowServer directly!
-        if needsFlushBeforeNextFrame {
-            // Flush queued old-format buffers without removing the currently displayed image
-            // so SD -> HD resolution/PTS transitions never wedge AVSampleBufferDisplayLayer.
-            displayLayer.flush()
-            needsFlushBeforeNextFrame = false
-        }
         if displayLayer.isReadyForMoreMediaData {
             displayLayer.enqueue(sampleBuf)
             hasEverDisplayedFrame = true
+        } else if auHasKeyframe {
+            displayLayer.flush()
+            if pacedPlayback, let tb = pacedTimebase {
+                CMTimebaseSetTime(tb, time: pts)
+                CMTimebaseSetRate(tb, rate: 1.0)
+            }
+            displayLayer.enqueue(sampleBuf)
+            hasEverDisplayedFrame = true
+        } else {
+            waitingForKeyframe = true
         }
 
         // Optional zero-CPU passthrough recording & latest IDR for VideoToolbox snapshots.
@@ -1620,7 +1746,7 @@ private final class RTSPAudioOutput: @unchecked Sendable {
     }
 
     private func configureAudioSessionIfNeeded() {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
@@ -1725,7 +1851,7 @@ private final class RTSPAudioOutput: @unchecked Sendable {
                 self?.needsRestart = true
             }
         }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         self.interruptObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: AVAudioSession.sharedInstance(),

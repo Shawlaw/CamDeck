@@ -81,6 +81,7 @@ def write_xcodeproj(team_id: str = "", bundle_id: str = "com.example.camdeck") -
 		AA0000080000000000000008 /* Go2RTCClient.swift in Sources */ = {{isa = PBXBuildFile; fileRef = BB0000100000000000000010 /* Go2RTCClient.swift */; }};
 		AA0000090000000000000009 /* LocalCloudHLSProxy.swift in Sources */ = {{isa = PBXBuildFile; fileRef = BB0000110000000000000011 /* LocalCloudHLSProxy.swift */; }};
 		AA0000050000000000000005 /* Assets.xcassets in Resources */ = {{isa = PBXBuildFile; fileRef = BB0000050000000000000005 /* Assets.xcassets */; }};
+		AA0000100000000000000010 /* PrivacyInfo.xcprivacy in Resources */ = {{isa = PBXBuildFile; fileRef = BB0000120000000000000012 /* PrivacyInfo.xcprivacy */; }};
 		AA0000060000000000000006 /* libgo2rtc.a in Frameworks */ = {{isa = PBXBuildFile; fileRef = BB0000060000000000000006 /* libgo2rtc.a */; }};
 /* End PBXBuildFile section */
 
@@ -95,6 +96,7 @@ def write_xcodeproj(team_id: str = "", bundle_id: str = "com.example.camdeck") -
 		BB0000050000000000000005 /* Assets.xcassets */ = {{isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; }};
 		BB0000060000000000000006 /* libgo2rtc.a */ = {{isa = PBXFileReference; lastKnownFileType = archive.ar; path = Vendor/libgo2rtc.a; sourceTree = "<group>"; }};
 		BB0000070000000000000007 /* Info.plist */ = {{isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; }};
+		BB0000120000000000000012 /* PrivacyInfo.xcprivacy */ = {{isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; }};
 		BB0000080000000000000008 /* CamDeck.app */ = {{isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CamDeck.app; sourceTree = BUILT_PRODUCTS_DIR; }};
 /* End PBXFileReference section */
 
@@ -123,6 +125,7 @@ def write_xcodeproj(team_id: str = "", bundle_id: str = "com.example.camdeck") -
 				BB0000050000000000000005 /* Assets.xcassets */,
 				BB0000060000000000000006 /* libgo2rtc.a */,
 				BB0000070000000000000007 /* Info.plist */,
+				BB0000120000000000000012 /* PrivacyInfo.xcprivacy */,
 				DD0000020000000000000002 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -197,6 +200,7 @@ def write_xcodeproj(team_id: str = "", bundle_id: str = "com.example.camdeck") -
 			buildActionMask = 2147483647;
 			files = (
 				AA0000050000000000000005 /* Assets.xcassets in Resources */,
+				AA0000100000000000000010 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		}};
@@ -241,7 +245,7 @@ def write_xcodeproj(team_id: str = "", bundle_id: str = "com.example.camdeck") -
 			buildSettings = {{
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 44;
 				DEVELOPMENT_TEAM = {team_val};
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Info.plist;
@@ -253,7 +257,7 @@ def write_xcodeproj(team_id: str = "", bundle_id: str = "com.example.camdeck") -
 					"$(inherited)",
 					"$(PROJECT_DIR)/Vendor",
 				);
-				MARKETING_VERSION = 0.4.2;
+				MARKETING_VERSION = 0.4.4;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lgo2rtc",

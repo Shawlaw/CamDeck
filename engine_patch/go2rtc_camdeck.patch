@@ -2004,12 +2004,14 @@ index 85254de..824f5f8 100644
  	_, conn := newTestConn(t, false)
  
 diff --git a/pkg/xiaomi/miss/producer.go b/pkg/xiaomi/miss/producer.go
-index a98808d..e8206ed 100644
+index a98808d..58c75ef 100644
 --- a/pkg/xiaomi/miss/producer.go
 +++ b/pkg/xiaomi/miss/producer.go
-@@ -3,6 +3,10 @@ package miss
+@@ -2,7 +2,12 @@ package miss
+ 
  import (
  	"fmt"
++	"math"
  	"net/url"
 +	"sort"
 +	"strconv"
@@ -2018,7 +2020,7 @@ index a98808d..e8206ed 100644
  	"time"
  
  	"github.com/AlexxIT/go2rtc/pkg/core"
-@@ -15,6 +19,398 @@ import (
+@@ -15,6 +20,402 @@ import (
  type Producer struct {
  	core.Connection
  	client *Client
@@ -2042,20 +2044,24 @@ index a98808d..e8206ed 100644
 +	initPkts []*Packet
 +
 +	// Continuous monotonic output RTP timeline across live <-> playback <-> seek transitions
-+	dispatchMu    sync.Mutex
-+	hasRawVTS     bool
-+	lastRawVTS    uint64
-+	outVideoMS    uint64
-+	videoSeq      uint16
-+	audioSeq      uint16
-+	lastVideoWall time.Time
-+	lastKeyCodec  string
-+	lastKeyAVCC   []byte
-+	lastKeyWall   time.Time
-+	lastEmitWall  time.Time
-+	keyFlushCount int
-+	ffKeyFrames   int
-+	ffWake        chan struct{}
++	dispatchMu     sync.Mutex
++	hasRawVTS      bool
++	lastRawVTS     uint64
++	outVideoMS     uint64
++	videoSeq       uint16
++	audioSeq       uint16
++	lastVideoWall  time.Time
++	lastKeyCodec   string
++	lastKeyAVCC    []byte
++	lastKeyWall    time.Time
++	lastEmitWall   time.Time
++	keyFlushCount  int
++	ffKeyFrames    int
++	ffHasPFrames   bool
++	ffSmoothStepMS float64
++	ffAnchorWall   time.Time
++	ffAnchorOutMS  uint64
++	ffWake         chan struct{}
 +}
 +
 +type PlaybackPos struct {
@@ -2417,7 +2423,7 @@ index a98808d..e8206ed 100644
  }
  
  func Dial(rawURL string) (core.Producer, error) {
-@@ -25,20 +421,109 @@ func Dial(rawURL string) (core.Producer, error) {
+@@ -25,20 +426,109 @@ func Dial(rawURL string) (core.Producer, error) {
  
  	u, _ := url.Parse(rawURL)
  	query := u.Query()
@@ -2537,7 +2543,7 @@ index a98808d..e8206ed 100644
  		Connection: core.Connection{
  			ID:         core.NewID(),
  			FormatName: "xiaomi/miss",
-@@ -48,24 +533,45 @@ func Dial(rawURL string) (core.Producer, error) {
+@@ -48,24 +538,45 @@ func Dial(rawURL string) (core.Producer, error) {
  			Medias:     medias,
  			Transport:  client,
  		},
@@ -2591,7 +2597,7 @@ index a98808d..e8206ed 100644
  		}
  
  		switch pkt.CodecID {
-@@ -74,32 +580,158 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
+@@ -74,32 +585,158 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
  				buf := annexb.EncodeToAVCC(pkt.Payload)
  				if h264.NALUType(buf) == h264.NALUTypeSPS {
  					vcodec = h264.AVCCToCodec(buf)
@@ -2752,7 +2758,7 @@ index a98808d..e8206ed 100644
  	medias := []*core.Media{
  		{
  			Kind:      core.KindVideo,
-@@ -122,81 +754,373 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
+@@ -122,81 +759,458 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
  		})
  	}
  
@@ -2770,6 +2776,10 @@ index a98808d..e8206ed 100644
 +	p.lastKeyCodec = ""
 +	p.keyFlushCount = 0
 +	p.ffKeyFrames = 0
++	p.ffHasPFrames = false
++	p.ffSmoothStepMS = 0
++	p.ffAnchorWall = time.Time{}
++	p.ffAnchorOutMS = 0
 +	p.dispatchMu.Unlock()
 +}
 +
@@ -2846,9 +2856,27 @@ index a98808d..e8206ed 100644
 +			sinceKey := now.Sub(p.lastKeyWall)
 +			sinceEmit := now.Sub(p.lastEmitWall)
 +			var stepMS uint64
-+			if p.ffKeyFrames == 1 && p.keyFlushCount < 3 && sinceEmit >= 60*time.Millisecond {
-+				stepMS = 80
-+			} else if p.ffKeyFrames > 1 && p.keyFlushCount == 0 && sinceKey >= 120*time.Millisecond {
++			if p.ffHasPFrames {
++				// Continuous I+P fast-forward stream (e.g. 4x/16x on Chuangmi cameras):
++				// never inject duplicate IDR frames mid-GOP; only emit keepalive on real >1.2s stall.
++				if sinceEmit >= 1200*time.Millisecond {
++					ms := sinceEmit.Milliseconds()
++					if ms > 1000 {
++						ms = 1000
++					}
++					stepMS = uint64(ms)
++				}
++			} else if p.ffKeyFrames == 1 && p.keyFlushCount < 3 {
++				// Wait 220ms after the initial keyframe so 10fps P-frame streams never trigger false duplicates,
++				// while true I-frame-only 16x streams (1 IDR / ~2.8s) flush promptly past HEVC reorder delay.
++				waitDur := 220 * time.Millisecond
++				if p.keyFlushCount > 0 {
++					waitDur = 60 * time.Millisecond
++				}
++				if sinceEmit >= waitDur {
++					stepMS = 80
++				}
++			} else if p.ffKeyFrames > 1 && p.keyFlushCount == 0 && sinceKey >= 220*time.Millisecond {
 +				stepMS = 100
 +			} else if sinceEmit >= 900*time.Millisecond {
 +				ms := sinceEmit.Milliseconds()
@@ -2951,56 +2979,79 @@ index a98808d..e8206ed 100644
 +			p.outVideoMS += 40
 +			p.lastRawVTS = pkt.Timestamp
 +			p.hasRawVTS = true
++			p.ffSmoothStepMS = 0
++			p.ffAnchorWall = now
++			p.ffAnchorOutMS = p.outVideoMS
 +		} else if !p.hasRawVTS {
 +			p.lastRawVTS = pkt.Timestamp
 +			p.hasRawVTS = true
-+		} else {
-+			var step uint64 = 40
-+			if pkt.Timestamp > p.lastRawVTS {
-+				delta := pkt.Timestamp - p.lastRawVTS
-+				maxDelta := uint64(3000)
-+				if isPB && spd > 1 {
-+					maxDelta = 12000 * spd
-+				}
-+				if delta <= maxDelta {
-+					step = delta / spd
-+					if step == 0 {
-+						step = 1
-+					} else if step > 1000 {
-+						step = 1000
-+					}
-+				}
++			p.ffSmoothStepMS = 0
++			p.ffAnchorWall = now
++			p.ffAnchorOutMS = p.outVideoMS
++		} else if isPB && spd > 1 {
++			// Xiaomi/Chuangmi cameras implement 4x/16x fast-forward by skipping GOP segments in
++			// recording time while pacing outgoing frames at steady real-world cadence (10-25fps).
++			// Dividing raw recording timestamps by `spd` shrinks in-GOP steps by 4x-16x and creates
++			// 500ms-1000ms PTS freezes at every GOP jump. Pace fast-forward RTP PTS directly with
++			// a smoothed wall-clock-locked PLL so every frame displays smoothly with 1.00x drift.
++			realWallMS := int64(40)
++			if !p.lastVideoWall.IsZero() {
++				realWallMS = now.Sub(p.lastVideoWall).Milliseconds()
 +			}
-+			// On low-FPS I-frame-only fast-forward streams, advance RTP PTS by real wall-clock gap
-+			// so 1-minute SD file timestamp resets never collapse frame spacing to 40ms.
-+			if isPB && spd >= 4 && !p.lastEmitWall.IsZero() {
-+				if wallMS := now.Sub(p.lastEmitWall).Milliseconds(); wallMS >= 200 {
-+					if wallMS > 2000 {
-+						wallMS = 2000
-+					}
-+					step = uint64(wallMS)
-+				}
++			emitWallMS := realWallMS
++			if !p.lastEmitWall.IsZero() {
++				emitWallMS = now.Sub(p.lastEmitWall).Milliseconds()
 +			}
-+			p.outVideoMS += step
-+			p.lastRawVTS = pkt.Timestamp
-+		}
-+
-+		p.lastVideoWall = now
-+		p.lastEmitWall = now
-+		if isPB && spd >= 4 {
-+			if isKey {
-+				cp := make([]byte, len(avcc))
-+				copy(cp, avcc)
-+				p.lastKeyAVCC = cp
-+				p.lastKeyCodec = name
-+				p.lastKeyWall = now
-+				p.keyFlushCount = 0
-+				p.ffKeyFrames++
++			var step uint64
++			if p.ffAnchorWall.IsZero() || realWallMS > 600 {
++				// First fast-forward frame or low-FPS I-frame-only gap (>600ms): track exact wall-clock step.
++				clamped := emitWallMS
++				if clamped < 20 {
++					clamped = 20
++				} else if clamped > 2000 {
++					clamped = 2000
++				}
++				step = uint64(clamped)
++				p.outVideoMS += step
++				p.ffSmoothStepMS = 0
++				p.ffAnchorWall = now
++				p.ffAnchorOutMS = p.outVideoMS
  			} else {
 -				name = core.CodecH265
-+				// Rapid P-frames already arriving (e.g. 2K camera); suppress duplicate flush.
-+				p.lastKeyWall = now
-+				p.keyFlushCount = 3
++				sample := float64(realWallMS)
++				if sample < 10 {
++					sample = 10
++				} else if sample > 200 {
++					sample = 200
++				}
++				if p.ffSmoothStepMS <= 0 {
++					p.ffSmoothStepMS = sample
++				} else {
++					p.ffSmoothStepMS = p.ffSmoothStepMS*0.80 + sample*0.20
++				}
++				baseStep := p.ffSmoothStepMS
++				elapsedRaw := now.Sub(p.ffAnchorWall).Milliseconds()
++				if elapsedRaw < 0 {
++					elapsedRaw = 0
++				}
++				elapsedMS := uint64(elapsedRaw)
++				targetOutMS := p.ffAnchorOutMS + elapsedMS
++				proposed := float64(p.outVideoMS) + baseStep
++				drift := float64(targetOutMS) - proposed
++				corr := drift * 0.25
++				if corr < -baseStep*0.25 {
++					corr = -baseStep * 0.25
++				} else if corr > baseStep*0.35 {
++					corr = baseStep * 0.35
++				}
++				stepF := math.Round(baseStep + corr)
++				if stepF < 8 {
++					stepF = 8
++				} else if stepF > 250 {
++					stepF = 250
++				}
++				step = uint64(stepF)
++				p.outVideoMS += step
  			}
 -		case codecPCMA:
 -			name = core.CodecPCMA
@@ -3032,10 +3083,50 @@ index a98808d..e8206ed 100644
 -		for _, recv := range p.Receivers {
 -			if recv.Codec.Name == name {
 -				recv.WriteRTP(pkt2)
++			p.lastRawVTS = pkt.Timestamp
++		} else {
++			var step uint64 = 40
++			if pkt.Timestamp > p.lastRawVTS {
++				delta := pkt.Timestamp - p.lastRawVTS
++				if delta <= 3000 {
++					step = delta
++					if step == 0 {
++						step = 1
++					} else if step > 1000 {
++						step = 1000
++					}
++				}
++			}
++			p.outVideoMS += step
++			p.lastRawVTS = pkt.Timestamp
++		}
++
++		p.lastVideoWall = now
++		p.lastEmitWall = now
++		if isPB && spd >= 4 {
++			if isKey {
++				cp := make([]byte, len(avcc))
++				copy(cp, avcc)
++				p.lastKeyAVCC = cp
++				p.lastKeyCodec = name
++				p.lastKeyWall = now
++				p.keyFlushCount = 0
++				p.ffKeyFrames++
++			} else {
++				// Continuous P-frames arriving (e.g. 2K/3K/4K cameras at 4x or 2K at 16x);
++				// mark stream as continuous so keepalive never injects duplicate keyframes mid-GOP.
++				p.ffHasPFrames = true
++				p.lastKeyWall = now
++				p.keyFlushCount = 3
++			}
 +		} else {
 +			p.lastKeyAVCC = nil
 +			p.lastKeyCodec = ""
 +			p.ffKeyFrames = 0
++			p.ffHasPFrames = false
++			p.ffSmoothStepMS = 0
++			p.ffAnchorWall = time.Time{}
++			p.ffAnchorOutMS = 0
 +		}
 +
 +		if isPB && pkt.TimestampS > 1_000_000_000 {
