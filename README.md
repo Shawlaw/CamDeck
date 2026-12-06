@@ -1,8 +1,24 @@
-# CamDeck
+<p align="center">
+  <img src="assets/logo.png" width="120" height="120" alt="CamDeck Logo" />
+</p>
 
-**小米 / 创米摄像机原生 64 位桌面监控客户端（Windows 主力，同步支持 macOS）**
+<h1 align="center">CamDeck</h1>
 
-因为官方原版创米 Windows 客户端仍停留在 32 位架构，在 Windows 高分屏下发虚、多开几路高清也偏吃力，所以基于定制 `go2rtc` 和 64 位 `libmpv` 重新做了一套原生桌面端。不用给摄像机刷固件，支持小米官方扫码登录，装完就能直接看多路实时画面和回看录像。
+<p align="center">
+  <strong>小米 / 创米摄像机原生桌面监控客户端（Windows 64/32 位主力，同步支持 macOS，附 iOS / iPadOS 源码）</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/lovemelong1/CamDeck/releases/latest">
+    <img src="https://img.shields.io/github/v/release/lovemelong1/CamDeck?label=Release&color=10B981" alt="Latest Release" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-3B82F6" alt="MIT License" />
+  </a>
+  <img src="https://img.shields.io/badge/Platform-Win%20x64%20%7C%20Win%20x86%20%7C%20macOS%20%7C%20iOS-334155" alt="Platforms" />
+</p>
+
+因为官方原版创米 Windows 客户端仍停留在十年前的旧架构，在 Windows 高分屏下发虚、多开几路高清也狂吃 CPU，所以基于定制 `go2rtc` 和 `libmpv` 重新做了一套原生桌面端。不用给摄像机刷固件，支持小米官方扫码登录，装完就能直接看多路实时画面和回看录像。
 
 ---
 
@@ -10,9 +26,9 @@
 
 | 项目 | 原版创米 Windows 端 | CamDeck |
 |---|---|---|
-| **架构** | 32 位 | **原生 64 位**（Windows x64，另提供 Apple Silicon macOS 版） |
+| **架构** | 旧版 32 位 | **原生 64 位主力**（同时提供 Win10/11 32 位兼容版与 Apple Silicon macOS 版） |
 | **高分屏显示** | 缩放发虚 | 支持 Windows Per-Monitor V2 DPI 适配与矢量图标 |
-| **解码方式** | 旧渲染管线 | 64 位 `libmpv`，Windows 走 D3D11 硬件解码，Mac 走 VideoToolbox |
+| **解码方式** | 旧渲染管线 | `libmpv` 原生硬解，Windows 走 D3D11 硬件解码，Mac 走 VideoToolbox |
 | **操作方式** | 快捷操作较少 | 空格播放/待机、上下键调音量、Ctrl+滚轮按指针放大、Ctrl+拖动换位 |
 | **回看与录像** | 入口分散 | 常驻底部紧凑 SD 卡 `1×/4×/16×` 时间轴 + 悬浮云台摇杆 + 原画 MP4 直录 |
 | **待机与开源** | 闭源、更新停滞 | 不看的画面默认待机不拉流；MIT 开源，代码和补丁全部公开 |
@@ -44,7 +60,7 @@
   - **门铃与云端事件录像**：支持叮零门铃/猫眼及小米摄像头云端事件分页拉取、缩略图解密预览与全平台 HEVC 播放（附 [门铃云端录像定时导出文档](docs/doorbell_cloud_video_export_guide.md)）。
   - **本地录像与截图**：零转码直录原画质 MP4，支持一键按原分辨率截图。
 - **平台支持与实测数据**：
-  - **Windows 10 / 11 (64-bit)**：主力测试平台，提供安装版 `Setup.exe` 与免安装绿色便携包 `Portable.zip`。
+  - **Windows 10 / 11 (64-bit & 32-bit)**：主力测试平台，均提供安装版 `Setup.exe` 与免安装绿色便携包 `Portable.zip`。
     - *Windows 同机同卡 20 轮实测（Ryzen 5 5600G + RTX 4070 SUPER，任务管理器同口径，CamDeck 含 `go2rtc` 整套进程 vs 原版 32 位 WOW64 `IMI Camera`）*：
       - **单路实时**：CPU 均值 **0.24%**（峰值 0.67%） vs **9.14%**（峰值 9.46%，约低 **97%**）；GPU 任务管理器口径 **10.67%** vs **7.34%**（CamDeck 默认启用 `spline36/catmull_rom` 锐利缩放，单路 GPU 略高约 3%）；物理工作集 **351 MB** vs **276 MB**
       - **多路同屏**：CPU 均值 **1.05%**（峰值 1.77%） vs **13.70%**（峰值 15.50%，约低 **92%**）；GPU 任务管理器口径 **12.07%**（峰值 17.49%） vs **17.90%**（峰值 22.97%，约低 **33%**）；物理工作集 **448 MB** vs **450 MB**（基本持平）
