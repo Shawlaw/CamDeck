@@ -1894,7 +1894,7 @@ index 85254de..824f5f8 100644
  	_, conn := newTestConn(t, false)
  
 diff --git a/pkg/xiaomi/miss/producer.go b/pkg/xiaomi/miss/producer.go
-index a98808d..447f9a9 100644
+index a98808d..3b92f64 100644
 --- a/pkg/xiaomi/miss/producer.go
 +++ b/pkg/xiaomi/miss/producer.go
 @@ -3,6 +3,10 @@ package miss
@@ -1908,7 +1908,7 @@ index a98808d..447f9a9 100644
  	"time"
  
  	"github.com/AlexxIT/go2rtc/pkg/core"
-@@ -15,6 +19,308 @@ import (
+@@ -15,6 +19,350 @@ import (
  type Producer struct {
  	core.Connection
  	client *Client
@@ -1920,6 +1920,7 @@ index a98808d..447f9a9 100644
 +
 +	// Dynamic in-place live <-> playback state (all thread-safe!)
 +	isPlayback     atomic.Bool
++	audioCached    atomic.Bool
 +	speed          atomic.Int32
 +	startTime      atomic.Int64
 +	currentTS      atomic.Uint32
@@ -1963,7 +1964,48 @@ index a98808d..447f9a9 100644
 +
 +	timelineMu    sync.RWMutex
 +	timelineCache = map[string][]SDRecordSegment{}
++
++	audioCodecMu    sync.RWMutex
++	audioCodecCache = map[string]*core.Codec{}
 +)
++
++// CacheAudioCodec remembers a camera's discovered audio codec by DID so subsequent
++// live/playback dials return SDP immediately on the first video keyframe without
++// blocking up to 1.2s waiting for the first audio packet.
++func CacheAudioCodec(did string, codec *core.Codec) {
++	if did == "" || codec == nil {
++		return
++	}
++	audioCodecMu.Lock()
++	audioCodecCache[did] = codec.Clone()
++	audioCodecMu.Unlock()
++}
++
++func getCachedAudioCodec(did string) *core.Codec {
++	if did == "" {
++		return nil
++	}
++	audioCodecMu.RLock()
++	c := audioCodecCache[did]
++	audioCodecMu.RUnlock()
++	if c == nil {
++		return nil
++	}
++	return c.Clone()
++}
++
++func parseAudioCodecHint(hint string) *core.Codec {
++	switch hint {
++	case "opus", "OPUS", "opus:48000":
++		return &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2}
++	case "pcma", "PCMA", "pcma:8000":
++		return &core.Codec{Name: core.CodecPCMA, ClockRate: 8000}
++	case "pcma:16000":
++		return &core.Codec{Name: core.CodecPCMA, ClockRate: 16000}
++	default:
++		return nil
++	}
++}
 +
 +// CacheSDTimeline stores sorted raw 1-minute SD file headers for a camera DID
 +// so arbitrary playback seek timestamps can be snapped to exact (fileStart, offset).
@@ -2217,7 +2259,7 @@ index a98808d..447f9a9 100644
  }
  
  func Dial(rawURL string) (core.Producer, error) {
-@@ -25,20 +331,80 @@ func Dial(rawURL string) (core.Producer, error) {
+@@ -25,20 +373,109 @@ func Dial(rawURL string) (core.Producer, error) {
  
  	u, _ := url.Parse(rawURL)
  	query := u.Query()
@@ -2283,10 +2325,24 @@ index a98808d..447f9a9 100644
 +		}
 +
 +		wantAudio := pbSpeed == 1 && audio != "0"
-+		medias, initPkts, err = probePlayback(client, wantAudio)
++		var audioHint *core.Codec
++		if wantAudio {
++			if audioHint = getCachedAudioCodec(did); audioHint == nil {
++				audioHint = parseAudioCodecHint(query.Get("acodec"))
++			}
++		}
++		medias, initPkts, err = probePlaybackWithAudioHint(client, wantAudio, audioHint)
 +		if err != nil {
 +			_ = client.Close()
 +			return nil, err
++		}
++		if did != "" {
++			for _, m := range medias {
++				if m.Kind == core.KindAudio && len(m.Codecs) > 0 {
++					CacheAudioCodec(did, m.Codecs[0])
++					break
++				}
++			}
 +		}
 +	} else {
 +		pbSpeed = 1
@@ -2296,10 +2352,25 @@ index a98808d..447f9a9 100644
 +			return nil, err
 +		}
 +
-+		medias, initPkts, err = probe(client, audio != "0")
++		wantAudio := audio != "0"
++		var audioHint *core.Codec
++		if wantAudio {
++			if audioHint = getCachedAudioCodec(did); audioHint == nil {
++				audioHint = parseAudioCodecHint(query.Get("acodec"))
++			}
++		}
++		medias, initPkts, err = probeWithAudioHint(client, wantAudio, audioHint)
 +		if err != nil {
 +			_ = client.Close()
 +			return nil, err
++		}
++		if did != "" {
++			for _, m := range medias {
++				if m.Kind == core.KindAudio && len(m.Codecs) > 0 {
++					CacheAudioCodec(did, m.Codecs[0])
++					break
++				}
++			}
 +		}
  	}
  
@@ -2308,7 +2379,7 @@ index a98808d..447f9a9 100644
  		Connection: core.Connection{
  			ID:         core.NewID(),
  			FormatName: "xiaomi/miss",
-@@ -48,24 +414,41 @@ func Dial(rawURL string) (core.Producer, error) {
+@@ -48,24 +485,45 @@ func Dial(rawURL string) (core.Producer, error) {
  			Medias:     medias,
  			Transport:  client,
  		},
@@ -2338,6 +2409,10 @@ index a98808d..447f9a9 100644
 -func probe(client *Client, audio bool) ([]*core.Media, error) {
 -	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
 +func probePlayback(client *Client, audio bool) ([]*core.Media, []*Packet, error) {
++	return probePlaybackWithAudioHint(client, audio, nil)
++}
++
++func probePlaybackWithAudioHint(client *Client, audio bool, cachedAudio *core.Codec) ([]*core.Media, []*Packet, error) {
 +	_ = client.SetDeadline(time.Now().Add(12 * time.Second))
  
  	var vcodec, acodec *core.Codec
@@ -2358,7 +2433,7 @@ index a98808d..447f9a9 100644
  		}
  
  		switch pkt.CodecID {
-@@ -74,27 +457,141 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
+@@ -74,32 +532,158 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
  				buf := annexb.EncodeToAVCC(pkt.Payload)
  				if h264.NALUType(buf) == h264.NALUTypeSPS {
  					vcodec = h264.AVCCToCodec(buf)
@@ -2398,7 +2473,7 @@ index a98808d..447f9a9 100644
 -		if vcodec != nil && (acodec != nil || !audio) {
 -			break
 +		if vcodec != nil {
-+			if acodec != nil || !audio {
++			if acodec != nil || !audio || cachedAudio != nil {
 +				break
 +			}
 +			if len(saved) >= 20 || time.Since(gotVideoAt) > 1200*time.Millisecond {
@@ -2408,6 +2483,10 @@ index a98808d..447f9a9 100644
 +	}
 +
 +	_ = client.SetDeadline(time.Time{})
++
++	if acodec == nil && audio && cachedAudio != nil {
++		acodec = cachedAudio.Clone()
++	}
 +
 +	medias := []*core.Media{
 +		{
@@ -2429,6 +2508,10 @@ index a98808d..447f9a9 100644
 +}
 +
 +func probe(client *Client, audio bool) ([]*core.Media, []*Packet, error) {
++	return probeWithAudioHint(client, audio, nil)
++}
++
++func probeWithAudioHint(client *Client, audio bool, cachedAudio *core.Codec) ([]*core.Media, []*Packet, error) {
 +	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
 +
 +	var vcodec, acodec *core.Codec
@@ -2493,7 +2576,7 @@ index a98808d..447f9a9 100644
 +		}
 +
 +		if vcodec != nil {
-+			if acodec != nil || !audio {
++			if acodec != nil || !audio || cachedAudio != nil {
 +				break
 +			}
 +			if len(saved) >= 30 || time.Since(gotVideoAt) > 1200*time.Millisecond {
@@ -2502,7 +2585,16 @@ index a98808d..447f9a9 100644
  		}
  	}
  
-@@ -122,81 +619,364 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
+ 	_ = client.SetDeadline(time.Time{})
+ 
++	if acodec == nil && audio && cachedAudio != nil {
++		acodec = cachedAudio.Clone()
++	}
++
+ 	medias := []*core.Media{
+ 		{
+ 			Kind:      core.KindVideo,
+@@ -122,81 +706,372 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
  		})
  	}
  
@@ -2795,6 +2887,10 @@ index a98808d..447f9a9 100644
 +		p.writeVideoLocked(name, avcc)
 +		return
 +	case codecPCMA:
++		if p.did != "" && !p.audioCached.Load() {
++			CacheAudioCodec(p.did, &core.Codec{Name: core.CodecPCMA, ClockRate: pkt.SampleRate()})
++			p.audioCached.Store(true)
++		}
 +		if p.seeking.Load() || (isPB && spd > 1) {
 +			return
 +		}
@@ -2811,6 +2907,10 @@ index a98808d..447f9a9 100644
 +		}
 +		*audioTS += uint32(len(pkt.Payload))
 +	case codecOPUS:
++		if p.did != "" && !p.audioCached.Load() {
++			CacheAudioCodec(p.did, &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2})
++			p.audioCached.Store(true)
++		}
 +		if p.seeking.Load() || (isPB && spd > 1) {
 +			return
 +		}

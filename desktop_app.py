@@ -74,10 +74,10 @@ if str(BASE_DIR) not in sys.path:
 
 IS_MAC = platform.system() == "Darwin"
 IS_WIN = platform.system() == "Windows"
-DISPLAY_VERSION = "0.4.1"
+DISPLAY_VERSION = "0.4.2"
 _ARCH_LABEL = ("32位" if struct.calcsize("P") == 4 else "64位") if IS_WIN else ("macOS" if IS_MAC else "Linux")
 _MONO_FONT = "'Menlo'" if IS_MAC else "'Consolas','SF Mono','Menlo',monospace"
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.4.2"
 # Xiaomi MISS hardware playback natively supports 1x (with audio), 4x, and 16x across camera models.
 PLAYBACK_SPEEDS = (1, 4, 16)
 
@@ -1050,6 +1050,9 @@ QMenu::separator {{
     background: #ecece8;
     margin: 4px 8px;
 }}
+QSlider {{
+    background: transparent;
+}}
 QSlider::groove:horizontal {{
     height: 4px;
     background: #e2e2de;
@@ -1070,19 +1073,19 @@ QSlider::handle:horizontal {{
 QSlider[tileVol="true"]::groove:horizontal {{
     height: 3px;
     background: rgba(28, 29, 32, 0.14);
-    border-radius: 1.5px;
+    border-radius: 2px;
 }}
 QSlider[tileVol="true"]::sub-page:horizontal {{
     background: #3bc36f;
-    border-radius: 1.5px;
+    border-radius: 2px;
 }}
 QSlider[tileVol="true"]::handle:horizontal {{
     background: #ffffff;
     border: 1px solid #3bc36f;
-    width: 9px;
-    height: 9px;
-    margin: -3px 0;
-    border-radius: 4.5px;
+    width: 10px;
+    height: 10px;
+    margin: -4px 0;
+    border-radius: 5px;
 }}
 QPushButton[dayTab="true"] {{
     background-color: transparent;
@@ -1447,6 +1450,9 @@ QMenu::separator {
     background: rgba(255, 255, 255, 0.08);
     margin: 4px 8px;
 }
+QSlider {
+    background: transparent;
+}
 QSlider::groove:horizontal {
     height: 4px;
     background: #2f3139;
@@ -1467,19 +1473,19 @@ QSlider::handle:horizontal {
 QSlider[tileVol="true"]::groove:horizontal {
     height: 3px;
     background: rgba(255, 255, 255, 0.16);
-    border-radius: 1.5px;
+    border-radius: 2px;
 }
 QSlider[tileVol="true"]::sub-page:horizontal {
     background: #3ac276;
-    border-radius: 1.5px;
+    border-radius: 2px;
 }
 QSlider[tileVol="true"]::handle:horizontal {
     background: #f3f4f6;
     border: 1px solid #3ac276;
-    width: 9px;
-    height: 9px;
-    margin: -3px 0;
-    border-radius: 4.5px;
+    width: 10px;
+    height: 10px;
+    margin: -4px 0;
+    border-radius: 5px;
 }
 QPushButton[dayTab="true"] {
     background-color: transparent;
@@ -2637,7 +2643,6 @@ class CameraTileWidget(QFrame):
     playback_state_changed = Signal(str)
     sd_pause_requested = Signal(str, bool)
     volume_changed = Signal(str, int)
-    audio_stream_requested = Signal(str)
     loading_progress_changed = Signal(str, int)
     _record_stopped = Signal(object, bool, str)
 
@@ -2648,12 +2653,14 @@ class CameraTileWidget(QFrame):
         immersive: bool = False,
         start_paused: bool = False,
         volume: int = 100,
+        sharp_scaling: bool = False,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.cam = cam
         self.stream_id: str = cam["stream_id"]
         self.fit_mode: str = fit_mode
+        self.sharp_scaling: bool = bool(sharp_scaling)
         self.player: Optional[MpvPlayer] = None
         self.gl_surface: Optional[Any] = None
         self.win_surface: Optional[QWidget] = None
@@ -2670,6 +2677,9 @@ class CameraTileWidget(QFrame):
         self._first_frame_at: float = 0.0
         self._last_progress_at: float = 0.0
         self._last_frame_sig: str = ""
+        self._last_hb_frame: Optional[int] = None
+        self._stats_dirty: bool = True
+        self._last_badge_sig: str = ""
         self.state: TileState = TileState.PAUSED if start_paused else TileState.CREATED
         self._state_gen: int = 0
         self.gesture: GestureState = GestureState.IDLE
@@ -2708,19 +2718,9 @@ class CameraTileWidget(QFrame):
         self.video_holder_layout.setSpacing(0)
 
         if IS_MAC and MpvGLSurface is not None:
-            try:
-                self.player = MpvPlayer(backend.BIN_DIR, use_opengl_render=True, fit_mode=self.fit_mode)
-                self.player.set_volume(self.volume)
-                self.player.set_mute(self.muted)
-                self.gl_surface = MpvGLSurface(self.player, self.video_holder)
-                self.gl_surface.double_clicked.connect(self._on_surface_dblclick)
-                self.gl_surface.gl_error.connect(lambda e: self._set_status(f"GL错误: {e}", "#fca5a5"))
-                self.video_holder_layout.addWidget(self.gl_surface)
-            except Exception as exc:
-                err_lbl = QLabel(f"libmpv 初始化失败: {exc}")
-                err_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                err_lbl.setStyleSheet("color:#fca5a5;")
-                self.video_holder_layout.addWidget(err_lbl)
+            # Lazily allocate libmpv + QOpenGLWidget when playing so standby tiles use zero RAM/threads on macOS.
+            if not start_paused:
+                self._ensure_mac_gl_player()
         else:
             self.win_surface = QWidget(self.video_holder)
             self.win_surface.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
@@ -2731,9 +2731,6 @@ class CameraTileWidget(QFrame):
             self.win_surface.setSizePolicy(QSizePolicyType.Expanding, QSizePolicyType.Expanding)
             self.win_surface.installEventFilter(self)
             self.video_holder_layout.addWidget(self.win_surface)
-
-        if self.gl_surface is not None:
-            self.gl_surface.installEventFilter(self)
 
         # --- Minimalist Monochrome Standby Overlay (shown in TileState.PAUSED; hides native HWND so 100% crisp on Win32) ---
         self._standby_overlay = _SolidOverlayWidget(self.video_holder)
@@ -2882,18 +2879,62 @@ class CameraTileWidget(QFrame):
         self.mute_btn.installEventFilter(self)
         hl.addWidget(self.mute_btn)
 
-        self.vol_slider = QSlider(Qt.Orientation.Horizontal, self.hover_actions)
+        # Compact inline volume cluster (revealed when unmuted): [−] [slider] [+] [80%]
+        self.vol_cluster = QWidget(self.hover_actions)
+        self.vol_cluster.setObjectName("transparentHost")
+        self.vol_cluster.setStyleSheet("QWidget#transparentHost { background: transparent; }")
+        vcl = QHBoxLayout(self.vol_cluster)
+        vcl.setContentsMargins(0, 0, 0, 0)
+        vcl.setSpacing(2)
+
+        def _vol_step_btn(txt: str, tip: str, delta: int) -> QPushButton:
+            b = QPushButton(txt, self.vol_cluster)
+            b.setFixedSize(17, 18)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setProperty("tileBtn", True)
+            b.setToolTip(tip)
+            b.setAutoRepeat(True)
+            b.setAutoRepeatDelay(350)
+            b.setAutoRepeatInterval(70)
+            b.setStyleSheet(
+                f"font-size:12px;font-weight:700;padding:0px;border-radius:4px;color:{tc('icon')};"
+            )
+            b.clicked.connect(lambda _=False, d=delta: self.adjust_volume(d))
+            b.installEventFilter(self)
+            return b
+
+        self.vol_down_btn = _vol_step_btn("−", "减小音量 5%（快捷键 ↓）", -5)
+        vcl.addWidget(self.vol_down_btn)
+
+        self.vol_slider = QSlider(Qt.Orientation.Horizontal, self.vol_cluster)
         self.vol_slider.setProperty("tileVol", True)
         self.vol_slider.setRange(0, 100)
         self.vol_slider.setValue(self.volume)
-        self.vol_slider.setFixedWidth(56)
+        self.vol_slider.setFixedWidth(44)
         self.vol_slider.setFixedHeight(18)
         self.vol_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.vol_slider.setToolTip(f"音量 {self.volume}%（快捷键 ↑/↓）")
         self.vol_slider.setVisible(not self.muted)
         self.vol_slider.valueChanged.connect(self._on_vol_slider_changed)
         self.vol_slider.installEventFilter(self)
-        hl.addWidget(self.vol_slider)
+        vcl.addWidget(self.vol_slider)
+
+        self.vol_up_btn = _vol_step_btn("+", "增大音量 5%（快捷键 ↑）", 5)
+        vcl.addWidget(self.vol_up_btn)
+
+        self.vol_val_lbl = QLabel(f"{self.volume}%", self.vol_cluster)
+        self.vol_val_lbl.setFixedWidth(34)
+        self.vol_val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.vol_val_lbl.setStyleSheet(
+            f"color:{tc('ink2')};font-size:10px;font-weight:600;font-family:{_MONO_FONT};background:transparent;"
+        )
+        self.vol_val_lbl.installEventFilter(self)
+        vcl.addWidget(self.vol_val_lbl)
+
+        self.vol_cluster.setFixedWidth(118)
+        self.vol_cluster.setVisible(not self.muted)
+        self.vol_cluster.installEventFilter(self)
+        hl.addWidget(self.vol_cluster)
 
         self.pb_btn = _icon_tile_btn("history", "回看", lambda: self.playback_requested.emit(self.stream_id))
         hl.addWidget(self.pb_btn)
@@ -2942,6 +2983,30 @@ class CameraTileWidget(QFrame):
     def _destroyed(self) -> bool:
         return self.state == TileState.DESTROYED
 
+    def _ensure_mac_gl_player(self) -> bool:
+        if not (IS_MAC and MpvGLSurface is not None):
+            return False
+        if self.player is not None and self.gl_surface is not None:
+            return True
+        try:
+            self.player = MpvPlayer(
+                backend.BIN_DIR,
+                use_opengl_render=True,
+                fit_mode=self.fit_mode,
+                sharp_scaling=self.sharp_scaling,
+            )
+            self.player.set_volume(self.volume)
+            self.player.set_mute(self.muted)
+            self.gl_surface = MpvGLSurface(self.player, self.video_holder)
+            self.gl_surface.double_clicked.connect(self._on_surface_dblclick)
+            self.gl_surface.gl_error.connect(lambda e: self._set_status(f"GL错误: {e}", "#fca5a5"))
+            self.gl_surface.installEventFilter(self)
+            self.video_holder_layout.insertWidget(0, self.gl_surface)
+            return True
+        except Exception as exc:
+            self._set_status(f"libmpv 失败: {exc}", "#fca5a5")
+            return False
+
     def _transition_state(self, new_state: TileState, bump_gen: bool = False) -> int:
         if self.state == TileState.DESTROYED:
             return self._state_gen
@@ -2957,7 +3022,7 @@ class CameraTileWidget(QFrame):
     def _sync_tile_bar(self) -> None:
         show_actions = bool(self._hovered or self.recording)
         self.hover_actions.setVisible(show_actions)
-        self.status_lbl.setVisible(not show_actions)
+        self.status_lbl.setVisible(not show_actions and not self._loading_active)
 
     def flash_focus(self) -> None:
         """Crisp 180ms focus-ring feedback on tile promotion (zero D3D11 SwapChain overhead)."""
@@ -3051,7 +3116,14 @@ class CameraTileWidget(QFrame):
         self.zoom_btn.setText("1.0×")
 
     def eventFilter(self, obj: Any, event: Any) -> bool:
-        if obj is not None and obj in (getattr(self, "mute_btn", None), getattr(self, "vol_slider", None)):
+        if obj is not None and obj in (
+            getattr(self, "mute_btn", None),
+            getattr(self, "vol_cluster", None),
+            getattr(self, "vol_down_btn", None),
+            getattr(self, "vol_slider", None),
+            getattr(self, "vol_up_btn", None),
+            getattr(self, "vol_val_lbl", None),
+        ):
             if event.type() == QEventType.Wheel and not _is_zoom_modifier(event.modifiers()):
                 delta = event.angleDelta().y() or event.angleDelta().x()
                 if delta != 0:
@@ -3167,20 +3239,23 @@ class CameraTileWidget(QFrame):
         self._loading_pct_lbl.setText(f"{clamped}%")
         self._loading_bar.setValue(clamped)
         self._loading_stage_lbl.setText(stage_text)
-        prefix = "回看载入" if (self._sd_playback_mode or self._playback_url) else "载入"
-        self._set_status(f"{prefix} {clamped}%", status_color or "#fbbf24")
         if visible:
             self._loading_active = True
+            self._sync_tile_bar()
             self._loading_overlay.setGeometry(self.video_holder.rect())
             if not self._loading_overlay.isVisible():
                 self._loading_overlay.show()
             self._loading_overlay.raise_()
             self._loading_overlay.update()
+        else:
+            prefix = "回看载入" if (self._sd_playback_mode or self._playback_url) else "载入"
+            self._set_status(f"{prefix} {clamped}%", status_color or "#fbbf24")
         self.loading_progress_changed.emit(self.stream_id, clamped)
 
     def _hide_loading_overlay(self) -> None:
         self._loading_active = False
         self._loading_overlay.hide()
+        self._sync_tile_bar()
 
     def _tick_loading_progress(self) -> None:
         if self.state not in (TileState.WAITING_HWND, TileState.CONNECTING, TileState.WAITING_FRAME):
@@ -3323,12 +3398,19 @@ class CameraTileWidget(QFrame):
         ic = tc("icon")
         self.play_pause_btn.setIcon(make_vec_icon("play" if self.state == TileState.PAUSED or self._mpv_paused else "pause", ic, 13))
         self.mute_btn.setIcon(make_vec_icon("volume-off" if self.muted else "volume-on", ic if self.muted else tc("status_ok"), 13))
+        for b in (self.vol_down_btn, self.vol_up_btn):
+            b.setStyleSheet(f"font-size:12px;font-weight:700;padding:0px;border-radius:4px;color:{ic};")
+        self.vol_val_lbl.setStyleSheet(
+            f"color:{tc('ink2')};font-size:10px;font-weight:600;font-family:{_MONO_FONT};background:transparent;"
+        )
         self.pb_btn.setIcon(make_vec_icon("history", ic, 13))
         self.ptz_btn.setIcon(make_vec_icon("ptz", ic, 13))
         self.snap_btn.setIcon(make_vec_icon("camera", ic, 13))
         if not self.recording:
             self.rec_btn.setIcon(make_vec_icon("record", ic, 13))
         self.more_btn.setIcon(make_vec_icon("more", ic, 13))
+        self._last_badge_sig = ""
+        self._stats_dirty = True
         if self._sd_playback_mode:
             self.set_sd_playback_badge(True, self._sd_speed)
         elif self.state == TileState.PLAYING:
@@ -3340,12 +3422,18 @@ class CameraTileWidget(QFrame):
             self.status_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10px;background:transparent;")
 
     def _set_status(self, text: str, color: str = "") -> None:
+        self._last_badge_sig = ""
         self.status_lbl.setText(text)
         col = color or tc("ink3")
         self.status_lbl.setStyleSheet(f"color:{col};font-size:10.5px;background:transparent;")
 
     def set_immersive(self, immersive: bool) -> None:
         self.tile_bar.setVisible(not immersive)
+
+    def set_sharp_scaling(self, enabled: bool) -> None:
+        self.sharp_scaling = bool(enabled)
+        if self.player and hasattr(self.player, "set_sharp_scaling"):
+            self.player.set_sharp_scaling(self.sharp_scaling)
 
     def set_fit_mode(self, mode: str) -> None:
         self.fit_mode = mode
@@ -3376,6 +3464,9 @@ class CameraTileWidget(QFrame):
             return
         self.retry_timer.stop()
 
+        if IS_MAC and MpvGLSurface is not None and self.player is None:
+            self._ensure_mac_gl_player()
+
         if not IS_MAC and self.win_surface is not None:
             # Wait until tile is shown & laid out so Win32 HWND is realized (prevents standalone mpv window popup!)
             if not self.isVisible() or self.win_surface.width() < 20 or self.win_surface.height() < 20:
@@ -3397,7 +3488,13 @@ class CameraTileWidget(QFrame):
             if self.player is None:
                 self._set_loading_progress(12, "加载中…", visible=True, monotonic=False)
                 try:
-                    self.player = MpvPlayer(backend.BIN_DIR, wid=hwnd, use_opengl_render=False, fit_mode=self.fit_mode)
+                    self.player = MpvPlayer(
+                        backend.BIN_DIR,
+                        wid=hwnd,
+                        use_opengl_render=False,
+                        fit_mode=self.fit_mode,
+                        sharp_scaling=self.sharp_scaling,
+                    )
                     self.player.set_volume(self.volume)
                     self.player.set_mute(self.muted)
                 except Exception as exc:
@@ -3417,26 +3514,29 @@ class CameraTileWidget(QFrame):
         if IS_WIN:
             # Dedicated SD loads reset the demuxer and avoid retaining live D3D surfaces.
             self.player.set_property("hwdec", "auto-copy" if self._playback_url else "d3d11va,dxva2,auto-safe")
-        # Low-FPS I-frame-only fast-forward (4x/16x) needs tiny probe + 1 decode thread so
-        # libavformat & HEVC frame-threading emit the first keyframe immediately without 20s stalls.
+        # Low-latency probe + 1 decode thread eliminates frame-threading reorder delay (~150ms)
+        # and extra GPU decoder surfaces on hardware-decoded streams.
         if is_ff_sd:
             self.player.set_property("demuxer-lavf-analyzeduration", "0.1")
-            self.player.set_property("demuxer-lavf-probesize", "65536")
+            self.player.set_property("demuxer-lavf-probesize", "32768")
             self.player.set_property("vd-lavc-threads", "1")
         elif is_sd:
             self.player.set_property("demuxer-lavf-analyzeduration", "0.25")
             self.player.set_property("demuxer-lavf-probesize", "131072")
-            self.player.set_property("vd-lavc-threads", "2")
+            self.player.set_property("vd-lavc-threads", "1")
         else:
-            self.player.set_property("demuxer-lavf-analyzeduration", "0.15")
-            self.player.set_property("demuxer-lavf-probesize", "65536")
-            self.player.set_property("vd-lavc-threads", "2")
+            self.player.set_property("demuxer-lavf-analyzeduration", "0.1")
+            self.player.set_property("demuxer-lavf-probesize", "32768")
+            self.player.set_property("vd-lavc-threads", "1")
         now = time.time()
         self._connect_started_at = now
         self._phase_started_at = now
         self._first_frame_at = 0.0
         self._last_progress_at = now
         self._last_frame_sig = ""
+        self._last_hb_frame = None
+        self._stats_dirty = True
+        self._last_badge_sig = ""
         self._set_loading_progress(
             18,
             "加载回看…" if is_sd else "连接中…",
@@ -3576,6 +3676,7 @@ class CameraTileWidget(QFrame):
             return
         for ev_id, err, reason in self.player.poll_events():
             if ev_id in (MPV_EVENT_FILE_LOADED, MPV_EVENT_VIDEO_RECONFIG, MPV_EVENT_PLAYBACK_RESTART):
+                self._stats_dirty = True
                 if self.state == TileState.CONNECTING:
                     self._transition_state(TileState.WAITING_FRAME)
                     self._phase_started_at = time.time()
@@ -3667,6 +3768,28 @@ class CameraTileWidget(QFrame):
         if self.recording:
             self._update_record_clock()
 
+        # Steady-state ultra-low-overhead stall watchdog: 1 single int64 ctypes call instead of 7 string
+        # property IPCs + full QSS re-parse every 2 seconds! Full metadata only re-reads on VIDEO_RECONFIG.
+        if (
+            self.state == TileState.PLAYING
+            and not self._stats_dirty
+            and self._first_frame_at
+            and hasattr(self.player, "get_heartbeat_frame")
+        ):
+            hb = self.player.get_heartbeat_frame()
+            if hb is not None:
+                if hb != self._last_hb_frame:
+                    self._last_hb_frame = hb
+                    self._last_progress_at = now
+                    if now - self._first_frame_at >= 10.0:
+                        self.retry_count = 0
+                elif now - self._last_progress_at > 20.0:
+                    self._first_frame_at = 0.0
+                    self.retry_count += 1
+                    self._set_status("画面卡住，正在重连…", "#f87171")
+                    self.reconnect()
+                return
+
         use_light = self.state in (TileState.CONNECTING, TileState.WAITING_FRAME)
         st = self.player.get_readiness_stats() if use_light and hasattr(self.player, "get_readiness_stats") else None
         if not isinstance(st, dict):
@@ -3686,6 +3809,10 @@ class CameraTileWidget(QFrame):
                 pass
             if frame_sig != self._last_frame_sig:
                 self._last_frame_sig = frame_sig
+                try:
+                    self._last_hb_frame = int(st.get("frames")) if st.get("frames") else self._last_hb_frame
+                except (ValueError, TypeError):
+                    pass
                 self._last_progress_at = now
                 if self.state != TileState.PLAYING:
                     self._transition_state(TileState.PLAYING)
@@ -3697,6 +3824,31 @@ class CameraTileWidget(QFrame):
                         full_st = self.player.get_stats()
                         codec = full_st.get("codec", codec)
                         hwdec = full_st.get("hwdec", hwdec)
+                    if not self.cam.get("acodec") and self.cam.get("did") and hasattr(self.player, "get_property"):
+                        try:
+                            ac_raw = str(self.player.get_property("track-list/1/codec") or "").lower()
+                            learned = ""
+                            if "opus" in ac_raw:
+                                learned = "opus"
+                            elif "pcm_alaw" in ac_raw or "pcma" in ac_raw:
+                                sr = str(self.player.get_property("track-list/1/demux-samplerate") or "8000").strip()
+                                learned = "pcma:16000" if sr == "16000" else "pcma:8000"
+                            if learned:
+                                self.cam["acodec"] = learned
+                                did_val = str(self.cam["did"])
+                                def _persist_acodec(d: str = did_val, ac: str = learned) -> None:
+                                    try:
+                                        cfg_c = backend.load_config()
+                                        meta = cfg_c.setdefault("camera_meta", {})
+                                        entry = meta.setdefault(d, {})
+                                        if entry.get("acodec") != ac:
+                                            entry["acodec"] = ac
+                                            backend.save_config(cfg_c)
+                                    except Exception:
+                                        pass
+                                threading.Thread(target=_persist_acodec, daemon=True).start()
+                        except Exception:
+                            pass
                     if self._playback_url and self._sd_playback_mode:
                         self.toast_requested.emit(f"回看已开始 ({self._sd_speed}×)" if self._sd_speed > 1 else "回看已开始")
                     if self._live_recovering:
@@ -3713,12 +3865,17 @@ class CameraTileWidget(QFrame):
                     iw = int(w)
                     res_short = "4K" if iw >= 3000 else ("3K" if iw >= 2600 else ("2K" if iw >= 2000 else ("1080P" if iw >= 1800 else f"{w}×{h}")))
                     hw_short = "VT" if "videotoolbox" in hwdec else (hwdec.upper() if hwdec and hwdec != "no" else "CPU")
-                    self.status_lbl.setText(res_short)
-                    self.status_lbl.setStyleSheet(
-                        f"background:{tc('live_badge_bg')};color:{tc('live_badge_fg')};border:1px solid {tc('live_badge_border')};"
-                        f"border-radius:4px;padding:0px 5px;font-size:9.5px;font-weight:600;font-family:{_MONO_FONT};"
-                    )
-                    self.status_lbl.setToolTip(f"{codec or 'LIVE'} {w}×{h} · {hw_short}")
+                    badge_sig = f"live|{res_short}|{codec}|{w}x{h}|{hw_short}|{CURRENT_THEME}"
+                    if badge_sig != self._last_badge_sig:
+                        self._last_badge_sig = badge_sig
+                        self.status_lbl.setText(res_short)
+                        self.status_lbl.setStyleSheet(
+                            f"background:{tc('live_badge_bg')};color:{tc('live_badge_fg')};border:1px solid {tc('live_badge_border')};"
+                            f"border-radius:4px;padding:0px 5px;font-size:9.5px;font-weight:600;font-family:{_MONO_FONT};"
+                        )
+                        self.status_lbl.setToolTip(f"{codec or 'LIVE'} {w}×{h} · {hw_short}")
+                if self.state == TileState.PLAYING:
+                    self._stats_dirty = False
             elif self._first_frame_at and (now - self._last_progress_at > 20.0):
                 # Stall watchdog: stream froze without END_FILE
                 self._first_frame_at = 0.0
@@ -3785,7 +3942,9 @@ class CameraTileWidget(QFrame):
         self.vol_slider.setValue(0 if self.muted else self.volume)
         self.vol_slider.blockSignals(False)
         self.vol_slider.setToolTip(f"音量 {self.volume}%（快捷键 ↑/↓）")
+        self.vol_val_lbl.setText(f"{0 if self.muted else self.volume}%")
         self.vol_slider.setVisible(not self.muted)
+        self.vol_cluster.setVisible(not self.muted)
 
     def _on_vol_slider_changed(self, value: int) -> None:
         self.set_volume(int(value))
@@ -3802,7 +3961,6 @@ class CameraTileWidget(QFrame):
                 except Exception:
                     pass
         else:
-            was_muted = self.muted
             self.volume = vol
             self._last_nonzero_volume = vol
             if unmute_if_nonzero:
@@ -3814,8 +3972,6 @@ class CameraTileWidget(QFrame):
                         self.player.set_mute(False)
                 except Exception:
                     pass
-            if was_muted and not self.muted and self.cam.get("_audio_zero"):
-                self.audio_stream_requested.emit(self.stream_id)
         self._sync_audio_ui()
         if emit_signal:
             self.volume_changed.emit(self.stream_id, vol)
@@ -3841,8 +3997,6 @@ class CameraTileWidget(QFrame):
                     self.player.set_mute(False)
                 except Exception:
                     pass
-            if self.cam.get("_audio_zero"):
-                self.audio_stream_requested.emit(self.stream_id)
         else:
             self.muted = True
             if self.player:
@@ -4107,6 +4261,9 @@ class SDTimelineWidget(QWidget):
         self._drag_start_center: float = 0.0
         self._scrubbing_playhead: bool = False
         self._scrub_ts: Optional[float] = None
+        self._last_playhead_px: Optional[int] = None
+        self._last_playhead_live: Optional[bool] = None
+        self._last_playhead_view: Optional[tuple[float, int, int]] = None
         self._loading_msg: str = ""
         self.setMinimumHeight(48)
         self.setMouseTracking(True)
@@ -4162,12 +4319,26 @@ class SDTimelineWidget(QWidget):
     def set_playhead(self, ts: float, is_live: bool = False, auto_follow: bool = True) -> None:
         self.playhead_ts = float(ts)
         self.is_live = is_live
+        panned = False
         if auto_follow and not self._dragging and ts > 0 and self.day_start <= ts <= self.day_end:
             vs, ve = self._view_bounds()
             margin = (ve - vs) * 0.08
             if ts < vs + margin or ts > ve - margin:
                 self.view_center = ts
                 self._clamp_view()
+                panned = True
+        view_key = (round(self.view_center, 1), self.view_span, self.width())
+        px = int(round(self._ts_to_x(self.playhead_ts))) if self.playhead_ts > 0 else -1
+        if (
+            not panned
+            and px == self._last_playhead_px
+            and is_live == self._last_playhead_live
+            and view_key == self._last_playhead_view
+        ):
+            return
+        self._last_playhead_px = px
+        self._last_playhead_live = is_live
+        self._last_playhead_view = view_key
         self.update()
 
     def _view_bounds(self) -> tuple[float, float]:
@@ -4720,6 +4891,15 @@ class PlaybackDialog(QDialog):
         self.mute_btn.clicked.connect(self._toggle_mute)
         cl.addWidget(self.mute_btn)
 
+        self.vol_down_btn = QPushButton("−")
+        self.vol_down_btn.setProperty("iconBtn", True)
+        self.vol_down_btn.setFixedSize(22, 22)
+        self.vol_down_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.vol_down_btn.setAutoRepeat(True)
+        self.vol_down_btn.setToolTip("减小音量 5%（快捷键 ↓）")
+        self.vol_down_btn.clicked.connect(lambda: self._adjust_volume(-5))
+        cl.addWidget(self.vol_down_btn)
+
         self.vol_slider = QSlider(Qt.Orientation.Horizontal)
         self.vol_slider.setProperty("tileVol", True)
         self.vol_slider.setRange(0, 100)
@@ -4729,6 +4909,23 @@ class PlaybackDialog(QDialog):
         self.vol_slider.setToolTip(f"音量 {self._volume}%（快捷键 ↑/↓）")
         self.vol_slider.valueChanged.connect(self._set_volume)
         cl.addWidget(self.vol_slider)
+
+        self.vol_up_btn = QPushButton("+")
+        self.vol_up_btn.setProperty("iconBtn", True)
+        self.vol_up_btn.setFixedSize(22, 22)
+        self.vol_up_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.vol_up_btn.setAutoRepeat(True)
+        self.vol_up_btn.setToolTip("增大音量 5%（快捷键 ↑）")
+        self.vol_up_btn.clicked.connect(lambda: self._adjust_volume(5))
+        cl.addWidget(self.vol_up_btn)
+
+        self.vol_val_lbl = QLabel(f"{self._volume}%")
+        self.vol_val_lbl.setFixedWidth(34)
+        self.vol_val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.vol_val_lbl.setStyleSheet(
+            f"color:{tc('ink2')};font-size:10.5px;font-weight:600;font-family:{_MONO_FONT};background:transparent;"
+        )
+        cl.addWidget(self.vol_val_lbl)
 
         close_b = QPushButton("关闭")
         close_b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -4780,6 +4977,7 @@ class PlaybackDialog(QDialog):
         self.vol_slider.setValue(0 if self._muted else self._volume)
         self.vol_slider.blockSignals(False)
         self.vol_slider.setToolTip("已静音" if self._muted else f"音量 {self._volume}%（快捷键 ↑/↓）")
+        self.vol_val_lbl.setText(f"{0 if self._muted else self._volume}%")
 
     def _set_volume(self, value: int) -> None:
         vol = max(0, min(100, int(value)))
@@ -4998,6 +5196,42 @@ class CloudEventsDialog(QDialog):
         self.mute_btn.clicked.connect(self._toggle_mute)
         cl.addWidget(self.mute_btn)
 
+        self.vol_down_btn = QPushButton("−")
+        self.vol_down_btn.setProperty("iconBtn", True)
+        self.vol_down_btn.setFixedSize(22, 22)
+        self.vol_down_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.vol_down_btn.setAutoRepeat(True)
+        self.vol_down_btn.setToolTip("减小音量 5%（快捷键 ↓）")
+        self.vol_down_btn.clicked.connect(lambda: self._adjust_volume(-5))
+        cl.addWidget(self.vol_down_btn)
+
+        self.vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vol_slider.setProperty("tileVol", True)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(0 if self._muted else self._volume)
+        self.vol_slider.setFixedWidth(64)
+        self.vol_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.vol_slider.setToolTip("已静音" if self._muted else f"音量 {self._volume}%（快捷键 ↑/↓）")
+        self.vol_slider.valueChanged.connect(self._set_volume)
+        cl.addWidget(self.vol_slider)
+
+        self.vol_up_btn = QPushButton("+")
+        self.vol_up_btn.setProperty("iconBtn", True)
+        self.vol_up_btn.setFixedSize(22, 22)
+        self.vol_up_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.vol_up_btn.setAutoRepeat(True)
+        self.vol_up_btn.setToolTip("增大音量 5%（快捷键 ↑）")
+        self.vol_up_btn.clicked.connect(lambda: self._adjust_volume(5))
+        cl.addWidget(self.vol_up_btn)
+
+        self.vol_val_lbl = QLabel(f"{0 if self._muted else self._volume}%")
+        self.vol_val_lbl.setFixedWidth(34)
+        self.vol_val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.vol_val_lbl.setStyleSheet(
+            f"color:{tc('ink2')};font-size:10.5px;font-weight:600;font-family:{_MONO_FONT};background:transparent;"
+        )
+        cl.addWidget(self.vol_val_lbl)
+
         close_b = QPushButton("关闭")
         close_b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         close_b.clicked.connect(self.accept)
@@ -5052,6 +5286,8 @@ class CloudEventsDialog(QDialog):
 
         bind_shortcut(self, "Space", self._toggle_pause)
         bind_shortcut(self, "M", self._toggle_mute)
+        bind_shortcut(self, "Up", lambda: self._adjust_volume(5))
+        bind_shortcut(self, "Down", lambda: self._adjust_volume(-5))
         self._pos_timer = QTimer(self)
         self._pos_timer.setInterval(250)
         self._pos_timer.timeout.connect(self._sync_progress)
@@ -5275,6 +5511,35 @@ class CloudEventsDialog(QDialog):
         self.player.set_property("pause", "yes" if self._paused else "no")
         self.play_btn.setText("播放" if self._paused else "暂停")
 
+    def _sync_audio_ui(self) -> None:
+        self.mute_btn.setIcon(make_vec_icon("volume-off" if self._muted else "volume-on", tc("icon") if self._muted else tc("status_ok"), 13))
+        self.vol_slider.blockSignals(True)
+        self.vol_slider.setValue(0 if self._muted else self._volume)
+        self.vol_slider.blockSignals(False)
+        self.vol_slider.setToolTip("已静音" if self._muted else f"音量 {self._volume}%（快捷键 ↑/↓）")
+        self.vol_val_lbl.setText(f"{0 if self._muted else self._volume}%")
+
+    def _set_volume(self, value: int) -> None:
+        vol = max(0, min(100, int(value)))
+        if vol == 0:
+            self._volume = 0
+            self._muted = True
+        else:
+            self._volume = vol
+            self._last_nonzero_volume = vol
+            self._muted = False
+        if self.player:
+            try:
+                self.player.set_volume(vol)
+                self.player.set_mute(self._muted)
+            except Exception:
+                pass
+        self._sync_audio_ui()
+
+    def _adjust_volume(self, delta: int) -> None:
+        base = self._last_nonzero_volume if (self._muted and self._volume == 0) else self._volume
+        self._set_volume(base + int(delta))
+
     def _toggle_mute(self) -> None:
         self._muted = not self._muted
         if not self._muted and self._volume <= 0:
@@ -5285,7 +5550,7 @@ class CloudEventsDialog(QDialog):
                 self.player.set_mute(self._muted)
             except Exception:
                 pass
-        self.mute_btn.setIcon(make_vec_icon("volume-off" if self._muted else "volume-on", tc("icon") if self._muted else tc("status_ok"), 13))
+        self._sync_audio_ui()
 
     def _set_speed(self, rate: int) -> None:
         if self.player:
@@ -6185,8 +6450,8 @@ class SettingsDialog(QDialog):
         self.setModal(True)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
-        root.setSpacing(10)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(8)
 
         self._hdr = QLabel("设置")
         self._hdr.setStyleSheet(f"font-size:16px;font-weight:600;color:{tc('ink')};background:transparent;")
@@ -6198,8 +6463,8 @@ class SettingsDialog(QDialog):
             card = QFrame()
             card.setObjectName("settingsCard")
             lay = QVBoxLayout(card)
-            lay.setContentsMargins(14, 11, 14, 11)
-            lay.setSpacing(8)
+            lay.setContentsMargins(14, 9, 14, 9)
+            lay.setSpacing(6)
             tl = QLabel(title)
             tl.setStyleSheet(f"font-size:11px;font-weight:600;color:{tc('ink3')};background:transparent;")
             self._card_titles.append(tl)
@@ -6366,6 +6631,10 @@ class SettingsDialog(QDialog):
         self.autoplay_chk = TactilePillSwitch("启动时自动播放全部画面（关闭则默认待机）")
         self.autoplay_chk.setChecked(main_win.auto_play_on_start)
         l_disp.addWidget(self.autoplay_chk)
+
+        self.sharp_chk = TactilePillSwitch("高质量画面缩放（关闭则原画直出、最省 GPU）")
+        self.sharp_chk.setChecked(main_win.sharp_scaling)
+        l_disp.addWidget(self.sharp_chk)
         root.addWidget(c_disp)
 
         # 5. Engine Diagnostics & About
@@ -6422,7 +6691,7 @@ class SettingsDialog(QDialog):
             self._ver_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:11px;font-family:{_MONO_FONT};background:transparent;")
         if IS_WIN:
             _apply_win_dark_titlebar(int(self.winId()))
-        for chk in (self.anim_chk, self.smart_chk, self.autoplay_chk):
+        for chk in (self.anim_chk, self.smart_chk, self.autoplay_chk, self.sharp_chk):
             chk.update()
         self.update()
 
@@ -6509,6 +6778,11 @@ class SettingsDialog(QDialog):
                 t.set_fit_mode(new_fit)
         self._main.smooth_anim = bool(self.anim_chk.isChecked())
         self._main.auto_play_on_start = bool(self.autoplay_chk.isChecked())
+        new_sharp = bool(self.sharp_chk.isChecked())
+        if new_sharp != self._main.sharp_scaling:
+            self._main.sharp_scaling = new_sharp
+            for t in self._main.tile_map.values():
+                t.set_sharp_scaling(new_sharp)
         new_smart = bool(self.smart_chk.isChecked())
         if new_smart != self._main.smart_quality:
             self._main.smart_quality = new_smart
@@ -6638,6 +6912,7 @@ class MainWindow(QMainWindow):
         self.auto_play_on_start: bool = bool(ui_prefs.get("auto_play_on_start", False))
         self._play_all_requested = self.auto_play_on_start
         self.smooth_anim: bool = bool(ui_prefs.get("smooth_anim", True))
+        self.sharp_scaling: bool = bool(ui_prefs.get("sharp_scaling", False))
         try:
             self.volume: int = max(0, min(100, int(ui_prefs.get("volume", 100))))
         except Exception:
@@ -7476,6 +7751,7 @@ class MainWindow(QMainWindow):
             "smart_quality": self.smart_quality,
             "auto_play_on_start": self.auto_play_on_start,
             "smooth_anim": self.smooth_anim,
+            "sharp_scaling": self.sharp_scaling,
             "volume": self.volume,
             "playback_bar_visible": self.playback_bar_visible,
             "v3_hd_migrated": True,
@@ -7679,11 +7955,27 @@ class MainWindow(QMainWindow):
     def _toggle_all_playback(self) -> None:
         playing = any(not t.is_paused() for t in self.tile_map.values())
         self._play_all_requested = not playing
-        for tile in list(self.tile_map.values()):
-            if playing:
+        tiles = list(self.tile_map.values())
+        if playing:
+            for tile in tiles:
                 tile.pause_stream()
-            else:
-                tile.play_stream()
+        else:
+            cold_idx = 0
+            stagger = IS_WIN and sum(1 for t in tiles if t.player is None) > 1
+            for tile in tiles:
+                if stagger and tile.player is None and cold_idx > 0:
+                    delay_ms = cold_idx * 45
+                    QTimer.singleShot(
+                        delay_ms,
+                        lambda t=tile: t.play_stream()
+                        if (not self._closing and self._play_all_requested and t.is_paused())
+                        else None,
+                    )
+                    cold_idx += 1
+                else:
+                    if tile.player is None:
+                        cold_idx += 1
+                    tile.play_stream()
         self._sync_all_playback_button()
         self.toast("全部画面已待机" if playing else "正在播放全部画面")
 
@@ -8314,16 +8606,13 @@ class MainWindow(QMainWindow):
                         elif not is_hero and len(initial) >= 4 and pos > 0:
                             sub = "sd"
                 c["subtype"] = sub
-                tile_ref = self.tile_map.get(sid)
-                want_audio = bool(tile_ref is not None and not tile_ref.muted)
-                c["_audio_zero"] = not want_audio
                 u = urllib.parse.urlparse(c.get("base_url", ""))
                 q = urllib.parse.parse_qs(u.query, keep_blank_values=True)
                 q["subtype"] = ["4" if sub == "hd" else sub]
-                if want_audio:
-                    q.pop("audio", None)
-                else:
-                    q["audio"] = ["0"]
+                q.pop("audio", None)
+                ac_hint = str(c.get("acodec") or "").strip()
+                if ac_hint:
+                    q["acodec"] = [ac_hint]
                 reg_url = urllib.parse.urlunparse((u.scheme, u.netloc, u.path, u.params, urllib.parse.urlencode(q, doseq=True), u.fragment))
 
                 cur_urls = existing.get(sid)
@@ -8447,6 +8736,7 @@ class MainWindow(QMainWindow):
 
             cams: List[Dict[str, Any]] = []
             seen = set()
+            cam_meta = cfg.get("camera_meta") if isinstance(cfg.get("camera_meta"), dict) else {}
 
             for idx, src in enumerate(sources):
                 url = src.get("url", "")
@@ -8461,7 +8751,8 @@ class MainWindow(QMainWindow):
                 cdev = cloud_by_did.get(did, {})
                 profile = backend.DEVICE_PROFILES.get(model, {})
                 stream_id = f"cam_{did}" if did else f"cam_{idx + 1}"
-                cams.append({
+                ac_saved = str((cam_meta.get(did) or {}).get("acodec") or "") if did else ""
+                cam_entry: Dict[str, Any] = {
                     "stream_id": stream_id,
                     "name": cdev.get("name") or name,
                     "did": did,
@@ -8472,7 +8763,10 @@ class MainWindow(QMainWindow):
                     "subtype": "hd",
                     "ptz": bool(profile.get("ptz_direction", 1)),
                     "rtsp_url": f"rtsp://127.0.0.1:{backend.GO2RTC_RTSP_PORT}/{stream_id}",
-                })
+                }
+                if ac_saved:
+                    cam_entry["acodec"] = ac_saved
+                cams.append(cam_entry)
 
             for did, cdev in cloud_by_did.items():
                 if did in seen:
@@ -8484,7 +8778,8 @@ class MainWindow(QMainWindow):
                 url = f"xiaomi://{uid}:{region}@{local_ip}?did={did}&model={model}"
                 stream_id = f"cam_{did}"
                 profile = backend.DEVICE_PROFILES.get(model, {})
-                cams.append({
+                ac_saved = str((cam_meta.get(did) or {}).get("acodec") or "") if did else ""
+                cam_entry2: Dict[str, Any] = {
                     "stream_id": stream_id,
                     "name": cdev.get("name") or model,
                     "did": did,
@@ -8495,7 +8790,10 @@ class MainWindow(QMainWindow):
                     "subtype": "hd",
                     "ptz": bool(profile.get("ptz_direction", 1)),
                     "rtsp_url": f"rtsp://127.0.0.1:{backend.GO2RTC_RTSP_PORT}/{stream_id}",
-                })
+                }
+                if ac_saved:
+                    cam_entry2["acodec"] = ac_saved
+                cams.append(cam_entry2)
 
             # Pre-assign smart quality (Main HD / Sub SD) BEFORE registering streams!
             initial = self._initial_camera_streams(cams, saved_streams)
@@ -8629,13 +8927,19 @@ class MainWindow(QMainWindow):
             return
         self.active_streams.append(sid)
         if sid not in self.tile_map:
-            tile = CameraTileWidget(cam, fit_mode=self.fit_mode, immersive=self.immersive,
-                                    start_paused=not self._play_all_requested, volume=self.volume, parent=self.stage)
+            tile = CameraTileWidget(
+                cam,
+                fit_mode=self.fit_mode,
+                immersive=self.immersive,
+                start_paused=not self._play_all_requested,
+                volume=self.volume,
+                sharp_scaling=self.sharp_scaling,
+                parent=self.stage,
+            )
             tile.promote_requested.connect(self._promote_primary)
             tile.playback_state_changed.connect(self._on_tile_playback_changed)
             tile.sd_pause_requested.connect(self._pause_sd_inline)
             tile.volume_changed.connect(self._on_tile_volume_changed)
-            tile.audio_stream_requested.connect(self._ensure_stream_audio)
             tile.maximize_requested.connect(self._toggle_maximize)
             tile.playback_requested.connect(self._open_sd_playback)
             tile.close_requested.connect(self._remove_stream)
@@ -9081,37 +9385,33 @@ class MainWindow(QMainWindow):
         self._quality_gen[sid] = gen
         prev_sub = cam.get("subtype", "hd")
 
-        def _build_url(sub: str, want_audio: bool) -> str:
+        def _build_url(sub: str) -> str:
             u = urllib.parse.urlparse(cam["base_url"])
             q = urllib.parse.parse_qs(u.query, keep_blank_values=True)
             if sub == "auto":
                 q.pop("subtype", None)
             else:
                 q["subtype"] = ["4" if sub == "hd" else sub]
-            if want_audio:
-                q.pop("audio", None)
-            else:
-                q["audio"] = ["0"]
+            q.pop("audio", None)
+            ac_hint = str(cam.get("acodec") or "").strip()
+            if ac_hint:
+                q["acodec"] = [ac_hint]
             return urllib.parse.urlunparse((u.scheme, u.netloc, u.path, u.params, urllib.parse.urlencode(q, doseq=True), u.fragment))
-
-        tile_cur = self.tile_map.get(sid)
-        want_audio = bool(tile_cur is not None and not tile_cur.muted)
 
         def _job() -> str:
             with self._stream_reg_lock:
                 # Re-check generation INSIDE the lock so superseded rapid switches never race against go2rtc!
                 if self._quality_gen.get(sid) != gen:
                     return prev_sub
-                new_url = _build_url(subtype, want_audio)
+                new_url = _build_url(subtype)
                 del_qs = urllib.parse.urlencode({"src": sid})
                 self.go2rtc.api_request(f"/api/streams?{del_qs}", method="DELETE")
                 patch_qs = urllib.parse.urlencode({"name": sid, "src": new_url})
                 code, _, _ = self.go2rtc.api_request(f"/api/streams?{patch_qs}", method="PATCH")
                 if not (200 <= code < 300):
-                    rb_qs = urllib.parse.urlencode({"name": sid, "src": _build_url(prev_sub, want_audio)})
+                    rb_qs = urllib.parse.urlencode({"name": sid, "src": _build_url(prev_sub)})
                     self.go2rtc.api_request(f"/api/streams?{rb_qs}", method="PATCH")
                     raise RuntimeError(f"HTTP {code}")
-                cam["_audio_zero"] = not want_audio
                 return subtype
 
         def _ok(sub: str) -> None:
@@ -9131,42 +9431,6 @@ class MainWindow(QMainWindow):
                 self.toast(f"切换清晰度失败: {e}")
 
         self._run_bg(_job, _ok, _err)
-
-    def _ensure_stream_audio(self, sid: str) -> None:
-        """Upgrade a fast muted stream (audio=0) to include audio on first unmute."""
-        cam = next((c for c in self.cameras if c.get("stream_id") == sid), None)
-        if not cam or not cam.get("_audio_zero"):
-            return
-        cam["_audio_zero"] = False
-        sub = str(cam.get("subtype") or "hd")
-        u = urllib.parse.urlparse(cam.get("base_url", ""))
-        if not u.scheme:
-            return
-        q = urllib.parse.parse_qs(u.query, keep_blank_values=True)
-        if sub == "auto":
-            q.pop("subtype", None)
-        else:
-            q["subtype"] = ["4" if sub == "hd" else sub]
-        q.pop("audio", None)
-        new_url = urllib.parse.urlunparse((u.scheme, u.netloc, u.path, u.params, urllib.parse.urlencode(q, doseq=True), u.fragment))
-
-        def _job() -> bool:
-            with self._stream_reg_lock:
-                del_qs = urllib.parse.urlencode({"src": sid})
-                self.go2rtc.api_request(f"/api/streams?{del_qs}", method="DELETE", timeout=3)
-                patch_qs = urllib.parse.urlencode({"name": sid, "src": new_url})
-                code, _, _ = self.go2rtc.api_request(f"/api/streams?{patch_qs}", method="PATCH", timeout=5)
-                return 200 <= code < 300
-
-        def _ok(ok: bool) -> None:
-            if not ok:
-                cam["_audio_zero"] = True
-                return
-            tile = self.tile_map.get(sid)
-            if tile and not tile.is_paused() and not tile._sd_playback_mode and not tile.muted:
-                tile.reconnect()
-
-        self._run_bg(_job, _ok, lambda _e: cam.__setitem__("_audio_zero", True))
 
     def _toggle_ptz_overlay(self, sid: str = "") -> None:
         target_sid = sid or self.playback_drawer.current_sid() or self._preferred_playback_sid()

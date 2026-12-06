@@ -358,7 +358,7 @@ class InlinePlaybackTests(unittest.TestCase):
         self.assertEqual(tile.poll_timer.interval(), 40)
         self.assertGreaterEqual(tile._loading_pct, 18)
         self.assertIn("%", tile._loading_pct_lbl.text())
-        self.assertIn("%", tile.status_lbl.text())
+        self.assertTrue(tile.status_lbl.isHidden())
 
         # File loaded event advances percentage into frame-wait phase
         tile.player.pending_events.append((desktop.MPV_EVENT_FILE_LOADED, 0, 0))
@@ -380,6 +380,7 @@ class InlinePlaybackTests(unittest.TestCase):
         self.assertEqual(tile.state, desktop.TileState.PLAYING)
         self.assertEqual(tile._loading_pct, 100)
         self.assertTrue(tile._loading_overlay.isHidden())
+        self.assertFalse(tile.status_lbl.isHidden())
         self.assertEqual(tile.poll_timer.interval(), 250)
         self.assertEqual(tile.status_lbl.text(), "4K")
 
@@ -396,20 +397,20 @@ class InlinePlaybackTests(unittest.TestCase):
         tile = self.window.tile_map["camera_a"]
         with patch.object(desktop, "IS_WIN", True):
             tile.play_stream()
-            self.assertEqual(tile.player.properties["demuxer-lavf-analyzeduration"], "0.15")
-            self.assertEqual(tile.player.properties["demuxer-lavf-probesize"], "65536")
-            self.assertEqual(tile.player.properties["vd-lavc-threads"], "2")
+            self.assertEqual(tile.player.properties["demuxer-lavf-analyzeduration"], "0.1")
+            self.assertEqual(tile.player.properties["demuxer-lavf-probesize"], "32768")
+            self.assertEqual(tile.player.properties["vd-lavc-threads"], "1")
             self.assertEqual(tile.player.properties["hwdec"], "d3d11va,dxva2,auto-safe")
 
             tile.load_sd_source("rtsp://127.0.0.1:8554/pb_test", 1)
             self.assertEqual(tile.player.properties["demuxer-lavf-analyzeduration"], "0.25")
             self.assertEqual(tile.player.properties["demuxer-lavf-probesize"], "131072")
-            self.assertEqual(tile.player.properties["vd-lavc-threads"], "2")
+            self.assertEqual(tile.player.properties["vd-lavc-threads"], "1")
             self.assertEqual(tile.player.properties["hwdec"], "auto-copy")
 
             tile.load_sd_source("rtsp://127.0.0.1:8554/pb_test_16x", 16)
             self.assertEqual(tile.player.properties["demuxer-lavf-analyzeduration"], "0.1")
-            self.assertEqual(tile.player.properties["demuxer-lavf-probesize"], "65536")
+            self.assertEqual(tile.player.properties["demuxer-lavf-probesize"], "32768")
             self.assertEqual(tile.player.properties["vd-lavc-threads"], "1")
             self.assertEqual(tile.player.properties["hwdec"], "auto-copy")
 
@@ -423,12 +424,24 @@ class InlinePlaybackTests(unittest.TestCase):
             self.assertFalse(hasattr(tile, "max_btn"))
 
         with patch.object(mpv_player.platform, "system", return_value="Windows"):
-            opts = mpv_player._common_high_efficiency_options("fill", Path("/tmp/shader_cache"))
-            self.assertEqual(opts["demuxer-lavf-analyzeduration"], "0.15")
-            self.assertEqual(opts["demuxer-lavf-probesize"], "65536")
+            opts = mpv_player._common_high_efficiency_options("fill", Path("/tmp/shader_cache"), sharp_scaling=False)
+            self.assertEqual(opts["demuxer-lavf-analyzeduration"], "0.1")
+            self.assertEqual(opts["demuxer-lavf-probesize"], "32768")
+            self.assertEqual(opts["demuxer-max-bytes"], "2MiB")
+            self.assertEqual(opts["hwdec-extra-frames"], "3")
+            self.assertEqual(opts["scale"], "bilinear")
+            self.assertEqual(opts["dscale"], "bilinear")
+            self.assertEqual(opts["dither"], "no")
+            self.assertEqual(opts["correct-downscaling"], "no")
             self.assertIn("fflags=nobuffer", opts["demuxer-lavf-o"])
             self.assertEqual(opts["gpu-shader-cache"], "yes")
             self.assertEqual(opts["gpu-shader-cache-dir"], "/tmp/shader_cache")
+
+            opts_sharp = mpv_player._common_high_efficiency_options("fill", Path("/tmp/shader_cache"), sharp_scaling=True)
+            self.assertEqual(opts_sharp["scale"], "spline36")
+            self.assertEqual(opts_sharp["dscale"], "catmull_rom")
+            self.assertEqual(opts_sharp["dither"], "fruit")
+            self.assertEqual(opts_sharp["correct-downscaling"], "yes")
 
     def test_startup_empty_stage_shows_percentage_during_boot_phases(self):
         self.window._remove_stream("camera_a")
@@ -1121,8 +1134,8 @@ class InlinePlaybackTests(unittest.TestCase):
 
     def test_sync_go2rtc_streams_preserves_subtypes_and_skips_unchanged(self):
         calls = []
-        url_a = "xiaomi://1:cn@10.0.0.2?did=a&subtype=sd&audio=0"
-        url_b = "xiaomi://1:cn@10.0.0.3?did=b&subtype=4&audio=0"
+        url_a = "xiaomi://1:cn@10.0.0.2?did=a&subtype=sd&acodec=opus"
+        url_b = "xiaomi://1:cn@10.0.0.3?did=b&subtype=4"
 
         def _fake_api(path, method="GET", **kwargs):
             calls.append((method, path))
@@ -1135,7 +1148,7 @@ class InlinePlaybackTests(unittest.TestCase):
             return 200, b"{}", "application/json"
 
         cams = [
-            {"stream_id": "camera_a", "base_url": "xiaomi://1:cn@10.0.0.2?did=a", "subtype": "sd"},
+            {"stream_id": "camera_a", "base_url": "xiaomi://1:cn@10.0.0.2?did=a", "subtype": "sd", "acodec": "opus"},
             {"stream_id": "camera_b", "base_url": "xiaomi://1:cn@10.0.0.3?did=b", "subtype": "hd"},
         ]
         with patch.object(self.window.go2rtc, "api_request", side_effect=_fake_api):
@@ -1146,12 +1159,12 @@ class InlinePlaybackTests(unittest.TestCase):
                 is_hero=True,
                 preserve_subtypes={"camera_a": "sd", "camera_b": "hd"},
             )
-        # Only GET /api/streams should be called; zero DELETE/PATCH churn for unchanged active cameras
+        # Only GET /api/streams should be called; zero DELETE/PATCH churn and NEVER adds audio=0
         self.assertEqual(calls, [("GET", "/api/streams")])
         self.assertEqual(cams[0]["subtype"], "sd")
         self.assertEqual(cams[1]["subtype"], "hd")
-        self.assertTrue(cams[0]["_audio_zero"])
-        self.assertTrue(cams[1]["_audio_zero"])
+        self.assertNotIn("_audio_zero", cams[0])
+        self.assertNotIn("_audio_zero", cams[1])
 
     def test_close_finalizes_active_recording_before_waiting_for_workers(self):
         from PySide6.QtCore import QThread
@@ -1270,17 +1283,29 @@ class InlinePlaybackTests(unittest.TestCase):
         self.assertTrue(self.window.eventFilter(self.window, ev_up_vol))
         self.assertEqual(tile.volume, start_vol)
 
-        # Dragging slider to 0 mutes; clicking mute_btn restores previous non-zero volume
+        # Dragging slider to 0 mutes; clicking mute_btn restores previous non-zero volume WITHOUT reloading stream!
+        play_count_before = len(tile.player.urls)
         tile.vol_slider.setValue(45)
         self.assertEqual(tile.volume, 45)
+        self.assertEqual(tile.vol_val_lbl.text(), "45%")
         self.assertEqual(tile.player.properties.get("volume"), "45")
+        tile.vol_up_btn.click()
+        self.assertEqual(tile.volume, 50)
+        self.assertEqual(tile.vol_val_lbl.text(), "50%")
+        tile.vol_down_btn.click()
+        self.assertEqual(tile.volume, 45)
+        self.assertEqual(tile.vol_val_lbl.text(), "45%")
         tile.vol_slider.setValue(0)
         self.assertTrue(tile.muted)
+        self.assertEqual(tile.vol_val_lbl.text(), "0%")
         self.assertEqual(tile.player.properties.get("mute"), "yes")
         tile.toggle_mute()
         self.assertFalse(tile.muted)
         self.assertEqual(tile.volume, 45)
+        self.assertEqual(tile.vol_val_lbl.text(), "45%")
         self.assertEqual(tile.player.properties.get("volume"), "45")
+        # CRITICAL: unmuting and stepping +/- must NEVER reconnect or reload the live video stream!
+        self.assertEqual(len(tile.player.urls), play_count_before)
 
     def test_sd_timeline_second_level_precision_step_and_jump(self):
         from PySide6.QtCore import QEvent, Qt
@@ -1832,12 +1857,14 @@ class Win32CompatTests(unittest.TestCase):
         with patch.object(mpv_player.platform, "system", return_value="Windows"), \
              patch.object(mpv_player.struct, "calcsize", return_value=4):
             opts32 = mpv_player._common_high_efficiency_options()
-            self.assertEqual(opts32["vd-lavc-threads"], "2")
+            self.assertEqual(opts32["vd-lavc-threads"], "1")
+            self.assertEqual(opts32["scale"], "bilinear")
 
         with patch.object(mpv_player.platform, "system", return_value="Windows"), \
              patch.object(mpv_player.struct, "calcsize", return_value=8):
             opts64 = mpv_player._common_high_efficiency_options()
-            self.assertEqual(opts64["vd-lavc-threads"], "2")
+            self.assertEqual(opts64["vd-lavc-threads"], "1")
+            self.assertEqual(opts64["scale"], "bilinear")
 
     def test_go2rtc_port_fallback_avoids_busy_ports(self):
         import socket
@@ -1930,6 +1957,85 @@ class Win32CompatTests(unittest.TestCase):
                 win._add_stream("cam_1")
                 app.processEvents()
                 self.assertTrue(win.playback_drawer.isVisible())
+            finally:
+                win._closing = True
+                win._sd_poll_timer.stop()
+                win.close()
+                win.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def test_perf_heartbeat_timeline_dedup_keepalive_and_sharp_toggle(self):
+        import http.server
+        import threading
+        import server as srv
+
+        # 1. Keep-alive HTTP connection pool reuses socket across consecutive api_request calls
+        conn_ids = set()
+
+        class _KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def do_GET(self):
+                conn_ids.add(id(self.connection))
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *_args):
+                pass
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _KeepAliveHandler)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        orig_port = srv.GO2RTC_PORT
+        try:
+            srv.GO2RTC_PORT = port
+            mgr = srv.Go2RTCManager()
+            for _ in range(4):
+                code, body, _ = mgr.api_request("/api", timeout=2.0)
+                self.assertEqual(code, 200)
+                self.assertEqual(body, b'{"ok":true}')
+            # All 4 sequential requests reused the exact same keep-alive socket!
+            self.assertEqual(len(conn_ids), 1)
+            mgr._clear_http_pool()
+        finally:
+            srv.GO2RTC_PORT = orig_port
+            httpd.shutdown()
+            httpd.server_close()
+
+        # 2. SDTimelineWidget.set_playhead skips redundant repaints when pixel x hasn't moved
+        app = QApplication.instance() or QApplication([])
+        tl = desktop.SDTimelineWidget()
+        tl.resize(720, 48)
+        base_ts = float(tl.day_start + 43200)
+        tl.view_center = base_ts
+        with patch.object(tl, "update") as mock_upd:
+            tl.set_playhead(base_ts, is_live=True, auto_follow=False)
+            self.assertEqual(mock_upd.call_count, 1)
+            # 0.7s tick on a 2-hour ruler moves 0.07px -> MUST skip repaint!
+            tl.set_playhead(base_ts + 0.7, is_live=True, auto_follow=False)
+            self.assertEqual(mock_upd.call_count, 1)
+            # 30s jump moves 3px -> MUST repaint!
+            tl.set_playhead(base_ts + 30.0, is_live=True, auto_follow=False)
+            self.assertEqual(mock_upd.call_count, 2)
+        tl.deleteLater()
+
+        # 3. SettingsDialog sharp_scaling toggle persists and updates tiles live
+        with patch.object(desktop.backend, "load_config", return_value={}), \
+             patch.object(desktop.backend, "save_config"), \
+             patch.object(desktop.MainWindow, "_start_engine"):
+            win = desktop.MainWindow()
+            try:
+                self.assertFalse(win.sharp_scaling)
+                dlg = desktop.SettingsDialog(win)
+                self.assertFalse(dlg.sharp_chk.isChecked())
+                dlg.sharp_chk.setChecked(True)
+                dlg._apply_all()
+                self.assertTrue(win.sharp_scaling)
+                dlg.close()
+                dlg.deleteLater()
             finally:
                 win._closing = True
                 win._sd_poll_timer.stop()

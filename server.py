@@ -35,9 +35,11 @@ import urllib.parse
 import urllib.request
 import webbrowser
 import zipfile
+import http.client
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import queue
 from typing import Any, Dict, List, Optional, Tuple
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -358,6 +360,18 @@ class Go2RTCManager:
         self.proc: Optional[subprocess.Popen] = None
         self.lock = threading.Lock()
         self.binary_path = self._resolve_binary_path()
+        self._http_pool: "queue.LifoQueue[Tuple[int, http.client.HTTPConnection]]" = queue.LifoQueue(maxsize=8)
+
+    def _clear_http_pool(self) -> None:
+        while True:
+            try:
+                _p, conn = self._http_pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _resolve_binary_path(self) -> Path:
         if platform.system() == "Windows":
@@ -641,6 +655,7 @@ class Go2RTCManager:
                 except Exception:
                     pass
         self.proc = None
+        self._clear_http_pool()
 
     def stop(self) -> None:
         with self.lock:
@@ -658,16 +673,74 @@ class Go2RTCManager:
         content_type: Optional[str] = None,
         timeout: float = 20.0,
     ) -> Tuple[int, bytes, str]:
-        url = f"http://127.0.0.1:{GO2RTC_PORT}{path}"
-        headers: Dict[str, str] = {}
+        port = GO2RTC_PORT
+        headers: Dict[str, str] = {"Connection": "keep-alive"}
         if content_type:
             headers["Content-Type"] = content_type
-        req = urllib.request.Request(url, data=body, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.status, resp.read(), resp.headers.get("Content-Type", "application/json")
-        except urllib.error.HTTPError as e:
-            return e.code, e.read(), e.headers.get("Content-Type", "text/plain")
+        if body is not None:
+            headers["Content-Length"] = str(len(body))
+
+        for attempt in range(2):
+            conn: Optional[http.client.HTTPConnection] = None
+            reused = False
+            if attempt == 0:
+                while True:
+                    try:
+                        p_cached, c_cached = self._http_pool.get_nowait()
+                    except queue.Empty:
+                        break
+                    if p_cached == port:
+                        conn = c_cached
+                        reused = True
+                        break
+                    try:
+                        c_cached.close()
+                    except Exception:
+                        pass
+            if conn is None:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+            else:
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    try:
+                        conn.sock.settimeout(timeout)
+                    except Exception:
+                        pass
+            try:
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                ctype = resp.getheader("Content-Type") or (
+                    "application/json" if 200 <= resp.status < 300 else "text/plain"
+                )
+                status = int(resp.status)
+                should_keep = (
+                    (resp.getheader("Connection") or "").lower() != "close"
+                    and not getattr(resp, "will_close", False)
+                )
+                if should_keep:
+                    try:
+                        self._http_pool.put_nowait((port, conn))
+                    except queue.Full:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                return status, data, ctype
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionError, BrokenPipeError, OSError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and attempt == 0:
+                    continue
+                raise
+        raise RuntimeError("go2rtc HTTP request failed")
 
 
 class RecordingManager:

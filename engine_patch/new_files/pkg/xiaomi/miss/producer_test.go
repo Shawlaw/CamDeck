@@ -374,3 +374,65 @@ func TestMoveMotorAndMoveActive(t *testing.T) {
 		t.Fatal("expected error for invalid direction")
 	}
 }
+
+func TestProbeWithAudioHintReturnsImmediatelyOnFirstKeyframe(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 7)
+	}
+	vpsIdr := []byte{
+		0, 0, 0, 1, h265.NALUTypeVPS << 1, 1, 0x0C, 0x01,
+		0, 0, 0, 1, h265.NALUTypeSPS << 1, 1, 0x01, 0x01,
+		0, 0, 0, 1, h265.NALUTypePPS << 1, 1, 0xC0, 0xF3,
+		0, 0, 0, 1, h265.NALUTypeIFrame << 1, 1, 0xAF,
+	}
+	pFrame := []byte{0, 0, 0, 1, 1 << 1, 1, 0xBB}
+
+	fc := &fakeConn{}
+	for _, item := range []struct {
+		codec uint32
+		ts    uint64
+		raw   []byte
+	}{
+		{codecH265, 2000, vpsIdr},
+		{codecH265, 2040, pFrame},
+	} {
+		hdr, enc := makeFakePacket(t, key, item.codec, item.ts, item.raw)
+		fc.packets = append(fc.packets, struct {
+			hdr     []byte
+			payload []byte
+		}{hdr: hdr, payload: enc})
+	}
+
+	did := "test-audio-hint-did"
+	hint := parseAudioCodecHint("opus")
+	if hint == nil || hint.Name != core.CodecOpus {
+		t.Fatalf("unexpected parsed hint: %+v", hint)
+	}
+	CacheAudioCodec(did, hint)
+	cached := getCachedAudioCodec(did)
+	if cached == nil || cached.Name != core.CodecOpus {
+		t.Fatalf("expected cached opus codec, got %+v", cached)
+	}
+
+	client := &Client{Conn: fc, key: key}
+	medias, initPkts, err := probeWithAudioHint(client, true, cached)
+	if err != nil {
+		t.Fatalf("probeWithAudioHint failed: %v", err)
+	}
+	if fc.idx != 1 {
+		t.Fatalf("expected probeWithAudioHint to stop immediately after 1st keyframe (idx=1), read %d packets", fc.idx)
+	}
+	if len(initPkts) != 1 {
+		t.Fatalf("expected 1 saved keyframe, got %d", len(initPkts))
+	}
+	hasAudio := false
+	for _, m := range medias {
+		if m.Kind == core.KindAudio && m.Direction == core.DirectionRecvonly && len(m.Codecs) == 1 && m.Codecs[0].Name == core.CodecOpus {
+			hasAudio = true
+		}
+	}
+	if !hasAudio {
+		t.Fatalf("expected audio media in SDP when cachedAudio hint provided, got %+v", medias)
+	}
+}

@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Set
 
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.4.2"
 
 ROOT = Path(__file__).resolve().parent
 BUILD_DIR = ROOT / "build"
@@ -547,6 +547,7 @@ def stage_payload(spec: ArchSpec, py_zip: Path, libmpv_dll: Path, vulkan_dll: Pa
         f"python{spec.python_tag}.zip\r\n.\r\nLib\\site-packages\r\n..\\..\r\nimport site\r\n",
         encoding="utf-8",
     )
+
 
     verify_staged_payload(spec)
 
