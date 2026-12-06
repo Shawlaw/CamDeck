@@ -1,0 +1,62 @@
+name: "📷 新机型 / 双摄适配"
+description: "反馈未自动识别的双摄第二镜头、4G 摄像机、门铃或新机型兼容问题"
+title: "[适配] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        如果你使用的是双摄机型，请先升级到 [最新版 Release](https://github.com/lovemelong1/CamDeck/releases/latest)：
+        1. 部分双摄机型会自动拆分「云台 + 固定」两个通道；
+        2. 若未自动拆分，可在左侧设备列表**右键该摄像机 → 启用双摄第 2 镜头（固定通道）**先行测试，再将结果填写在下方。
+
+  - type: input
+    id: device_name
+    attributes:
+      label: "设备商品名称"
+      placeholder: "例如：小米室外摄像机 4 4G 双摄版 / 小米智能摄像机 C500 双摄版"
+    validations:
+      required: true
+
+  - type: input
+    id: model_id
+    attributes:
+      label: "米家 model 标识（如知道请填写）"
+      description: "如 isa.camera.hlmax、xiaomi.camera.hl4g、chuangmi.camera.72ac1 等（可在数据目录 config.json 或日志中看到，不知道可先留空）"
+      placeholder: "例如：xiaomi.camera.hl4g"
+
+  - type: dropdown
+    id: device_type
+    attributes:
+      label: "设备类型"
+      options:
+        - "双摄摄像机（云台 + 固定双镜头）"
+        - "4G 室外摄像机（单摄 / 双摄）"
+        - "普通单摄 / 云台摄像机"
+        - "电池门铃 / 智能猫眼"
+        - "其他米家生态摄像机"
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: "当前使用的 CamDeck 版本与系统"
+      placeholder: "例如：v0.4.3 / Windows 11 x64"
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: "当前表现与期望效果"
+      placeholder: "例如：主镜头实时画面正常，但右键开启第 2 镜头后一直加载/黑屏，或固定镜头 SD 卡回放无法加载……"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: willing_to_test
+    attributes:
+      label: "联调配合（可选）"
+      options:
+        - label: "如需要适配测试版，我可以帮忙真机测试并反馈结果"

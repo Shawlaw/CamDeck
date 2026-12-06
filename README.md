@@ -12,23 +12,37 @@
   <a href="https://github.com/lovemelong1/CamDeck/releases/latest">
     <img src="https://img.shields.io/github/v/release/lovemelong1/CamDeck?label=Release&color=10B981" alt="Latest Release" />
   </a>
+  <a href="https://github.com/lovemelong1/CamDeck/releases">
+    <img src="https://img.shields.io/github/downloads/lovemelong1/CamDeck/total?label=Downloads&color=0EA5E9" alt="Total Downloads" />
+  </a>
+  <a href="https://github.com/lovemelong1/CamDeck/stargazers">
+    <img src="https://img.shields.io/github/stars/lovemelong1/CamDeck?label=Stars&color=F59E0B" alt="GitHub Stars" />
+  </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-3B82F6" alt="MIT License" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Win%20x64%20%7C%20Win%20x86%20%7C%20macOS%20%7C%20iOS-334155" alt="Platforms" />
 </p>
 
-因为官方原版创米 Windows 客户端仍停留在十年前的旧架构，在 Windows 高分屏下发虚、多开几路高清也狂吃 CPU，所以基于定制 `go2rtc` 和 `libmpv` 重新做了一套原生桌面端。不用给摄像机刷固件，支持小米官方扫码登录，装完就能直接看多路实时画面和回看录像。
+<p align="center">
+  <a href="#下载与安装"><strong>⬇️ 立即下载最新版 (Win / macOS)</strong></a> ·
+  <a href="#已验证与支持机型">📷 支持机型与双摄</a> ·
+  <a href="#快捷键一览">⌨️ 快捷键</a> ·
+  <a href="https://github.com/lovemelong1/CamDeck/issues/new/choose">🐛 反馈问题 / 适配新机型</a>
+</p>
+
+官方原版创米 Windows 客户端仍停留在十年前的旧架构（高分屏发虚、多开高清高占 CPU），而 macOS 也一直缺少原生低功耗桌面监控端。CamDeck 基于定制 `go2rtc` 与 `libmpv` 重新打造了一套跨平台原生监控客户端：无需给摄像机刷固件，支持小米官方扫码登录，装完就能直接看多路实时画面、双摄独立镜头、云台控制与 SD 卡录像回放。
 
 ---
 
-## 与原版创米 Windows 客户端的主要区别
+## 核心优势与对比
 
-| 项目 | 原版创米 Windows 端 | CamDeck |
+| 项目 | 官方旧版客户端 / 移动端替代方案 | CamDeck |
 |---|---|---|
-| **架构** | 旧版 32 位 | **跨平台原生架构**（支持 Windows 64/32 位与 macOS Apple Silicon，移动端同步演进） |
+| **跨平台架构** | 旧版 32 位仅限 Windows，macOS 只能靠 iOS 版米家 | **跨平台原生架构**（支持 Windows 64/32 位与 macOS Apple Silicon，移动端同步演进） |
 | **高分屏显示** | 缩放发虚 | 支持 Windows Per-Monitor V2 DPI 适配与矢量图标 |
-| **解码方式** | 旧渲染管线 | `libmpv` 原生硬解，Windows 走 D3D11 硬件解码，Mac 走 VideoToolbox |
+| **解码与功耗** | 旧渲染管线 / 移动端转译高耗电 | `libmpv` 原生硬解，Windows 走 D3D11，macOS 走 VideoToolbox（内存显著更低） |
+| **双摄独立通道** | 桌面端常缺失副镜头或无法分开回放 | 云台 + 固定双镜头独立同屏预览与各自独立 SD 卡回放，自动识别 26 款双摄并支持右键手动开启 |
 | **操作方式** | 快捷操作较少 | 空格播放/待机、上下键调音量、Ctrl+滚轮按指针放大、Ctrl+拖动换位 |
 | **回看与录像** | 入口分散 | 常驻底部紧凑 SD 卡 `1×/4×/16×` 时间轴 + 悬浮云台摇杆 + 原画 MP4 直录 |
 | **待机与开源** | 闭源、更新停滞 | 不看的画面默认待机不拉流；MIT 开源，代码和补丁全部公开 |
@@ -48,6 +62,7 @@
 ## 主要功能
 
 - **多路布局与双皮肤**：单屏、4 宫格、左右/上下主副屏、9 宫格；深色与浅色两套皮肤，顶部一键切换。
+- **双摄独立通道（`v0.4.3+`）**：自动识别 26 款小米 / 创米双摄机型（如 CW500 双摄、C500 双摄、C300 双摄、室外摄像机 4 4G 双摄等），云台与固定双镜头独立拉流、各自独立显示 SD 卡时间轴与回放；未在内置列表中的双摄机型，也可在左侧右键菜单一键手动开启「第 2 镜头（固定通道）」。
 - **按需播放**：不看的画面保持待机状态，不拉流也不解码；点一下播放或按空格即可切换。
 - **常用桌面操作**：
   - `Space`：当前画面播放 / 待机（SD 卡回看时为暂停 / 继续）
@@ -72,7 +87,7 @@
 
 ## 下载与安装
 
-前往 [Releases](../../releases) 下载对应压缩包或安装程序，无需额外安装 Python 或 FFmpeg：
+前往 [GitHub Releases 最新版](https://github.com/lovemelong1/CamDeck/releases/latest) 下载对应安装程序或压缩包，无需额外安装 Python 或 FFmpeg：
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
@@ -89,6 +104,18 @@
 ```bash
 xattr -cr /Applications/CamDeck.app
 ```
+
+---
+
+## 已验证与支持机型
+
+| 设备类别 | 典型型号与兼容范围 | 支持情况 |
+|---|---|---|
+| **单摄 / 云台摄像机** | 主流小米 / 创米 / 小白室内外摄像机（MISS / CS2 / TUTK 协议，H.264 / H.265） | 多路原生硬解、云台控制、底部 SD 卡时间轴回放、直录 MP4 |
+| **双摄摄像机** | 社区实机验证 **小米室外摄像机 CW500 双摄版**（`isa.camera.hlmax`）；内置自动识别 26 款双摄（含 `xiaomi.camera.hl4g` 室外 4 4G 双摄、`mxiang.camera.c500ch` / `chuangmi.camera.068ac1` C500 双摄、`chuangmi.camera.72ac1` C300 双摄、`xiaomi.camera.082ac1` 摄像机 4 双摄等） | 云台 + 固定双通道独立预览与各自独立 SD 卡回放；其他双摄支持左侧右键手动开启第 2 镜头 |
+| **电池门铃 / 猫眼** | 实机验证 **叮零智能视频门铃 C5**（`madv.cateye.dlc5jz`）及同类 `.cateye.` / `doorbell` 设备 | 云端事件分页拉取、缩略图解密预览与全平台 HEVC 播放 |
+
+> 遇到未自动识别或兼容异常的型号，欢迎提交 [📷 新机型 / 双摄适配申请](https://github.com/lovemelong1/CamDeck/issues/new?template=device_request.yml) 一起完善支持列表。
 
 ---
 

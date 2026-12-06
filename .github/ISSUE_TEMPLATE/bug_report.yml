@@ -1,0 +1,58 @@
+name: "🐛 Bug 反馈"
+description: "报告安装/打开失败、黑屏、播放卡顿、SD 卡回放异常或界面显示问题"
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "感谢反馈！请先确认已更新到 [最新版 Release](https://github.com/lovemelong1/CamDeck/releases/latest)，并尽量填写以下信息以便快速定位。"
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: "运行平台"
+      options:
+        - "Windows 10 / 11 (64 位 x64)"
+        - "Windows 10 / 11 (32 位 x86)"
+        - "macOS (Apple Silicon)"
+        - "从源码运行（Python）"
+        - "iOS / iPadOS（源码编译）"
+    validations:
+      required: true
+
+  - type: input
+    id: os_version
+    attributes:
+      label: "系统版本与硬件"
+      placeholder: "例如：Windows 11 24H2 / macOS 15.4 M2"
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: "CamDeck 版本"
+      placeholder: "例如：v0.4.3（安装版 / 便携版 / DMG）"
+    validations:
+      required: true
+
+  - type: input
+    id: camera_model
+    attributes:
+      label: "涉及的摄像机型号（可选）"
+      placeholder: "例如：小米室外摄像机 CW500 双摄版 / isa.camera.hlmax"
+
+  - type: textarea
+    id: description
+    attributes:
+      label: "问题现象与复现步骤"
+      placeholder: "描述具体做了什么操作、实际出现了什么现象（例如黑屏报错、无法拖动时间轴、界面错位等）"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: "截图或报错日志（可选）"
+      description: "可直接粘贴截图，或贴出日志关键片段（注意隐藏个人账号/IP/Token）"
+      placeholder: "粘贴截图或日志..."
