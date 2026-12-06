@@ -99,6 +99,9 @@ GO2RTC_DOWNLOADS = {
     ("Darwin", "x86_64"): ("go2rtc", "https://github.com/AlexxIT/go2rtc/releases/latest/download/go2rtc_mac_amd64.zip"),
     ("Windows", "AMD64"): ("go2rtc.exe", "https://github.com/AlexxIT/go2rtc/releases/latest/download/go2rtc_win64.zip"),
     ("Windows", "x86_64"): ("go2rtc.exe", "https://github.com/AlexxIT/go2rtc/releases/latest/download/go2rtc_win64.zip"),
+    ("Windows", "x86"): ("go2rtc.exe", "https://github.com/AlexxIT/go2rtc/releases/latest/download/go2rtc_win32.zip"),
+    ("Windows", "i386"): ("go2rtc.exe", "https://github.com/AlexxIT/go2rtc/releases/latest/download/go2rtc_win32.zip"),
+    ("Windows", "i686"): ("go2rtc.exe", "https://github.com/AlexxIT/go2rtc/releases/latest/download/go2rtc_win32.zip"),
     ("Linux", "x86_64"): ("go2rtc", "https://github.com/AlexxIT/go2rtc/releases/latest/download/go2rtc_linux_amd64"),
     ("Linux", "aarch64"): ("go2rtc", "https://github.com/AlexxIT/go2rtc/releases/latest/download/go2rtc_linux_arm64"),
 }
@@ -325,7 +328,6 @@ def write_go2rtc_yaml(accounts: Dict[str, str], bind_host: str = "127.0.0.1") ->
         lines.append("xiaomi:")
         for uid, token in accounts.items():
             lines.append(f"  {_yaml_quote(uid)}: {_yaml_quote(token)}")
-    lines.append("streams: {}")
     with _CONFIG_LOCK:
         _write_private_atomic(GO2RTC_YAML, "\n".join(lines) + "\n")
 
@@ -361,6 +363,8 @@ class Go2RTCManager:
         if platform.system() == "Windows":
             # Strictly require CamDeck's patched engine binary; never silently fall back
             # to legacy/unpatched go2rtc.exe lacking Host/Origin checks and SD timeline API.
+            if struct.calcsize("P") == 4:
+                return BIN_DIR / "go2rtc_win32.exe"
             return BIN_DIR / "go2rtc_sd4.exe"
         return BIN_DIR / "go2rtc"
 
@@ -865,7 +869,7 @@ def register_go2rtc_stream(stream_name: str, src_url: str, replace: bool = False
         del_qs = urllib.parse.urlencode({"src": stream_name})
         GO2RTC.api_request(f"/api/streams?{del_qs}", method="DELETE")
     qs = urllib.parse.urlencode({"name": stream_name, "src": src_url})
-    code, _, _ = GO2RTC.api_request(f"/api/streams?{qs}", method="PUT")
+    code, _, _ = GO2RTC.api_request(f"/api/streams?{qs}", method="PATCH")
     return 200 <= code < 300
 
 

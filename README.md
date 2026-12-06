@@ -60,8 +60,9 @@
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| **Windows 10 / 11 (x64)** | `CamDeck-0.3.0-Win10-x64-Setup.exe`<br>`CamDeck-0.3.0-Win10-x64-Portable.zip` | 主力平台，安装版或解压即用的绿色便携版 |
-| **macOS (Apple Silicon)** | `CamDeck-0.3.0-macOS-arm64.dmg` | Apple Silicon 独立版（仅适配当前最新 macOS；旧系统可从源码运行） |
+| **Windows 10 / 11 (64 位 x64)** | `CamDeck-0.4.0-Win10-x64-Setup.exe`<br>`CamDeck-0.4.0-Win10-x64-Portable.zip` | 主力推荐，Qt6 + 64 位硬解，安装版或绿色便携版 |
+| **Windows 10 / 11 (32 位 x86)** | `CamDeck-0.4.0-Win10-x86-Setup.exe`<br>`CamDeck-0.4.0-Win10-x86-Portable.zip` | 适配 32 位 Windows 10 / 11 电脑（Qt5 + 32 位硬解，零依赖） |
+| **macOS (Apple Silicon)** | `CamDeck-0.4.0-macOS-arm64.dmg` | Apple Silicon 独立版（仅适配当前最新 macOS；旧系统可从源码运行） |
 
 ### macOS 首次打开提示
 免费开源版未购买 Apple 公证签名，下载后首次打开如果提示「已损坏」或「无法验证开发者」，将 `CamDeck.app` 拖入「应用程序」后在终端执行一次以下命令即可：
@@ -102,9 +103,9 @@ xattr -cr /Applications/CamDeck.app
 <details>
 <summary>展开查看开发者命令</summary>
 
-- **构建定制 go2rtc 流引擎**：安装 Go 1.24+，运行 `python3 engine_patch/build_engine.py --target all`（生成 `bin/go2rtc` 与 `bin/go2rtc_sd4.exe`）
+- **构建定制 go2rtc 流引擎**：安装 Go 1.24+，运行 `python3 engine_patch/build_engine.py --target all`（生成 `bin/go2rtc`、`bin/go2rtc_sd4.exe` 与 32 位 `bin/go2rtc_win32.exe`）
 - **运行桌面端**：安装 Python 3.11+ 与 `PySide6`（Windows 将 64 位 `libmpv-2.dll` 放到 `bin/`，macOS `brew install mpv`），运行 `python desktop_app.py`
-- **打包 Windows 安装包与便携包**：`python build_win10_installer.py`
+- **打包 Windows 安装包与便携包**：`python build_win10_installer.py --arch all`（支持 `--arch x64` / `--arch x86` / `--arch all`）
 - **打包 macOS 独立 `.app` 与 `.dmg`**：`python3 build_mac_app.py`
 - **备用 Web 端**：`python3 server.py`
 - **运行单元测试**：`python -m unittest discover -s tests -v`

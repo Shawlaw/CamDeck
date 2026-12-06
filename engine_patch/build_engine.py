@@ -3,8 +3,9 @@
 
 Usage:
   python3 engine_patch/build_engine.py --target mac      # builds bin/go2rtc
-  python3 engine_patch/build_engine.py --target win      # builds bin/go2rtc_sd4.exe
-  python3 engine_patch/build_engine.py --target all      # builds both + runs race tests
+  python3 engine_patch/build_engine.py --target win      # builds bin/go2rtc_sd4.exe (Win64)
+  python3 engine_patch/build_engine.py --target win32    # builds bin/go2rtc_win32.exe (Win32 x86)
+  python3 engine_patch/build_engine.py --target all      # builds mac + win + win32 + runs race tests
 """
 
 from __future__ import annotations
@@ -50,7 +51,7 @@ def prepare_source(fresh: bool = False) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--target", choices=("mac", "win", "all"), default="all")
+    ap.add_argument("--target", choices=("mac", "win", "win32", "all"), default="all")
     ap.add_argument("--skip-prepare", action="store_true", help="Build from existing build/go2rtc_src")
     ap.add_argument("--fresh", action="store_true", help="Re-clone upstream base before patching")
     ap.add_argument("--skip-tests", action="store_true")
@@ -79,6 +80,9 @@ def main() -> None:
     if args.target in ("win", "all"):
         env = dict(base_env, GOOS="windows", GOARCH="amd64")
         run(["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(BIN_DIR / "go2rtc_sd4.exe"), "."], cwd=SRC_DIR, env=env)
+    if args.target in ("win32", "all"):
+        env = dict(base_env, GOOS="windows", GOARCH="386")
+        run(["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(BIN_DIR / "go2rtc_win32.exe"), "."], cwd=SRC_DIR, env=env)
     print("Done.")
 
 

@@ -355,7 +355,7 @@ class InlinePlaybackTests(unittest.TestCase):
         self.assertTrue(tile._loading_overlay.isHidden())
         tile.play_stream()
         self.assertFalse(tile._loading_overlay.isHidden())
-        self.assertEqual(tile.poll_timer.interval(), 100)
+        self.assertEqual(tile.poll_timer.interval(), 40)
         self.assertGreaterEqual(tile._loading_pct, 18)
         self.assertIn("%", tile._loading_pct_lbl.text())
         self.assertIn("%", tile.status_lbl.text())
@@ -396,14 +396,14 @@ class InlinePlaybackTests(unittest.TestCase):
         tile = self.window.tile_map["camera_a"]
         with patch.object(desktop, "IS_WIN", True):
             tile.play_stream()
-            self.assertEqual(tile.player.properties["demuxer-lavf-analyzeduration"], "0.5")
-            self.assertEqual(tile.player.properties["demuxer-lavf-probesize"], "262144")
-            self.assertEqual(tile.player.properties["vd-lavc-threads"], "4")
+            self.assertEqual(tile.player.properties["demuxer-lavf-analyzeduration"], "0.15")
+            self.assertEqual(tile.player.properties["demuxer-lavf-probesize"], "65536")
+            self.assertEqual(tile.player.properties["vd-lavc-threads"], "2")
             self.assertEqual(tile.player.properties["hwdec"], "d3d11va,dxva2,auto-safe")
 
             tile.load_sd_source("rtsp://127.0.0.1:8554/pb_test", 1)
-            self.assertEqual(tile.player.properties["demuxer-lavf-analyzeduration"], "0.5")
-            self.assertEqual(tile.player.properties["demuxer-lavf-probesize"], "262144")
+            self.assertEqual(tile.player.properties["demuxer-lavf-analyzeduration"], "0.25")
+            self.assertEqual(tile.player.properties["demuxer-lavf-probesize"], "131072")
             self.assertEqual(tile.player.properties["vd-lavc-threads"], "2")
             self.assertEqual(tile.player.properties["hwdec"], "auto-copy")
 
@@ -413,18 +413,19 @@ class InlinePlaybackTests(unittest.TestCase):
             self.assertEqual(tile.player.properties["vd-lavc-threads"], "1")
             self.assertEqual(tile.player.properties["hwdec"], "auto-copy")
 
-            # Simplified UI: no duplicate speed/fit/smart/max buttons, theme toggle in top-right, update badge hidden by default
+            # Simplified UI: no duplicate speed/fit/smart/max buttons, theme toggle in top-right, visible version label
             self.assertFalse(hasattr(self.window.playback_drawer, "sd_speed_btn"))
             self.assertFalse(hasattr(self.window.playback_drawer, "sd_mute_btn"))
             self.assertFalse(hasattr(self.window, "fit_btn"))
             self.assertFalse(hasattr(self.window, "smart_btn"))
             self.assertTrue(hasattr(self.window, "theme_btn"))
+            self.assertEqual(self.window._ver_foot_lbl.text(), f"v{desktop.DISPLAY_VERSION}")
             self.assertFalse(hasattr(tile, "max_btn"))
 
         with patch.object(mpv_player.platform, "system", return_value="Windows"):
             opts = mpv_player._common_high_efficiency_options("fill", Path("/tmp/shader_cache"))
-            self.assertEqual(opts["demuxer-lavf-analyzeduration"], "0.5")
-            self.assertEqual(opts["demuxer-lavf-probesize"], "262144")
+            self.assertEqual(opts["demuxer-lavf-analyzeduration"], "0.15")
+            self.assertEqual(opts["demuxer-lavf-probesize"], "65536")
             self.assertIn("fflags=nobuffer", opts["demuxer-lavf-o"])
             self.assertEqual(opts["gpu-shader-cache"], "yes")
             self.assertEqual(opts["gpu-shader-cache-dir"], "/tmp/shader_cache")
@@ -1120,8 +1121,8 @@ class InlinePlaybackTests(unittest.TestCase):
 
     def test_sync_go2rtc_streams_preserves_subtypes_and_skips_unchanged(self):
         calls = []
-        url_a = "xiaomi://1:cn@10.0.0.2?did=a&subtype=sd"
-        url_b = "xiaomi://1:cn@10.0.0.3?did=b&subtype=4"
+        url_a = "xiaomi://1:cn@10.0.0.2?did=a&subtype=sd&audio=0"
+        url_b = "xiaomi://1:cn@10.0.0.3?did=b&subtype=4&audio=0"
 
         def _fake_api(path, method="GET", **kwargs):
             calls.append((method, path))
@@ -1145,10 +1146,12 @@ class InlinePlaybackTests(unittest.TestCase):
                 is_hero=True,
                 preserve_subtypes={"camera_a": "sd", "camera_b": "hd"},
             )
-        # Only GET /api/streams should be called; zero DELETE/PUT churn for unchanged active cameras
+        # Only GET /api/streams should be called; zero DELETE/PATCH churn for unchanged active cameras
         self.assertEqual(calls, [("GET", "/api/streams")])
         self.assertEqual(cams[0]["subtype"], "sd")
         self.assertEqual(cams[1]["subtype"], "hd")
+        self.assertTrue(cams[0]["_audio_zero"])
+        self.assertTrue(cams[1]["_audio_zero"])
 
     def test_close_finalizes_active_recording_before_waiting_for_workers(self):
         from PySide6.QtCore import QThread
@@ -1730,6 +1733,111 @@ class ServerPersistenceTests(unittest.TestCase):
                 loaded = srv.load_config()
                 self.assertEqual(loaded["region"], "cn")
                 self.assertTrue(any(p.name.startswith("config.json.corrupt-") for p in root.iterdir()))
+
+
+class Win32CompatTests(unittest.TestCase):
+    def test_qt_compat_simulates_pyside2_flat_enums_events_and_exec(self):
+        from pathlib import Path
+        import re
+        import qt_compat as qc
+
+        # 1. Strict Qt5-like flat namespace (AlignmentFlag exists as empty type, members only on Qt)
+        class _EmptyFlag:
+            pass
+
+        class _FakeRawQt:
+            AlignmentFlag = _EmptyFlag
+            AlignCenter = 0x0084
+            transparent = 0x13
+            Key_Space = 0x20
+            LeftEdge = 0x2
+            AA_EnableHighDpiScaling = 20
+
+        compat_qt = qc._QtNamespaceCompat(_FakeRawQt)
+        self.assertEqual(compat_qt.AlignmentFlag.AlignCenter, 0x0084)
+        self.assertEqual(compat_qt.GlobalColor.transparent, 0x13)
+        self.assertEqual(compat_qt.Key.Key_Space, 0x20)
+        self.assertEqual(compat_qt.Edge.LeftEdge, 0x2)
+        self.assertEqual(compat_qt.AA_EnableHighDpiScaling, 20)
+
+        class _FakeQEvent:
+            Type = _EmptyFlag
+            KeyPress = 6
+
+        evt_proxy = qc._EnumGroupProxy(_FakeQEvent, "Type")
+        self.assertEqual(evt_proxy.KeyPress, 6)
+
+        # 2. event_pos / event_global_pos across Qt6 + Qt5 mouse/hover/context events
+        p_pt = qc.QPointF(12.5, 34.5)
+        g_pt = qc.QPointF(100.0, 200.0)
+
+        class _Qt6Ev:
+            def position(self): return p_pt
+            def globalPosition(self): return g_pt
+
+        class _Qt5MouseEv:
+            def localPos(self): return p_pt
+            def screenPos(self): return g_pt
+
+        class _Qt5HoverEv:
+            def posF(self): return p_pt
+            def globalPosF(self): return g_pt
+
+        class _Qt5CtxEv:
+            def pos(self): return qc.QPoint(12, 34)
+            def globalPos(self): return qc.QPoint(100, 200)
+
+        self.assertEqual(qc.event_pos(_Qt6Ev()), p_pt)
+        self.assertEqual(qc.event_global_pos(_Qt6Ev()), g_pt)
+        self.assertEqual(qc.event_pos(_Qt5MouseEv()), p_pt)
+        self.assertEqual(qc.event_global_pos(_Qt5MouseEv()), g_pt)
+        self.assertEqual(qc.event_pos(_Qt5HoverEv()), p_pt)
+        self.assertEqual(qc.event_global_pos(_Qt5HoverEv()), g_pt)
+        self.assertEqual(qc.event_pos(_Qt5CtxEv()), qc.QPointF(12, 34))
+        self.assertEqual(qc.event_global_pos(_Qt5CtxEv()), qc.QPointF(100, 200))
+
+        # 3. qt_exec works on both Qt6 .exec(...) and Qt5 .exec_(...)
+        class _Qt5Menu:
+            def __init__(self):
+                self.args = None
+            def exec_(self, *args):
+                self.args = args
+                return "chosen"
+
+        m = _Qt5Menu()
+        self.assertEqual(qc.qt_exec(m, "pt"), "chosen")
+        self.assertEqual(m.args, ("pt",))
+
+        # 4. Regression guard: desktop_app.py must not contain unguarded Qt6-only calls
+        src = (Path(__file__).resolve().parents[1] / "desktop_app.py").read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"\bQ(?!t\.)[A-Za-z0-9_]+\.[A-Z][A-Za-z0-9_]*\.[A-Za-z0-9_]+", src))
+        self.assertIsNone(re.search(r"\.(position|globalPosition)\s*\(", src))
+        self.assertIsNone(re.search(r"\.exec\s*\(", src))
+        self.assertNotIn("PySide6.", src)
+
+    def test_win32_go2rtc_binary_and_mpv_thread_budget(self):
+        import mpv_player
+        import server as srv
+
+        with patch.object(srv.platform, "system", return_value="Windows"), \
+             patch.object(srv.struct, "calcsize", return_value=4):
+            mgr32 = srv.Go2RTCManager()
+            self.assertEqual(mgr32.binary_path.name, "go2rtc_win32.exe")
+
+        with patch.object(srv.platform, "system", return_value="Windows"), \
+             patch.object(srv.struct, "calcsize", return_value=8):
+            mgr64 = srv.Go2RTCManager()
+            self.assertEqual(mgr64.binary_path.name, "go2rtc_sd4.exe")
+
+        with patch.object(mpv_player.platform, "system", return_value="Windows"), \
+             patch.object(mpv_player.struct, "calcsize", return_value=4):
+            opts32 = mpv_player._common_high_efficiency_options()
+            self.assertEqual(opts32["vd-lavc-threads"], "2")
+
+        with patch.object(mpv_player.platform, "system", return_value="Windows"), \
+             patch.object(mpv_player.struct, "calcsize", return_value=8):
+            opts64 = mpv_player._common_high_efficiency_options()
+            self.assertEqual(opts64["vd-lavc-threads"], "2")
 
 
 if __name__ == "__main__":

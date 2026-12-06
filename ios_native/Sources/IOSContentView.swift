@@ -276,6 +276,8 @@ struct IOSCameraTileView: View {
     var isSubTile: Bool = false
     var floatingTopInset: CGFloat = 0
     var floatingBottomInset: CGFloat = 0
+    var recBorderTopInset: CGFloat = 0
+    var recBorderBottomInset: CGFloat = 0
 
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
@@ -591,9 +593,20 @@ struct IOSCameraTileView: View {
         .overlay(
             Rectangle()
                 .strokeBorder(
-                    isRec ? Color.red.opacity(0.65) : (isMaximized ? Color.clear : (isPrimary && store.layoutMode == .hero ? Color.white.opacity(0.28) : Color.white.opacity(0.08))),
+                    isRec ? Color.clear : (isMaximized ? Color.clear : (isPrimary && store.layoutMode == .hero ? Color.white.opacity(0.28) : Color.white.opacity(0.08))),
                     lineWidth: isPrimary && store.layoutMode == .hero ? 1.0 : 0.5
                 )
+        )
+        .overlay(
+            Group {
+                if isRec {
+                    Rectangle()
+                        .strokeBorder(Color(red: 0.96, green: 0.24, blue: 0.24).opacity(0.92), lineWidth: 2.0)
+                        .padding(.top, recBorderTopInset)
+                        .padding(.bottom, recBorderBottomInset)
+                        .allowsHitTesting(false)
+                }
+            }
         )
         .clipped()
         .onChange(of: isMaximized) { maxNow in
@@ -689,12 +702,17 @@ struct IOSContentView: View {
             let floatingHUD = isCompactLandscape || store.maximizedStream != nil || store.layoutMode == .single
             let showInlineBar = store.showHUD && store.showInlineTimeline && !store.cameras.isEmpty
             let showCamStrip = store.showHUD && !isCompactLandscape && !store.cameras.isEmpty && store.maximizedStream == nil
-            let topInset: CGFloat = (!floatingHUD && store.showHUD) ? (isLandscape ? 38 : 42) : 0
+            let topBarH: CGFloat = isLandscape ? 40 : 44
+            let inlineBarH: CGFloat = 80
+            let camStripH: CGFloat = 46
+            let topInset: CGFloat = (!floatingHUD && store.showHUD) ? topBarH : 0
             let bottomInset: CGFloat = !floatingHUD
-                ? ((showInlineBar ? 80 : 0) + (showCamStrip ? 44 : 0))
+                ? ((showInlineBar ? inlineBarH : 0) + (showCamStrip ? camStripH : 0))
                 : 0
-            let floatingTop: CGFloat = (floatingHUD && store.showHUD) ? (isLandscape ? 42 : 46) : 0
-            let floatingBottom: CGFloat = (floatingHUD && showInlineBar) ? 88 : 0
+            let floatingTop: CGFloat = (floatingHUD && store.showHUD) ? (topBarH + 6) : 0
+            let floatingBottom: CGFloat = (floatingHUD && showInlineBar) ? (inlineBarH + 8) : 0
+            let recFloatingTop: CGFloat = (floatingHUD && store.showHUD) ? topBarH : 0
+            let recFloatingBottom: CGFloat = (floatingHUD && showInlineBar) ? inlineBarH : 0
             let stageSize = CGSize(
                 width: max(1, geo.size.width),
                 height: max(1, geo.size.height - topInset - bottomInset)
@@ -711,7 +729,9 @@ struct IOSContentView: View {
                         size: stageSize,
                         isLandscape: isLandscape,
                         floatingTop: floatingTop,
-                        floatingBottom: floatingBottom
+                        floatingBottom: floatingBottom,
+                        recFloatingTop: recFloatingTop,
+                        recFloatingBottom: recFloatingBottom
                     )
                         .frame(width: stageSize.width, height: stageSize.height)
                         .offset(y: topInset)
@@ -721,15 +741,21 @@ struct IOSContentView: View {
                 VStack(spacing: 0) {
                     if store.showHUD {
                         topToolbar(isLandscape: isLandscape)
+                            .frame(height: topBarH)
+                            .clipped()
                             .transition(.opacity)
                     }
                     Spacer(minLength: 0)
                     if showInlineBar {
                         IOSInlinePlaybackBar(store: store, isFloating: floatingHUD)
+                            .frame(height: inlineBarH)
+                            .clipped()
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                     if showCamStrip {
                         bottomCameraStrip
+                            .frame(height: camStripH)
+                            .clipped()
                             .transition(.opacity)
                     }
                 }
@@ -895,7 +921,14 @@ struct IOSContentView: View {
     }
 
     @ViewBuilder
-    private func persistentStage(size: CGSize, isLandscape: Bool, floatingTop: CGFloat, floatingBottom: CGFloat) -> some View {
+    private func persistentStage(
+        size: CGSize,
+        isLandscape: Bool,
+        floatingTop: CGFloat,
+        floatingBottom: CGFloat,
+        recFloatingTop: CGFloat,
+        recFloatingBottom: CGFloat
+    ) -> some View {
         if activeCams.isEmpty {
             emptyState
         } else {
@@ -910,8 +943,12 @@ struct IOSContentView: View {
                         isSubTile: false,
                         zIndex: 0
                     )
-                    let tileTopInset: CGFloat = (p.rect.minY <= 2) ? floatingTop : 0
-                    let tileBottomInset: CGFloat = (p.rect.maxY >= size.height - 2) ? floatingBottom : 0
+                    let atTopEdge = p.rect.minY <= 2
+                    let atBottomEdge = p.rect.maxY >= size.height - 2
+                    let tileTopInset: CGFloat = atTopEdge ? floatingTop : 0
+                    let tileBottomInset: CGFloat = atBottomEdge ? floatingBottom : 0
+                    let recTopInset: CGFloat = atTopEdge ? recFloatingTop : 0
+                    let recBottomInset: CGFloat = atBottomEdge ? recFloatingBottom : 0
                     IOSCameraTileView(
                         store: store,
                         cam: cam,
@@ -919,7 +956,9 @@ struct IOSContentView: View {
                         isPrimary: p.isPrimary,
                         isSubTile: p.isSubTile,
                         floatingTopInset: tileTopInset,
-                        floatingBottomInset: tileBottomInset
+                        floatingBottomInset: tileBottomInset,
+                        recBorderTopInset: recTopInset,
+                        recBorderBottomInset: recBottomInset
                     )
                     .frame(width: max(1, p.rect.width), height: max(1, p.rect.height))
                     .position(x: p.rect.midX, y: p.rect.midY)
@@ -1267,6 +1306,15 @@ struct IOSLoginSheet: View {
                                 }
                             }
                         }
+                    }
+                }
+                Section("关于") {
+                    HStack {
+                        Text("版本")
+                        Spacer()
+                        Text("CamDeck v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0")")
+                            .foregroundColor(.secondary)
+                            .font(.system(.subheadline, design: .monospaced))
                     }
                 }
             }

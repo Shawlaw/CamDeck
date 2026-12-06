@@ -23,6 +23,7 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -73,14 +74,18 @@ if str(BASE_DIR) not in sys.path:
 
 IS_MAC = platform.system() == "Darwin"
 IS_WIN = platform.system() == "Windows"
-APP_VERSION = "0.3.0"
+DISPLAY_VERSION = "0.4.0"
+_ARCH_LABEL = ("32位" if struct.calcsize("P") == 4 else "64位") if IS_WIN else ("macOS" if IS_MAC else "Linux")
+APP_VERSION = "0.4.0"
 # Xiaomi MISS hardware playback natively supports 1x (with audio), 4x, and 16x across camera models.
 PLAYBACK_SPEEDS = (1, 4, 16)
 
-# Configure Qt plugin path explicitly for embedded Windows Python runtimes
-_PYSIDE_PLUGINS = BASE_DIR / "runtime" / "python" / "Lib" / "site-packages" / "PySide6" / "plugins"
-if _PYSIDE_PLUGINS.exists():
-    os.environ.setdefault("QT_PLUGIN_PATH", str(_PYSIDE_PLUGINS))
+# Configure Qt plugin path explicitly for embedded Windows Python runtimes (PySide6 x64 / PySide2 x86)
+for _qt_pkg in ("PySide6", "PySide2"):
+    _pyside_plugins = BASE_DIR / "runtime" / "python" / "Lib" / "site-packages" / _qt_pkg / "plugins"
+    if _pyside_plugins.exists():
+        os.environ.setdefault("QT_PLUGIN_PATH", str(_pyside_plugins))
+        break
 
 import server as backend  # noqa: E402
 from micloud import QRLoginSession  # noqa: E402
@@ -132,79 +137,198 @@ def _show_fatal_dialog(title: str, msg: str) -> None:
 
 
 try:
-    from PySide6.QtCore import (
-        QEasingCurve,
-        QEvent,
-        QParallelAnimationGroup,
-        QPoint,
-        QPointF,
-        QPropertyAnimation,
-        QRect,
-        QRectF,
-        QSize,
-        Qt,
-        QThread,
-        QTimer,
-        QVariantAnimation,
-        Signal,
-    )
-    from PySide6.QtGui import (
-        QBrush,
-        QColor,
-        QCursor,
-        QFont,
-        QGuiApplication,
-        QIcon,
-        QIconEngine,
-        QKeySequence,
-        QLinearGradient,
-        QPainter,
-        QPainterPath,
-        QPalette,
-        QPen,
-        QPixmap,
-        QPolygonF,
-        QRadialGradient,
-        QShortcut,
-        QSurfaceFormat,
-    )
-    from PySide6.QtWidgets import (
-        QAbstractSpinBox,
-        QApplication,
-        QCheckBox,
-        QComboBox,
-        QDialog,
-        QFileDialog,
-        QFrame,
-        QGridLayout,
-        QHBoxLayout,
-        QInputDialog,
-        QLabel,
-        QLineEdit,
-        QMainWindow,
-        QMenu,
-        QMessageBox,
-        QPlainTextEdit,
-        QProgressBar,
-        QPushButton,
-        QScrollArea,
-        QSizePolicy,
-        QSlider,
-        QSplitter,
-        QTabWidget,
-        QTextEdit,
-        QVBoxLayout,
-        QWidget,
-    )
-    if IS_MAC:
-        from PySide6.QtOpenGLWidgets import QOpenGLWidget
-    else:
-        QOpenGLWidget = None  # type: ignore[assignment]
+    try:
+        from qt_compat import (  # noqa: E402
+            IS_QT5,
+            QT_API,
+            QAbstractSpinBox,
+            QApplication,
+            QBrush,
+            QCheckBox,
+            QColor,
+            QComboBox,
+            QCursor,
+            QDialog,
+            QEasingCurve,
+            QEasingType,
+            QEvent,
+            QEventType,
+            QFileDialog,
+            QFont,
+            QFontStyleStrategy,
+            QFrame,
+            QFrameShape,
+            QGridLayout,
+            QGuiApplication,
+            QHBoxLayout,
+            QIcon,
+            QIconEngine,
+            QIconMode,
+            QInputDialog,
+            QKeySequence,
+            QLabel,
+            QLineEdit,
+            QLineEditEchoMode,
+            QLinearGradient,
+            QMainWindow,
+            QMenu,
+            QMessageBox,
+            QOpenGLWidget,
+            QPainter,
+            QPainterPath,
+            QPalette,
+            QPaletteRole,
+            QParallelAnimationGroup,
+            QPen,
+            QPixmap,
+            QPlainTextEdit,
+            QPoint,
+            QPointF,
+            QPolygonF,
+            QProgressBar,
+            QPropertyAnimation,
+            QPushButton,
+            QRadialGradient,
+            QRect,
+            QRectF,
+            QRenderHint,
+            QScrollArea,
+            QShortcut,
+            QSize,
+            QSizePolicy,
+            QSizePolicyType,
+            QSlider,
+            QSplitter,
+            QSurfaceFormat,
+            QSurfaceProfile,
+            QTabWidget,
+            QTextEdit,
+            QThread,
+            QTimer,
+            QVBoxLayout,
+            QVariantAnimation,
+            QWidget,
+            Qt,
+            Signal,
+            bind_shortcut,
+            configure_qt_hidpi,
+            event_global_pos,
+            event_pos,
+            pixmap_load_bytes,
+            qt_exec,
+        )
+    except ModuleNotFoundError as _compat_err:
+        if getattr(_compat_err, "name", "") != "qt_compat":
+            raise
+        # Self-healing fallback when an older installation updates desktop_app.py before qt_compat.py is present.
+        import importlib as _importlib
+
+        _qt_core = _importlib.import_module("PySide6" + ".QtCore")
+        _qt_gui = _importlib.import_module("PySide6" + ".QtGui")
+        _qt_widgets = _importlib.import_module("PySide6" + ".QtWidgets")
+        QT_API = "PySide6"
+        IS_QT5 = False
+        QByteArray = _qt_core.QByteArray
+        QEasingCurve = _qt_core.QEasingCurve
+        QEvent = _qt_core.QEvent
+        QParallelAnimationGroup = _qt_core.QParallelAnimationGroup
+        QPoint = _qt_core.QPoint
+        QPointF = _qt_core.QPointF
+        QPropertyAnimation = _qt_core.QPropertyAnimation
+        QRect = _qt_core.QRect
+        QRectF = _qt_core.QRectF
+        QSize = _qt_core.QSize
+        Qt = _qt_core.Qt
+        QThread = _qt_core.QThread
+        QTimer = _qt_core.QTimer
+        QVariantAnimation = _qt_core.QVariantAnimation
+        Signal = _qt_core.Signal
+        QBrush = _qt_gui.QBrush
+        QColor = _qt_gui.QColor
+        QCursor = _qt_gui.QCursor
+        QFont = _qt_gui.QFont
+        QGuiApplication = _qt_gui.QGuiApplication
+        QIcon = _qt_gui.QIcon
+        QIconEngine = _qt_gui.QIconEngine
+        QKeySequence = _qt_gui.QKeySequence
+        QLinearGradient = _qt_gui.QLinearGradient
+        QPainter = _qt_gui.QPainter
+        QPainterPath = _qt_gui.QPainterPath
+        QPalette = _qt_gui.QPalette
+        QPen = _qt_gui.QPen
+        QPixmap = _qt_gui.QPixmap
+        QPolygonF = _qt_gui.QPolygonF
+        QRadialGradient = _qt_gui.QRadialGradient
+        QShortcut = _qt_gui.QShortcut
+        QSurfaceFormat = _qt_gui.QSurfaceFormat
+        QAbstractSpinBox = _qt_widgets.QAbstractSpinBox
+        QApplication = _qt_widgets.QApplication
+        QCheckBox = _qt_widgets.QCheckBox
+        QComboBox = _qt_widgets.QComboBox
+        QDialog = _qt_widgets.QDialog
+        QFileDialog = _qt_widgets.QFileDialog
+        QFrame = _qt_widgets.QFrame
+        QGridLayout = _qt_widgets.QGridLayout
+        QHBoxLayout = _qt_widgets.QHBoxLayout
+        QInputDialog = _qt_widgets.QInputDialog
+        QLabel = _qt_widgets.QLabel
+        QLineEdit = _qt_widgets.QLineEdit
+        QMainWindow = _qt_widgets.QMainWindow
+        QMenu = _qt_widgets.QMenu
+        QMessageBox = _qt_widgets.QMessageBox
+        QPlainTextEdit = _qt_widgets.QPlainTextEdit
+        QProgressBar = _qt_widgets.QProgressBar
+        QPushButton = _qt_widgets.QPushButton
+        QScrollArea = _qt_widgets.QScrollArea
+        QSizePolicy = _qt_widgets.QSizePolicy
+        QSlider = _qt_widgets.QSlider
+        QSplitter = _qt_widgets.QSplitter
+        QTabWidget = _qt_widgets.QTabWidget
+        QTextEdit = _qt_widgets.QTextEdit
+        QVBoxLayout = _qt_widgets.QVBoxLayout
+        QWidget = _qt_widgets.QWidget
+        QOpenGLWidget = _importlib.import_module("PySide6" + ".QtOpenGLWidgets").QOpenGLWidget if IS_MAC else None
+        QEasingType = QEasingCurve.Type
+        QEventType = QEvent.Type
+        QFontStyleStrategy = QFont.StyleStrategy
+        QFrameShape = QFrame.Shape
+        QIconMode = QIcon.Mode
+        QLineEditEchoMode = QLineEdit.EchoMode
+        QRenderHint = QPainter.RenderHint
+        QPaletteRole = QPalette.ColorRole
+        QSizePolicyType = QSizePolicy.Policy
+        QSurfaceProfile = QSurfaceFormat.OpenGLContextProfile
+
+        def event_pos(ev: Any) -> Any:
+            fn = getattr(ev, "position", None) or getattr(ev, "localPos", None) or getattr(ev, "posF", None)
+            return fn() if callable(fn) else QPointF(ev.pos())
+
+        def event_global_pos(ev: Any) -> Any:
+            fn = getattr(ev, "globalPosition", None) or getattr(ev, "screenPos", None) or getattr(ev, "globalPosF", None)
+            return fn() if callable(fn) else QPointF(ev.globalPos())
+
+        def qt_exec(obj: Any, *args: Any) -> Any:
+            fn = getattr(obj, "exec", None) or getattr(obj, "exec_")
+            return fn(*args)
+
+        def bind_shortcut(parent: Any, key_seq: str, slot: Any) -> Any:
+            sc = QShortcut(QKeySequence(key_seq), parent)
+            sc.activated.connect(slot)
+            return sc
+
+        def pixmap_load_bytes(pm: Any, data: Any) -> bool:
+            return bool(data and pm.loadFromData(QByteArray(bytes(data)) if isinstance(data, (bytes, bytearray, memoryview)) else data))
+
+        def configure_qt_hidpi() -> None:
+            try:
+                QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+            except Exception:
+                pass
 except Exception as exc:
     _setup_logging()
     _show_fatal_dialog(
         "CamDeck 启动失败",
-        f"无法加载 Qt6 桌面界面库 (PySide6)：\n{exc}\n\n{traceback.format_exc()}",
+        f"无法加载 Qt 桌面界面库 (PySide6 / PySide2)：\n{exc}\n\n{traceback.format_exc()}",
     )
     sys.exit(1)
 
@@ -429,9 +553,9 @@ class _VectorIconEngine(QIconEngine):
         if rect.width() <= 0 or rect.height() <= 0:
             return
         painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        if mode == QIcon.Mode.Disabled:
+        painter.setRenderHint(QRenderHint.Antialiasing, True)
+        painter.setRenderHint(QRenderHint.SmoothPixmapTransform, True)
+        if mode == QIconMode.Disabled:
             painter.setOpacity(painter.opacity() * 0.42)
         side = min(rect.width(), rect.height())
         ox = rect.x() + (rect.width() - side) / 2.0
@@ -1482,7 +1606,7 @@ def _paint_hardware_pill(
 ) -> None:
     """Render the industrial tactile hardware pill toggle with cobalt micro-LED dot."""
     p.save()
-    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QRenderHint.Antialiasing, True)
 
     h = rect.height()
     r = h / 2.0
@@ -1605,7 +1729,7 @@ class TactilePillSwitch(QCheckBox):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setMinimumHeight(28)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setSizePolicy(QSizePolicyType.Expanding, QSizePolicyType.Fixed)
 
     def sizeHint(self) -> QSize:
         fm = self.fontMetrics()
@@ -1627,7 +1751,7 @@ class TactilePillSwitch(QCheckBox):
 
     def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QRenderHint.Antialiasing, True)
         is_dark = CURRENT_THEME == "dark"
         pw, ph = 42.0, 23.0
         px = self.width() - pw - 1.0
@@ -1688,7 +1812,7 @@ class TactileComboBox(QComboBox):
     def paintEvent(self, event: Any) -> None:
         super().paintEvent(event)
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QRenderHint.Antialiasing, True)
         pen = QPen(QColor(tc("icon_muted")), 1.25)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
@@ -1731,7 +1855,7 @@ if IS_MAC and QOpenGLWidget is not None:
             super().__init__(parent)
             self.player = player
             self.frame_ready.connect(self._on_mpv_update, Qt.ConnectionType.QueuedConnection)
-            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            self.setSizePolicy(QSizePolicyType.Expanding, QSizePolicyType.Expanding)
 
         def _on_mpv_update(self) -> None:
             flags = self.player.update_opengl_render()
@@ -1841,14 +1965,14 @@ class PtzJoystickWidget(QWidget):
         if ev.button() == Qt.MouseButton.LeftButton:
             self._pressed = True
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            d, kx, ky = self._compute_dir_and_offset(float(ev.position().x()), float(ev.position().y()))
+            d, kx, ky = self._compute_dir_and_offset(float(event_pos(ev).x()), float(event_pos(ev).y()))
             self._knob_dx, self._knob_dy = kx, ky
             self._set_active_dir(d)
             self.update()
             ev.accept()
 
     def mouseMoveEvent(self, ev: Any) -> None:
-        x, y = float(ev.position().x()), float(ev.position().y())
+        x, y = float(event_pos(ev).x()), float(event_pos(ev).y())
         if self._pressed:
             d, kx, ky = self._compute_dir_and_offset(x, y)
             self._knob_dx, self._knob_dy = kx, ky
@@ -1877,7 +2001,7 @@ class PtzJoystickWidget(QWidget):
 
     def paintEvent(self, _ev: Any) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QRenderHint.Antialiasing, True)
         is_dark = CURRENT_THEME == "dark"
         cx = self.width() / 2.0
         cy = self.height() / 2.0
@@ -1970,7 +2094,7 @@ class PtzFloatingOverlay(QWidget):
 
         self._title_lbl = QLabel("云台摇杆")
         self._title_lbl.setMinimumWidth(0)
-        self._title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._title_lbl.setSizePolicy(QSizePolicyType.Ignored, QSizePolicyType.Preferred)
         head.addWidget(self._title_lbl, stretch=1)
 
         self._close_btn = QPushButton()
@@ -2030,7 +2154,7 @@ class PtzFloatingOverlay(QWidget):
 
     def paintEvent(self, _ev: Any) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QRenderHint.Antialiasing, True)
         is_dark = CURRENT_THEME == "dark"
         bg = QColor(24, 25, 30, 236) if is_dark else QColor(255, 255, 255, 242)
         bd = QColor(255, 255, 255, 28) if is_dark else QColor(28, 29, 32, 26)
@@ -2119,7 +2243,7 @@ class LoginDialog(QDialog):
 
         pwd_lay.addWidget(QLabel("密码"))
         self.pwd_pass = QLineEdit()
-        self.pwd_pass.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pwd_pass.setEchoMode(QLineEditEchoMode.Password)
         self.pwd_pass.setPlaceholderText("输入密码")
         pwd_lay.addWidget(self.pwd_pass)
 
@@ -2227,7 +2351,7 @@ class LoginDialog(QDialog):
         def _ok(res: Dict[str, Any]) -> None:
             self.qr_session = res["sess"]
             pix = QPixmap()
-            if res["img"] and pix.loadFromData(res["img"]):
+            if res["img"] and pixmap_load_bytes(pix, res["img"]):
                 self.qr_img_label.setPixmap(
                     pix.scaled(200, 200, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
                 )
@@ -2305,7 +2429,7 @@ class LoginDialog(QDialog):
                 if ch.get("captcha"):
                     self._pwd_challenge_field = "captcha"
                     pix = QPixmap()
-                    if pix.loadFromData(base64.b64decode(ch["captcha"])):
+                    if pixmap_load_bytes(pix, base64.b64decode(ch["captcha"])):
                         self.captcha_img.setPixmap(pix)
                         self.captcha_img.setVisible(True)
                     self.captcha_input.setPlaceholderText("输入上图图形验证码")
@@ -2416,7 +2540,7 @@ class _SolidOverlayWidget(QWidget):
         self._bg_hex = hex_color
         self._fluted = fluted
         pal = self.palette()
-        pal.setColor(QPalette.ColorRole.Window, QColor(hex_color))
+        pal.setColor(QPaletteRole.Window, QColor(hex_color))
         self.setPalette(pal)
         self.setAutoFillBackground(True)
         self.update()
@@ -2512,6 +2636,7 @@ class CameraTileWidget(QFrame):
     playback_state_changed = Signal(str)
     sd_pause_requested = Signal(str, bool)
     volume_changed = Signal(str, int)
+    audio_stream_requested = Signal(str)
     loading_progress_changed = Signal(str, int)
     _record_stopped = Signal(object, bool, str)
 
@@ -2567,7 +2692,7 @@ class CameraTileWidget(QFrame):
 
         self.setObjectName("tile")
         self.setMinimumSize(160, 110)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setSizePolicy(QSizePolicyType.Expanding, QSizePolicyType.Expanding)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -2576,7 +2701,7 @@ class CameraTileWidget(QFrame):
         # --- Full-bleed native video canvas ---
         self.video_holder = QWidget(self)
         self.video_holder.setStyleSheet("background-color:#000000;")
-        self.video_holder.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.video_holder.setSizePolicy(QSizePolicyType.Expanding, QSizePolicyType.Expanding)
         self.video_holder_layout = QVBoxLayout(self.video_holder)
         self.video_holder_layout.setContentsMargins(0, 0, 0, 0)
         self.video_holder_layout.setSpacing(0)
@@ -2602,7 +2727,7 @@ class CameraTileWidget(QFrame):
             self.win_surface.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
             self.win_surface.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
             self.win_surface.setStyleSheet("background-color:#000000;")
-            self.win_surface.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            self.win_surface.setSizePolicy(QSizePolicyType.Expanding, QSizePolicyType.Expanding)
             self.win_surface.installEventFilter(self)
             self.video_holder_layout.addWidget(self.win_surface)
 
@@ -2612,7 +2737,7 @@ class CameraTileWidget(QFrame):
         # --- Minimalist Monochrome Standby Overlay (shown in TileState.PAUSED; hides native HWND so 100% crisp on Win32) ---
         self._standby_overlay = _SolidOverlayWidget(self.video_holder)
         self._standby_overlay.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._standby_overlay.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._standby_overlay.setSizePolicy(QSizePolicyType.Expanding, QSizePolicyType.Expanding)
         sol = QVBoxLayout(self._standby_overlay)
         sol.setAlignment(Qt.AlignmentFlag.AlignCenter)
         sol.setSpacing(8)
@@ -2705,13 +2830,13 @@ class CameraTileWidget(QFrame):
 
         self.name_lbl = QLabel(cam.get("name", self.stream_id))
         self.name_lbl.setMinimumWidth(0)
-        self.name_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.name_lbl.setSizePolicy(QSizePolicyType.Ignored, QSizePolicyType.Preferred)
         self.name_lbl.setStyleSheet(f"font-weight:500;font-size:11.5px;color:{tc('ink')};background:transparent;")
         self.name_lbl.setToolTip(cam.get("name", self.stream_id))
         bl.addWidget(self.name_lbl, stretch=1)
 
         self.status_lbl = QLabel("连接中")
-        self.status_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        self.status_lbl.setSizePolicy(QSizePolicyType.Fixed, QSizePolicyType.Preferred)
         self.status_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10px;background:transparent;")
         bl.addWidget(self.status_lbl)
 
@@ -2926,14 +3051,14 @@ class CameraTileWidget(QFrame):
 
     def eventFilter(self, obj: Any, event: Any) -> bool:
         if obj is not None and obj in (getattr(self, "mute_btn", None), getattr(self, "vol_slider", None)):
-            if event.type() == QEvent.Type.Wheel and not _is_zoom_modifier(event.modifiers()):
+            if event.type() == QEventType.Wheel and not _is_zoom_modifier(event.modifiers()):
                 delta = event.angleDelta().y() or event.angleDelta().x()
                 if delta != 0:
                     self.adjust_volume(5 if delta > 0 else -5)
                     event.accept()
                     return True
             return False
-        if obj is self.video_holder and event.type() == QEvent.Type.Resize:
+        if obj is self.video_holder and event.type() == QEventType.Resize:
             if self._loading_overlay is not None:
                 self._loading_overlay.setGeometry(self.video_holder.rect())
                 if self._loading_overlay.isVisible():
@@ -2942,34 +3067,34 @@ class CameraTileWidget(QFrame):
             return False
         if obj is self._loading_overlay:
             et = event.type()
-            if et == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.RightButton:
+            if et == QEventType.MouseButtonPress and event.button() == Qt.MouseButton.RightButton:
                 self._open_more_menu()
                 return True
-            if et == QEvent.Type.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton:
+            if et == QEventType.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton:
                 self._on_surface_dblclick()
                 return True
             return False
         if obj in (self.win_surface, self.gl_surface):
             et = event.type()
-            if et == QEvent.Type.Wheel:
+            if et == QEventType.Wheel:
                 if _is_zoom_modifier(event.modifiers()):
                     delta = event.angleDelta().y() or event.angleDelta().x()
-                    self.adjust_zoom(int(delta), anchor_local=event.position())
+                    self.adjust_zoom(int(delta), anchor_local=event_pos(event))
                     event.accept()
                     return True
-            elif et == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.RightButton:
+            elif et == QEventType.MouseButtonPress and event.button() == Qt.MouseButton.RightButton:
                 self._open_more_menu()
                 return True
-            elif et == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
-                self._pan_drag_pos = event.position()
+            elif et == QEventType.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                self._pan_drag_pos = event_pos(event)
                 self.gesture = GestureState.PRESSED
                 return False
-            elif et == QEvent.Type.MouseMove and (event.buttons() & Qt.MouseButton.LeftButton):
+            elif et == QEventType.MouseMove and (event.buttons() & Qt.MouseButton.LeftButton):
                 if self.gesture in (GestureState.PRESSED, GestureState.PANNING) and self._pan_drag_pos is not None and self.zoom_level > 0.01 and self.player:
-                    dp = event.position() - self._pan_drag_pos
+                    dp = event_pos(event) - self._pan_drag_pos
                     if abs(dp.x()) > 2 or abs(dp.y()) > 2:
                         self.gesture = GestureState.PANNING
-                    self._pan_drag_pos = event.position()
+                    self._pan_drag_pos = event_pos(event)
                     w = max(1, obj.width())
                     h = max(1, obj.height())
                     vid_w, vid_h = self._get_cached_video_dims()
@@ -2981,11 +3106,11 @@ class CameraTileWidget(QFrame):
                     self.pan_y = max(-max_py, min(max_py, self.pan_y + dp.y() / (vh * scale)))
                     self.player.set_pan(self.pan_x, self.pan_y)
                     return True
-            elif et == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            elif et == QEventType.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
                 self.gesture = GestureState.IDLE
                 self._pan_drag_pos = None
                 return False
-            elif et == QEvent.Type.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton:
+            elif et == QEventType.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton:
                 self.gesture = GestureState.IDLE
                 self._pan_drag_pos = None
                 self._on_surface_dblclick()
@@ -3297,10 +3422,14 @@ class CameraTileWidget(QFrame):
             self.player.set_property("demuxer-lavf-analyzeduration", "0.1")
             self.player.set_property("demuxer-lavf-probesize", "65536")
             self.player.set_property("vd-lavc-threads", "1")
+        elif is_sd:
+            self.player.set_property("demuxer-lavf-analyzeduration", "0.25")
+            self.player.set_property("demuxer-lavf-probesize", "131072")
+            self.player.set_property("vd-lavc-threads", "2")
         else:
-            self.player.set_property("demuxer-lavf-analyzeduration", "0.5")
-            self.player.set_property("demuxer-lavf-probesize", "262144")
-            self.player.set_property("vd-lavc-threads", "2" if is_sd else "4")
+            self.player.set_property("demuxer-lavf-analyzeduration", "0.15")
+            self.player.set_property("demuxer-lavf-probesize", "65536")
+            self.player.set_property("vd-lavc-threads", "2")
         now = time.time()
         self._connect_started_at = now
         self._phase_started_at = now
@@ -3334,8 +3463,8 @@ class CameraTileWidget(QFrame):
             self._set_status(f"连接失败 {delay_ms // 1000}s重连", "#f87171")
             self.retry_timer.start(delay_ms)
             return
-        # Poll rapidly (100ms) while connecting so first frame is shown immediately upon decode
-        self.poll_timer.setInterval(100)
+        # Poll rapidly (40ms) while connecting so first frame is shown immediately upon decode
+        self.poll_timer.setInterval(40)
         if not self.poll_timer.isActive():
             self.poll_timer.start()
         if not self.stats_timer.isActive():
@@ -3620,7 +3749,7 @@ class CameraTileWidget(QFrame):
         a_sleep = menu.addAction("休眠摄像头")
         menu.addSeparator()
         a_close = menu.addAction("移出画面")
-        chosen = menu.exec(self.cursor().pos())
+        chosen = qt_exec(menu, self.cursor().pos())
         if a_primary is not None and chosen == a_primary:
             self.promote_requested.emit(self.stream_id)
         elif a_ptz is not None and chosen == a_ptz:
@@ -3672,6 +3801,7 @@ class CameraTileWidget(QFrame):
                 except Exception:
                     pass
         else:
+            was_muted = self.muted
             self.volume = vol
             self._last_nonzero_volume = vol
             if unmute_if_nonzero:
@@ -3683,6 +3813,8 @@ class CameraTileWidget(QFrame):
                         self.player.set_mute(False)
                 except Exception:
                     pass
+            if was_muted and not self.muted and self.cam.get("_audio_zero"):
+                self.audio_stream_requested.emit(self.stream_id)
         self._sync_audio_ui()
         if emit_signal:
             self.volume_changed.emit(self.stream_id, vol)
@@ -3708,6 +3840,8 @@ class CameraTileWidget(QFrame):
                     self.player.set_mute(False)
                 except Exception:
                     pass
+            if self.cam.get("_audio_zero"):
+                self.audio_stream_requested.emit(self.stream_id)
         else:
             self.muted = True
             if self.player:
@@ -3883,7 +4017,7 @@ class Timeline24hWidget(QWidget):
 
     def paintEvent(self, _ev: Any) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QRenderHint.Antialiasing, True)
         w = float(self.width())
         now_ts = time.time()
         start_ts = now_ts - 24 * 3600
@@ -3927,7 +4061,7 @@ class Timeline24hWidget(QWidget):
         p.end()
 
     def mousePressEvent(self, ev: Any) -> None:
-        pos = ev.position()
+        pos = event_pos(ev)
         for rect, clip in reversed(self._hit_rects):
             if rect.contains(pos):
                 self.clip_clicked.emit(clip)
@@ -3937,7 +4071,7 @@ class Timeline24hWidget(QWidget):
 class SDTimelineWidget(QWidget):
     """Interactive zoomable 24-hour MicroSD timeline ruler (bronze/amber continuous + event bars)."""
 
-    seek_requested = Signal(int)
+    seek_requested = Signal(object)
     zoom_changed = Signal(int)
 
     ZOOM_PRESETS: List[tuple[int, str]] = [
@@ -4140,7 +4274,7 @@ class SDTimelineWidget(QWidget):
 
     def paintEvent(self, _ev: Any) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QRenderHint.Antialiasing, True)
         w = float(self.width())
         h = float(self.height())
         pad = 6.0
@@ -4291,7 +4425,7 @@ class SDTimelineWidget(QWidget):
 
     def mousePressEvent(self, ev: Any) -> None:
         if ev.button() == Qt.MouseButton.LeftButton:
-            x = float(ev.position().x())
+            x = float(event_pos(ev).x())
             if self.day_segments and self.playhead_ts > 0:
                 vs, ve = self._view_bounds()
                 if vs <= self.playhead_ts <= ve and abs(x - self._ts_to_x(self.playhead_ts)) <= 14.0:
@@ -4311,7 +4445,7 @@ class SDTimelineWidget(QWidget):
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def mouseMoveEvent(self, ev: Any) -> None:
-        x = float(ev.position().x())
+        x = float(event_pos(ev).x())
         self._hover_x = x
         if self._scrubbing_playhead:
             ts = max(float(self.day_start), min(float(self.day_end - 1), self._x_to_ts(x)))
@@ -4335,7 +4469,7 @@ class SDTimelineWidget(QWidget):
 
     def mouseReleaseEvent(self, ev: Any) -> None:
         if ev.button() == Qt.MouseButton.LeftButton and self._scrubbing_playhead:
-            raw_ts = self._scrub_ts if self._scrub_ts is not None else self._x_to_ts(float(ev.position().x()))
+            raw_ts = self._scrub_ts if self._scrub_ts is not None else self._x_to_ts(float(event_pos(ev).x()))
             self._scrubbing_playhead = False
             self._scrub_ts = None
             self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -4354,7 +4488,7 @@ class SDTimelineWidget(QWidget):
             self._drag_moved = False
             self.setCursor(Qt.CursorShape.PointingHandCursor)
             if not moved:
-                ts = self._x_to_ts(float(ev.position().x()))
+                ts = self._x_to_ts(float(event_pos(ev).x()))
                 snapped = self.snap_to_recorded(ts)
                 if snapped is not None:
                     self.playhead_ts = float(snapped)
@@ -4373,7 +4507,7 @@ class SDTimelineWidget(QWidget):
         delta = ev.angleDelta().y() or ev.angleDelta().x()
         if delta == 0:
             return
-        anchor = self._x_to_ts(float(ev.position().x()))
+        anchor = self._x_to_ts(float(event_pos(ev).x()))
         if delta > 0:
             self.zoom_in(anchor_ts=anchor)
         else:
@@ -4602,10 +4736,10 @@ class PlaybackDialog(QDialog):
         cv.addLayout(cl)
         lay.addWidget(ctrl)
 
-        QShortcut(QKeySequence("Space"), self, activated=self._toggle_pause)
-        QShortcut(QKeySequence("M"), self, activated=self._toggle_mute)
-        QShortcut(QKeySequence("Up"), self, activated=lambda: self._adjust_volume(5))
-        QShortcut(QKeySequence("Down"), self, activated=lambda: self._adjust_volume(-5))
+        bind_shortcut(self, "Space", self._toggle_pause)
+        bind_shortcut(self, "M", self._toggle_mute)
+        bind_shortcut(self, "Up", lambda: self._adjust_volume(5))
+        bind_shortcut(self, "Down", lambda: self._adjust_volume(-5))
         self._pos_timer = QTimer(self)
         self._pos_timer.setInterval(250)
         self._pos_timer.timeout.connect(self._sync_progress)
@@ -4741,7 +4875,7 @@ class CloudEventsDialog(QDialog):
     """Doorbell & cloud event video browser with embedded libmpv player and decrypted thumbnails."""
 
     _events_loaded = Signal(list, list, str)  # (events, days, error)
-    _thumb_loaded = Signal(str, bytes)        # (file_id, jpeg_bytes)
+    _thumb_loaded = Signal(str, object)        # (file_id, jpeg_bytes)
 
     def __init__(
         self,
@@ -4901,7 +5035,7 @@ class CloudEventsDialog(QDialog):
 
         self.scroll = QScrollArea(right)
         self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setFrameShape(QFrameShape.NoFrame)
         self.list_container = QWidget()
         self.list_layout = QVBoxLayout(self.list_container)
         self.list_layout.setContentsMargins(8, 8, 8, 8)
@@ -4912,8 +5046,8 @@ class CloudEventsDialog(QDialog):
 
         root.addWidget(right)
 
-        QShortcut(QKeySequence("Space"), self, activated=self._toggle_pause)
-        QShortcut(QKeySequence("M"), self, activated=self._toggle_mute)
+        bind_shortcut(self, "Space", self._toggle_pause)
+        bind_shortcut(self, "M", self._toggle_mute)
         self._pos_timer = QTimer(self)
         self._pos_timer.setInterval(250)
         self._pos_timer.timeout.connect(self._sync_progress)
@@ -5087,7 +5221,7 @@ class CloudEventsDialog(QDialog):
         if self._closed:
             return
         pm = QPixmap()
-        if pm.loadFromData(raw):
+        if pixmap_load_bytes(pm, raw):
             scaled = pm.scaled(96, 54, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
             self._thumb_cache[fid] = scaled
             lbl = self._thumb_labels.get(fid)
@@ -5200,7 +5334,7 @@ class PlaybackDrawerWidget(_FlutedFrame):
     play_requested = Signal(dict)
     cloud_refresh_requested = Signal(str)
     sd_refresh_requested = Signal(str)
-    sd_seek_requested = Signal(str, int, int)  # (stream_id, target_ts, speed)
+    sd_seek_requested = Signal(str, object, int)  # (stream_id, target_ts, speed)
     sd_live_requested = Signal(str)
     sd_pause_toggled = Signal(str, bool)
     sd_mute_toggled = Signal(str)
@@ -6238,7 +6372,7 @@ class SettingsDialog(QDialog):
         r_dg.addWidget(btn_go2)
 
         r_dg.addStretch()
-        self._ver_lbl = QLabel(f"CamDeck v{APP_VERSION}")
+        self._ver_lbl = QLabel(f"CamDeck v{DISPLAY_VERSION} ({_ARCH_LABEL})")
         self._ver_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:11px;font-family:'Consolas','SF Mono',monospace;background:transparent;")
         r_dg.addWidget(self._ver_lbl)
         l_diag.addLayout(r_dg)
@@ -6393,7 +6527,7 @@ class DragTopBar(QFrame):
     def mousePressEvent(self, event: Any) -> None:
         if IS_WIN and event.button() == Qt.MouseButton.LeftButton:
             if self._owner._is_custom_maximized:
-                gp = event.globalPosition().toPoint()
+                gp = event_global_pos(event).toPoint()
                 self._owner._toggle_custom_maximize()
                 # Reposition restored window horizontally under cursor like native Windows Aero Drag
                 w = self._owner.width()
@@ -6593,6 +6727,8 @@ class MainWindow(QMainWindow):
         self._brand_lbl.setStyleSheet(f"font-size:14.5px;font-weight:600;letter-spacing:-0.4px;color:{tc('ink')};background:transparent;")
         self.cam_count_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:11px;font-weight:600;letter-spacing:0.2px;background:transparent;")
         self._foot_sep.setStyleSheet(f"background:{tc('line_soft')};")
+        if hasattr(self, "_ver_foot_lbl"):
+            self._ver_foot_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10px;font-family:'Consolas','SF Mono',monospace;background:transparent;")
         if self.boot_state == BootState.ENGINE_FAILED:
             self.engine_lbl.setStyleSheet(f"color:{tc('status_err')};font-size:11px;background:transparent;")
         elif self.boot_state in (BootState.RUNNING, BootState.FAST_BOOTING, BootState.SYNCING_CLOUD, BootState.NO_ACCOUNT):
@@ -6720,6 +6856,10 @@ class MainWindow(QMainWindow):
         self.engine_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10.5px;background:transparent;")
         foot_row.addWidget(self.engine_lbl)
         foot_row.addStretch()
+        self._ver_foot_lbl = QLabel(f"v{DISPLAY_VERSION}")
+        self._ver_foot_lbl.setToolTip(f"CamDeck v{DISPLAY_VERSION} ({_ARCH_LABEL})")
+        self._ver_foot_lbl.setStyleSheet(f"color:{tc('ink3')};font-size:10px;font-family:'Consolas','SF Mono',monospace;background:transparent;")
+        foot_row.addWidget(self._ver_foot_lbl)
         sb.addLayout(foot_row)
 
         main_row.addWidget(self.sidebar)
@@ -6867,19 +7007,19 @@ class MainWindow(QMainWindow):
         main_row.addLayout(right_col, stretch=1)
 
         # Shortcuts
-        QShortcut(QKeySequence("S"), self, activated=self._toggle_sidebar)
-        QShortcut(QKeySequence("H"), self, activated=self._toggle_immersive)
-        QShortcut(QKeySequence("Ctrl+R"), self, activated=self._toggle_playback_drawer)
-        QShortcut(QKeySequence("Ctrl+,"), self, activated=self._open_settings_dialog)
-        QShortcut(QKeySequence("F11"), self, activated=self._toggle_fullscreen)
-        QShortcut(QKeySequence("Escape"), self, activated=self._exit_modes)
+        bind_shortcut(self, "S", self._toggle_sidebar)
+        bind_shortcut(self, "H", self._toggle_immersive)
+        bind_shortcut(self, "Ctrl+R", self._toggle_playback_drawer)
+        bind_shortcut(self, "Ctrl+,", self._open_settings_dialog)
+        bind_shortcut(self, "F11", self._toggle_fullscreen)
+        bind_shortcut(self, "Escape", self._exit_modes)
 
         self._sync_topbar()
         self.render_stage(animate=False)
 
     def _open_settings_dialog(self) -> None:
         dlg = SettingsDialog(self)
-        dlg.exec()
+        qt_exec(dlg)
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
@@ -6939,7 +7079,7 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, event: Any) -> None:
         super().changeEvent(event)
-        if event.type() == QEvent.Type.WindowStateChange:
+        if event.type() == QEventType.WindowStateChange:
             if self.isMinimized():
                 self._close_ptz_overlay()
             elif hasattr(self, "ptz_overlay") and self.ptz_overlay.isVisible():
@@ -6969,19 +7109,19 @@ class MainWindow(QMainWindow):
         else:
             self._set_window_mode(WindowMode.MAXIMIZED)
 
-    def _hit_edges(self, global_pos: Any) -> Qt.Edge:
+    def _hit_edges(self, global_pos: Any) -> Any:
         margin = 6
         local = self.mapFromGlobal(global_pos)
         w, h = self.width(), self.height()
-        edges = Qt.Edge(0)
+        edges: Any = None
         if local.x() <= margin:
-            edges |= Qt.Edge.LeftEdge
+            edges = Qt.Edge.LeftEdge
         elif local.x() >= w - margin:
-            edges |= Qt.Edge.RightEdge
+            edges = Qt.Edge.RightEdge
         if local.y() <= margin:
-            edges |= Qt.Edge.TopEdge
+            edges = Qt.Edge.TopEdge if edges is None else (edges | Qt.Edge.TopEdge)
         elif local.y() >= h - margin:
-            edges |= Qt.Edge.BottomEdge
+            edges = Qt.Edge.BottomEdge if edges is None else (edges | Qt.Edge.BottomEdge)
         return edges
 
     def _tile_at_global_pos(self, global_pt: Any) -> Optional[str]:
@@ -7139,10 +7279,10 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, obj: Any, event: Any) -> bool:
         et = event.type()
-        if et == QEvent.Type.WindowDeactivate and self._drag_reorder_sid is not None:
+        if et == QEventType.WindowDeactivate and self._drag_reorder_sid is not None:
             self._cancel_drag_reorder()
             return super().eventFilter(obj, event)
-        if et == QEvent.Type.KeyPress and isinstance(obj, QWidget) and obj.window() is self:
+        if et == QEventType.KeyPress and isinstance(obj, QWidget) and obj.window() is self:
             key = event.key()
             mods = event.modifiers()
             if mods == Qt.KeyboardModifier.NoModifier and not self._is_text_input_focused(obj):
@@ -7182,13 +7322,13 @@ class MainWindow(QMainWindow):
                         self.toast(f"回看定位 · {time.strftime('%H:%M:%S', time.localtime(target))}")
                         event.accept()
                         return True
-        elif et == QEvent.Type.KeyRelease and self._space_consumed and event.key() == Qt.Key.Key_Space:
+        elif et == QEventType.KeyRelease and self._space_consumed and event.key() == Qt.Key.Key_Space:
             self._space_consumed = False
             event.accept()
             return True
-        if et == QEvent.Type.MouseButtonPress and isinstance(obj, QWidget) and obj.window() is self:
+        if et == QEventType.MouseButtonPress and isinstance(obj, QWidget) and obj.window() is self:
             try:
-                hit_sid = self._tile_at_global_pos(event.globalPosition().toPoint())
+                hit_sid = self._tile_at_global_pos(event_global_pos(event).toPoint())
                 if hit_sid:
                     self._last_interacted_sid = hit_sid
                     if self.playback_drawer.isVisible() and self.playback_drawer.source == "sd" and hit_sid != self.playback_drawer.current_sid():
@@ -7196,9 +7336,9 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         # Global Ctrl + Mouse Wheel zoom: works over any visible camera tile regardless of focus
-        if et == QEvent.Type.Wheel and _is_zoom_modifier(event.modifiers()):
+        if et == QEventType.Wheel and _is_zoom_modifier(event.modifiers()):
             if isinstance(obj, QWidget) and obj.window() is self:
-                gp = event.globalPosition()
+                gp = event_global_pos(event)
                 gpi = gp.toPoint()
                 for tile in self.tile_map.values():
                     if tile.isVisible() and tile.rect().contains(tile.mapFromGlobal(gpi)):
@@ -7207,24 +7347,24 @@ class MainWindow(QMainWindow):
                         event.accept()
                         return True
         # Global Ctrl + Left Drag tile reorder (works on live, paused, or zoomed tiles without accidental click swaps)
-        if et == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton and _is_zoom_modifier(event.modifiers()):
+        if et == QEventType.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton and _is_zoom_modifier(event.modifiers()):
             if isinstance(obj, QWidget) and obj.window() is self and not self.maximized_stream:
                 if not isinstance(obj, QPushButton) or bool(getattr(obj, "_allow_drag_reorder", False)):
-                    gpi = event.globalPosition().toPoint()
+                    gpi = event_global_pos(event).toPoint()
                     src_sid = self._tile_at_global_pos(gpi)
                     visible_count = sum(1 for s in self.active_streams if (t := self.tile_map.get(s)) is not None and t.isVisible())
                     if src_sid is not None and visible_count >= 2:
                         self._drag_reorder_sid = src_sid
                         self._drag_reorder_target = None
-                        self._drag_reorder_origin = event.globalPosition()
+                        self._drag_reorder_origin = event_global_pos(event)
                         self._drag_reorder_active = False
                         event.accept()
                         return True
-        elif et == QEvent.Type.MouseMove and self._drag_reorder_sid is not None:
+        elif et == QEventType.MouseMove and self._drag_reorder_sid is not None:
             if not (event.buttons() & Qt.MouseButton.LeftButton):
                 self._cancel_drag_reorder()
             else:
-                gp = event.globalPosition()
+                gp = event_global_pos(event)
                 if not self._drag_reorder_active and self._drag_reorder_origin is not None:
                     dx = gp.x() - self._drag_reorder_origin.x()
                     dy = gp.y() - self._drag_reorder_origin.y()
@@ -7246,28 +7386,28 @@ class MainWindow(QMainWindow):
                         self._set_tile_drag_prop(self._drag_reorder_target, "dragTarget", True)
                 event.accept()
                 return True
-        elif et == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton and self._drag_reorder_sid is not None:
+        elif et == QEventType.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton and self._drag_reorder_sid is not None:
             src_sid = self._drag_reorder_sid
             was_active = self._drag_reorder_active
-            target_sid = self._tile_at_global_pos(event.globalPosition().toPoint()) if was_active else None
+            target_sid = self._tile_at_global_pos(event_global_pos(event).toPoint()) if was_active else None
             self._cancel_drag_reorder()
             if was_active and target_sid and target_sid != src_sid:
                 self._swap_stream_positions(src_sid, target_sid)
             event.accept()
             return True
         if IS_WIN and not self._is_custom_maximized and not self.isFullScreen():
-            if et == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            if et == QEventType.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 if isinstance(obj, QWidget) and obj.window() is self:
-                    gp = event.globalPosition().toPoint()
+                    gp = event_global_pos(event).toPoint()
                     edges = self._hit_edges(gp)
                     if edges:
                         wh = self.windowHandle()
                         if wh is not None:
                             wh.startSystemResize(edges)
                             return True
-            elif et == QEvent.Type.MouseMove and not (event.buttons() & Qt.MouseButton.LeftButton):
+            elif et == QEventType.MouseMove and not (event.buttons() & Qt.MouseButton.LeftButton):
                 if isinstance(obj, QWidget) and obj.window() is self:
-                    gp = event.globalPosition().toPoint()
+                    gp = event_global_pos(event).toPoint()
                     edges = self._hit_edges(gp)
                     if edges in (Qt.Edge.LeftEdge | Qt.Edge.TopEdge, Qt.Edge.RightEdge | Qt.Edge.BottomEdge):
                         self.setCursor(Qt.CursorShape.SizeFDiagCursor)
@@ -7723,9 +7863,9 @@ class MainWindow(QMainWindow):
                             else:
                                 # Restore standard live-stream demux/decode options when returning in-place (macOS)
                                 if tile.player is not None:
-                                    tile.player.set_property("demuxer-lavf-analyzeduration", "0.5")
-                                    tile.player.set_property("demuxer-lavf-probesize", "262144")
-                                    tile.player.set_property("vd-lavc-threads", "4")
+                                    tile.player.set_property("demuxer-lavf-analyzeduration", "0.15")
+                                    tile.player.set_property("demuxer-lavf-probesize", "65536")
+                                    tile.player.set_property("vd-lavc-threads", "2")
                                 self.toast("已返回实时画面")
                         if data.get("direct_live") and previous_source:
                             self._discard_sd_source(previous_source)
@@ -7864,7 +8004,7 @@ class MainWindow(QMainWindow):
                 self._opening_clip = True
                 dlg = PlaybackDialog(clip.get("name", "回看"), path, self, volume=self.volume)
                 try:
-                    dlg.exec()
+                    qt_exec(dlg)
                 finally:
                     dlg._cleanup()
                     dlg.deleteLater()
@@ -7891,7 +8031,7 @@ class MainWindow(QMainWindow):
             try:
                 self.toast(f"正在播放：{clip.get('name', '云端回看')}")
                 dlg = PlaybackDialog(clip.get("name", "云端回看"), proxy.url, self, hls_proxy=proxy, volume=self.volume)
-                dlg.exec()
+                qt_exec(dlg)
             finally:
                 if dlg is not None:
                     dlg._cleanup()
@@ -8108,7 +8248,7 @@ class MainWindow(QMainWindow):
     def open_login_dialog(self) -> None:
         dlg = LoginDialog(self.go2rtc, self.region, self)
         dlg.logged_in.connect(self._after_login)
-        dlg.exec()
+        qt_exec(dlg)
 
     def _after_login(self, uid: str) -> None:
         cfg = backend.sync_yaml_tokens_to_config()
@@ -8162,9 +8302,16 @@ class MainWindow(QMainWindow):
                         elif not is_hero and len(initial) >= 4 and pos > 0:
                             sub = "sd"
                 c["subtype"] = sub
+                tile_ref = self.tile_map.get(sid)
+                want_audio = bool(tile_ref is not None and not tile_ref.muted)
+                c["_audio_zero"] = not want_audio
                 u = urllib.parse.urlparse(c.get("base_url", ""))
                 q = urllib.parse.parse_qs(u.query, keep_blank_values=True)
                 q["subtype"] = ["4" if sub == "hd" else sub]
+                if want_audio:
+                    q.pop("audio", None)
+                else:
+                    q["audio"] = ["0"]
                 reg_url = urllib.parse.urlunparse((u.scheme, u.netloc, u.path, u.params, urllib.parse.urlencode(q, doseq=True), u.fragment))
 
                 cur_urls = existing.get(sid)
@@ -8173,11 +8320,11 @@ class MainWindow(QMainWindow):
                 if sid in existing:
                     del_qs = urllib.parse.urlencode({"src": sid})
                     self.go2rtc.api_request(f"/api/streams?{del_qs}", method="DELETE", timeout=3)
-                put_qs = urllib.parse.urlencode({"name": sid, "src": reg_url})
-                p_code, p_body, _ = self.go2rtc.api_request(f"/api/streams?{put_qs}", method="PUT", timeout=5)
+                patch_qs = urllib.parse.urlencode({"name": sid, "src": reg_url})
+                p_code, p_body, _ = self.go2rtc.api_request(f"/api/streams?{patch_qs}", method="PATCH", timeout=5)
                 if not (200 <= p_code < 300):
                     print(
-                        f"[go2rtc] PUT stream {sid} failed: HTTP {p_code} {p_body.decode('utf-8', errors='replace')[:160]}",
+                        f"[go2rtc] PATCH stream {sid} failed: HTTP {p_code} {p_body.decode('utf-8', errors='replace')[:160]}",
                         file=sys.stderr,
                     )
 
@@ -8473,6 +8620,7 @@ class MainWindow(QMainWindow):
             tile.playback_state_changed.connect(self._on_tile_playback_changed)
             tile.sd_pause_requested.connect(self._pause_sd_inline)
             tile.volume_changed.connect(self._on_tile_volume_changed)
+            tile.audio_stream_requested.connect(self._ensure_stream_audio)
             tile.maximize_requested.connect(self._toggle_maximize)
             tile.playback_requested.connect(self._open_sd_playback)
             tile.close_requested.connect(self._remove_stream)
@@ -8519,7 +8667,7 @@ class MainWindow(QMainWindow):
             return
         dlg = CloudEventsDialog(cam, uid=uid, region=self.region, volume=self.volume, parent=self)
         try:
-            dlg.exec()
+            qt_exec(dlg)
         finally:
             dlg._cleanup()
             dlg.deleteLater()
@@ -8530,7 +8678,7 @@ class MainWindow(QMainWindow):
             if ev.button() == Qt.MouseButton.RightButton:
                 menu = QMenu(self)
                 a_ev = menu.addAction("查看门铃录像")
-                if menu.exec(ev.globalPosition().toPoint()) == a_ev and cam:
+                if qt_exec(menu, event_global_pos(ev).toPoint()) == a_ev and cam:
                     self._open_cloud_events_dialog(cam)
             elif ev.button() == Qt.MouseButton.LeftButton and cam:
                 self._open_cloud_events_dialog(cam)
@@ -8541,7 +8689,7 @@ class MainWindow(QMainWindow):
                 a_main = menu.addAction("设为主屏") if self.active_streams[0] != sid else None
                 a_ev = menu.addAction("查看云端事件录像") if cam else None
                 a_rem = menu.addAction("移出监控画面")
-                chosen = menu.exec(ev.globalPosition().toPoint())
+                chosen = qt_exec(menu, event_global_pos(ev).toPoint())
                 if a_main is not None and chosen == a_main:
                     self._promote_primary(sid)
                 elif a_ev is not None and chosen == a_ev and cam:
@@ -8552,7 +8700,7 @@ class MainWindow(QMainWindow):
                 a_add = menu.addAction("加入监控画面")
                 a_main = menu.addAction("加入并设为主屏")
                 a_ev = menu.addAction("查看云端事件录像") if cam else None
-                chosen = menu.exec(ev.globalPosition().toPoint())
+                chosen = qt_exec(menu, event_global_pos(ev).toPoint())
                 if chosen == a_add:
                     if self.layout_mode == "grid-1" and self.active_streams:
                         self._remove_stream(self.active_streams[0])
@@ -8824,7 +8972,7 @@ class MainWindow(QMainWindow):
             if group is not None and was_visible and tile.geometry() != target_rect:
                 anim = QPropertyAnimation(tile, b"geometry", group)
                 anim.setDuration(220)
-                anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                anim.setEasingCurve(QEasingType.OutCubic)
                 anim.setStartValue(tile.geometry())
                 anim.setEndValue(target_rect)
                 if group.animationCount() == 0:
@@ -8913,29 +9061,37 @@ class MainWindow(QMainWindow):
         self._quality_gen[sid] = gen
         prev_sub = cam.get("subtype", "hd")
 
-        def _build_url(sub: str) -> str:
+        def _build_url(sub: str, want_audio: bool) -> str:
             u = urllib.parse.urlparse(cam["base_url"])
             q = urllib.parse.parse_qs(u.query, keep_blank_values=True)
             if sub == "auto":
                 q.pop("subtype", None)
             else:
                 q["subtype"] = ["4" if sub == "hd" else sub]
+            if want_audio:
+                q.pop("audio", None)
+            else:
+                q["audio"] = ["0"]
             return urllib.parse.urlunparse((u.scheme, u.netloc, u.path, u.params, urllib.parse.urlencode(q, doseq=True), u.fragment))
+
+        tile_cur = self.tile_map.get(sid)
+        want_audio = bool(tile_cur is not None and not tile_cur.muted)
 
         def _job() -> str:
             with self._stream_reg_lock:
                 # Re-check generation INSIDE the lock so superseded rapid switches never race against go2rtc!
                 if self._quality_gen.get(sid) != gen:
                     return prev_sub
-                new_url = _build_url(subtype)
+                new_url = _build_url(subtype, want_audio)
                 del_qs = urllib.parse.urlencode({"src": sid})
                 self.go2rtc.api_request(f"/api/streams?{del_qs}", method="DELETE")
-                put_qs = urllib.parse.urlencode({"name": sid, "src": new_url})
-                code, _, _ = self.go2rtc.api_request(f"/api/streams?{put_qs}", method="PUT")
+                patch_qs = urllib.parse.urlencode({"name": sid, "src": new_url})
+                code, _, _ = self.go2rtc.api_request(f"/api/streams?{patch_qs}", method="PATCH")
                 if not (200 <= code < 300):
-                    rb_qs = urllib.parse.urlencode({"name": sid, "src": _build_url(prev_sub)})
-                    self.go2rtc.api_request(f"/api/streams?{rb_qs}", method="PUT")
+                    rb_qs = urllib.parse.urlencode({"name": sid, "src": _build_url(prev_sub, want_audio)})
+                    self.go2rtc.api_request(f"/api/streams?{rb_qs}", method="PATCH")
                     raise RuntimeError(f"HTTP {code}")
+                cam["_audio_zero"] = not want_audio
                 return subtype
 
         def _ok(sub: str) -> None:
@@ -8955,6 +9111,42 @@ class MainWindow(QMainWindow):
                 self.toast(f"切换清晰度失败: {e}")
 
         self._run_bg(_job, _ok, _err)
+
+    def _ensure_stream_audio(self, sid: str) -> None:
+        """Upgrade a fast muted stream (audio=0) to include audio on first unmute."""
+        cam = next((c for c in self.cameras if c.get("stream_id") == sid), None)
+        if not cam or not cam.get("_audio_zero"):
+            return
+        cam["_audio_zero"] = False
+        sub = str(cam.get("subtype") or "hd")
+        u = urllib.parse.urlparse(cam.get("base_url", ""))
+        if not u.scheme:
+            return
+        q = urllib.parse.parse_qs(u.query, keep_blank_values=True)
+        if sub == "auto":
+            q.pop("subtype", None)
+        else:
+            q["subtype"] = ["4" if sub == "hd" else sub]
+        q.pop("audio", None)
+        new_url = urllib.parse.urlunparse((u.scheme, u.netloc, u.path, u.params, urllib.parse.urlencode(q, doseq=True), u.fragment))
+
+        def _job() -> bool:
+            with self._stream_reg_lock:
+                del_qs = urllib.parse.urlencode({"src": sid})
+                self.go2rtc.api_request(f"/api/streams?{del_qs}", method="DELETE", timeout=3)
+                patch_qs = urllib.parse.urlencode({"name": sid, "src": new_url})
+                code, _, _ = self.go2rtc.api_request(f"/api/streams?{patch_qs}", method="PATCH", timeout=5)
+                return 200 <= code < 300
+
+        def _ok(ok: bool) -> None:
+            if not ok:
+                cam["_audio_zero"] = True
+                return
+            tile = self.tile_map.get(sid)
+            if tile and not tile.is_paused() and not tile._sd_playback_mode and not tile.muted:
+                tile.reconnect()
+
+        self._run_bg(_job, _ok, lambda _e: cam.__setitem__("_audio_zero", True))
 
     def _toggle_ptz_overlay(self, sid: str = "") -> None:
         target_sid = sid or self.playback_drawer.current_sid() or self._preferred_playback_sid()
@@ -9285,12 +9477,7 @@ def _configure_hidpi_before_qapp() -> None:
                 ctypes.windll.shcore.SetProcessDpiAwareness(2)
             except Exception:
                 pass
-    try:
-        QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
-            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
-        )
-    except Exception:
-        pass
+    configure_qt_hidpi()
 
 
 def main() -> None:
@@ -9300,7 +9487,7 @@ def main() -> None:
     if IS_MAC:
         # Request macOS OpenGL 3.2 Core Profile for libmpv + VideoToolbox zero-copy rendering
         fmt = QSurfaceFormat()
-        fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
+        fmt.setProfile(QSurfaceProfile.CoreProfile)
         fmt.setVersion(3, 2)
         QSurfaceFormat.setDefaultFormat(fmt)
 
@@ -9315,7 +9502,7 @@ def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName("CamDeck")
     app_font = app.font()
-    app_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+    app_font.setStyleStrategy(QFontStyleStrategy.PreferAntialias | QFontStyleStrategy.PreferQuality)
     app.setFont(app_font)
     init_theme = str(backend.load_config().get("desktop_prefs", {}).get("theme", "dark") or "dark")
     if init_theme not in ("dark", "light"):
@@ -9327,7 +9514,7 @@ def main() -> None:
     win = MainWindow()
     atexit.register(win.go2rtc.stop)
     win.show()
-    sys.exit(app.exec())
+    sys.exit(qt_exec(app))
 
 
 if __name__ == "__main__":

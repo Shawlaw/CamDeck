@@ -14,6 +14,7 @@ import locale
 import os
 import platform
 import re
+import struct
 import threading
 import time
 from ctypes import (
@@ -126,6 +127,7 @@ class MpvOpenGLFbo(Structure):
 _LIB_CACHE: Optional[ctypes.CDLL] = None
 _LIB_ERROR: str = ""
 _LIB_LOCK = threading.Lock()
+_LIB_PREWARMED: bool = False
 _DLL_DIR_HANDLES: List[Any] = []
 _MAC_OPENGL_LIB: Optional[ctypes.CDLL] = None
 _LIBC_DLSYM: Optional[Any] = None
@@ -156,9 +158,22 @@ def load_libmpv(bin_dir: Path) -> ctypes.CDLL:
 
 
 def preload_libmpv(bin_dir: Path) -> bool:
-    """Warm up libmpv DLL/dylib mapping in a background thread so first play is instant."""
+    """Warm up libmpv DLL/dylib mapping and one-time FFmpeg/mpv global init off the UI thread."""
+    global _LIB_PREWARMED
     try:
-        load_libmpv(bin_dir)
+        lib = load_libmpv(bin_dir)
+        if not _LIB_PREWARMED:
+            _LIB_PREWARMED = True
+            ctx = lib.mpv_create()
+            if ctx:
+                try:
+                    lib.mpv_set_option_string(ctx, b"vo", b"null")
+                    lib.mpv_set_option_string(ctx, b"ao", b"null")
+                    lib.mpv_set_option_string(ctx, b"config", b"no")
+                    lib.mpv_set_option_string(ctx, b"load-scripts", b"no")
+                    lib.mpv_initialize(ctx)
+                finally:
+                    lib.mpv_terminate_destroy(ctx)
         return True
     except Exception:
         return False
@@ -317,6 +332,7 @@ def _resolve_shader_cache_dir(bin_dir: Optional[Path] = None) -> Optional[Path]:
 def _common_high_efficiency_options(fit_mode: str = "fill", shader_cache_dir: Optional[Path] = None) -> Dict[str, str]:
     sys_name = platform.system()
     is_macos = sys_name == "Darwin"
+    is_win32_x86 = sys_name == "Windows" and struct.calcsize("P") == 4
     hwdec = "videotoolbox" if is_macos else ("d3d11va,dxva2,auto-safe" if sys_name == "Windows" else "auto-safe")
     keepaspect = "no" if fit_mode == "stretch" else "yes"
     panscan = "1.0" if fit_mode == "fill" else "0.0"
@@ -326,8 +342,8 @@ def _common_high_efficiency_options(fit_mode: str = "fill", shader_cache_dir: Op
         "rtsp-transport": "tcp",
         "cache": "no",
         "demuxer-lavf-o": "rtsp_transport=tcp,fflags=nobuffer",
-        "demuxer-lavf-analyzeduration": "0.5",
-        "demuxer-lavf-probesize": "262144",
+        "demuxer-lavf-analyzeduration": "0.15",
+        "demuxer-lavf-probesize": "65536",
         "demuxer-readahead-secs": "0.25",
         "demuxer-max-bytes": "8MiB",
         "demuxer-max-back-bytes": "2MiB",
@@ -349,7 +365,7 @@ def _common_high_efficiency_options(fit_mode: str = "fill", shader_cache_dir: Op
         "video-sync": "desync",
         "framedrop": "vo",
         "audio-pitch-correction": "no",
-        "vd-lavc-threads": "4",
+        "vd-lavc-threads": "2",
         # Aspect / utilization control
         "keepaspect": keepaspect,
         "panscan": panscan,
