@@ -3446,6 +3446,72 @@ index fa34842..92bfec0 100644
 +	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 +	<-sigs
  }
+diff --git a/pkg/core/fanout_test.go b/pkg/core/fanout_test.go
+new file mode 100644
+index 0000000..26fa4ba
+--- /dev/null
++++ b/pkg/core/fanout_test.go
+@@ -0,0 +1,60 @@
++package core
++
++import (
++	"reflect"
++	"sync"
++	"testing"
++)
++
++// TestReceiverInputSnapshotSurvivesRemoveChild is the deterministic C10c-R01
++// regression test. It does not need -race (which is unavailable on this host because
++// cgo is disabled):
++//
++//   - Receiver.Input must copy the child ELEMENTS before fan-out.
++//   - Node.RemoveChild compacts the same backing array in place. If Input only copied
++//     the slice header, the first child's Input can remove a sibling and the old header
++//     then observes the compacted array: one child is skipped and the last child is
++//     delivered twice (the reviewer observed [0 2 3 3] for [0 1 2 3]).
++//
++// The first child removes the second child during its own delivery, so the interleaving
++// is deterministic and fails on the header-only snapshot without a race detector.
++func TestReceiverInputSnapshotSurvivesRemoveChild(t *testing.T) {
++	receiver := NewReceiver(
++		&Media{Kind: KindVideo},
++		&Codec{Name: CodecH264},
++	)
++
++	var mu sync.Mutex
++	delivered := make([]int, 0, 4)
++	nodes := make([]*Node, 4)
++
++	for i := 0; i < len(nodes); i++ {
++		id := i
++		node := &Node{id: uint32(id), Codec: &Codec{Name: CodecH264}}
++		node.Input = func(*Packet) {
++			mu.Lock()
++			delivered = append(delivered, id)
++			mu.Unlock()
++
++			if id == 0 {
++				// Teardown of consumer 1 runs while the producer is fanning out.
++				receiver.RemoveChild(nodes[1])
++			}
++		}
++		nodes[i] = node
++		receiver.AppendChild(node)
++	}
++
++	receiver.Input(&Packet{})
++
++	mu.Lock()
++	got := append([]int(nil), delivered...)
++	mu.Unlock()
++
++	want := []int{0, 1, 2, 3}
++	if !reflect.DeepEqual(got, want) {
++		t.Fatalf("fan-out delivered %v, want %v: Receiver.Input must copy child elements, "+
++			"not only the slice header (RemoveChild compacts the backing array in place)",
++			got, want)
++	}
++}
 diff --git a/pkg/core/node.go b/pkg/core/node.go
 index a6d9544..9e5d585 100644
 --- a/pkg/core/node.go
@@ -3483,10 +3549,10 @@ index a6d9544..9e5d585 100644
  	}
  }
 diff --git a/pkg/core/track.go b/pkg/core/track.go
-index f363a9f..72ba932 100644
+index f363a9f..60854dd 100644
 --- a/pkg/core/track.go
 +++ b/pkg/core/track.go
-@@ -29,7 +29,15 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
+@@ -29,7 +29,17 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
  	r.Input = func(packet *Packet) {
  		r.Bytes += len(packet.Payload)
  		r.Packets++
@@ -3494,16 +3560,18 @@ index f363a9f..72ba932 100644
 +		// C10c: snapshot the child slice under the node lock. Consumers attach and
 +		// detach while the producer is already delivering packets; iterating r.childs
 +		// directly was a data race (and could miss a just-attached consumer, which then
-+		// saw only the fMP4 init segment). The snapshot keeps the fan-out lock-free for
-+		// the child handlers themselves.
++		// saw only the fMP4 init segment). Copy the ELEMENTS, not just the slice header:
++		// RemoveChild compacts the same backing array in place during teardown, so a
++		// header-only snapshot could fan a packet out to a skipped/duplicated child
++		// (C10c-R01). The snapshot keeps the fan-out lock-free for the child handlers.
 +		r.mu.Lock()
-+		children := r.childs
++		children := append([]*Node(nil), r.childs...)
 +		r.mu.Unlock()
 +		for _, child := range children {
  			child.Input(packet)
  		}
  	}
-@@ -43,7 +51,11 @@ func (r *Receiver) WriteRTP(packet *rtp.Packet) {
+@@ -43,7 +53,11 @@ func (r *Receiver) WriteRTP(packet *rtp.Packet) {
  
  // Deprecated: should be removed
  func (r *Receiver) Senders() []*Sender {
@@ -3516,7 +3584,7 @@ index f363a9f..72ba932 100644
  		return []*Sender{{}}
  	} else {
  		return nil
-@@ -189,7 +201,10 @@ func (r *Receiver) MarshalJSON() ([]byte, error) {
+@@ -189,7 +203,10 @@ func (r *Receiver) MarshalJSON() ([]byte, error) {
  		Bytes:   r.Bytes,
  		Packets: r.Packets,
  	}

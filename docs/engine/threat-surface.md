@@ -13,7 +13,8 @@
   `engine/tests/negative_matrix.py` (112 checks, exit 0), every kept surface by
   `engine/tests/media_matrix.py` (9 checks, exit 0) and the multi-consumer fan-out by
   `engine/tests/multi_consumer.py` (23 checks, exit 0), or a Go test in
-  `engine/patches/03-security.patch` / `04-minimal.patch` / `05-integration.patch`.
+  `engine/patches/03-security.patch` / `04-minimal.patch` / `05-integration.patch`
+  (C10c adds `pkg/core/fanout_test.go` for the fan-out/teardown interleaving).
 - Scope statement: C10 minimises the **Go engine**. Several D-items are Python/desktop
   server-scope (`server.py`, `docker-compose.yml`) and are **not** claimed as fixed here;
   they stay open for the tasks that port or retire that surface. They are marked

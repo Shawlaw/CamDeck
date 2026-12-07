@@ -14,11 +14,13 @@
 - C10c follow-up (branch `task/c10c-multi-consumer`, base `3a68368`): the C08 E2E
   hypothesis that the minimised engine serves only one concurrent consumer per
   registered stream was **refuted** by a direct probe (12 MSE + 4 real WebRTC consumers
-  all receive media from the same synthetic camera). Two latent fan-out defects were
-  fixed anyway in layer 04: `pkg/core` child-slice reads were unsynchronised while
-  consumers attach/detach (a data race that can leave a late consumer with an init-only
-  stream), and the per-stream consumer count was unbounded (a token holder could exhaust
-  engine memory / camera RTSP slots). The engine now has a bounded fan-out contract:
+  all receive media from the same synthetic camera). Three latent fan-out defects were
+  fixed anyway in layer 04: `pkg/core` child reads were unsynchronised while consumers
+  attach/detach, and the `Receiver.Input` snapshot copied only the slice header — which
+  aliases the backing array that `Node.RemoveChild` compacts in place, so a teardown
+  during fan-out could skip one consumer and deliver another twice (C10c-R01); and the
+  per-stream consumer count was unbounded (a token holder could exhaust engine memory /
+  camera RTSP slots). The engine now has a bounded fan-out contract:
   `MaxConsumersPerStream = 16`, the 17th consumer is refused with **503 +
   `Retry-After: 1`** (RTSP: session closed), and a released slot is reusable. C08's
   observed single-tile grid is **not** this engine path: its own trace has `videos: 1`
@@ -32,12 +34,12 @@
   against this engine (§9.3); C10's acceptance is engine-local and is met here.
 - Evidence: `<repo>/.agent-local/evidence/C10/` for C10 (gitignored),
   `<repo>/.agent-local/evidence/C10b/` for the C10b re-verification and
-  `<repo>/.agent-local/evidence/C10c/` for C10c — `summary.json`,
+  `<repo>/.agent-local/evidence/C10c/` for C10c — `99_summary.json`,
   `99_evidence_manifest.json` (SHA-256 of every evidence file), `10_layer_apply.txt`,
   `11_build_a.json`/`12_build_b.json`, `20_negative/`, `21_media/`, `30_go_test.txt`,
   `31_go_vet.txt`, `32_deps_{base,c02,final}.txt`, `33_endpoint_inventory.json`,
-  `40_sockets_idle.json`, `41_sockets_media.json`; C10c adds `multi/` (12 MSE + 4 WebRTC
-  consumers, cap) and the re-run `negative/` + `media/` matrices.
+  `40_sockets_idle.json`, `41_sockets_media.json`; C10c adds `22_multi/` (12 MSE + 4 WebRTC
+  consumers, cap) and the re-run `20_negative/` + `21_media/` matrices.
 
 This document supersedes the C02 statement that the engine is built from a single frozen
 upstream patch. C02's report is kept unchanged; a "C10 supersedes" note is appended to
@@ -58,7 +60,7 @@ the pinned base commit, in this order. Each patch is verified against
 | 1 | `01-camdeck.patch` | `c78a8152da678a93654fa2180afbb6cd04c2776024a271faa80f32c2c2d12329` | 156,136 | Xiaomi local/cloud protocol core (MISS/CS2 producer, cloud client, events, timeline, PTZ), split **by file** out of the frozen upstream patch. No content is rewritten. |
 | 2 | `02-compat.patch` | `f8d986377c42016f6b965dae569fcbaaa93b78ee3a7a794c5c793cf20a582563` | 21,507 | Remaining upstream-patch hunks: H.265 RTP, RTSP consumer, node/config/loopback compatibility, C02 tests. Together with 01 this reproduces the C02 binary byte-for-byte. |
 | 3 | `03-security.patch` | `c7dae8bc73ed96c8f5a1bd5d80ce2f4220d46a8037d007b4258d546cb4bdd3d3` | 194,437 | New: `internal/camdeck` (HMAC, capability tokens, control API, exact-origin CORS, loopback config validator), endpoint enforcement, removal of config-write/CRUD/exec/URL/RTSP-default/verbose-diagnostics surfaces, pion mDNS wildcard fix, C10b: loopback checks run before the CORS preflight 204, `rtsps:`/`rtspx:` sources and the insecure TLS dial branch removed; repair r1: non-tcp/udp RTSP `#transport=` fragments and the upstream `httpx:`/https-IP insecure HTTP client removed. |
-| 4 | `04-minimal.patch` | `916304d5ab5359da8c1bb28baff802d16b771fe0d26eb5e59e2b8cc1e9c65f2f` | 113,121 | Build only the product modules (app/api/streams/rtsp/webrtc/mp4/mjpeg/xiaomi/ffmpeg); drop HLS, WebSocket API, hardware/device capture, third-party camera modules, tunnels; trim ffmpeg to a snapshot helper and MJPEG to `/api/frame.jpeg`. C10c adds the race-free child-slice snapshots in `pkg/core`, the per-stream consumer cap (16) with explicit 503/RTSP refusal, and concurrent-attach tests. |
+| 4 | `04-minimal.patch` | `b5a4deed43875578d183be4c05bd24d1a8f9be2bbf9b1fc243591f2785a00b6c` | 115,362 | Build only the product modules (app/api/streams/rtsp/webrtc/mp4/mjpeg/xiaomi/ffmpeg); drop HLS, WebSocket API, hardware/device capture, third-party camera modules, tunnels; trim ffmpeg to a snapshot helper and MJPEG to `/api/frame.jpeg`. C10c adds element-copy child snapshots in `pkg/core` (with the deterministic `RemoveChild`-during-`Input` regression test), the per-stream consumer cap (16) with explicit 503/RTSP refusal, and concurrent-attach tests. |
 | 5 | `05-integration.patch` | `489a9e6f5b524200fc95db3014a80a3ff4414f79e1ae96038bbd8e3783a6d03c` | 19,438 | `CAMDECK-PIPE/1` stdin bootstrap: session key + in-memory YAML, EOF-required, digest-checked; no config file, path or flag; handshake tests. |
 
 Order, base SHA and per-patch hashes are pinned in `engine/upstream.lock.toml`
@@ -68,11 +70,11 @@ and only falls back to the C02 reference patch with `--reference-patch`.
 Evidence that the patch set is complete and reproducible:
 
 - `10_layer_apply.txt`: all five `git apply --check`/`git apply` exits are 0 on a pristine
-  `e220416` tree; the resulting tree (579 tracked files + 24 patch-added files = 603 files
+  `e220416` tree; the resulting tree (579 tracked files + 26 patch-added files = 605 files
   compared, 0 differences) is byte-identical to the development tree;
 - `11_build_a.json` / `12_build_b.json` (re-run by C10c): two independent clean source
   trees built by the builder produce the **same** binary, `windows/amd64` 13,954,048 B,
-  SHA-256 `0f5cc28d3ba48306586fa81647ed75c0662ee0e3ce7a660536f204497c7dab81`
+  SHA-256 `424e5291b93dcb94ea4c9d3f8d778052017d3318775a6df541169f91dff04b16`
   (C10b's build was 13,947,904 B / `6542d25b…`; the hash changes because layer 04 now
   carries the C10c fan-out fix and cap);
 - with only layers 01+02 applied the build still reproduces the C02 reference binary
@@ -262,25 +264,32 @@ the hardening build):
 CGO_ENABLED=0 GOTOOLCHAIN=local go test -count=1 ./internal/camdeck/... ./internal/api/... \
   ./internal/streams/... ./internal/mp4/... ./internal/mjpeg/... ./internal/webrtc/... \
   ./internal/ffmpeg/... ./internal/rtsp/... ./internal/xiaomi/... ./internal/app/... \
-  ./pkg/webrtc/... ./pkg/tcp/... ./pkg/rtsp/...
+  ./pkg/core/... ./pkg/webrtc/... ./pkg/tcp/... ./pkg/rtsp/...
 exit 0
 ```
 
 `30_go_test.txt` records the full output (including the new
-`internal/api/cors_order_test.go`, the `rtsps`/`rtspx` config refusals and
-`pkg/tcp/dial_test.go`). `go vet ./...` exits **1** with exactly the same 8 pre-existing
-upstream findings as C02 (`pkg/bits`, `pkg/mqtt`, `pkg/webrtc`); no new finding was
-introduced (`31_go_vet.txt`). `-race` is **BLOCKED**: it requires cgo, which is disabled
-on this host; CI must run it on Linux.
+`internal/api/cors_order_test.go`, the `rtsps`/`rtspx` config refusals,
+`pkg/tcp/dial_test.go`, `internal/streams/multi_consumer_test.go` and
+`pkg/core/fanout_test.go`). `go vet ./...` exits **1** with exactly the same 8
+pre-existing upstream findings as C02 (`pkg/bits`, `pkg/mqtt`, `pkg/webrtc`); no new
+finding was introduced (`31_go_vet.txt`). `-race` is **BLOCKED**: it requires cgo,
+which is disabled on this host; CI must run it on Linux.
+
+`pkg/core/fanout_test.go::TestReceiverInputSnapshotSurvivesRemoveChild` is the
+deterministic C10c-R01 regression test: the first child removes its sibling during
+fan-out, so a header-only `Receiver.Input` snapshot delivers `[0 2 3 3]` while an
+element copy delivers `[0 1 2 3]`. It fails on the pre-repair patch and passes on this
+one without `-race` (`34_fanout_regression.txt`).
 
 ### 7.2 Negative matrix (`engine/tests/negative_matrix.py`)
 
 **112 checks, 0 failed, exit code 0** on the layered build
-(`negative/20_negative_matrix.json`). It covers: 18 bootstrap/pipe/config refusals
+(`20_negative/20_negative_matrix.json`). It covers: 18 bootstrap/pipe/config refusals
 (exit 2, no listener, no file, no key in stderr; incl. `rtsps`/`rtspx`/`tcp` sources and
 a truncated body); 2 RTSP `#transport=` refusals (config with `#transport=wss://…` or
 `#transport=httpx://…` → exit 2, no listener, **no TCP dial to the transport target**;
-`negative/13_transport_refusals.json`); 44 removed endpoints → 404; 7 unauthenticated
+`20_negative/13_transport_refusals.json`); 44 removed endpoints → 404; 7 unauthenticated
 media/signalling endpoints → 401; 4 invalid token classes → 401; 5 scope violations →
 403; 4 kept endpoints pass the gate with a valid token; 3 URL-shaped unregistered stream
 ids → 404 (no dynamic registration); method gating → 405; 5 control API checks (signed
@@ -288,11 +297,11 @@ ids → 404 (no dynamic registration); method gating → 405; 5 control API chec
 refusals → 403; 5 CORS/preflight checks: valid preflight 204 with exact ACAO +
 `Vary: Origin` + ACAM + ACAH + max-age, foreign-Host preflight **403**, cross-site
 preflight **403**, foreign-origin preflight 403, exact-origin GET keeps ACAO + Vary
-(`negative/12_cors_matrix.json`); config-not-written (the main config also carries a
+(`20_negative/12_cors_matrix.json`); config-not-written (the main config also carries a
 valid `#transport=tcp` stream, so the transport restriction does not over-block); idle
 socket inventory (loopback only, no `:8554`).
 
-C10c adds 6 checks on a live synthetic camera stream (`negative/14_consumer_cap.json`):
+C10c adds 6 checks on a live synthetic camera stream (`20_negative/14_consumer_cap.json`):
 the multi-consumer path still answers 401 without a token, 403 for a token bound to
 another stream and 401 for an expired token; 16 concurrent consumers are accepted, the
 17th gets **503 + `Retry-After: 1`**, a replayed bearer token cannot bypass the cap, and
@@ -318,7 +327,7 @@ socket snapshots during MSE and WebRTC (§5).
 
 ### 7.4 Multi-consumer probe (`engine/tests/multi_consumer.py`, C10c)
 
-**23 checks, 0 failed, exit code 0** (`multi/99_summary.json`). One synthetic RTSP camera
+**23 checks, 0 failed, exit code 0** (`22_multi/99_summary.json`). One synthetic RTSP camera
 (the same layered binary, ffmpeg publish-only stream) is pulled by the engine under test;
 the probe then runs:
 
@@ -332,6 +341,10 @@ This directly refutes the C08 hypothesis: the engine serves more than one consum
 registered stream, including real WebRTC media (not signalling only). C08's grid trace
 (`20_grids.json`, `99_summary.json`) shows only one tile ever opened (`videos: 1`,
 slots 1–8 `deviceId: null`), which is renderer slot assignment, not the engine.
+
+The Go regression test `pkg/core/fanout_test.go` (C10c-R01) covers the fan-out/teardown
+interleaving deterministically without `-race`; it is part of the `go test` command in
+§7.1 and the lock.
 
 ---
 
@@ -404,7 +417,7 @@ the lifecycle tests encode the same contract (`crates/security`, `crates/engine`
 6. **rebuild against the C10c engine hash** (C10b was built in parallel with C08):
    `engine/patches/04-minimal.patch` and `engine/upstream.lock.toml` changed, the
    windows/amd64 binary is now 13,954,048 B /
-   `0f5cc28d3ba48306586fa81647ed75c0662ee0e3ce7a660536f204497c7dab81`, and a stale C10b
+   `424e5291b93dcb94ea4c9d3f8d778052017d3318775a6df541169f91dff04b16`, and a stale C10b
    binary (13,947,904 B / `6542d25b…`) or C10 binary (13,965,312 B / `1e9bc42f…`) must
    not be used as evidence. The preflight order change is behaviour-visible only for
    invalid preflights (now 403 instead of 204); a valid pinned-origin preflight still
@@ -413,7 +426,7 @@ the lifecycle tests encode the same contract (`crates/security`, `crates/engine`
    `20_grids.json`/`99_summary.json` trace shows `videos: 1` and slots 1–8 with
    `deviceId: null`: only slot 0 was ever assigned/opened, so the engine was never asked
    for tiles 1–8. The engine-side multi-consumer hypothesis is refuted by
-   `multi/99_summary.json` (12 MSE + 4 WebRTC consumers all receive media). Check
+   `22_multi/99_summary.json` (12 MSE + 4 WebRTC consumers all receive media). Check
    `bootstrap()`/`autoFillGrid()`/persisted-layout handling in `apps/web/src/stores/app.ts`
    (with `rememberLayout: true` a one-slot persisted layout keeps a one-slot grid) and
    re-run the E2E with the C10c binary; the engine cap is 16 consumers per stream, well

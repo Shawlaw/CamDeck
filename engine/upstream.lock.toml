@@ -234,9 +234,9 @@ concern = "C05 token/HMAC/PIPE-side crypto, C04 exact-origin CORS+preflight with
 
 [engine.patch.layers.files."04-minimal"]
 path = "engine/patches/04-minimal.patch"
-sha256 = "916304d5ab5359da8c1bb28baff802d16b771fe0d26eb5e59e2b8cc1e9c65f2f"
-bytes = 113121
-concern = "build only app/api/streams/rtsp/webrtc/mp4/mjpeg/xiaomi/ffmpeg; drop HLS, WebSocket API, hardware/device sources, third-party camera modules, tunnels; trim ffmpeg helper and MJPEG surface; C10c multi-consumer fan-out hardening (lock-free child snapshots in pkg/core, bounded per-stream consumer cap 16 with explicit 503/RTSP refusal, concurrent-attach tests)"
+sha256 = "b5a4deed43875578d183be4c05bd24d1a8f9be2bbf9b1fc243591f2785a00b6c"
+bytes = 115362
+concern = "build only app/api/streams/rtsp/webrtc/mp4/mjpeg/xiaomi/ffmpeg; drop HLS, WebSocket API, hardware/device sources, third-party camera modules, tunnels; trim ffmpeg helper and MJPEG surface; C10c multi-consumer fan-out hardening (element-copy child snapshots in pkg/core incl. the deterministic RemoveChild regression test, bounded per-stream consumer cap 16 with explicit 503/RTSP refusal, concurrent-attach tests)"
 
 [engine.patch.layers.files."05-integration"]
 path = "engine/patches/05-integration.patch"
@@ -267,14 +267,14 @@ c10b_evidence = ".agent-local/evidence/C10b/ (gitignored; build/negative/media/v
 goos = "windows"
 goarch = "amd64"
 size_bytes = 13954048
-sha256 = "0f5cc28d3ba48306586fa81647ed75c0662ee0e3ce7a660536f204497c7dab81"
+sha256 = "424e5291b93dcb94ea4c9d3f8d778052017d3318775a6df541169f91dff04b16"
 size_delta_bytes = -7452672
 size_delta_percent = -34.81
 runtime_verified = true
-runtime_note = "C10c re-ran the negative matrix (with the consumer-cap cases), the 9/9 media matrix, and the multi-consumer probe (12 MSE + 4 WebRTC consumers on the same camera) on this build (loopback only)"
+runtime_note = "C10c repair r1 re-ran the negative matrix (with the consumer-cap cases), the 9/9 media matrix, the multi-consumer probe (12 MSE + 4 WebRTC consumers on the same camera) and the deterministic fan-out regression on this build (loopback only)"
 
 [test.minimal]
-test_command = "CGO_ENABLED=0 GOTOOLCHAIN=local go test -count=1 ./internal/camdeck/... ./internal/api/... ./internal/streams/... ./internal/mp4/... ./internal/mjpeg/... ./internal/webrtc/... ./internal/ffmpeg/... ./internal/rtsp/... ./internal/xiaomi/... ./internal/app/... ./pkg/webrtc/... ./pkg/tcp/... ./pkg/rtsp/..."
+test_command = "CGO_ENABLED=0 GOTOOLCHAIN=local go test -count=1 ./internal/camdeck/... ./internal/api/... ./internal/streams/... ./internal/mp4/... ./internal/mjpeg/... ./internal/webrtc/... ./internal/ffmpeg/... ./internal/rtsp/... ./internal/xiaomi/... ./internal/app/... ./pkg/core/... ./pkg/webrtc/... ./pkg/tcp/... ./pkg/rtsp/..."
 test_exit_code = 0
 vet_command = "go vet ./..."
 vet_exit_code = 1
@@ -318,18 +318,32 @@ task = "C10c follow-up to C08's single-tile grid finding (branch task/c10c-multi
 recorded_at = "2026-12-08T00:50:00Z"
 finding = "C08's engine hypothesis is REFUTED: the C10b engine already fans out (12 MSE + 4 real WebRTC consumers all receive media from one camera). C08's 20_grids/99_summary trace shows videos:1 and slots 1-8 deviceId:null, i.e. the renderer only ever opened slot 0; C08 must fix its layout/slot assignment (persisted layout + rememberLayout) and re-run."
 fixes = [
-  "pkg/core/track.go: Receiver.Input snapshots r.childs under Node.mu; Receiver.Senders/MarshalJSON also lock. Consumers attach/detach while a producer is delivering, so the unsynchronised range was a data race and could leave a newly attached consumer with only the fMP4 init segment.",
+  "pkg/core/track.go: Receiver.Input copies the child ELEMENTS under Node.mu (append([]*Node(nil), r.childs...)); a header-only snapshot aliases the backing array that RemoveChild compacts in place, so a teardown during fan-out could skip one child and deliver another twice (C10c-R01). Receiver.Senders/MarshalJSON also lock. Consumers attach/detach while a producer is delivering, so the unsynchronised range was a data race and could leave a newly attached consumer with only the fMP4 init segment.",
   "pkg/core/node.go: Node.Close snapshots childs and checks parent emptiness under Node.mu; closing a sender while teardown iterates siblings could skip a sibling.",
   "internal/streams: MaxConsumersPerStream=16 with an ErrTooManyConsumers reservation counter (pendingConsumers + consumerSet) so concurrent attaches cannot race past the cap; RemoveConsumer releases the slot idempotently.",
   "internal/mp4, internal/mjpeg, internal/webrtc: map the cap to HTTP 503 + Retry-After: 1 (api.ErrorTooManyConsumers); internal/rtsp closes the RTSP session. No new route, no dynamic registration, no token/stream echo.",
-  "Go tests internal/streams/multi_consumer_test.go: sequential cap (17th refused, released slot reusable) and concurrent attach (exactly 16 accepted, 8 refused).",
+  "Go tests internal/streams/multi_consumer_test.go: sequential cap (17th refused, released slot reusable) and concurrent attach (exactly 16 accepted, 8 refused); pkg/core/fanout_test.go: deterministic RemoveChild-during-Input interleaving asserts [0 1 2 3] (fails [0 2 3 3] on the header-only snapshot).",
 ]
 verification = [
   "multi_consumer.py: 12 MSE consumers on 12 distinct stream ids/tokens (each moov=1, moof/mdat>=248, ~2.1 MB) + 4 real WebRTC consumers (201, 1 loopback candidate, ~2060 RTP packets each) on one camera; cap 17th -> 503 + Retry-After:1, replay-at-cap -> 503, released slot -> 200; 23/23 checks, exit 0",
   "negative_matrix.py: 112/112 checks, exit 0 (adds multi.unauthenticated/wrong-stream-token/expired-token and consumer-cap.oversubscribed/replay-at-cap/released-slot)",
   "media_matrix.py: 9/9 checks, exit 0; G.711 over MSE still UNSUPPORTED",
-  "go test (lock package set): exit 0; go vet ./...: exit 1 with the same 8 pre-existing upstream findings",
-  "two clean builds: 13954048 B / 0f5cc28d3ba48306586fa81647ed75c0662ee0e3ce7a660536f204497c7dab81 (identical)",
+  "go test (lock package set, now incl. ./pkg/core/...): exit 0; the deterministic fanout regression fails [0 2 3 3] on the pre-repair header-only snapshot and passes [0 1 2 3] on this patch; go vet ./...: exit 1 with the same 8 pre-existing upstream findings",
+  "two clean builds: 13954048 B / 424e5291b93dcb94ea4c9d3f8d778052017d3318775a6df541169f91dff04b16 (identical)",
   "--reference-patch still reproduces 21406720 B / 9baef1a3cd4754f0d09c54c5a0fa0cb552802a22d2c0121b5834f17bb1b0ecc0",
 ]
-c08_rerun = "C08 must (a) fix the renderer slot assignment so 4-up/9-up assign/open all slots, (b) rebuild against 0f5cc28d..., and (c) re-run the E2E; the engine cap (16/stream) is above the 9-up grid."
+c08_rerun = "C08 must (a) fix the renderer slot assignment so 4-up/9-up assign/open all slots, (b) rebuild against 424e5291..., and (c) re-run the E2E; the engine cap (16/stream) is above the 9-up grid."
+
+[c10c.repair_r1]
+task = "C10c repair round 1 after high-tier review of head 5f4a572"
+recorded_at = "2026-12-08T01:40:00Z"
+head = "df508bb778632851e9c44fceca2cacdcf6fdaf70"
+findings = [
+  "C10c-R01 (high): Receiver.Input copied only the child slice header; Node.RemoveChild compacts the same backing array in place during teardown, so a header-only snapshot could skip one child and duplicate another ([0 2 3 3] vs [0 1 2 3]). Fixed by copying the elements under Node.mu; pkg/core/fanout_test.go deterministically removes a sibling during fan-out and fails [0 2 3 3] on the old code / passes [0 1 2 3] without -race.",
+  "C10c-R02 (low): tree count is 579 tracked + 26 patch-added = 605 files; docs citations now 20_negative/, 21_media/, 22_multi/99_summary.json, 99_summary.json.",
+]
+patch_sha256 = "b5a4deed43875578d183be4c05bd24d1a8f9be2bbf9b1fc243591f2785a00b6c"
+patch_bytes = 115362
+binary_size_bytes = 13954048
+binary_sha256 = "424e5291b93dcb94ea4c9d3f8d778052017d3318775a6df541169f91dff04b16"
+verification = "multi_consumer.py 23/23, negative_matrix.py 112/112, media_matrix.py 9/9 (G.711 x MSE UNSUPPORTED), go test exit 0 (incl. ./pkg/core/...), go vet same 8 pre-existing findings, three clean trees identical (605 files), --reference-patch still 9baef1a3; evidence .agent-local/evidence/C10c-r1/"
