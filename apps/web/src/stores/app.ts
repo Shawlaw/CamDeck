@@ -649,6 +649,31 @@ export function createAppStore(options: StoreOptions): AppStore {
       typeof previous.port === "number" &&
       state.engine.port !== previous.port;
     if (portChanged) {
+      // The CSP is enforced per document: the loaded page still carries the old engine
+      // origin in its policy and in the <meta> copy, so requests to the new port would be
+      // blocked. Reload once to adopt the regenerated exact-origin CSP (this is not a
+      // policy change — the source list is unchanged, only the runtime engine origin is
+      // new). The persisted layout/settings survive the reload.
+      if (state.transport === "loopback") {
+        // Reload exactly once per new engine port (sessionStorage guard) so a transient
+        // status flap cannot produce a reload loop.
+        const key = "camdeck_engine_reload_port";
+        let seen = null;
+        try {
+          seen = window.sessionStorage.getItem(key);
+        } catch {
+          seen = null;
+        }
+        if (seen !== String(state.engine.port)) {
+          try {
+            window.sessionStorage.setItem(key, String(state.engine.port));
+          } catch {
+            /* storage unavailable: fall through without a reload */
+          }
+          window.location.reload();
+          return;
+        }
+      }
       for (const tile of state.tiles) {
         if (!tile.deviceId) continue;
         if (tile.phase === "stopped" || tile.phase === "error") startTile(tile.slot, "connecting");

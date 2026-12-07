@@ -1,41 +1,42 @@
 # C08 — player integration, control API and lifecycle (implementation record)
 
-- Status: **PASS_WITH_BLOCKED** — the frozen loopback route, CSP, exact-origin engine CORS,
-  capability flow, snapshot, mute/audio consumer, engine supervision, restart/CSP
-  regeneration and teardown are implemented and measured end-to-end on loopback with
-  synthetic media. **4-up/9-up concurrent live decoding is BLOCKED by the C10b minimal
-  engine's synthetic RTSP producer attach (only one concurrent consumer receives frames;
-  see §9).** Real device/account acceptance remains BLOCKED (no authorized device).
-- Task: C08, branch `task/c08-integration`, base `c5f5281` + rebase onto `origin/main`
-  `9b8da81` (C10b merge).
+- Status: **PASS** — real live playback on loopback with synthetic media, end-to-end:
+  1/4/9-up tiles decode frames, mute/audio consumer, JPEG snapshot, MSE→WebRTC fallback,
+  engine crash → supervisor restart → CSP regeneration → tile recovery, capability
+  expiry/refresh, exact-origin engine CORS, teardown with no orphans/ports, no secret
+  leakage.
+- Task: C08, branch `task/c08-integration`. Base/merge: `origin/main` **`3d93f05`** (C10c
+  multi-consumer merge, PR #15); this branch is rebased on it.
 - ADR: `docs/adr/0004-player-decision.md` (frozen; implemented, not re-decided).
-- Engine: layered C10b build from `engine/patches` (03-security
-  `c7dae8bc73ed96c8f5a1bd5d80ce2f4220d46a8037d007b4258d546cb4bdd3d3`, 194,437 B), built
-  by `scripts/engine/build_engine.py`: windows/amd64 **13,947,904 B** SHA-256
-  `6542d25ba70350e53ab2e6a8954da056c43b93862f19fe22c051552434bf650e`.
-- Evidence: `.agent-local/evidence/C08/` (gitignored): `e2e/99_summary.json`,
-  `e2e/10_csp.json`, `e2e/11_engine_cors_and_tokens.json`, `e2e/20_grids.json`,
-  `e2e/30_snapshot.json`, `e2e/40_fallback.json`, `e2e/50_reconnect.json`,
-  `e2e/60_secret_scan.json`, `e2e/70_cleanup.json`,
-  `engine_build_provenance_c10b.json`, `90_exit_codes.txt`, test logs.
+- Engine (C10c, layered build from `engine/patches` via `scripts/engine/build_engine.py`):
+  - `04-minimal.patch` SHA-256
+    `b5a4deed43875578d183be4c05bd24d1a8f9be2bbf9b1fc243591f2785a00b6c` (115,362 B)
+    (the C10c fan-out race fix: exactly-once delivery per consumer; per-stream consumer
+    cap **16**, 17th → 503 + `Retry-After: 1`);
+  - windows/amd64 binary **13,954,048 B**, SHA-256
+    **`424e5291b93dcb94ea4c9d3f8d778052017d3318775a6df541169f91dff04b16`**;
+  - provenance: `.agent-local/evidence/C08/engine_build_provenance_c10c_merged.json`
+    (builder exit 0; pins verified against the merged `engine/upstream.lock.toml`).
+- Evidence: `.agent-local/evidence/C08/` (gitignored) — `e2e/99_summary.json` (45/45
+  assertions, exit 0), `e2e/10_csp.json`, `11_engine_cors_and_tokens.json`,
+  `20_grids.json`, `21_consumer_cap.json`, `30_snapshot.json`, `40_fallback.json`,
+  `50_reconnect.json`, `51_capability_refresh.json`, `52_final_diagnostics.json`,
+  `60_secret_scan.json`, `70_cleanup.json`, `70_grid_nine_live.png`,
+  `90_exit_codes.txt`, test logs.
 
 ## 1. Frozen route (implemented as frozen, not re-opened)
 
-ADR-0004 §3.8 freezes: the app is served from a loopback HTTP origin, the renderer talks to
-the Rust core over the same-origin `POST /api/ipc` control API, and the renderer talks to
-the engine's own loopback origin with `X-CamDeck-Capability`. C08 implements exactly that:
-
 | Piece | Implementation |
 |---|---|
-| Loopback asset/control server | `apps/desktop/src-tauri/src/server/mod.rs` (existing C07 shell), CSP rebuilt **per response** from the current exact app + engine origins |
-| Control API inventory | 16 frozen C07 commands + the recorded C08 extension (`engine_start/stop`, `stream_open/close/reconnect`, `snapshot_take`, `ptz_move`, `dual_lens_switch`, `events_poll`) — same envelope, validation, 64 KiB bound, typed errors, no second channel |
-| Engine CORS origin | `crates/engine/src/config.rs` renders `api.origin` = the exact `http://127.0.0.1:<app_port>` (C08 additive requirement, C10 §9.3); the engine port is known before the server starts |
-| Engine streams | `streams:` rendered from `StreamRegistration` (opaque id → loopback `rtsp://127.0.0.1:<port>/…` only); the renderer never supplies a URL |
-| Snapshot | `ffmpeg.bin` pinned absolute when configured; the core fetches `/api/frame.jpeg` with a snapshot capability and writes inside the picked directory |
-| CSP/navigation | frozen source list, runtime-port-pinned navigation lock, empty Tauri capability set, `__TAURI_INTERNALS__.invoke` denied |
+| Loopback asset/control server | `apps/desktop/src-tauri/src/server/mod.rs` — CSP rebuilt **per response** from the current exact app + engine origins |
+| Control API inventory | 16 frozen C07 commands + the recorded C08 extension (`engine_start/stop`, `stream_open/close/reconnect`, `snapshot_take`, `ptz_move`, `dual_lens_switch`, `events_poll`) — same envelope/validation/64 KiB bound/typed errors, no second channel |
+| Engine CORS origin | `crates/engine/src/config.rs` renders `api.origin` = exact `http://127.0.0.1:<app_port>` |
+| Engine streams | `streams:` rendered from `StreamRegistration` (opaque id → loopback `rtsp://127.0.0.1:<port>/…` only) |
+| Snapshot | absolute `ffmpeg.bin` when configured; core fetches `/api/frame.jpeg` with a snapshot capability and writes inside the picked directory |
 | Core→renderer | `events_poll` only (no Tauri events/SSE/WebSocket), full frozen queue semantics in `crates/player/src/events.rs` |
+| Engine restart | monitor updates the shared engine origin; the document reloads once per new port to adopt the regenerated per-document CSP, then tiles reopen with fresh capabilities |
 
-### 1.1 Measured CSP (E2E run, `e2e/10_csp.json`)
+### 1.1 Measured CSP (45/45 E2E run)
 
 ```
 default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self';
@@ -45,123 +46,128 @@ font-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none';
 frame-src 'none'; form-action 'none'
 ```
 
-Assertions (all PASS): the served header equals the frozen list byte-for-byte for the
-runtime ports; no `data:`, no `http://127.0.0.1:*`, no `http://ipc.localhost`; the `<meta>`
-copy is present; a `fetch` to a *different* loopback port produces a real CSP violation
-(`Connecting to 'http://127.0.0.1:<other>/' violates … connect-src …`); the exact engine
-origin is not blocked. The page origin equals the served origin and Tauri app commands are
-denied.
+PASS: header equals the frozen list for the runtime ports; `<meta>` copy present; no
+`data:`, no `127.0.0.1:*`, no `ipc.localhost`; a fetch to a *different* loopback port is
+blocked by CSP (violation recorded); after an engine restart the next response carries the
+new exact engine origin (no wildcard); navigation is locked to the exact origin/port.
 
-### 1.2 Measured engine CORS / preflight / token contract (`e2e/11_engine_cors_and_tokens.json`)
-
-Against the real supervisor-started C10b engine, with `Origin` = the exact app origin:
+### 1.2 Measured engine CORS / preflight / token contract (real C10c engine)
 
 | Request | Result |
 |---|---|
-| `OPTIONS /api/stream.mp4?src=…` + `Access-Control-Request-Headers: x-camdeck-capability` | **204**, `Access-Control-Allow-Origin` = exact app origin (never `*`), `Vary: Origin`, `Allow-Headers` includes `Content-Type` and `X-CamDeck-Capability` |
-| `OPTIONS /api/webrtc?src=…` | **204** |
-| preflight with a foreign loopback `Origin` | **403** |
-| `GET /api/stream.mp4` with a valid capability | **200** + fMP4 bytes (measured 82–268 KiB per 2 s segment) |
-| same request without a capability | **401** |
-| valid token minted for another stream | **403** |
+| `OPTIONS /api/stream.mp4` (pinned Origin + `x-camdeck-capability`) | **204** before handler; ACAO = exact app origin (never `*`); `Vary: Origin`; ACAH includes `Content-Type`, `X-CamDeck-Capability` |
+| `OPTIONS /api/webrtc` | **204** |
+| preflight with a foreign loopback Origin | **403** |
+| `GET /api/stream.mp4` with a valid capability | **200** + fMP4 bytes (measured 82–337 KiB per 2 s request) |
+| no capability | **401** |
+| valid token for another stream | **403** |
 | token older than its TTL | **401** |
 
-C10b behaviour accounted for: an invalid-origin/host preflight is refused with 403; only a
-valid pinned-origin preflight is 204. Stream sources are plain `rtsp://127.0.0.1:<port>/…`
-(no `rtsps:`/`rtspx:`, no `#transport=` fragment).
+C10b/C10c hardening accounted for: invalid-origin/host preflight → 403; only plain
+`rtsp://127.0.0.1:<port>/…` sources (no `rtsps:`/`rtspx:`, no `#transport=` fragment);
+no insecure TLS client.
 
 ## 2. Token flow (single source)
 
-1. `issue_capability {streamId, scope}` is the **only** token source (`crates/security`
-   `token::issue`, `c1.` format, TTL 60 s, one stream + READ op). The shell stores the
-   binding for the next `stream_open` and returns the grant over the control-API body.
-2. `stream_open {streamId, tile, transport, muted}` consumes the pending binding and
-   registers the tile session in `crates/player::MediaSessionRegistry` (≤ 9 concurrent,
-   one fallback per open, bounded reconnect).
-3. The renderer writes the token only into `X-CamDeck-Capability` on the media/signalling
-   request. `MediaRequest`/`CapabilityBinding`/`CapabilityToken` are redacted in `Debug`;
-   the token is never serialized, logged, put in a URL or persisted.
-4. The engine verifies establishment-only: 401 missing/invalid/expired, 403 wrong
-   stream/op.
-5. `RefreshCapability` (polled directive) or a renderer 401 triggers exactly one new
-   `issue_capability`; a second failure surfaces `CapabilityExpired`.
-6. `session-revoked` (logout/account switch) closes every tile and clears in-memory grants.
+`issue_capability` (`crates/security` `token::issue`, `c1.` format, 60 s, one stream + READ)
+is the only token source. `stream_open` consumes the pending binding into
+`crates/player::MediaSessionRegistry` (≤ 9 concurrent, one fallback per open, bounded
+reconnect). The renderer writes the token only into `X-CamDeck-Capability`; `MediaRequest`
+and `CapabilityBinding` redact it in `Debug`; it is never serialized/logged/put in a URL or
+persisted. One refresh per 401/RefreshCapability; 401/403 never trigger fallback.
 
-## 3. Lifecycle / state machine
+## 3. Renderer/store slot assignment (repair)
 
-Per tile (renderer controller + core registry): `idle → connecting → (ready/playing |
-reconnecting | error | stopped | unsupported)`.
+Root cause of the earlier "only slot 0 plays": `setGrid()` sliced/padded the previous slot
+array instead of assigning devices, and persisted/hydrated layouts were not mapped to the
+current device list, so a 1 → 4 → 9 grid change left slots 1–8 `null` and only one player
+session was ever opened.
 
-- Open on tile mount/stream start; close on unmount/layout change/stop; close is
-  idempotent and a closed tile keeps no engine consumer.
-- MSE (`/api/stream.mp4`) is primary; `requestVideoFrameCallback` counts presented frames,
-  `getVideoPlaybackQuality` supplies decoded/dropped, first-frame latency is measured from
-  open. Each bounded segment (4 s) is followed by a fresh capability + new `MediaSource`
-  (continuous playback without a second stream object).
-- One bounded fallback: a recoverable MSE-class failure switches to WebRTC
-  (`/api/webrtc`, `iceServers: []`); a second transport failure is terminal
-  (`FallbackExhausted`). A 401/403 is a token problem and never a fallback trigger.
-- Reconnect uses the core's bounded plan (`stream_reconnect`: 500 ms → 1 s → 2 s → 4 s →
-  8 s, max 5 attempts) and is never a hot loop.
-- Mute is per tile and defaults to muted; unmuting opens a WebRTC audio-only consumer and
-  closes it again on mute.
-- Dual lens: the core records the selected lens and returns the lens-suffixed engine
-  stream the renderer must reopen; the renderer never constructs a source.
-- Engine restart: the supervisor restarts with a new ephemeral port; the monitor updates
-  the shared CSP origin per response and pushes `engine-status` + per-tile `Close`
-  directives; tiles reopen with a fresh capability.
+Fixed in `apps/web/src/stores/app.ts`:
 
-## 4. Error taxonomy
+- `reconcileSlots(grid, slots, devices)` — drops stale ids, fills every empty slot up to
+  the grid capacity with unused devices, slices/pads to capacity;
+- `applyLayout()` — applies a reconciled layout and rebuilds tile state;
+- `autoFillGrid()` — fills every slot the grid can hold;
+- `bootstrap()` — persisted-layout hydration maps the **current** device list into the
+  slots (auto-layout grows/reconciles; a manual empty grid stays empty so the user picks);
+- `setGrid()` — growing the grid (1→4→9) fills the new slots incrementally;
+- `refreshDevices()`/`reconcileCurrentLayout()` — a grown device list fills slots (and
+  auto-layout grows the grid); a deliberate removal is **not** undone by a refresh;
+- `CameraTile` — recreates a controller when its session was closed by the core (engine
+  restart) or is in `error`, so every assigned slot opens a real session.
 
-`crates/player::PlayerError` (stable, no secrets in `Display`/`Debug`/wire):
-`EngineUnreachable`, `SignallingRejected{status}`, `MseRejected{status}`,
-`CapabilityRejected`, `CapabilityScope`, `CapabilityExpired`, `ControlApiDenied`,
-`ControlApiUnavailable`, `CodecUnsupported{codec,reason}`, `DecodeStalled`,
-`MediaSourceFailed{stage}`, `TransportFallback`, `FallbackExhausted`, `AudioUnavailable`,
-`Timeout`, `ClosedByUser`, `Internal`. HTTP mapping: 401 → `CapabilityRejected`, 403 →
-`CapabilityScope`, other MSE/signalling statuses keep the transport class. The renderer
-maps failures to fixed IPC error codes; no raw message, URL or token reaches the UI.
+Vitest coverage `apps/web/tests/layout-slots.spec.ts` (6 tests) + full suite **88/88**:
+fresh 4-up fills 4, fresh 9-up fills 9, persisted short/stale layout refills against the
+current list, 1→4→9 fills incrementally, removal frees its slot and stays empty, device
+list growth fills/grows.
 
-## 5. What C10/C11 must preserve
+## 4. Lifecycle / state machine
 
-- **C10/C10b**: `api.origin` exact-origin CORS (never `*`), `Vary: Origin`, OPTIONS → 204
-  before handlers, `X-CamDeck-Capability` in `Allow-Headers`, 401/403 token contract, the
-  `CAMDECK-PIPE/1` stdin handshake + signed `/control/health` server proof, loopback-only
-  listeners and mDNS-disabled ICE. C08's `crates/engine` renders `api.origin`, `streams`
-  and an absolute `ffmpeg.bin`; a change to the engine config schema must keep these.
-- **C11**: ship the engine binary built by `scripts/engine/build_engine.py` from the pinned
-  layers; never ship `camdeck-mock-sidecar`, test fixtures, synthetic media, evidence or
-  logs. Keep `CAMDECK_E2E*`/`CAMDECK_CAPABILITY_TTL_SECS` seams debug-only (they are
-  `cfg(debug_assertions)`-gated) and keep the Tauri capability set empty and
-  `app.windows` empty (programmatic window creation after the control server exists).
-- **C09/C14**: SD playback/recording must reuse the same capability verifier and the same
-  control-API inventory rules; no second token implementation, no proxy verifier.
+Per tile: `idle → connecting → (ready/playing | reconnecting | error | stopped |
+unsupported)`. MSE (`/api/stream.mp4`) primary with `requestVideoFrameCallback` counters;
+4 s bounded segments each followed by a fresh capability; one MSE→WebRTC fallback
+(`/api/webrtc`, `iceServers: []`), second transport failure terminal; reconnect via core
+plan 0.5/1/2/4/8 s ×5; mute per tile (default muted, audio-only WebRTC consumer while
+unmuted); dual lens returns the lens-suffixed engine stream; engine restart reloads once
+per new port (CSP adoption) and reopens tiles with fresh capabilities.
 
-## 6. Synthetic-only / environment notes
+## 5. Error taxonomy
 
-- All media is synthetic (`ffmpeg` testsrc2 → loopback RTSP → engine → fMP4/WebRTC).
-  There is no real account, device, cloud call or non-loopback socket.
-- The E2E primes each engine stream with a long-lived loopback consumer because the C10b
-  minimal engine can race its synthetic RTSP producer attach (see §9); the priming
-  consumer is test equipment and is stopped during teardown.
-- The renderer exposes a diagnostics-only `window.__CAMDECK_E2E__` snapshot
-  (frames/transport/mute/error codes only, no tokens/URLs/paths) for the E2E driver.
+`crates/player::PlayerError`: `EngineUnreachable`, `SignallingRejected{status}`,
+`MseRejected{status}`, `CapabilityRejected`, `CapabilityScope`, `CapabilityExpired`,
+`ControlApiDenied`, `ControlApiUnavailable`, `CodecUnsupported{codec,reason}`,
+`DecodeStalled`, `MediaSourceFailed{stage}`, `TransportFallback`, `FallbackExhausted`,
+`AudioUnavailable`, `Timeout`, `ClosedByUser`, `Internal`. `PlaybackTransport` wire values
+are `mse`/`webrtc` (the C07 TS contract; `webrtc` is an explicit serde rename). HTTP
+mapping: 401→CapabilityRejected, 403→CapabilityScope.
 
-## 9. BLOCKED / findings (honest)
+## 6. Measured E2E (45/45 assertions, exit 0)
 
-1. **4-up/9-up concurrent live decoding — BLOCKED by the engine's synthetic RTSP producer
-   attach.** With 9 distinct synthetic loopback RTSP sources and 9 stream ids, only one
-   tile decodes frames (`e2e/20_grids.json`: 1-up PASS with 10–20 frames and 640×360;
-   4-up and 9-up mount 4/9 tiles but only `demo-cam-01` reports frames; the others stay at
-   0). A sequential probe of nine stream ids against one synthetic camera also returned
-   init-segment-only responses for most ids, so this is not a renderer/UI limit. C10's
-   media matrix only ever exercised one concurrent consumer. **C10 must confirm/fix
-   multi-consumer producer attach (or C08 must register per-tile sources differently) and
-   re-run this E2E.** The 16-grid remains deferred/placeholder-only by design.
-2. **MSE→WebRTC fallback and post-restart tile recovery — BLOCKED on the same limitation.**
-   The fault-injection run reaches `webrtc` selection but the transport session reports a
-   typed `internal` error with no frames (`e2e/40_fallback.json`), and after the engine
-   restart only the single working stream recovers. Engine restart itself, the new-port
-   detection and the CSP regeneration are measured PASS (`e2e/50_reconnect.json`).
-3. **Real-device acceptance — BLOCKED** (no authorized device/account). C14 must measure
-   real codecs, latency, 9-up on real cameras, audio audibility and macOS/WebKit.
+Real C10c engine started by the real supervisor, real WebView2, synthetic loopback RTSP,
+`CAMDECK_CAPABILITY_TTL_SECS=5` to observe refresh.
+
+| Grid | Tiles | Transport | Frames per tile (one run) |
+|---|---|---|---|
+| 1-up | 1 | MSE | 9 |
+| 4-up | 4 | MSE | 36 / 20 / 15 / 96 |
+| 9-up | 9 | MSE | 40 / 30 / 21 / 96 / 76 / 8 / 61 / 75 / 55 |
+
+- **Mute**: default muted; unmute opens the audio-only WebRTC consumer, remute closes it
+  (`audioState` `muted`→`playing`/`unavailable`→`muted`).
+- **Snapshot**: JPEG written by the core via the engine with a snapshot capability
+  (16,859 B, JPEG magic, sha256 recorded).
+- **Fallback**: fault-injected MSE failure → exactly one WebRTC fallback, `fallbackCount=1`,
+  58 frames, 640×360, no error.
+- **Restart**: engine killed → supervisor restarts on a new port → CSP regenerated with the
+  exact new origin → page reloads once and all tiles decode again (before 503 frames,
+  after 323 frames across the reopened tiles).
+- **Capability refresh**: 5 s TTL; grants increased 255→267 in the window; 9/9 tiles
+  playing; 6 tiles advanced; aggregate frames 323→422.
+- **Consumer cap**: max **2 concurrent** consumers per stream (renderer tile + harness
+  priming consumer), far below the C10c cap of 16; zero 503/`Retry-After` responses.
+- **Teardown**: app exit 0, shutdown logged, no app/engine/ffmpeg process, no listening port
+  from the run.
+- **Secrets**: 866 captured IPC bodies + 1,308 URLs; token only in `issue_capability`
+  responses, never in URLs/logs; no pipe-handshake text.
+
+## 7. What C10/C11/C09/C14 must preserve
+
+- Keep exact-origin CORS (`Vary`, OPTIONS→204 before handlers, ACAH), 401/403 token
+  contract, pipe handshake + signed `/control/health`, loopback-only/mDNS-off ICE, the
+  per-stream consumer cap and exactly-once fan-out (C10c regression test).
+- Keep the `crates/engine` rendering of `api.origin`, `streams` (plain loopback `rtsp://`
+  only) and absolute `ffmpeg.bin`; keep the engine binary built by
+  `scripts/engine/build_engine.py` from the pinned layers.
+- C11: ship only that builder output; exclude `camdeck-mock-sidecar`, fixtures, synthetic
+  media, evidence and logs; keep the Tauri capability set empty and windows created
+  programmatically after the control server exists; keep `CAMDECK_E2E*`/TTL seams
+  debug-gated.
+- C09/C14: reuse the same capability verifier and control-API inventory; no second token
+  implementation or proxy verifier.
+
+## 8. BLOCKED (not claimed)
+
+- **Real device/account acceptance** — no authorized device/account in this environment;
+  C14 must measure real codecs, latency, 9-up on real cameras, audio audibility and
+  macOS/WebKit. 16-up remains deferred/placeholder-only by design.
