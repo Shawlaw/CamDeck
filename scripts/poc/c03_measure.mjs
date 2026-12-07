@@ -71,6 +71,7 @@ function parseArgs(argv) {
     "grid-reps": 1,
     "skip-grid": false,
     "skip-probe": false,
+    "env-only": false,
     "tauri-exe": null,
     "tauri-timeout": 150,
     keep: false,
@@ -1063,6 +1064,267 @@ async function tauriShellCheck(ctx) {
   return results;
 }
 
+// ------------------------------------------------------------------ evidence probes
+
+/**
+ * Records the environment facts the report cites but the basic host probe does not
+ * cover: Rust/Cargo and Tauri crate/CLI versions, the HEVC system extension, sound
+ * devices and whether desktop capture works in this session. Raw command output is
+ * written to 00_environment_probe.txt so every value is traceable.
+ */
+async function collectEnvironmentExtras(outdir) {
+  const lines = [];
+  const note = (label, result, extra = "") => {
+    lines.push(`# ${label}`);
+    lines.push(`$ ${result.file} ${result.args.join(" ")}`);
+    lines.push(`exit=${result.exitCode}${result.error ? ` error=${result.error}` : ""}`);
+    const out = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
+    if (out) lines.push(out);
+    if (extra) lines.push(extra);
+    lines.push("");
+  };
+
+  const rustc = await runCapture("rustc", ["--version"], { timeout: 20000 });
+  note("rustc", { ...rustc, file: "rustc", args: ["--version"] });
+  const cargo = await runCapture("cargo", ["--version"], { timeout: 20000 });
+  note("cargo", { ...cargo, file: "cargo", args: ["--version"] });
+
+  const hevc = await runCapture("pwsh", [
+    "-NoProfile", "-NonInteractive", "-Command",
+    "Get-AppxPackage Microsoft.HEVCVideoExtension | Select-Object Name,Version,Status,InstallLocation | ConvertTo-Json -Compress",
+  ], { timeout: 30000 });
+  note("HEVC system extension", {
+    ...hevc, file: "pwsh", args: ["Get-AppxPackage Microsoft.HEVCVideoExtension"],
+  });
+
+  const sound = await runCapture("pwsh", [
+    "-NoProfile", "-NonInteractive", "-Command",
+    "Get-CimInstance Win32_SoundDevice | Select-Object Name,Status | ConvertTo-Json -Compress",
+  ], { timeout: 30000 });
+  note("sound devices", {
+    ...sound, file: "pwsh", args: ["Get-CimInstance Win32_SoundDevice"],
+  });
+
+  // npx is a .cmd shim on Windows; execFile cannot launch it without the extension.
+  const npx = process.platform === "win32" ? "npx.cmd" : "npx";
+  // .cmd shims need a shell on Windows; without it execFile fails with EINVAL.
+  const cli = await runCapture(npx, ["--yes", "@tauri-apps/cli@2", "--version"], {
+    timeout: 180000,
+    shell: process.platform === "win32",
+  });
+  note("Tauri CLI", { ...cli, file: npx, args: ["--yes", "@tauri-apps/cli@2", "--version"] });
+
+  let crates = {};
+  try {
+    const lockText = readFileSync(
+      join(REPO_ROOT, "poc", "tauri-player", "src-tauri", "Cargo.lock"),
+      "utf8",
+    );
+    const wanted = ["tauri", "wry", "tauri-build", "tauri-runtime-wry", "tauri-runtime", "tao", "webview2-com"];
+    // Cargo.lock is TOML: [[package]] blocks with name/version lines.
+    for (const block of lockText.split("[[package]]").slice(1)) {
+      const name = /^\s*name\s*=\s*"([^"]+)"/m.exec(block)?.[1];
+      const version = /^\s*version\s*=\s*"([^"]+)"/m.exec(block)?.[1];
+      if (name && version && wanted.includes(name)) crates[name] = version;
+    }
+    if (!crates.tauri) lines.push("# Warning: tauri crate not found in Cargo.lock\n");
+  } catch (err) {
+    lines.push(`# Cargo.lock parse failed: ${String(err)}\n`);
+  }
+  lines.push("# Tauri crate versions (poc/tauri-player/src-tauri/Cargo.lock)");
+  lines.push(JSON.stringify(crates));
+  lines.push("");
+
+  const gitHead = await runCapture("git", ["rev-parse", "HEAD"], { timeout: 15000 });
+  const gitBranch = await runCapture("git", ["rev-parse", "--abbrev-ref", "HEAD"], { timeout: 15000 });
+
+  // Desktop capture probe: records whether a visible desktop exists in this
+  // session. It is evidence about the session, not a measurement input.
+  const pngPath = join(outdir, "00_desktop_capture.png");
+  const capture = await runCapture("pwsh", [
+    "-NoProfile", "-NonInteractive", "-Command",
+    `Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+try {
+  $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+  $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
+  $bmp.Save('${pngPath.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png)
+  $g.Dispose(); $bmp.Dispose()
+  "ok:$($b.Width)x$($b.Height)"
+} catch { "failed:$($_.Exception.Message)" }`,
+  ], { timeout: 30000 });
+  note("CopyFromScreen probe", {
+    ...capture, file: "pwsh", args: ["CopyFromScreen probe -> 00_desktop_capture.png"],
+  });
+  const captureOut = (capture.stdout ?? "").trim();
+  const displayCapture = {
+    ok: captureOut.startsWith("ok:"),
+    detail: captureOut,
+    file: captureOut.startsWith("ok:") ? "00_desktop_capture.png" : null,
+    fileBytes: captureOut.startsWith("ok:") ? readFileSync(pngPath).length : null,
+  };
+
+  writeText("00_environment_probe.txt", lines.join("\n"));
+  return {
+    toolchain: {
+      rustc: rustc.stdout.trim() || null,
+      cargo: cargo.stdout.trim() || null,
+      node: process.version,
+    },
+    tauri: {
+      cli: cli.stdout.trim() || null,
+      crates,
+      cargoLock: "poc/tauri-player/src-tauri/Cargo.lock",
+    },
+    hevcExtension: safeJson(hevc.stdout),
+    soundDevices: safeJson(sound.stdout),
+    displayCapture,
+    repo: {
+      branch: gitBranch.stdout.trim() || null,
+      head: gitHead.stdout.trim() || null,
+    },
+    rawProbeFile: "00_environment_probe.txt",
+  };
+}
+
+/**
+ * External verification of the audio paths: decode the camera's G.711 RTSP stream
+ * and the engine-transcoded AAC fMP4 with ffmpeg volumedetect. This is the artifact
+ * behind the dB values quoted in the report (WebAudio taps are silent in a headless
+ * session, see report §6).
+ */
+async function verifyAudioPaths(workDir, ports, apiBase) {
+  const lines = [];
+  const record = (label, result) => {
+    lines.push(`# ${label}`);
+    lines.push(`$ ${result.file} ${result.args.join(" ")}`);
+    lines.push(`exit=${result.exitCode}`);
+    lines.push(`${result.stdout ?? ""}${result.stderr ?? ""}`.trim());
+    lines.push("");
+  };
+  const parseDb = (text) => {
+    const mean = /mean_volume:\s*(-?[\d.]+) dB/.exec(text ?? "");
+    const max = /max_volume:\s*(-?[\d.]+) dB/.exec(text ?? "");
+    return {
+      meanDb: mean ? Number(mean[1]) : null,
+      maxDb: max ? Number(max[1]) : null,
+    };
+  };
+
+  const wavPath = join(workDir, "media", "g711_alaw.wav");
+  const wav = await runCapture(ARGS.ffmpeg, [
+    "-hide_banner", "-i", wavPath, "-af", "volumedetect", "-f", "null", "-",
+  ], { timeout: 60000 });
+  record("synthetic G.711 source (workdir clip, not the stream under test)", {
+    ...wav, file: ARGS.ffmpeg, args: ["-i", "media/g711_alaw.wav", "-af", "volumedetect", "-f", "null", "-"],
+  });
+
+  const cam = await runCapture(ARGS.ffmpeg, [
+    "-hide_banner", "-rtsp_transport", "tcp",
+    "-i", `rtsp://127.0.0.1:${ports.cam_rtsp}/g711`,
+    "-t", "3", "-af", "volumedetect", "-f", "null", "-",
+  ], { timeout: 90000 });
+  record("camera RTSP G.711 A-law as served over loopback (engine input)", {
+    ...cam, file: ARGS.ffmpeg, args: ["-rtsp_transport", "tcp", "-i", "rtsp://127.0.0.1:<cam>/g711", "-t", "3", "-af", "volumedetect", "-f", "null", "-"],
+  });
+
+  let aac = { httpStatus: null, bytes: 0, sha256: null, probe: null, meanDb: null, maxDb: null, error: null };
+  try {
+    const response = await fetch(`${apiBase}/api/stream.mp4?src=g711_aac&duration=3`, { cache: "no-store" });
+    aac.httpStatus = response.status;
+    const buffer = Buffer.from(await response.arrayBuffer());
+    aac.bytes = buffer.length;
+    aac.sha256 = createHash("sha256").update(buffer).digest("hex");
+    if (response.ok) {
+      const aacPath = join(workDir, "audio_probe_g711_aac.mp4");
+      writeFileSync(aacPath, buffer);
+      const probe = await runCapture(ARGS.ffprobe, [
+        "-hide_banner", "-v", "error", "-show_entries", "stream=codec_type,codec_name,sample_rate,channels",
+        "-of", "json", aacPath,
+      ], { timeout: 30000 });
+      aac.probe = safeJson(probe.stdout);
+      record("engine-transcoded AAC fMP4 (ffprobe)", {
+        ...probe, file: ARGS.ffprobe, args: ["-show_entries", "stream=codec_type,codec_name,...", "audio_probe_g711_aac.mp4"],
+      });
+      const vol = await runCapture(ARGS.ffmpeg, [
+        "-hide_banner", "-i", aacPath, "-af", "volumedetect", "-f", "null", "-",
+      ], { timeout: 60000 });
+      Object.assign(aac, parseDb(`${vol.stdout ?? ""}${vol.stderr ?? ""}`));
+      record("engine-transcoded AAC fMP4 (volumedetect)", {
+        ...vol, file: ARGS.ffmpeg, args: ["-i", "audio_probe_g711_aac.mp4", "-af", "volumedetect", "-f", "null", "-"],
+      });
+    } else {
+      aac.error = `HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`;
+    }
+  } catch (err) {
+    aac.error = String(err);
+  }
+
+  const cameraDb = parseDb(`${cam.stdout ?? ""}${cam.stderr ?? ""}`);
+  const result = {
+    note: "ffmpeg volumedetect on the loopback audio paths; the WebAudio RMS meter is silent in a headless session (report §6)",
+    sourceWav: parseDb(`${wav.stdout ?? ""}${wav.stderr ?? ""}`),
+    cameraRtspG711: cameraDb,
+    engineAacFmp4: aac,
+    textFile: "06_audio_volumedetect.txt",
+  };
+  writeText("06_audio_volumedetect.txt", lines.join("\n"));
+  writeJson("06_audio_volumedetect.json", result);
+  return result;
+}
+
+/**
+ * Records which engine middleware branch rejects a browser-like request. The
+ * CamDeck patch has two independent checks (Origin allowlist and Sec-Fetch-Site),
+ * and the bundled Tauri page trips the second one; C08 must handle both.
+ */
+async function probeEngineOriginPolicy(apiBase) {
+  const cases = [
+    { name: "native-no-origin", headers: {} },
+    { name: "loopback-web-origin", headers: { Origin: "http://127.0.0.1:65000" } },
+    { name: "tauri-localhost-origin", headers: { Origin: "http://tauri.localhost" } },
+    {
+      name: "tauri-localhost-origin-cross-site-fetch",
+      headers: { Origin: "http://tauri.localhost", "Sec-Fetch-Site": "cross-site" },
+    },
+    { name: "tauri-scheme-origin", headers: { Origin: "tauri://localhost" } },
+  ];
+  const results = [];
+  for (const testCase of cases) {
+    try {
+      const response = await fetch(`${apiBase}/api/streams`, { headers: testCase.headers, cache: "no-store" });
+      const body = (await response.text()).slice(0, 300).trim();
+      results.push({
+        name: testCase.name,
+        requestHeaders: testCase.headers,
+        status: response.status,
+        accessControlAllowOrigin: response.headers.get("access-control-allow-origin"),
+        body,
+      });
+    } catch (err) {
+      results.push({ name: testCase.name, requestHeaders: testCase.headers, error: String(err) });
+    }
+  }
+  const text = [
+    "# Engine middleware probe: CamDeck-patched loopback origin policy (report §7)",
+    `GET ${apiBase}/api/streams with the headers below`,
+    "",
+    ...results.map((r) =>
+      [
+        `## ${r.name}`,
+        `headers: ${JSON.stringify(r.requestHeaders)}`,
+        `status: ${r.status ?? "error"}  access-control-allow-origin: ${r.accessControlAllowOrigin ?? "-"}`,
+        `body: ${r.body ?? r.error ?? ""}`,
+        "",
+      ].join("\n"),
+    ),
+  ].join("\n");
+  writeText("07_origin_probe.txt", text);
+  writeJson("07_origin_probe.json", { apiBase, results, textFile: "07_origin_probe.txt" });
+  return results;
+}
+
 // ------------------------------------------------------------------ main
 
 async function main() {
@@ -1120,12 +1382,14 @@ async function main() {
         /* ignore */
       }
     }
+    const extras = await collectEnvironmentExtras(ARGS.outdir);
     const envRecord = {
       host: {
         os: safeJson(os.stdout),
         cpu: safeJson(cpu.stdout),
         logicalProcessors: safeJson(cpu.stdout)?.NumberOfLogicalProcessors ?? null,
         session: { qwinsta: qwinsta.stdout },
+        displayCapture: extras.displayCapture,
       },
       browsers: {
         edgePath: ARGS.edge,
@@ -1133,8 +1397,14 @@ async function main() {
         webview2RuntimeVersions: wv2.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
         mode: "headless Edge via CDP (Chromium engine family shared with WebView2)",
       },
+      toolchain: extras.toolchain,
+      tauri: extras.tauri,
+      hevcExtension: extras.hevcExtension,
+      soundDevices: extras.soundDevices,
       node: nodeVersion,
       ffmpeg: ffmpegVersion,
+      repo: extras.repo,
+      rawProbeFile: extras.rawProbeFile,
       engine: {
         path: resolve(ARGS.engine),
         sizeBytes: readFileSync(ARGS.engine).length,
@@ -1144,6 +1414,15 @@ async function main() {
     };
     summary.environment = envRecord;
     writeJson("00_environment.json", envRecord);
+    if (ARGS["env-only"]) {
+      // Re-collect only the environment artifacts (no media/process work). Used to
+      // refresh environment evidence without regenerating measurement results.
+      summary.finishedAt = new Date().toISOString();
+      summary.exitCode = 0;
+      writeJson("00_environment_only_summary.json", summary);
+      if (server) server.close();
+      return 0;
+    }
 
     // Ports, media, config, processes ----------------------------------
     const ports = {
@@ -1173,6 +1452,11 @@ async function main() {
     await waitProducers(`http://127.0.0.1:${ports.cam_api}`);
 
     const engineBase = `http://127.0.0.1:${ports.eng_api}`;
+    summary.originProbe = await probeEngineOriginPolicy(engineBase);
+    summary.audioVerify = await verifyAudioPaths(ARGS.work, ports, engineBase);
+    writeText("07_origin_probe_summary.txt", summary.originProbe
+      .map((r) => `${r.name}: status=${r.status} body=${r.body ?? r.error ?? ""}`)
+      .join("\n"));
     const summaryStreams = {};
     for (const name of ["h264", "h265", "g711", "g711_aac", "h264_1", "h264_4", "h264_9"]) {
       const res = await fetchJson(`${engineBase}/api/streams`);

@@ -104,6 +104,7 @@ The shell has no settings UI; `poc_config` reads the harness setup from the envi
 | `C03_PLAN` | JSON probe plan (same schema as the headless plan) |
 | `C03_AUTO` | `1` = run the plan once the page is ready |
 | `C03_RUN_ID` | label recorded in the result |
+| `C03_PAGE_URL` | **measurement-only** override: load the same page from a loopback `http://127.0.0.1:<port>` origin (the harness static server) instead of the bundled assets. Only `http` + `127.0.0.1`/`localhost` is accepted; not the shipping posture (see `docs/poc/tauri-player-report.md` §7). |
 
 With none of them set the app opens the probe page with a small default plan and shows
 the results; it never loads remote content.
