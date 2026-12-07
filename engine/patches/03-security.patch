@@ -1,8 +1,8 @@
 diff --git a/internal/api/api.go b/internal/api/api.go
-index 73fbbb3..d7324ea 100644
+index 73fbbb30..f67350e6 100644
 --- a/internal/api/api.go
 +++ b/internal/api/api.go
-@@ -1,104 +1,79 @@
+@@ -1,104 +1,77 @@
  package api
  
  import (
@@ -105,11 +105,17 @@ index 73fbbb3..d7324ea 100644
 -	}
 +	// The only control endpoint: signed with the session key, never bearer-token.
 +	HandleFunc("/control/health", camdeck.ControlHealth)
++
++	// Frozen middleware order (ADR-0004 5.4.2): the loopback / cross-site defence is
++	// the outermost security layer, so its Host / Origin / Sec-Fetch-Site checks also
++	// run for an OPTIONS preflight. Only a request that passes them reaches the
++	// exact-origin CORS handler, which may answer a valid preflight with 204 before any
++	// media/signalling handler runs.
++	Handler = newAPIHandler(http.DefaultServeMux, cfg.Mod.Origin) // 3rd
  
--	if log.Trace().Enabled() {
--		Handler = middlewareLog(Handler) // 1st
--	}
-+	Handler = http.DefaultServeMux // 3rd
+ 	if log.Trace().Enabled() {
+ 		Handler = middlewareLog(Handler) // 1st
+ 	}
  
 -	if cfg.Mod.Listen != "" {
 -		_, port, _ := net.SplitHostPort(cfg.Mod.Listen)
@@ -119,24 +125,16 @@ index 73fbbb3..d7324ea 100644
 -		apiListenMu.Unlock()
 -		go listen("tcp", cfg.Mod.Listen)
 -	}
-+	// DNS-rebinding / cross-site defence is always on: the engine is loopback-only.
-+	Handler = middlewareLoopbackHost(Handler)
- 
+-
 -	if cfg.Mod.UnixListen != "" {
 -		_ = syscall.Unlink(cfg.Mod.UnixListen)
 -		go listen("unix", cfg.Mod.UnixListen)
 -	}
-+	// Exact-origin CORS + preflight (ADR-0004). With no pinned origin no CORS headers
-+	// are emitted, so a browser cross-origin media request fails closed.
-+	Handler = camdeck.MiddlewareCORS(cfg.Mod.Origin, Handler)
- 
+-
 -	// Initialize the HTTPS server
 -	if cfg.Mod.TLSListen != "" && cfg.Mod.TLSCert != "" && cfg.Mod.TLSKey != "" {
 -		go tlsListen("tcp", cfg.Mod.TLSListen, cfg.Mod.TLSCert, cfg.Mod.TLSKey)
-+	if log.Trace().Enabled() {
-+		Handler = middlewareLog(Handler) // 1st
- 	}
-+
+-	}
 +	_, port, _ := net.SplitHostPort(cfg.Mod.Listen)
 +	Port, _ = strconv.Atoi(port)
 +	apiListenMu.Lock()
@@ -146,7 +144,25 @@ index 73fbbb3..d7324ea 100644
  }
  
  var (
-@@ -131,6 +106,8 @@ func isLoopbackHostname(host string) bool {
+@@ -107,6 +80,17 @@ var (
+ 	apiActiveLn   net.Listener
+ )
+ 
++// newAPIHandler assembles the frozen request pipeline. middlewareLoopbackHost wraps
++// MiddlewareCORS, not the other way round: a preflight with a foreign Host or a
++// cross-site Sec-Fetch-Site is refused with 403 before the CORS short-circuit can
++// answer 204 (ADR-0004 5.4.2, "the checks must still run for the preflight"). A valid
++// preflight from the pinned origin still reaches MiddlewareCORS and is answered 204
++// without touching a media/signalling handler. With no pinned origin MiddlewareCORS is
++// a no-op, so the loopback defence remains the only wrapper (fail closed, no CORS).
++func newAPIHandler(mux http.Handler, origin string) http.Handler {
++	return middlewareLoopbackHost(camdeck.MiddlewareCORS(origin, mux))
++}
++
+ func isLoopbackListen(addr string) bool {
+ 	if addr == "" {
+ 		return false
+@@ -131,6 +115,8 @@ func isLoopbackHostname(host string) bool {
  	return h == "127.0.0.1" || h == "localhost" || h == "::1"
  }
  
@@ -155,7 +171,7 @@ index 73fbbb3..d7324ea 100644
  func middlewareLoopbackHost(next http.Handler) http.Handler {
  	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
  		if host := strings.TrimSpace(r.Host); host != "" && !isLoopbackHostname(host) {
-@@ -217,39 +194,6 @@ func listen(network, address string) {
+@@ -217,39 +203,6 @@ func listen(network, address string) {
  	}
  }
  
@@ -195,7 +211,7 @@ index 73fbbb3..d7324ea 100644
  var Port int
  
  const (
-@@ -266,22 +210,13 @@ func HandleFunc(pattern string, handler http.HandlerFunc) {
+@@ -266,22 +219,13 @@ func HandleFunc(pattern string, handler http.HandlerFunc) {
  	if len(pattern) == 0 || pattern[0] != '/' {
  		pattern = basePath + "/" + pattern
  	}
@@ -220,7 +236,7 @@ index 73fbbb3..d7324ea 100644
  	HandleFunc(pattern, handler)
  }
  
-@@ -314,7 +249,6 @@ func Response(w http.ResponseWriter, body any, contentType string) {
+@@ -314,7 +258,6 @@ func Response(w http.ResponseWriter, body any, contentType string) {
  
  const StreamNotFound = "stream not found"
  
@@ -228,7 +244,7 @@ index 73fbbb3..d7324ea 100644
  var basePath string
  var log zerolog.Logger
  
-@@ -325,106 +259,6 @@ func middlewareLog(next http.Handler) http.Handler {
+@@ -325,106 +268,6 @@ func middlewareLog(next http.Handler) http.Handler {
  	})
  }
  
@@ -337,7 +353,7 @@ index 73fbbb3..d7324ea 100644
  	Name     string `json:"name,omitempty"`
 diff --git a/internal/api/auth_test.go b/internal/api/auth_test.go
 deleted file mode 100644
-index e461000..0000000
+index e461000f..00000000
 --- a/internal/api/auth_test.go
 +++ /dev/null
 @@ -1,51 +0,0 @@
@@ -394,7 +410,7 @@ index e461000..0000000
 -}
 diff --git a/internal/api/config.go b/internal/api/config.go
 deleted file mode 100644
-index f03cec5..0000000
+index f03cec52..00000000
 --- a/internal/api/config.go
 +++ /dev/null
 @@ -1,166 +0,0 @@
@@ -564,9 +580,143 @@ index f03cec5..0000000
 -	}
 -	return dst
 -}
+diff --git a/internal/api/cors_order_test.go b/internal/api/cors_order_test.go
+new file mode 100644
+index 00000000..8aa11a5c
+--- /dev/null
++++ b/internal/api/cors_order_test.go
+@@ -0,0 +1,128 @@
++package api
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++const corsOrderOrigin = "http://127.0.0.1:4712"
++
++func preflightRequest(method, target string, headers map[string]string) *http.Request {
++	request := httptest.NewRequest(method, target, nil)
++	request.Host = "127.0.0.1:4711"
++	request.Header.Set("Origin", corsOrderOrigin)
++	request.Header.Set("Access-Control-Request-Method", "GET")
++	request.Header.Set("Access-Control-Request-Headers", "x-camdeck-capability")
++	for key, value := range headers {
++		if key == "Host" {
++			request.Host = value
++			continue
++		}
++		request.Header.Set(key, value)
++	}
++	return request
++}
++
++// TestPreflightRunsLoopbackChecksFirst pins the ADR-0004 5.4.2 middleware order: the
++// loopback Host/Origin/Sec-Fetch-Site middleware must run before the CORS preflight
++// short-circuit, so a preflight with a foreign Host or a cross-site context is refused
++// with 403 even though it is an OPTIONS request. Only a fully valid preflight gets 204.
++func TestPreflightRunsLoopbackChecksFirst(t *testing.T) {
++	called := 0
++	handler := newAPIHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		called++
++		w.WriteHeader(http.StatusOK)
++	}), corsOrderOrigin)
++
++	for _, tc := range []struct {
++		name    string
++		headers map[string]string
++		want    int
++	}{
++		{"valid", nil, http.StatusNoContent},
++		{"foreign-host", map[string]string{"Host": "evil.example:4711"}, http.StatusForbidden},
++		{"dns-rebind-host", map[string]string{"Host": "rebind.example:4711"}, http.StatusForbidden},
++		{"cross-site", map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
++		{"unpinned-loopback-origin", map[string]string{"Origin": "http://127.0.0.1:9999"}, http.StatusForbidden},
++		{"foreign-origin", map[string]string{"Origin": "https://evil.example"}, http.StatusForbidden},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			response := httptest.NewRecorder()
++			handler.ServeHTTP(response, preflightRequest(
++				http.MethodOptions, "http://127.0.0.1:4711/api/stream.mp4?src=front_door",
++				tc.headers))
++			if response.Code != tc.want {
++				t.Fatalf("status=%d, want %d", response.Code, tc.want)
++			}
++			if tc.want == http.StatusForbidden &&
++				response.Header().Get("Access-Control-Allow-Origin") != "" {
++				t.Fatalf("refused preflight got a CORS grant: %q",
++					response.Header().Get("Access-Control-Allow-Origin"))
++			}
++		})
++	}
++
++	if called != 0 {
++		t.Fatalf("preflight reached the mux %d times", called)
++	}
++
++	// The valid case must carry the full exact-origin header set.
++	response := httptest.NewRecorder()
++	handler.ServeHTTP(response, preflightRequest(
++		http.MethodOptions, "http://127.0.0.1:4711/api/stream.mp4?src=front_door", nil))
++	if got := response.Header().Get("Access-Control-Allow-Origin"); got != corsOrderOrigin {
++		t.Fatalf("ACAO=%q, want %q", got, corsOrderOrigin)
++	}
++	if got := response.Header().Get("Vary"); got != "Origin" {
++		t.Fatalf("Vary=%q, want Origin", got)
++	}
++	if got := response.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(got, "GET") ||
++		!strings.Contains(got, "POST") || !strings.Contains(got, "OPTIONS") {
++		t.Fatalf("ACAM=%q, want GET, POST, OPTIONS", got)
++	}
++	if got := response.Header().Get("Access-Control-Max-Age"); got != "600" {
++		t.Fatalf("max-age=%q, want 600", got)
++	}
++	allowedHeaders := strings.ToLower(response.Header().Get("Access-Control-Allow-Headers"))
++	if !strings.Contains(allowedHeaders, "content-type") ||
++		!strings.Contains(allowedHeaders, "x-camdeck-capability") {
++		t.Fatalf("ACAH=%q, want Content-Type + X-CamDeck-Capability", allowedHeaders)
++	}
++}
++
++// TestPinnedOriginRequestStillGetsExactCORS proves the reorder kept the data-path
++// behaviour: a real media request from the pinned origin still gets the exact grant and
++// reaches the mux, while a foreign Host never reaches it.
++func TestPinnedOriginRequestStillGetsExactCORS(t *testing.T) {
++	called := 0
++	handler := newAPIHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		called++
++		w.WriteHeader(http.StatusOK)
++	}), corsOrderOrigin)
++
++	request := httptest.NewRequest(http.MethodGet,
++		"http://127.0.0.1:4711/api/stream.mp4?src=front_door", nil)
++	request.Host = "127.0.0.1:4711"
++	request.Header.Set("Origin", corsOrderOrigin)
++	response := httptest.NewRecorder()
++	handler.ServeHTTP(response, request)
++	if response.Code != http.StatusOK || called != 1 {
++		t.Fatalf("pinned-origin GET status=%d called=%d", response.Code, called)
++	}
++	if got := response.Header().Get("Access-Control-Allow-Origin"); got != corsOrderOrigin {
++		t.Fatalf("ACAO=%q, want %q", got, corsOrderOrigin)
++	}
++
++	request = httptest.NewRequest(http.MethodGet,
++		"http://127.0.0.1:4711/api/stream.mp4?src=front_door", nil)
++	request.Host = "evil.example:4711"
++	request.Header.Set("Origin", corsOrderOrigin)
++	response = httptest.NewRecorder()
++	handler.ServeHTTP(response, request)
++	if response.Code != http.StatusForbidden || called != 1 {
++		t.Fatalf("foreign-host GET status=%d called=%d, want 403 and no mux call",
++			response.Code, called)
++	}
++}
 diff --git a/internal/api/static.go b/internal/api/static.go
 deleted file mode 100644
-index 8de4007..0000000
+index 8de40073..00000000
 --- a/internal/api/static.go
 +++ /dev/null
 @@ -1,27 +0,0 @@
@@ -598,7 +748,7 @@ index 8de4007..0000000
 -	})
 -}
 diff --git a/internal/app/app.go b/internal/app/app.go
-index cbce37e..83963a9 100644
+index cbce37e3..83963a93 100644
 --- a/internal/app/app.go
 +++ b/internal/app/app.go
 @@ -4,9 +4,10 @@ import (
@@ -690,7 +840,7 @@ index cbce37e..83963a9 100644
  		Mod struct {
  			Modules []string `yaml:"modules"`
 diff --git a/internal/app/config.go b/internal/app/config.go
-index a71e389..71019e1 100644
+index a71e389b..71019e1b 100644
 --- a/internal/app/config.go
 +++ b/internal/app/config.go
 @@ -5,7 +5,6 @@ import (
@@ -781,7 +931,7 @@ index a71e389..71019e1 100644
  }
  
 diff --git a/internal/app/storage.go b/internal/app/storage.go
-index cfa1ca9..4eefe7b 100644
+index cfa1ca91..4eefe7bb 100644
 --- a/internal/app/storage.go
 +++ b/internal/app/storage.go
 @@ -31,20 +31,18 @@ func loadEnv(data []byte) {
@@ -810,7 +960,7 @@ index cfa1ca9..4eefe7b 100644
  
 diff --git a/internal/camdeck/auth.go b/internal/camdeck/auth.go
 new file mode 100644
-index 0000000..71266fe
+index 00000000..71266fe7
 --- /dev/null
 +++ b/internal/camdeck/auth.go
 @@ -0,0 +1,129 @@
@@ -945,7 +1095,7 @@ index 0000000..71266fe
 +}
 diff --git a/internal/camdeck/auth_test.go b/internal/camdeck/auth_test.go
 new file mode 100644
-index 0000000..f6d730a
+index 00000000..f6d730a3
 --- /dev/null
 +++ b/internal/camdeck/auth_test.go
 @@ -0,0 +1,121 @@
@@ -1072,10 +1222,10 @@ index 0000000..f6d730a
 +}
 diff --git a/internal/camdeck/config.go b/internal/camdeck/config.go
 new file mode 100644
-index 0000000..28bb4b9
+index 00000000..f59bd389
 --- /dev/null
 +++ b/internal/camdeck/config.go
-@@ -0,0 +1,389 @@
+@@ -0,0 +1,424 @@
 +package camdeck
 +
 +import (
@@ -1198,12 +1348,16 @@ index 0000000..28bb4b9
 +}
 +
 +// allowedSourceSchemes is the entire source surface of the minimal engine: the Xiaomi
-+// product protocol and RTSP/TCP pull. exec/shell, http/https/tcp URL sources, rtmp,
-+// webrtc and every other upstream source are not registered and are refused here.
++// product protocol and plain RTSP/TCP pull. exec/shell, http/https/tcp URL sources,
++// rtmp, webrtc and every other upstream source are not registered and are refused here.
++//
++// The TLS-wrapping RTSP schemes (`rtsps:`, `rtspx:`) are refused as well. Upstream
++// `tcp.Dial` dialled `rtspx` (and `rtsps` for an IP-literal host) with
++// `InsecureSkipVerify: true`; the CamDeck SECURITY invariant is that TLS verification
++// is never disabled, and the product has no TLS trust store for a camera certificate,
++// so those schemes are not part of the minimal engine at all.
 +var allowedSourceSchemes = map[string]bool{
 +	"rtsp":   true,
-+	"rtsps":  true,
-+	"rtspx":  true,
 +	"xiaomi": true,
 +}
 +
@@ -1222,6 +1376,37 @@ index 0000000..28bb4b9
 +	if strings.Contains(source, "{input}") {
 +		// `{input}` templates are the upstream hass/hass-style dynamic substitution.
 +		return fmt.Errorf("camdeck: streams.%s must not use source templates", stream)
++	}
++	if scheme == "rtsp" {
++		if err := validateTransportFragment(stream, source); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// validateTransportFragment refuses any RTSP `#transport=` value outside the plain RTSP
++// transports. The upstream `#transport=` fragment selects the RTSP client transport
++// (`internal/rtsp` passes it to `pkg/rtsp.Conn`); values such as `wss://...` used to
++// reach the generic HTTP/WebSocket client, whose upstream insecure-TLS options could be
++// selected by `httpx:` or by an https URL with an IP-literal host. That contradicted the
++// SECURITY invariant "TLS verification is never disabled", so only the empty value,
++// `tcp` and `udp` are accepted (C10b repair).
++func validateTransportFragment(stream, source string) error {
++	_, fragment, found := strings.Cut(source, "#")
++	if !found {
++		return nil
++	}
++	values, err := url.ParseQuery(fragment)
++	if err != nil {
++		return fmt.Errorf("camdeck: streams.%s has a malformed source fragment", stream)
++	}
++	for _, transport := range values["transport"] {
++		switch transport {
++		case "", "tcp", "udp":
++		default:
++			return fmt.Errorf("camdeck: streams.%s uses a forbidden transport %q", stream, transport)
++		}
 +	}
 +	return nil
 +}
@@ -1467,10 +1652,10 @@ index 0000000..28bb4b9
 +}
 diff --git a/internal/camdeck/config_test.go b/internal/camdeck/config_test.go
 new file mode 100644
-index 0000000..dde0c1c
+index 00000000..cdf84e6d
 --- /dev/null
 +++ b/internal/camdeck/config_test.go
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,145 @@
 +package camdeck
 +
 +import (
@@ -1511,6 +1696,14 @@ index 0000000..dde0c1c
 +	if err := ValidateEngineConfig([]byte(
 +		"api:\n  listen: \"127.0.0.1:4711\"\nstreams:\n  h264:\n  h265:\n")); err != nil {
 +		t.Fatalf("publish-only stream rejected: %v", err)
++	}
++	// C10b: the plain RTSP transports and the usual fragment keys stay allowed.
++	if err := ValidateEngineConfig([]byte(
++		"api:\n  listen: \"127.0.0.1:4711\"\nstreams:\n" +
++			"  tcp_pull: \"rtsp://127.0.0.1:1/x#transport=tcp\"\n" +
++			"  udp_pull: \"rtsp://127.0.0.1:1/x#transport=udp\"\n" +
++			"  default: \"rtsp://127.0.0.1:1/x#backchannel=0&media=video\"\n")); err != nil {
++		t.Fatalf("plain RTSP transport fragments rejected: %v", err)
 +	}
 +}
 +
@@ -1560,6 +1753,8 @@ index 0000000..dde0c1c
 +		"http-source":     base + "streams:\n  x: \"http://example.com/stream\"\n",
 +		"https-source":    base + "streams:\n  x: \"https://example.com/stream\"\n",
 +		"tcp-source":      base + "streams:\n  x: \"tcp://example.com:1234\"\n",
++		"rtsps-source":    base + "streams:\n  x: \"rtsps://192.168.1.10:322/stream\"\n",
++		"rtspx-source":    base + "streams:\n  x: \"rtspx://192.168.1.10:322/stream\"\n",
 +		"rtmp-source":     base + "streams:\n  x: \"rtmp://example.com/live\"\n",
 +		"ffmpeg-source":   base + "streams:\n  x: \"ffmpeg:http://example.com#video=h264\"\n",
 +		"hass-section":    base + "hass:\n  listen: \":8123\"\n",
@@ -1574,6 +1769,13 @@ index 0000000..dde0c1c
 +		"ffmpeg-extra":    base + "ffmpeg:\n  bin: \"C:\\\\tools\\\\ffmpeg.exe\"\n  timeout: 5\n",
 +		"bad-stream-id":   base + "streams:\n  \"bad id\": \"rtsp://127.0.0.1/x\"\n",
 +		"templated":       base + "streams:\n  x: \"rtsp://127.0.0.1/{input}\"\n",
++		// C10b: the RTSP #transport= fragment may only select the plain RTSP transports;
++		// websocket/httpx values used to reach the insecure-TLS HTTP client.
++		"transport-wss":     base + "streams:\n  x: \"rtsp://127.0.0.1:1/x#transport=wss://127.0.0.1:8443/ws\"\n",
++		"transport-ws":      base + "streams:\n  x: \"rtsp://127.0.0.1:1/x#transport=ws://127.0.0.1:8443/ws\"\n",
++		"transport-httpx":   base + "streams:\n  x: \"rtsp://127.0.0.1:1/x#transport=httpx://127.0.0.1\"\n",
++		"transport-encoded": base + "streams:\n  x: \"rtsp://127.0.0.1:1/x#transport=wss%3A%2F%2F127.0.0.1%3A8443%2Fws\"\n",
++		"transport-unknown": base + "streams:\n  x: \"rtsp://127.0.0.1:1/x#transport=rtsp\"\n",
 +	}
 +	for name, config := range cases {
 +		if err := ValidateEngineConfig([]byte(config)); err == nil {
@@ -1601,7 +1803,7 @@ index 0000000..dde0c1c
 +const closingBraceOnly = "}"
 diff --git a/internal/camdeck/control.go b/internal/camdeck/control.go
 new file mode 100644
-index 0000000..75e85a8
+index 00000000..75e85a8b
 --- /dev/null
 +++ b/internal/camdeck/control.go
 @@ -0,0 +1,92 @@
@@ -1699,7 +1901,7 @@ index 0000000..75e85a8
 +}
 diff --git a/internal/camdeck/control_test.go b/internal/camdeck/control_test.go
 new file mode 100644
-index 0000000..2ca61e0
+index 00000000..2ca61e0f
 --- /dev/null
 +++ b/internal/camdeck/control_test.go
 @@ -0,0 +1,164 @@
@@ -1869,7 +2071,7 @@ index 0000000..2ca61e0
 +}
 diff --git a/internal/camdeck/cors_test.go b/internal/camdeck/cors_test.go
 new file mode 100644
-index 0000000..c7b3061
+index 00000000..c7b30610
 --- /dev/null
 +++ b/internal/camdeck/cors_test.go
 @@ -0,0 +1,154 @@
@@ -2029,7 +2231,7 @@ index 0000000..c7b3061
 +}
 diff --git a/internal/camdeck/mac.go b/internal/camdeck/mac.go
 new file mode 100644
-index 0000000..547dfe6
+index 00000000..547dfe61
 --- /dev/null
 +++ b/internal/camdeck/mac.go
 @@ -0,0 +1,84 @@
@@ -2119,7 +2321,7 @@ index 0000000..547dfe6
 +}
 diff --git a/internal/camdeck/mac_test.go b/internal/camdeck/mac_test.go
 new file mode 100644
-index 0000000..cbf5603
+index 00000000..cbf56039
 --- /dev/null
 +++ b/internal/camdeck/mac_test.go
 @@ -0,0 +1,76 @@
@@ -2201,7 +2403,7 @@ index 0000000..cbf5603
 +}
 diff --git a/internal/camdeck/state.go b/internal/camdeck/state.go
 new file mode 100644
-index 0000000..1d22a2e
+index 00000000..1d22a2e0
 --- /dev/null
 +++ b/internal/camdeck/state.go
 @@ -0,0 +1,56 @@
@@ -2263,7 +2465,7 @@ index 0000000..1d22a2e
 +func NowUnix() uint64 { return nowUnix() }
 diff --git a/internal/camdeck/testsupport_test.go b/internal/camdeck/testsupport_test.go
 new file mode 100644
-index 0000000..d84870a
+index 00000000..d84870ac
 --- /dev/null
 +++ b/internal/camdeck/testsupport_test.go
 @@ -0,0 +1,29 @@
@@ -2298,7 +2500,7 @@ index 0000000..d84870a
 +}
 diff --git a/internal/camdeck/token.go b/internal/camdeck/token.go
 new file mode 100644
-index 0000000..40761a7
+index 00000000..40761a77
 --- /dev/null
 +++ b/internal/camdeck/token.go
 @@ -0,0 +1,178 @@
@@ -2482,7 +2684,7 @@ index 0000000..40761a7
 +}
 diff --git a/internal/camdeck/token_test.go b/internal/camdeck/token_test.go
 new file mode 100644
-index 0000000..a9ce2db
+index 00000000..a9ce2dbc
 --- /dev/null
 +++ b/internal/camdeck/token_test.go
 @@ -0,0 +1,168 @@
@@ -2655,7 +2857,7 @@ index 0000000..a9ce2db
 +	}
 +}
 diff --git a/internal/ffmpeg/ffmpeg.go b/internal/ffmpeg/ffmpeg.go
-index ffe797a..ae9ae43 100644
+index ffe797aa..ae9ae434 100644
 --- a/internal/ffmpeg/ffmpeg.go
 +++ b/internal/ffmpeg/ffmpeg.go
 @@ -4,7 +4,6 @@ import (
@@ -2729,7 +2931,7 @@ index ffe797a..ae9ae43 100644
  
  var defaults = map[string]string{
 diff --git a/internal/mjpeg/mjpeg.go b/internal/mjpeg/mjpeg.go
-index 19ce5c0..1361727 100644
+index 19ce5c0e..13617270 100644
 --- a/internal/mjpeg/mjpeg.go
 +++ b/internal/mjpeg/mjpeg.go
 @@ -14,6 +14,7 @@ import (
@@ -2778,7 +2980,7 @@ index 19ce5c0..1361727 100644
  		http.Error(w, api.StreamNotFound, http.StatusNotFound)
  		return
 diff --git a/internal/mp4/mp4.go b/internal/mp4/mp4.go
-index bd5c00a..d7cfe47 100644
+index bd5c00a3..d7cfe478 100644
 --- a/internal/mp4/mp4.go
 +++ b/internal/mp4/mp4.go
 @@ -8,20 +8,20 @@ import (
@@ -2890,10 +3092,10 @@ index bd5c00a..d7cfe47 100644
  
  	if filename := query.Get("filename"); filename != "" {
 diff --git a/internal/rtsp/rtsp.go b/internal/rtsp/rtsp.go
-index c77cb23..4eb3717 100644
+index c77cb239..caaad130 100644
 --- a/internal/rtsp/rtsp.go
 +++ b/internal/rtsp/rtsp.go
-@@ -28,16 +28,18 @@ func Init() {
+@@ -28,19 +28,23 @@ func Init() {
  		} `yaml:"rtsp"`
  	}
  
@@ -2912,11 +3114,18 @@ index c77cb23..4eb3717 100644
  	log = app.GetLogger("rtsp")
  
 -	// RTSP client support
-+	// RTSP client support (product path: pull a camera over RTSP/TCP).
++	// RTSP client support (product path: pull a camera over plain RTSP/TCP). The
++	// TLS-wrapping schemes are deliberately not registered: TLS verification is never
++	// disabled (AGENTS.md SECURITY invariant) and the engine has no camera certificate
++	// trust store, so `rtsps:`/`rtspx:` sources are refused by the config validator and
++	// have no producer here either.
  	streams.HandleFunc("rtsp", rtspHandler)
- 	streams.HandleFunc("rtsps", rtspHandler)
- 	streams.HandleFunc("rtspx", rtspHandler)
-@@ -48,6 +50,12 @@ func Init() {
+-	streams.HandleFunc("rtsps", rtspHandler)
+-	streams.HandleFunc("rtspx", rtspHandler)
+ 
+ 	// RTSP server support
+ 	address := conf.Mod.Listen
+@@ -48,6 +52,12 @@ func Init() {
  		return
  	}
  
@@ -2929,7 +3138,7 @@ index c77cb23..4eb3717 100644
  	rtspListenMu.Lock()
  	rtspListenAddr = address
  	rtspPacketSize = conf.Mod.PacketSize
-@@ -94,8 +102,9 @@ func serveRTSP(ln net.Listener) {
+@@ -94,8 +104,9 @@ func serveRTSP(ln net.Listener) {
  
  		c := rtsp.NewServer(conn)
  		c.PacketSize = rtspPacketSize
@@ -2943,7 +3152,7 @@ index c77cb23..4eb3717 100644
  		go tcpHandler(c)
 diff --git a/internal/streams/api.go b/internal/streams/api.go
 deleted file mode 100644
-index fb621b3..0000000
+index fb621b3a..00000000
 --- a/internal/streams/api.go
 +++ /dev/null
 @@ -1,181 +0,0 @@
@@ -3130,7 +3339,7 @@ index fb621b3..0000000
 -}
 diff --git a/internal/streams/api_race_test.go b/internal/streams/api_race_test.go
 deleted file mode 100644
-index 0ff8340..0000000
+index 0ff83404..00000000
 --- a/internal/streams/api_race_test.go
 +++ /dev/null
 @@ -1,90 +0,0 @@
@@ -3226,7 +3435,7 @@ index 0ff8340..0000000
 -}
 diff --git a/internal/streams/api_test.go b/internal/streams/api_test.go
 deleted file mode 100644
-index 2cb93d2..0000000
+index 2cb93d2a..00000000
 --- a/internal/streams/api_test.go
 +++ /dev/null
 @@ -1,66 +0,0 @@
@@ -3298,7 +3507,7 @@ index 2cb93d2..0000000
 -}
 diff --git a/internal/streams/dot.go b/internal/streams/dot.go
 deleted file mode 100644
-index d6d1682..0000000
+index d6d16823..00000000
 --- a/internal/streams/dot.go
 +++ /dev/null
 @@ -1,176 +0,0 @@
@@ -3480,7 +3689,7 @@ index d6d1682..0000000
 -}
 diff --git a/internal/streams/dot_test.go b/internal/streams/dot_test.go
 deleted file mode 100644
-index e49e6c1..0000000
+index e49e6c12..00000000
 --- a/internal/streams/dot_test.go
 +++ /dev/null
 @@ -1,34 +0,0 @@
@@ -3520,7 +3729,7 @@ index e49e6c1..0000000
 -}
 diff --git a/internal/streams/preload.go b/internal/streams/preload.go
 deleted file mode 100644
-index ac4403d..0000000
+index ac4403da..00000000
 --- a/internal/streams/preload.go
 +++ /dev/null
 @@ -1,69 +0,0 @@
@@ -3594,7 +3803,7 @@ index ac4403d..0000000
 -	return maps.Clone(preloads)
 -}
 diff --git a/internal/streams/stream_test.go b/internal/streams/stream_test.go
-index ae5c035..48f0e52 100644
+index ae5c0353..48f0e528 100644
 --- a/internal/streams/stream_test.go
 +++ b/internal/streams/stream_test.go
 @@ -1,6 +1,7 @@
@@ -3691,7 +3900,7 @@ index ae5c035..48f0e52 100644
 +
 +func (*mockConnectedProducer) Start() error { return nil }
 diff --git a/internal/streams/streams.go b/internal/streams/streams.go
-index 654234b..08acfa6 100644
+index 654234b0..08acfa63 100644
 --- a/internal/streams/streams.go
 +++ b/internal/streams/streams.go
 @@ -4,18 +4,14 @@ import (
@@ -3841,7 +4050,7 @@ index 654234b..08acfa6 100644
  
  var log zerolog.Logger
 diff --git a/internal/webrtc/server.go b/internal/webrtc/server.go
-index 48bd538..cf60b02 100644
+index 48bd5380..cf60b028 100644
 --- a/internal/webrtc/server.go
 +++ b/internal/webrtc/server.go
 @@ -5,57 +5,34 @@ import (
@@ -3994,7 +4203,7 @@ index 48bd538..cf60b02 100644
 -	}
 -}
 diff --git a/internal/webrtc/webrtc.go b/internal/webrtc/webrtc.go
-index 90d4f79..e6068c5 100644
+index 90d4f79c..e6068c5e 100644
 --- a/internal/webrtc/webrtc.go
 +++ b/internal/webrtc/webrtc.go
 @@ -25,16 +25,20 @@ func Init() {
@@ -4093,7 +4302,7 @@ index 90d4f79..e6068c5 100644
  var serverAPI, clientAPI *pion.API
 diff --git a/internal/xiaomi/events.go b/internal/xiaomi/events.go
 deleted file mode 100644
-index 7a6f8d4..0000000
+index 7a6f8d4c..00000000
 --- a/internal/xiaomi/events.go
 +++ /dev/null
 @@ -1,933 +0,0 @@
@@ -5032,7 +5241,7 @@ index 7a6f8d4..0000000
 -}
 diff --git a/internal/xiaomi/events_test.go b/internal/xiaomi/events_test.go
 deleted file mode 100644
-index 7cd4201..0000000
+index 7cd4201c..00000000
 --- a/internal/xiaomi/events_test.go
 +++ /dev/null
 @@ -1,95 +0,0 @@
@@ -5132,7 +5341,7 @@ index 7cd4201..0000000
 -	}
 -}
 diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
-index e4e5702..1599117 100644
+index e4e5702f..15991170 100644
 --- a/internal/xiaomi/xiaomi.go
 +++ b/internal/xiaomi/xiaomi.go
 @@ -3,7 +3,6 @@ package xiaomi
@@ -5442,7 +5651,7 @@ index e4e5702..1599117 100644
  		pos := miss.GetPlaybackPos(did)
  		api.ResponseJSON(w, map[string]any{"did": did, "active": pos.Active})
 diff --git a/main.go b/main.go
-index 8e915ae..fa34842 100644
+index 8e915ae1..fa34842c 100644
 --- a/main.go
 +++ b/main.go
 @@ -5,23 +5,15 @@ import (
@@ -5554,8 +5763,417 @@ index 8e915ae..fa34842 100644
  	}
  
  	for _, m := range modules {
+diff --git a/pkg/rtsp/client.go b/pkg/rtsp/client.go
+index 92adaaa6..aaa9583b 100644
+--- a/pkg/rtsp/client.go
++++ b/pkg/rtsp/client.go
+@@ -12,8 +12,6 @@ import (
+ 	"sync"
+ 	"time"
+ 
+-	"github.com/AlexxIT/go2rtc/pkg/tcp/websocket"
+-
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+ 	"github.com/AlexxIT/go2rtc/pkg/tcp"
+ )
+@@ -55,8 +53,11 @@ func (c *Conn) Dial() (err error) {
+ 			c.Protocol = "rtsp+udp"
+ 		}
+ 	default:
+-		conn, err = websocket.Dial(c.Transport)
+-		c.Protocol = "ws"
++		// RTSP over WebSocket (an upstream transport for a few cameras) is not part of the
++		// minimal engine: it was the only path that reached the generic insecure-TLS HTTP
++		// client, and the config validator only allows tcp/udp transport fragments. Fail
++		// closed here as well so the websocket client is not even compiled in (C10b).
++		err = fmt.Errorf("rtsp: unsupported transport %q", c.Transport)
+ 	}
+ 	if err != nil {
+ 		return
+diff --git a/pkg/rtsp/transport_test.go b/pkg/rtsp/transport_test.go
+new file mode 100644
+index 00000000..7db87e46
+--- /dev/null
++++ b/pkg/rtsp/transport_test.go
+@@ -0,0 +1,24 @@
++package rtsp
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++// C10b: the RTSP client no longer compiles the WebSocket transport (the only path that
++// reached the upstream insecure-TLS HTTP client). The config validator refuses such
++// transport fragments before start; this pins the defence-in-depth branch.
++func TestDialRejectsNonPlainTransport(t *testing.T) {
++	for _, transport := range []string{
++		"wss://127.0.0.1:8443/ws",
++		"ws://127.0.0.1:8443/ws",
++		"httpx://127.0.0.1",
++	} {
++		conn := NewClient("rtsp://127.0.0.1:1/x")
++		conn.Transport = transport
++
++		err := conn.Dial()
++		require.ErrorContains(t, err, "unsupported transport", transport)
++	}
++}
+diff --git a/pkg/tcp/dial.go b/pkg/tcp/dial.go
+index f73744ab..888c9856 100644
+--- a/pkg/tcp/dial.go
++++ b/pkg/tcp/dial.go
+@@ -1,7 +1,6 @@
+ package tcp
+ 
+ import (
+-	"crypto/tls"
+ 	"errors"
+ 	"net"
+ 	"net/url"
+@@ -9,65 +8,33 @@ import (
+ 	"time"
+ )
+ 
+-// Dial - for RTSP(S|X) and RTMP(S|X)
++// Dial - for plain RTSP and RTMP.
++//
++// The TLS-wrapping variants (rtsps/rtspx/rtmps/rtmpx) are refused: upstream dialled
++// rtspx, and rtsps with an IP-literal host, with `InsecureSkipVerify: true`. The
++// CamDeck SECURITY invariant is that TLS verification is never disabled, so Dial has no
++// code path that disables it; a caller that needs TLS must supply a verified tls.Config
++// explicitly rather than a URL scheme (there is no such product caller).
+ func Dial(u *url.URL, timeout time.Duration) (net.Conn, error) {
+ 	var address string
+-	var hostname string // without port
+ 	if i := strings.IndexByte(u.Host, ':'); i > 0 {
+ 		address = u.Host
+-		hostname = u.Host[:i]
+ 	} else {
+ 		switch u.Scheme {
+-		case "rtsp", "rtsps", "rtspx":
++		case "rtsp":
+ 			address = u.Host + ":554"
+ 		case "rtmp":
+ 			address = u.Host + ":1935"
+-		case "rtmps", "rtmpx":
+-			address = u.Host + ":443"
++		default:
++			return nil, errors.New("unsupported scheme: " + u.Scheme)
+ 		}
+-		hostname = u.Host
+ 	}
+ 
+-	var secure *tls.Config
+-
+ 	switch u.Scheme {
+ 	case "rtsp", "rtmp":
+-	case "rtsps", "rtspx", "rtmps", "rtmpx":
+-		if u.Scheme[4] == 'x' || IsIP(hostname) {
+-			secure = &tls.Config{InsecureSkipVerify: true}
+-		} else {
+-			secure = &tls.Config{ServerName: hostname}
+-		}
+ 	default:
+ 		return nil, errors.New("unsupported scheme: " + u.Scheme)
+ 	}
+ 
+-	conn, err := net.DialTimeout("tcp", address, timeout)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	if secure == nil {
+-		return conn, nil
+-	}
+-
+-	// bound the handshake by the same timeout as the TCP connect,
+-	// otherwise a peer that accepts but never speaks TLS blocks forever
+-	if timeout > 0 {
+-		_ = conn.SetDeadline(time.Now().Add(timeout))
+-	}
+-
+-	tlsConn := tls.Client(conn, secure)
+-	if err = tlsConn.Handshake(); err != nil {
+-		_ = conn.Close()
+-		return nil, err
+-	}
+-
+-	_ = conn.SetDeadline(time.Time{})
+-
+-	if u.Scheme[4] == 'x' {
+-		u.Scheme = u.Scheme[:4] + "s"
+-	}
+-
+-	return tlsConn, nil
++	return net.DialTimeout("tcp", address, timeout)
+ }
+diff --git a/pkg/tcp/dial_test.go b/pkg/tcp/dial_test.go
+index 19c6a6b6..a4760d53 100644
+--- a/pkg/tcp/dial_test.go
++++ b/pkg/tcp/dial_test.go
+@@ -1,129 +1,59 @@
+ package tcp
+ 
+ import (
+-	"crypto/tls"
+-	"io"
+ 	"net"
+-	"net/http"
+-	"net/http/httptest"
+ 	"net/url"
+-	"os"
+ 	"testing"
+ 	"time"
+ 
+ 	"github.com/stretchr/testify/require"
+ )
+ 
+-// silentServer accepts TCP connections and never sends a byte,
+-// so a TLS client handshake against it never completes on its own.
+-// Accepted connections are delivered to the returned channel.
+-func silentServer(t *testing.T) (string, <-chan net.Conn) {
+-	t.Helper()
+-
++// The minimal engine only ever dials plain RTSP/RTMP. The TLS-wrapping schemes are
++// refused before a connection is attempted: upstream (v1.10.0) dialled rtsps/rtspx and
++// set InsecureSkipVerify for rtspx and for rtsps with an IP-literal host, which
++// violates the CamDeck "TLS verification is never disabled" invariant.
++func TestDialRejectsTLSWrappingSchemes(t *testing.T) {
+ 	ln, err := net.Listen("tcp", "127.0.0.1:0")
+ 	require.NoError(t, err)
+ 	t.Cleanup(func() { _ = ln.Close() })
+ 
+-	conns := make(chan net.Conn, 1)
+-	go func() {
+-		for {
+-			conn, err := ln.Accept()
+-			if err != nil {
+-				return
+-			}
+-			conns <- conn
+-		}
+-	}()
+-
+-	return ln.Addr().String(), conns
+-}
+-
+-func TestDialTLSHandshakeTimeout(t *testing.T) {
+-	for _, scheme := range []string{"rtspx", "rtsps"} {
+-		t.Run(scheme, func(t *testing.T) {
+-			addr, conns := silentServer(t)
+-			u, err := url.Parse(scheme + "://" + addr + "/stream")
+-			require.NoError(t, err)
+-
+-			type result struct {
+-				conn net.Conn
+-				err  error
+-			}
+-			ch := make(chan result, 1)
+-			go func() {
+-				conn, err := Dial(u, 200*time.Millisecond)
+-				ch <- result{conn, err}
+-			}()
+-
+-			select {
+-			case res := <-ch:
+-				require.Nil(t, res.conn)
+-				require.ErrorIs(t, res.err, os.ErrDeadlineExceeded)
+-			case <-time.After(3 * time.Second):
+-				t.Fatal("TLS handshake is not bounded by the dial timeout")
+-			}
++	addr := ln.Addr().String()
++	for _, scheme := range []string{"rtsps", "rtspx", "rtmps", "rtmpx"} {
++		u, err := url.Parse(scheme + "://" + addr + "/stream")
++		require.NoError(t, err)
+ 
+-			// release the server side of the hanging case
+-			(<-conns).Close()
+-		})
++		conn, err := Dial(u, 200*time.Millisecond)
++		require.Nil(t, conn, "scheme %s must not connect", scheme)
++		require.ErrorContains(t, err, "unsupported scheme", "scheme %s", scheme)
+ 	}
+ }
+ 
+-func TestDialTLSHandshakeFailureClosesConn(t *testing.T) {
+-	addr, conns := silentServer(t)
+-	u, err := url.Parse("rtspx://" + addr + "/stream")
+-	require.NoError(t, err)
+-
+-	done := make(chan error, 1)
+-	go func() {
+-		_, err := Dial(u, 200*time.Millisecond)
+-		done <- err
+-	}()
+-
+-	server := <-conns
+-	defer server.Close()
+-
+-	// the server sees the ClientHello and then EOF once the client closes
+-	_ = server.SetReadDeadline(time.Now().Add(3 * time.Second))
+-	_, err = io.Copy(io.Discard, server)
+-	require.NoError(t, err, "connection was not closed after the failed handshake")
+-	require.Error(t, <-done)
+-}
+-
+-func TestDialTLSDeadlineClearedAfterHandshake(t *testing.T) {
+-	// borrow a self-signed certificate from the test HTTPS server
+-	srv := httptest.NewTLSServer(http.NotFoundHandler())
+-	cert := srv.TLS.Certificates[0]
+-	srv.Close()
+-
+-	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
++// A plain rtsp:// dial is unaffected by the removed TLS branch.
++func TestDialPlainRTSP(t *testing.T) {
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
+ 	require.NoError(t, err)
+ 	t.Cleanup(func() { _ = ln.Close() })
+ 
+-	const timeout = 200 * time.Millisecond
+-
++	accepted := make(chan net.Conn, 1)
+ 	go func() {
+ 		conn, err := ln.Accept()
+-		if err != nil {
+-			return
++		if err == nil {
++			accepted <- conn
+ 		}
+-		defer conn.Close()
+-		// finish the handshake, then stay silent for longer than the dial timeout
+-		_ = conn.(*tls.Conn).Handshake()
+-		time.Sleep(2 * timeout)
+-		_, _ = conn.Write([]byte("x"))
+ 	}()
+ 
+-	u, err := url.Parse("rtspx://" + ln.Addr().String() + "/stream")
++	u, err := url.Parse("rtsp://" + ln.Addr().String() + "/stream")
+ 	require.NoError(t, err)
+-
+-	conn, err := Dial(u, timeout)
++	conn, err := Dial(u, time.Second)
+ 	require.NoError(t, err)
++	require.NotNil(t, conn)
+ 	defer conn.Close()
+ 
+-	// no SetReadDeadline here: it would replace the deadline under test.
+-	// The server writes after 2*timeout, so a leftover dial deadline fails the read.
+-	b := make([]byte, 1)
+-	_, err = io.ReadFull(conn, b)
+-	require.NoError(t, err)
++	select {
++	case server := <-accepted:
++		_ = server.Close()
++	case <-time.After(2 * time.Second):
++		t.Fatal("plain rtsp dial did not reach the listener")
++	}
+ }
+diff --git a/pkg/tcp/request.go b/pkg/tcp/request.go
+index f9d8189a..29f05705 100644
+--- a/pkg/tcp/request.go
++++ b/pkg/tcp/request.go
+@@ -12,23 +12,15 @@ import (
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+ )
+ 
+-// Do - http.Client with support Digest Authorization
++// Do - http.Client with support Digest Authorization.
++//
++// TLS verification is never disabled (CamDeck SECURITY invariant). Upstream's `httpx:`
++// scheme ("https to an IP without verification") and its https-to-IP-literal insecure
++// client are removed (C10b): `httpx:` is refused explicitly, and every https request
++// uses the system trust store with a ServerName check.
+ func Do(req *http.Request) (*http.Response, error) {
+-	var secure *tls.Config
+-
+-	switch req.URL.Scheme {
+-	case "httpx":
+-		secure = insecureConfig
+-		req.URL.Scheme = "https"
+-	case "https":
+-		if hostname := req.URL.Hostname(); IsIP(hostname) {
+-			secure = insecureConfig
+-		}
+-	}
+-
+-	if secure != nil {
+-		ctx := context.WithValue(req.Context(), secureKey, secure)
+-		req = req.WithContext(ctx)
++	if req.URL.Scheme == "httpx" {
++		return nil, errors.New("tcp: httpx is not supported (TLS verification is never disabled)")
+ 	}
+ 
+ 	if client == nil {
+@@ -49,9 +41,7 @@ func Do(req *http.Request) (*http.Response, error) {
+ 			}
+ 
+ 			var conf *tls.Config
+-			if v, ok := ctx.Value(secureKey).(*tls.Config); ok {
+-				conf = v
+-			} else if host, _, err := net.SplitHostPort(addr); err != nil {
++			if host, _, err := net.SplitHostPort(addr); err != nil {
+ 				conf = &tls.Config{ServerName: addr}
+ 			} else {
+ 				conf = &tls.Config{ServerName: host}
+@@ -138,28 +128,6 @@ var client *http.Client
+ type key string
+ 
+ var connKey = key("conn")
+-var secureKey = key("secure")
+-
+-var insecureConfig = &tls.Config{
+-	InsecureSkipVerify: true,
+-	CipherSuites: []uint16{
+-		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+-		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+-		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305, tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+-		tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+-		tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA, tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+-
+-		// this cipher suites disabled starting from https://tip.golang.org/doc/go1.22
+-		// but cameras can't work without them https://github.com/AlexxIT/go2rtc/issues/1172
+-		tls.TLS_RSA_WITH_AES_128_GCM_SHA256, // insecure
+-		tls.TLS_RSA_WITH_AES_256_GCM_SHA384, // insecure
+-
+-		// older Axis firmware (e.g. M5054 on 6.53.4) supports neither ECDHE
+-		// nor the GCM suites above, only RSA-key-exchange or DHE CBC suites
+-		tls.TLS_RSA_WITH_AES_128_CBC_SHA, // insecure
+-		tls.TLS_RSA_WITH_AES_256_CBC_SHA, // insecure
+-	},
+-}
+ 
+ func WithConn() (context.Context, *net.Conn) {
+ 	pconn := new(net.Conn)
+diff --git a/pkg/tcp/request_test.go b/pkg/tcp/request_test.go
+new file mode 100644
+index 00000000..30ae4968
+--- /dev/null
++++ b/pkg/tcp/request_test.go
+@@ -0,0 +1,20 @@
++package tcp
++
++import (
++	"net/http"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++// C10b: the generic HTTP client must never disable TLS verification. Upstream's
++// `httpx:` scheme ("https to an IP literal without verification") is refused explicitly
++// instead of being downgraded, and the insecure tls.Config is gone.
++func TestDoRefusesInsecureHTTPX(t *testing.T) {
++	request, err := http.NewRequest(http.MethodGet, "httpx://127.0.0.1:1/probe", nil)
++	require.NoError(t, err)
++
++	response, err := Do(request)
++	require.Nil(t, response)
++	require.ErrorContains(t, err, "httpx")
++}
 diff --git a/pkg/webrtc/api.go b/pkg/webrtc/api.go
-index 53b4419..6e6a39f 100644
+index 53b4419f..6e6a39fd 100644
 --- a/pkg/webrtc/api.go
 +++ b/pkg/webrtc/api.go
 @@ -132,6 +132,12 @@ func NewServerAPI(network, address string, filters *Filters) (*webrtc.API, error

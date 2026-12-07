@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -111,6 +112,65 @@ def spawn_engine_expect_refusal(matrix: Matrix, binary: Path, workdir: Path,
         ok)
 
 
+def spawn_engine_expect_transport_refusal(matrix: Matrix, binary: Path, workdir: Path,
+                                          case: str, frame: bytes, port: int,
+                                          key: bytes, listener) -> None:
+    """An RTSP `#transport=` that selects the WebSocket/insecure-TLS client must be
+    refused at config validation: exit 2, no API listener, and no TCP dial to the
+    transport target (the listener must never accept)."""
+    case_dir = workdir / f"transport-{case}"
+    case_dir.mkdir(parents=True, exist_ok=True)
+    process = subprocess.Popen(
+        [str(binary)], cwd=str(case_dir), stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        try:
+            process.stdin.write(frame)
+            process.stdin.flush()
+        except BrokenPipeError:
+            pass
+        process.stdin.close()
+        try:
+            _, stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            _, stderr = process.communicate(timeout=5)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+
+    stderr_text = (stderr or b"").decode(errors="replace")
+    client_dial = False
+    try:
+        listener.settimeout(0.3)
+        conn, _ = listener.accept()
+        client_dial = True
+        conn.close()
+    except OSError:
+        client_dial = False
+    listening = False
+    try:
+        with socket.create_connection(("127.0.0.1", port), 0.2):
+            listening = True
+    except OSError:
+        listening = False
+
+    key_b64 = H.base64.urlsafe_b64encode(key).rstrip(b"=").decode()
+    leaks_secret = key_b64 in stderr_text
+    cwd_files = [path.name for path in case_dir.iterdir()]
+    ok = (process.returncode == 2 and not listening and not client_dial
+          and not leaks_secret and cwd_files == [])
+    matrix.check(
+        f"transport-refused.{case}",
+        "RTSP #transport= cannot reach the WebSocket/insecure-TLS client",
+        "exit==2, no listener, no dial to the transport target, no key in stderr",
+        {"exit_code": process.returncode, "listening": listening,
+         "client_dial": client_dial, "stderr": stderr_text.strip()[:300],
+         "cwd_files": cwd_files, "key_in_stderr": leaks_secret},
+        ok)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", type=Path, required=True,
@@ -141,6 +201,7 @@ log:
   level: warn
 streams:
   front_door: "rtsp://127.0.0.1:1/offline#backchannel=0"
+  tcp_pull: "rtsp://127.0.0.1:1/offline#transport=tcp"
   sd_card: "xiaomi://12345:cn@192.168.1.50?did=999&model=chuangmi.camera.1"
 xiaomi:
   "12345": "synthetic-placeholder-token"
@@ -172,6 +233,20 @@ xiaomi:
         "http-source": H.encode_handshake(
             key, b"api:\n  listen: \"127.0.0.1:4711\"\nstreams:\n"
                  b"  pwn: \"http://example.com/stream\"\n"),
+        "tcp-source": H.encode_handshake(
+            key, b"api:\n  listen: \"127.0.0.1:4711\"\nstreams:\n"
+                 b"  pwn: \"tcp://127.0.0.1:1234/stream\"\n"),
+        # TLS-wrapping RTSP schemes are refused: upstream tcp.Dial disabled certificate
+        # verification for rtspx (and rtsps with an IP-literal host), which violates the
+        # CamDeck "TLS verification is never disabled" invariant (C10b).
+        "rtsps-source": H.encode_handshake(
+            key, b"api:\n  listen: \"127.0.0.1:4711\"\nstreams:\n"
+                 b"  pwn: \"rtsps://192.168.1.10:322/stream\"\n"),
+        "rtspx-source": H.encode_handshake(
+            key, b"api:\n  listen: \"127.0.0.1:4711\"\nstreams:\n"
+                 b"  pwn: \"rtspx://192.168.1.10:322/stream\"\n"),
+        # The handshake line announces the full length but the body is truncated.
+        "truncated-body": H.encode_handshake(key, config.encode())[:-5],
         "verbose-log": H.encode_handshake(
             key, b"api:\n  listen: \"127.0.0.1:4711\"\nlog:\n  level: trace\n"),
         "relative-ffmpeg": H.encode_handshake(
@@ -187,6 +262,37 @@ xiaomi:
                           [check for check in matrix.checks
                            if check["id"].startswith("pipe-refused.")],
                           "CAMDECK-PIPE/1 and config bootstrap refusals")
+
+    # ---- 1b. RTSP #transport= must not reach the WebSocket/insecure-TLS client -----
+    # A stream source is supervisor-trusted text, but it is still validated fail-closed:
+    # `#transport=wss://...`/`#transport=httpx://...` used to be passed to the upstream
+    # websocket client and its generic HTTP client, which could disable TLS verification
+    # (C10b repair). The engine must refuse the config before any dial.
+    dial_port = H.free_port()
+    transport_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    transport_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    transport_listener.bind(("127.0.0.1", dial_port))
+    transport_listener.listen(4)
+    try:
+        for case, target in [
+            ("wss", f"wss://127.0.0.1:{dial_port}/ws"),
+            ("httpx", f"httpx://127.0.0.1:{dial_port}"),
+        ]:
+            transport_config = (
+                "api:\n  listen: \"127.0.0.1:4711\"\nstreams:\n"
+                f"  pwn: \"rtsp://127.0.0.1:1/x#transport={target}\"\n"
+            ).encode()
+            spawn_engine_expect_transport_refusal(
+                matrix, args.engine, workdir, case,
+                H.encode_handshake(key, transport_config), refusal_port, key,
+                transport_listener)
+        matrix.evidence.write(
+            "13_transport_refusals.json",
+            [check for check in matrix.checks
+             if check["id"].startswith("transport-refused.")],
+            "RTSP #transport= WebSocket/httpx refusals (no dial)")
+    finally:
+        transport_listener.close()
 
     # ---- 2. start the engine ---------------------------------------------------
     engine = H.Engine(args.engine, key, config, engine_dir)
@@ -368,28 +474,86 @@ xiaomi:
             matrix.check(f"transport.{name}", "non-loopback/cross-site request blocked",
                          str(expected), status, status == expected)
 
+        # Exact-origin CORS matrix. The loopback Host/Origin/Sec-Fetch-Site middleware
+        # is the outer layer (ADR-0004 5.4.2): it must still run for OPTIONS preflights,
+        # so a foreign Host or a cross-site context is 403 and only a valid preflight is
+        # answered 204 with the full exact-origin header set (C10b fix).
+        cors_cases: dict[str, dict] = {}
+
         status, headers, _ = engine.http(
             "/api/stream.mp4?src=front_door", method="OPTIONS",
             headers={"Origin": app_origin, "Access-Control-Request-Method": "GET",
                      "Access-Control-Request-Headers": "x-camdeck-capability"})
         allowed_headers = headers.get("access-control-allow-headers", "")
+        allow_methods = headers.get("access-control-allow-methods", "")
         preflight_ok = (
             status == 204
             and headers.get("access-control-allow-origin") == app_origin
             and headers.get("vary") == "Origin"
             and "content-type" in allowed_headers.lower()
             and "x-camdeck-capability" in allowed_headers.lower()
+            and "GET" in allow_methods and "POST" in allow_methods
+            and "OPTIONS" in allow_methods
+            and headers.get("access-control-max-age") == "600"
             and headers.get("access-control-allow-origin") != "*")
-        matrix.check("cors.preflight", "preflight answered before handlers", "204 + ACAO exact + Vary + ACAH",
+        cors_cases["valid-preflight"] = {"status": status, "headers": headers}
+        matrix.check("cors.preflight", "preflight answered before handlers", "204 + ACAO exact + Vary + ACAM + ACAH + max-age",
                      {"status": status, "acao": headers.get("access-control-allow-origin"),
-                      "vary": headers.get("vary"), "acah": allowed_headers},
+                      "vary": headers.get("vary"), "acam": allow_methods,
+                      "acah": allowed_headers,
+                      "max_age": headers.get("access-control-max-age")},
                      preflight_ok)
 
-        status, _, _ = engine.http(
+        # A preflight with a foreign Host must be refused by the loopback middleware
+        # before the CORS 204 short-circuit (this was the C10 residual defect).
+        status, headers, _ = engine.http(
+            "/api/stream.mp4?src=front_door", method="OPTIONS",
+            headers={"Origin": app_origin, "Access-Control-Request-Method": "GET",
+                     "Access-Control-Request-Headers": "x-camdeck-capability"},
+            host="evil.example:4711")
+        cors_cases["foreign-host-preflight"] = {"status": status, "headers": headers}
+        matrix.check("cors.preflight-foreign-host",
+                     "foreign-Host preflight refused before the CORS 204 handler",
+                     "403, no CORS grant",
+                     {"status": status, "acao": headers.get("access-control-allow-origin")},
+                     status == 403 and not headers.get("access-control-allow-origin"))
+
+        # A cross-site preflight must be refused for the same reason.
+        status, headers, _ = engine.http(
+            "/api/stream.mp4?src=front_door", method="OPTIONS",
+            headers={"Origin": app_origin, "Access-Control-Request-Method": "GET",
+                     "Access-Control-Request-Headers": "x-camdeck-capability",
+                     "Sec-Fetch-Site": "cross-site"})
+        cors_cases["cross-site-preflight"] = {"status": status, "headers": headers}
+        matrix.check("cors.preflight-cross-site",
+                     "cross-site preflight refused before the CORS 204 handler",
+                     "403, no CORS grant",
+                     {"status": status, "acao": headers.get("access-control-allow-origin")},
+                     status == 403 and not headers.get("access-control-allow-origin"))
+
+        status, headers, _ = engine.http(
             "/api/stream.mp4?src=front_door", method="OPTIONS",
             headers={"Origin": "http://127.0.0.1:9999"})
+        cors_cases["foreign-origin-preflight"] = {"status": status, "headers": headers}
         matrix.check("cors.preflight-foreign-origin", "foreign-origin preflight blocked",
                      "403", status, status == 403)
+
+        # A plain GET from the pinned origin keeps the exact grant on the response.
+        status, headers, _ = engine.http(
+            "/api/stream.mp4?src=front_door",
+            headers={"Origin": app_origin,
+                     "X-CamDeck-Capability": read_token})
+        cors_cases["pinned-origin-get"] = {"status": status, "headers": headers}
+        matrix.check("cors.get-exact-origin",
+                     "GET from the pinned origin carries the exact ACAO + Vary",
+                     "not 403 and ACAO exact + Vary: Origin",
+                     {"status": status, "acao": headers.get("access-control-allow-origin"),
+                      "vary": headers.get("vary")},
+                     status != 403
+                     and headers.get("access-control-allow-origin") == app_origin
+                     and headers.get("vary") == "Origin")
+        matrix.evidence.write("12_cors_matrix.json", cors_cases,
+                              "CORS / preflight matrix incl. the C10b preflight negatives")
 
         # ---- 7. no config file, immutable stream registry, loopback sockets ---
         after_files = H.tree_hash(engine_dir)
