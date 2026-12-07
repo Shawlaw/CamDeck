@@ -1,0 +1,34 @@
+{
+  "generated_by": "generate_golden_vectors.py",
+  "upstream": "micloud.py:313 (json.dumps separators, ensure_ascii=False)",
+  "vectors": [
+    {
+      "name": "device-list-page1",
+      "data_json": "{\"getVirtualModel\":false,\"getHuamiDevices\":0,\"get_split_device\":false,\"support_smart_home\":true,\"limit\":200}"
+    },
+    {
+      "name": "device-list-page2",
+      "data_json": "{\"getVirtualModel\":false,\"getHuamiDevices\":0,\"get_split_device\":false,\"support_smart_home\":true,\"limit\":200,\"next_start_did\":\"synthetic-did-0002\"}"
+    },
+    {
+      "name": "rpc-set-power",
+      "data_json": "{\"id\":654321,\"method\":\"set_power\",\"params\":[\"on\"]}"
+    },
+    {
+      "name": "rpc-set-motor",
+      "data_json": "{\"id\":123456,\"method\":\"set_motor\",\"params\":[2]}"
+    },
+    {
+      "name": "miot-action",
+      "data_json": "{\"params\":{\"did\":\"synthetic-did-0001\",\"siid\":2,\"aiid\":1,\"in\":[\"on\"]}}"
+    },
+    {
+      "name": "cloud-m3u8",
+      "data_json": "{\"did\":\"synthetic-did-0001\",\"model\":\"chuangmi.camera.ipc019\",\"fileId\":\"synthetic-file-0001\",\"isAlarm\":true,\"videoCodec\":\"H265\"}"
+    },
+    {
+      "name": "unicode-note",
+      "data_json": "{\"note\":\"摄像头 · 双摄\",\"limit\":200}"
+    }
+  ]
+}

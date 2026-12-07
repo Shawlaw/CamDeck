@@ -7,5 +7,43 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Production HTTPS transport (reqwest + rustls with the platform trust store).
+# Tests of this crate run the same transport against a plaintext loopback mock.
+default = ["net-reqwest"]
+net-reqwest = ["dep:reqwest"]
+# Enables test-only helpers re-exported from camdeck-security (in-memory store).
+# Never enable this in a release build.
+test-support = ["camdeck-security/test-support"]
+
 [dependencies]
 camdeck-core = { path = "../core" }
+camdeck-security = { path = "../security" }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time", "sync", "rt", "macros"] }
+sha2 = { workspace = true }
+sha1 = "0.10"
+base64 = { workspace = true }
+url = { workspace = true }
+zeroize = { workspace = true }
+tracing = { workspace = true }
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "http2",
+], optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = [
+    "rt",
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "io-util",
+    "time",
+    "sync",
+] }
+camdeck-security = { path = "../security", features = ["test-support"] }
+tempfile = { workspace = true }

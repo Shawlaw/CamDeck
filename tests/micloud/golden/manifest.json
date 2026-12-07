@@ -1,0 +1,30 @@
+{
+  "generator": "generate_golden_vectors.py",
+  "generator_version": 1,
+  "upstream_file": "micloud.py",
+  "upstream_sha256": "2a2825a1deecd2a8ded99d170f337c79d6d71d3fb05eb86b8e3f3de63a913ac9",
+  "upstream_git_blob": "13d90dc87b36d7bbbe0944a83f52a1d4cc4baa7a",
+  "baseline_commit": "8c5312809f805c6e5caa08323ac07c88eaab0b14",
+  "baseline_tag": "v0.4.4",
+  "python_version": "3.14.3",
+  "note": "Synthetic inputs only. No real account, token, ssecurity or device id.",
+  "hash_normalization": "CRLF normalized to LF before hashing (git autocrlf safe)",
+  "vector_counts": {
+    "rc4": 7,
+    "s_nonce": 4,
+    "nonce": 3,
+    "signature": 12,
+    "signed_requests": 7,
+    "responses": 3,
+    "payloads": 7
+  },
+  "files": {
+    "rc4.json": "65cd7ad7b326af9fb5bdb9c32c20b779aee2a5a1d006b54a83b7adffdf6b6849",
+    "s_nonce.json": "0fcf6e70c2172fa56e9e0731f1fa3cadeee10b63fd34fa75263dcccd47ba6982",
+    "nonce.json": "670f5c18b03efb0571aa870b774036d360dc3f73edf3b5f2a8dd3da8b1b541d8",
+    "signature.json": "ff3ff98372a70a6fcfaa9f711765b6cd9ba6079de8d4557eeb1a1442f3a6faa3",
+    "signed_requests.json": "eeaf3276ae5d1ab4bf560525f1bf0de6c5561324f371e563c4073a166f5c2112",
+    "responses.json": "b6602c27e7bc445d786451dd9405fb565fe67e6f71213dbd6165e7825290d665",
+    "payloads.json": "f54b0b5518cc4d87c98361e1ff72684583bb8f83bcb3b1acaf71c192ae4c11ac"
+  }
+}

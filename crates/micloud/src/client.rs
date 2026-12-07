@@ -1,0 +1,1581 @@
+//! The Xiaomi cloud client: signed requests, token lifecycle, device list and PTZ.
+//!
+//! # Request lifecycle (one signed call)
+//!
+//! ```text
+//!  1. snapshot credentials             ──┐ missing/stale → single-flight refresh
+//!  2. nonce = base64(8B CSPRNG ‖ minutes)
+//!  3. s_nonce = base64(sha256(b64d(ssecurity) ‖ b64d(nonce)))
+//!  4. rc4_hash__ over the plaintext parameters
+//!  5. encrypt every parameter with RC4(s_nonce)
+//!  6. signature over the encrypted parameters
+//!  7. POST form body / GET query, upstream headers and cookies
+//!  8. 200 → decode (plain JSON or RC4)  │ 401 → refresh once, replay once
+//!    429/5xx/transport → bounded retry │ other 4xx → terminal
+//! ```
+//!
+//! # Retry policy
+//!
+//! Only [`ErrorClass::Network`], [`ErrorClass::Timeout`], [`ErrorClass::RateLimited`] and
+//! [`ErrorClass::Server`] are retried, with exponential backoff, optional jitter and an
+//! absolute attempt cap ([`RetryPolicy`]). A `401` is **not** a retry: it triggers at most
+//! one refresh and one replay with the new credential (`micloud.py:343-346`); if the replay
+//! also fails the caller sees [`CloudError::AuthExpired`] and must re-authenticate.
+//!
+//! # Single-flight refresh
+//!
+//! Eight concurrent calls that observe a stale credential must produce **one** refresh
+//! request. The client keeps a `generation` counter: a caller that saw generation _n_
+//! enters the refresh mutex, re-checks the counter, and only the first arrival performs the
+//! HTTP refresh; everyone else returns as soon as the generation moves. The integration
+//! test `eight_concurrent_calls_refresh_once` proves it against the mock server.
+//!
+//! # Cancellation
+//!
+//! Every await point is a plain `tokio` future: dropping the caller's future aborts the
+//! request (no detached task is spawned per request). The in-flight gauge is decremented by
+//! a drop guard, so a cancelled request leaks no accounting state.
+
+use crate::device::{
+    CameraSlot, CloudDevice, DeviceListResponse, DeviceProfileCatalog, expand_dual_lens,
+};
+use crate::error::{CloudError, ErrorClass};
+use crate::http::{EndpointSet, HttpRequest, HttpResponse, HttpTransport, RetryPolicy, Timeouts};
+use crate::region::Region;
+use crate::signing::{
+    HttpMethod, SignedRequest, decode_get_response, decode_post_response, generate_nonce,
+    quote_plus, sign_request,
+};
+use crate::sso::{SsoContext, bound_message};
+use crate::token::{
+    self as token_ops, Clock, Credentials, RefreshSchedule, SystemClock, TokenState,
+};
+use async_trait::async_trait;
+use camdeck_security::SecretStore;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+/// User agent for signed API calls: the Android Mi Home client (`micloud.py:26`).
+pub const USER_AGENT: &str =
+    "Android-7.1.1-1.0.0-ONEPLUS A3010-136-1234567890ABCDEF APP/xiaomi.smarthome APPV/62830";
+
+/// User agent for SSO/QR calls: the iOS Mi Home client (`micloud.py:27`).
+pub const QR_USER_AGENT: &str =
+    "APP/com.xiaomi.mihome APPV/6.0.103 iosPassportSDK/3.9.0 iOS/14.4 miHSTS";
+
+/// Header that tells the cloud which protocol the client speaks (`micloud.py:329`).
+///
+/// The misspelling `protocal` is intentional: it is the header name the official client
+/// sends and must be preserved byte-for-byte.
+pub const CLI_PROTOCOL_HEADER: &str = "x-xiaomi-protocal-flag-cli";
+
+/// Value of [`CLI_PROTOCOL_HEADER`] (`micloud.py:329`).
+pub const CLI_PROTOCOL_VALUE: &str = "PROTOCAL-HTTP2";
+
+/// Header that declares the RC4 encryption scheme (`micloud.py:330`).
+pub const ENCRYPT_HEADER: &str = "MIOT-ENCRYPT-ALGORITHM";
+
+/// Value of [`ENCRYPT_HEADER`] (`micloud.py:330`).
+pub const ENCRYPT_VALUE: &str = "ENCRYPT-RC4";
+
+/// Maximum number of device-list pages fetched (`micloud.py:356`, `range(10)`).
+pub const MAX_DEVICE_LIST_PAGES: usize = 10;
+
+/// Page size requested from `/v2/home/device_list_page` (`micloud.py:362`).
+pub const DEVICE_LIST_PAGE_SIZE: i64 = 200;
+
+/// Configuration for one client instance.
+#[derive(Debug, Clone, Default)]
+pub struct ClientConfig {
+    /// Region whose hosts are used (`micloud.py:29-36`).
+    pub region: Region,
+    /// Connect/overall timeouts.
+    pub timeouts: Timeouts,
+    /// Retry policy for transient classes.
+    pub retry: RetryPolicy,
+    /// Proactive refresh policy.
+    pub refresh: RefreshSchedule,
+}
+
+/// Observable counters used by tests, diagnostics and a future status line.
+#[derive(Debug, Default)]
+pub struct ClientStats {
+    requests: AtomicU64,
+    retries: AtomicU64,
+    refreshes: AtomicU64,
+    refresh_failures: AtomicU64,
+    auth_expired: AtomicU64,
+    inflight: AtomicU64,
+}
+
+/// Point-in-time copy of [`ClientStats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientStatsSnapshot {
+    /// Requests attempted, retries included.
+    pub requests: u64,
+    /// Retry attempts performed.
+    pub retries: u64,
+    /// Successful token refreshes.
+    pub refreshes: u64,
+    /// Failed token refreshes.
+    pub refresh_failures: u64,
+    /// Requests that ended as [`CloudError::AuthExpired`].
+    pub auth_expired: u64,
+    /// Requests currently waiting on the transport.
+    pub inflight: u64,
+}
+
+impl ClientStats {
+    /// Takes a snapshot of every counter.
+    pub fn snapshot(&self) -> ClientStatsSnapshot {
+        ClientStatsSnapshot {
+            requests: self.requests.load(Ordering::Relaxed),
+            retries: self.retries.load(Ordering::Relaxed),
+            refreshes: self.refreshes.load(Ordering::Relaxed),
+            refresh_failures: self.refresh_failures.load(Ordering::Relaxed),
+            auth_expired: self.auth_expired.load(Ordering::Relaxed),
+            inflight: self.inflight.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Decrements the in-flight gauge even when the request future is dropped (cancellation).
+struct InflightGuard {
+    stats: Arc<ClientStats>,
+}
+
+impl InflightGuard {
+    fn new(stats: Arc<ClientStats>) -> Self {
+        stats.inflight.fetch_add(1, Ordering::SeqCst);
+        Self { stats }
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.stats.inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Payload of `POST /v2/home/device_list_page` (`micloud.py:357-365`).
+///
+/// Field order matters: the JSON is signed, so it must serialize exactly like Python's
+/// `json.dumps(payload, separators=(",", ":"))` over the dict literal in upstream order.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceListPageRequest {
+    #[serde(rename = "getVirtualModel")]
+    get_virtual_model: bool,
+    #[serde(rename = "getHuamiDevices")]
+    get_huami_devices: i64,
+    #[serde(rename = "get_split_device")]
+    get_split_device: bool,
+    #[serde(rename = "support_smart_home")]
+    support_smart_home: bool,
+    limit: i64,
+    #[serde(rename = "next_start_did", skip_serializing_if = "Option::is_none")]
+    next_start_did: Option<String>,
+}
+
+impl DeviceListPageRequest {
+    /// Page request; `next_start_did` is only sent from the second page on.
+    pub fn new(next_start_did: Option<String>) -> Self {
+        Self {
+            get_virtual_model: false,
+            get_huami_devices: 0,
+            get_split_device: false,
+            support_smart_home: true,
+            limit: DEVICE_LIST_PAGE_SIZE,
+            next_start_did,
+        }
+    }
+
+    /// Compact JSON exactly as upstream signs it (`micloud.py:313`).
+    pub fn to_json(&self) -> Result<String, CloudError> {
+        serde_json::to_string(self)
+            .map_err(|error| CloudError::Protocol(format!("device list payload: {error}")))
+    }
+}
+
+/// Payload of `POST /home/rpc/{did}` (`micloud.py:377-379`).
+#[derive(Debug, Clone, Serialize)]
+pub struct RpcPayload {
+    /// Request id: `int(time.time() * 1000) % 1000000` upstream.
+    pub id: i64,
+    /// RPC method name (`set_power`, `set_motor`, `motor_control`, …).
+    pub method: String,
+    /// Parameter array; every upstream call site passes an array.
+    pub params: Vec<Value>,
+}
+
+impl RpcPayload {
+    /// Builds an RPC payload.
+    pub fn new(id: i64, method: impl Into<String>, params: Vec<Value>) -> Self {
+        Self {
+            id,
+            method: method.into(),
+            params,
+        }
+    }
+
+    /// Compact JSON exactly as upstream signs it.
+    pub fn to_json(&self) -> Result<String, CloudError> {
+        serde_json::to_string(self)
+            .map_err(|error| CloudError::Protocol(format!("rpc payload: {error}")))
+    }
+}
+
+/// Payload of `POST /miotspec/action` (`micloud.py:401-403`).
+#[derive(Debug, Clone, Serialize)]
+pub struct MiotActionRequest {
+    params: MiotActionParams,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MiotActionParams {
+    did: String,
+    siid: i64,
+    aiid: i64,
+    #[serde(rename = "in")]
+    input: Vec<Value>,
+}
+
+impl MiotActionRequest {
+    /// Builds a MIoT action payload (`{"params":{"did","siid","aiid","in"}}`).
+    pub fn new(did: impl Into<String>, siid: i64, aiid: i64, input: Vec<Value>) -> Self {
+        Self {
+            params: MiotActionParams {
+                did: did.into(),
+                siid,
+                aiid,
+                input,
+            },
+        }
+    }
+
+    /// Compact JSON exactly as upstream signs it.
+    pub fn to_json(&self) -> Result<String, CloudError> {
+        serde_json::to_string(self)
+            .map_err(|error| CloudError::Protocol(format!("miot payload: {error}")))
+    }
+}
+
+/// Payload of `GET /common/app/m3u8` (`micloud.py:525-533`).
+#[derive(Debug, Clone, Serialize)]
+pub struct CloudM3u8Request {
+    did: String,
+    model: String,
+    #[serde(rename = "fileId")]
+    file_id: String,
+    #[serde(rename = "isAlarm")]
+    is_alarm: bool,
+    #[serde(rename = "videoCodec")]
+    video_codec: String,
+}
+
+impl CloudM3u8Request {
+    /// Builds the playlist request; upstream pins `videoCodec` to `H265`.
+    pub fn new(
+        did: impl Into<String>,
+        model: impl Into<String>,
+        file_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            did: did.into(),
+            model: model.into(),
+            file_id: file_id.into(),
+            is_alarm: true,
+            video_codec: "H265".to_string(),
+        }
+    }
+
+    /// Overrides the alarm flag (upstream CLI `--is-alarm`, `micloud.py:611-616`).
+    pub fn with_alarm(mut self, is_alarm: bool) -> Self {
+        self.is_alarm = is_alarm;
+        self
+    }
+
+    /// Compact JSON exactly as upstream signs it.
+    pub fn to_json(&self) -> Result<String, CloudError> {
+        serde_json::to_string(self)
+            .map_err(|error| CloudError::Protocol(format!("m3u8 payload: {error}")))
+    }
+}
+
+/// PTZ direction, encoded as the upstream opcode (`micloud.py:540`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PtzDirection {
+    /// `up` → 0.
+    Up,
+    /// `down` → 1.
+    Down,
+    /// `left` → 2.
+    Left,
+    /// `right` → 3.
+    Right,
+    /// `stop` → 4.
+    Stop,
+}
+
+impl PtzDirection {
+    /// Opcode sent as the sole RPC parameter.
+    pub fn opcode(self) -> i64 {
+        match self {
+            Self::Up => 0,
+            Self::Down => 1,
+            Self::Left => 2,
+            Self::Right => 3,
+            Self::Stop => 4,
+        }
+    }
+
+    /// Parses a direction name with the upstream vocabulary (`up|down|left|right|stop`).
+    pub fn parse(value: &str) -> Result<Self, CloudError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "up" => Ok(Self::Up),
+            "down" => Ok(Self::Down),
+            "left" => Ok(Self::Left),
+            "right" => Ok(Self::Right),
+            "stop" => Ok(Self::Stop),
+            _ => Err(CloudError::NotConfigured("unsupported PTZ direction")),
+        }
+    }
+}
+
+/// The `CloudClient` seam consumed by the rest of the application.
+///
+/// Object-safe on purpose: the desktop shell holds `Arc<dyn CloudClient>`, so tests and
+/// future alternative backends can be substituted without touching callers.
+#[async_trait]
+pub trait CloudClient: Send + Sync {
+    /// Region this client is bound to.
+    fn region(&self) -> Region;
+
+    /// Redacted credential state for the UI.
+    fn token_state(&self) -> TokenState;
+
+    /// Refreshes the service token now, ignoring the proactive horizon.
+    async fn refresh(&self) -> Result<(), CloudError>;
+
+    /// Fetches every page of the device list.
+    async fn device_list(&self) -> Result<Vec<CloudDevice>, CloudError>;
+
+    /// Sends one classic MiIO RPC method whose params are a JSON array.
+    async fn rpc(&self, did: &str, method: &str, params: Vec<Value>) -> Result<Value, CloudError>;
+
+    /// Switches a camera on or off (`set_power`, `micloud.py:397-399`).
+    async fn set_power(&self, did: &str, on: bool) -> Result<(), CloudError>;
+
+    /// Moves the gimbal: `set_motor`, then `motor_control` on a structured rejection
+    /// (`micloud.py:535-553`).
+    async fn ptz_move(&self, did: &str, direction: PtzDirection) -> Result<(), CloudError>;
+
+    /// Sends a MIoT action (`miotspec/action`, `micloud.py:401-403`).
+    async fn miot_action(&self, action: MiotActionRequest) -> Result<Value, CloudError>;
+}
+
+/// Production Xiaomi cloud client.
+pub struct MiCloudClient {
+    transport: Arc<dyn HttpTransport>,
+    endpoints: EndpointSet,
+    config: ClientConfig,
+    clock: Arc<dyn Clock>,
+    credentials: RwLock<Option<Arc<Credentials>>>,
+    store: Option<Arc<dyn SecretStore>>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    generation: AtomicU64,
+    stats: Arc<ClientStats>,
+    catalog: DeviceProfileCatalog,
+    sso: SsoContext,
+}
+
+impl std::fmt::Debug for MiCloudClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MiCloudClient")
+            .field("region", &self.config.region)
+            .field("endpoints", &self.endpoints)
+            .field("has_credentials", &self.credentials_snapshot().is_some())
+            .field("has_store", &self.store.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Builder for [`MiCloudClient`].
+///
+/// Test-only seams ([`Self::endpoints`], [`Self::transport`], [`Self::clock`]) are plain
+/// constructors: a production client is built with [`MiCloudClientBuilder::new`] and cannot
+/// become a test double by accident.
+pub struct MiCloudClientBuilder {
+    endpoints: EndpointSet,
+    transport: Option<Arc<dyn HttpTransport>>,
+    config: ClientConfig,
+    clock: Arc<dyn Clock>,
+    credentials: Option<Credentials>,
+    store: Option<Arc<dyn SecretStore>>,
+    catalog: Option<DeviceProfileCatalog>,
+}
+
+impl Default for MiCloudClientBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MiCloudClientBuilder {
+    /// Builder with production endpoints, the platform transport and the system clock.
+    pub fn new() -> Self {
+        Self {
+            endpoints: EndpointSet::production(),
+            transport: None,
+            config: ClientConfig::default(),
+            clock: Arc::new(SystemClock),
+            credentials: None,
+            store: None,
+            catalog: None,
+        }
+    }
+
+    /// Overrides the endpoint policy (tests pass [`EndpointSet::loopback_test`]).
+    pub fn endpoints(mut self, endpoints: EndpointSet) -> Self {
+        self.endpoints = endpoints;
+        self
+    }
+
+    /// Overrides the transport.
+    pub fn transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.transport = Some(transport);
+        self
+    }
+
+    /// Sets the region.
+    pub fn region(mut self, region: Region) -> Self {
+        self.config.region = region;
+        self
+    }
+
+    /// Sets the timeouts.
+    pub fn timeouts(mut self, timeouts: Timeouts) -> Self {
+        self.config.timeouts = timeouts;
+        self
+    }
+
+    /// Sets the retry policy.
+    pub fn retry(mut self, retry: RetryPolicy) -> Self {
+        self.config.retry = retry;
+        self
+    }
+
+    /// Sets the proactive refresh policy.
+    pub fn refresh_schedule(mut self, schedule: RefreshSchedule) -> Self {
+        self.config.refresh = schedule;
+        self
+    }
+
+    /// Installs an initial credential set.
+    pub fn credentials(mut self, credentials: Credentials) -> Self {
+        self.credentials = Some(credentials);
+        self
+    }
+
+    /// Installs a secret store for persistence and account loading.
+    pub fn secret_store(mut self, store: Arc<dyn SecretStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Installs the shipped device-profile catalog.
+    pub fn device_profiles(mut self, catalog: DeviceProfileCatalog) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    /// Uses a different clock (tests use a manual one).
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Builds the client.
+    pub fn build(self) -> Result<MiCloudClient, CloudError> {
+        let transport = match self.transport {
+            Some(transport) => transport,
+            None => default_transport(self.config.timeouts)?,
+        };
+        let credentials = self.credentials.map(|mut credentials| {
+            credentials = credentials.with_schedule(self.config.refresh);
+            Arc::new(credentials)
+        });
+        let sso = SsoContext::new(
+            transport.clone(),
+            self.endpoints.clone(),
+            self.config.timeouts,
+            self.clock.clone(),
+        );
+        Ok(MiCloudClient {
+            transport,
+            endpoints: self.endpoints,
+            config: self.config,
+            clock: self.clock,
+            credentials: RwLock::new(credentials),
+            store: self.store,
+            refresh_lock: tokio::sync::Mutex::new(()),
+            generation: AtomicU64::new(0),
+            stats: Arc::new(ClientStats::default()),
+            catalog: self.catalog.unwrap_or_default(),
+            sso,
+        })
+    }
+
+    /// Builds a client and loads its credential from the configured secret store.
+    pub async fn build_with_stored_credentials(
+        mut self,
+        user_id: &str,
+    ) -> Result<MiCloudClient, CloudError> {
+        let store = self
+            .store
+            .clone()
+            .ok_or(CloudError::NotConfigured("no secret store is configured"))?;
+        if let Some(credentials) = token_ops::load(store.as_ref(), user_id).await? {
+            self = self.credentials(credentials);
+        }
+        self.build()
+    }
+}
+
+/// Builds the production transport when the crate feature is enabled.
+#[cfg(feature = "net-reqwest")]
+fn default_transport(timeouts: Timeouts) -> Result<Arc<dyn HttpTransport>, CloudError> {
+    Ok(Arc::new(crate::http::ReqwestTransport::new(timeouts)?))
+}
+
+#[cfg(not(feature = "net-reqwest"))]
+fn default_transport(_timeouts: Timeouts) -> Result<Arc<dyn HttpTransport>, CloudError> {
+    Err(CloudError::NotConfigured(
+        "this build has no HTTP transport (enable the net-reqwest feature)",
+    ))
+}
+
+impl MiCloudClient {
+    /// Builder entry point.
+    pub fn builder() -> MiCloudClientBuilder {
+        MiCloudClientBuilder::new()
+    }
+
+    /// Transport in use (diagnostics/tests).
+    pub fn transport(&self) -> &Arc<dyn HttpTransport> {
+        &self.transport
+    }
+
+    /// Endpoint policy in use.
+    pub fn endpoints(&self) -> &EndpointSet {
+        &self.endpoints
+    }
+
+    /// Statistics snapshot.
+    pub fn stats(&self) -> ClientStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Redacted account tag for logs (truncated SHA-256 of the account id).
+    pub fn account_tag(&self) -> Option<String> {
+        let user_id = self.credentials_snapshot()?.user_id().to_string();
+        camdeck_security::AccountId::new(user_id)
+            .ok()
+            .map(|account| account.namespace_tag())
+    }
+
+    fn credentials_snapshot(&self) -> Option<Arc<Credentials>> {
+        self.credentials
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn set_credentials(&self, credentials: Option<Arc<Credentials>>) {
+        *self
+            .credentials
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = credentials;
+    }
+
+    /// Loads (or reloads) the credential for `user_id` from the secret store.
+    pub async fn load_credentials(&self, user_id: &str) -> Result<TokenState, CloudError> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(CloudError::NotConfigured("no secret store is configured"))?;
+        let credentials =
+            token_ops::load(store.as_ref(), user_id)
+                .await?
+                .ok_or(CloudError::NotConfigured(
+                    "no credential stored for this account",
+                ))?;
+        let state = credentials.state(self.clock.now_ms());
+        self.set_credentials(Some(Arc::new(credentials)));
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        Ok(state)
+    }
+
+    /// Installs a credential set (for example straight from a QR login) and persists it.
+    pub async fn install_credentials(&self, credentials: Credentials) -> Result<(), CloudError> {
+        if let Some(store) = &self.store {
+            token_ops::persist(store.as_ref(), &credentials).await?;
+        }
+        self.set_credentials(Some(Arc::new(credentials)));
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Signs out: removes the stored secret and wipes the in-memory credential.
+    ///
+    /// The Xiaomi-side session is **not** revoked by this call; the user must revoke it in
+    /// the Mi Home app (`docs/upstream/credential-flow.md` §7 S8).
+    pub async fn sign_out(&self) -> Result<(), CloudError> {
+        let snapshot = {
+            let mut guard = self
+                .credentials
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let (Some(store), Some(credentials)) = (&self.store, snapshot) {
+            token_ops::delete(store.as_ref(), credentials.user_id()).await?;
+        }
+        Ok(())
+    }
+
+    /// Fetches the device list and derives the UI camera slots.
+    ///
+    /// Cloud-only records default to offline (`server.py:1389`); a caller that has a live
+    /// engine source list passes `true` through
+    /// [`Self::devices_with_online_default`] to match `server.py:1358`.
+    pub async fn devices(&self) -> Result<Vec<CameraSlot>, CloudError> {
+        self.devices_with_online_default(false).await
+    }
+
+    /// Derives camera slots with an explicit online default.
+    pub async fn devices_with_online_default(
+        &self,
+        online_default: bool,
+    ) -> Result<Vec<CameraSlot>, CloudError> {
+        let devices = self.device_list().await?;
+        expand_dual_lens(&self.catalog, &devices, online_default, &BTreeMap::new())
+    }
+
+    /// Fetches one SmartCamera HLS playlist (`GET /common/app/m3u8`, `micloud.py:523-533`).
+    pub async fn cloud_m3u8(
+        &self,
+        did: &str,
+        model: &str,
+        file_id: &str,
+        is_alarm: bool,
+    ) -> Result<String, CloudError> {
+        let request = CloudM3u8Request::new(did, model, file_id).with_alarm(is_alarm);
+        let data_json = request.to_json()?;
+        self.signed_get_text(SignedGetHost::Business, "/common/app/m3u8", &data_json)
+            .await
+    }
+
+    /// Sends a signed `GET` and returns the decoded text (JSON or playlist).
+    pub async fn signed_get_text(
+        &self,
+        host: SignedGetHost,
+        path: &str,
+        data_json: &str,
+    ) -> Result<String, CloudError> {
+        let url = match host {
+            SignedGetHost::Business => self
+                .endpoints
+                .smartcamera_business_url(self.config.region, path),
+            SignedGetHost::Processor => self
+                .endpoints
+                .smartcamera_processor_url(self.config.region, path),
+        };
+        self.signed_call(HttpMethod::Get, &url, path, data_json)
+            .await
+    }
+
+    /// Sends a signed `POST` to the region API and returns the decoded JSON.
+    pub async fn signed_post_json(&self, path: &str, data_json: &str) -> Result<Value, CloudError> {
+        let url = self.endpoints.api_url(self.config.region, path);
+        let text = self
+            .signed_call(HttpMethod::Post, &url, path, data_json)
+            .await?;
+        crate::signing::parse_json(&text)
+    }
+
+    /// Sends one classic RPC payload and validates the response envelope.
+    pub async fn rpc_payload(&self, did: &str, payload: &RpcPayload) -> Result<Value, CloudError> {
+        let data_json = payload.to_json()?;
+        let response = self
+            .signed_post_json(&format!("/home/rpc/{did}"), &data_json)
+            .await?;
+        validate_envelope(&response, &payload.method)?;
+        Ok(response)
+    }
+
+    /// Core signed request loop shared by `POST` and `GET`.
+    async fn signed_call(
+        &self,
+        method: HttpMethod,
+        url: &str,
+        path: &str,
+        data_json: &str,
+    ) -> Result<String, CloudError> {
+        let mut attempt: u32 = 1;
+        let mut refreshed_after_401 = false;
+
+        loop {
+            let (credentials, generation) = self.credentials_for_request().await?;
+            let nonce = generate_nonce(self.clock.now_ms())?;
+            let ssecurity = credentials
+                .expose_ssecurity_b64()
+                .ok_or(CloudError::NotConfigured("credential has no ssecurity"))?;
+            let service_token = credentials
+                .expose_service_token()
+                .map(str::to_string)
+                .ok_or(CloudError::NotConfigured("credential has no serviceToken"))?;
+            let user_id = credentials.user_id().to_string();
+            let signed = sign_request(method, path, ssecurity, &nonce, data_json)?;
+            let request = self.build_request(method, url, &signed, &user_id, &service_token);
+
+            self.stats.requests.fetch_add(1, Ordering::Relaxed);
+            let outcome = self.execute(request).await;
+
+            let error = match outcome {
+                Ok(response) => match response.status {
+                    200..=299 => {
+                        let text = match method {
+                            HttpMethod::Post => {
+                                decode_post_response(&signed.s_nonce, &response.body)?
+                            }
+                            HttpMethod::Get => {
+                                decode_get_response(&signed.s_nonce, &response.body)?
+                            }
+                        };
+                        return Ok(text);
+                    }
+                    401 => {
+                        if refreshed_after_401 || !credentials.has_pass_token() {
+                            self.stats.auth_expired.fetch_add(1, Ordering::Relaxed);
+                            return Err(CloudError::AuthExpired);
+                        }
+                        // One refresh, then replay with the new credential. This is
+                        // re-authentication, not a retry: it does not consume an attempt.
+                        match self.refresh_single_flight(generation).await {
+                            Ok(()) => {
+                                refreshed_after_401 = true;
+                                continue;
+                            }
+                            Err(refresh_error) => {
+                                self.stats.auth_expired.fetch_add(1, Ordering::Relaxed);
+                                return Err(refresh_error);
+                            }
+                        }
+                    }
+                    403 => return Err(CloudError::PermissionDenied),
+                    429 => CloudError::RateLimited {
+                        retry_after: response.retry_after(),
+                    },
+                    500..=599 => CloudError::Server {
+                        status: response.status,
+                    },
+                    status => return Err(CloudError::Client { status }),
+                },
+                Err(error) => {
+                    if !error.is_retryable() {
+                        return Err(error);
+                    }
+                    error
+                }
+            };
+
+            if attempt >= self.config.retry.max_attempts.max(1) {
+                return Err(error);
+            }
+            attempt += 1;
+            self.stats.retries.fetch_add(1, Ordering::Relaxed);
+            let delay = self
+                .config
+                .retry
+                .delay_with_retry_after(attempt, error.retry_after());
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// Builds the wire request with the upstream headers and cookies
+    /// (`micloud.py:325-337`, `:421-432`).
+    fn build_request(
+        &self,
+        method: HttpMethod,
+        url: &str,
+        signed: &SignedRequest,
+        user_id: &str,
+        service_token: &str,
+    ) -> HttpRequest {
+        let cookie = format!(
+            "userId={user_id}; yetAnotherServiceToken={service_token}; \
+             serviceToken={service_token}; locale=zh_CN; timezone=GMT+08:00; \
+             is_daylight=0; dst_offset=0; channel=MI_APP_STORE"
+        );
+        let request = HttpRequest::new(method, url)
+            .with_header("user-agent", USER_AGENT)
+            .with_header("accept-encoding", "identity")
+            .with_header(CLI_PROTOCOL_HEADER, CLI_PROTOCOL_VALUE)
+            .with_header(ENCRYPT_HEADER, ENCRYPT_VALUE)
+            .with_header("cookie", cookie);
+        match method {
+            HttpMethod::Post => request
+                .with_header("content-type", "application/x-www-form-urlencoded")
+                .with_form_body(signed.body.clone()),
+            HttpMethod::Get => HttpRequest {
+                url: format!("{url}?{}", signed.query),
+                ..request
+            },
+        }
+    }
+
+    /// Executes one HTTP request with the overall deadline applied.
+    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, CloudError> {
+        let _guard = InflightGuard::new(self.stats.clone());
+        let deadline = self
+            .config
+            .timeouts
+            .request
+            .saturating_add(std::time::Duration::from_millis(250));
+        match tokio::time::timeout(deadline, self.transport.execute(request)).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(error)) => Err(error.into_cloud_error()),
+            Err(_) => Err(CloudError::Timeout),
+        }
+    }
+
+    /// Returns a usable credential, refreshing proactively when due.
+    async fn credentials_for_request(&self) -> Result<(Arc<Credentials>, u64), CloudError> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let credentials = self
+            .credentials_snapshot()
+            .ok_or(CloudError::NotConfigured("no account credential is loaded"))?;
+        let now = self.clock.now_ms();
+        if !credentials.needs_refresh(now) {
+            return Ok((credentials, generation));
+        }
+        // Proactive refresh: best effort while the credential is still usable, mandatory
+        // when it is not (the upstream "client built with only a passToken" path,
+        // `server.py:1475-1479`).
+        match self.refresh_single_flight(generation).await {
+            Ok(()) => {
+                let refreshed = self
+                    .credentials_snapshot()
+                    .ok_or(CloudError::NotConfigured(
+                        "credential disappeared during refresh",
+                    ))?;
+                if !refreshed.is_usable() {
+                    return Err(CloudError::AuthExpired);
+                }
+                Ok((refreshed, self.generation.load(Ordering::SeqCst)))
+            }
+            Err(error) => {
+                if credentials.is_usable() {
+                    // A transient SSO outage must not break an otherwise working session;
+                    // a genuine expiry still surfaces as AuthExpired on the 401 path.
+                    Ok((credentials, generation))
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// Refreshes the credential once, even when many callers race.
+    ///
+    /// Returns `Ok(())` when the credential at `observed_generation` has already been
+    /// replaced, so concurrent callers only wait for the winner instead of refreshing again.
+    async fn refresh_single_flight(&self, observed_generation: u64) -> Result<(), CloudError> {
+        if self.generation.load(Ordering::SeqCst) != observed_generation {
+            return Ok(());
+        }
+        let _guard = self.refresh_lock.lock().await;
+        if self.generation.load(Ordering::SeqCst) != observed_generation {
+            return Ok(());
+        }
+        let credentials = self
+            .credentials_snapshot()
+            .ok_or(CloudError::NotConfigured("no account credential is loaded"))?;
+        match self.perform_refresh(&credentials).await {
+            Ok(refreshed) => {
+                if let Some(store) = &self.store
+                    && let Err(error) = token_ops::persist(store.as_ref(), &refreshed).await
+                {
+                    // Fail closed: do not keep an in-memory token the next start cannot
+                    // reload from the secret store.
+                    self.stats.refresh_failures.fetch_add(1, Ordering::Relaxed);
+                    return Err(error);
+                }
+                self.set_credentials(Some(Arc::new(refreshed)));
+                self.generation.fetch_add(1, Ordering::SeqCst);
+                self.stats.refreshes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(error) => {
+                self.stats.refresh_failures.fetch_add(1, Ordering::Relaxed);
+                Err(error)
+            }
+        }
+    }
+
+    /// Calls the SSO refresh endpoint and returns the new credential set.
+    ///
+    /// Mirrors `micloud.py:260-296`: cookie-authenticated `GET pass/serviceLogin`, follow
+    /// `location`, read the `serviceToken` cookie, keep `ssecurity` if the server omits it.
+    async fn perform_refresh(&self, credentials: &Credentials) -> Result<Credentials, CloudError> {
+        let user_id = credentials.user_id().to_string();
+        let pass_token = credentials
+            .expose_pass_token()
+            .ok_or(CloudError::NotConfigured("no passToken to refresh with"))?
+            .to_string();
+        let url = format!(
+            "{}?sid=xiaomiio&_json=true&passive=true&hidden=false&userId={}",
+            self.sso.service_login_url(),
+            quote_plus(&user_id)
+        );
+        let cookie = format!("userId={user_id}; passToken={pass_token}");
+        let (json, _response) = self
+            .sso
+            .get_json(&url, QR_USER_AGENT, Some(&cookie))
+            .await?;
+        if json.code() != 0 {
+            return Err(CloudError::InvalidCredentials {
+                code: Some(json.code()),
+            });
+        }
+        let location = json
+            .str_field("location")
+            .ok_or_else(|| CloudError::Protocol("refresh response has no location".into()))?
+            .to_string();
+        let mut jar = crate::http::CookieJar::new();
+        self.sso
+            .get_following(&location, QR_USER_AGENT, &mut jar)
+            .await?;
+        let service_token = jar
+            .get("serviceToken")
+            .map(str::to_string)
+            .ok_or(CloudError::AuthExpired)?;
+        let ssecurity = json
+            .str_field("ssecurity")
+            .map(str::to_string)
+            .or_else(|| credentials.expose_ssecurity_b64().map(str::to_string))
+            .ok_or_else(|| CloudError::Protocol("refresh response has no ssecurity".into()))?;
+        Credentials::from_login(
+            user_id,
+            Some(pass_token.as_str()),
+            Some(service_token.as_str()),
+            &ssecurity,
+            self.clock.now_ms(),
+        )
+        .map(|credentials| credentials.with_schedule(self.config.refresh))
+    }
+
+    /// Sends one classic RPC whose params are a JSON array.
+    async fn rpc_array(
+        &self,
+        did: &str,
+        method: &str,
+        params: Vec<Value>,
+    ) -> Result<Value, CloudError> {
+        let payload = RpcPayload::new(self.clock.now_ms().rem_euclid(1_000_000), method, params);
+        self.rpc_payload(did, &payload).await
+    }
+
+    /// PTZ with the upstream fallback chain (`micloud.py:535-553`).
+    async fn ptz_move_impl(&self, did: &str, direction: PtzDirection) -> Result<(), CloudError> {
+        let params = vec![Value::from(direction.opcode())];
+        match self.rpc_array(did, "set_motor", params.clone()).await {
+            Ok(_) => Ok(()),
+            Err(first_error) if is_structured_rejection(&first_error) => {
+                // Only a structured cloud/device rejection falls back; a transport error
+                // must propagate (`micloud.py:546-553`).
+                match self.rpc_array(did, "motor_control", params).await {
+                    Ok(_) => Ok(()),
+                    Err(second_error) => Err(CloudError::DeviceRejected {
+                        code: 0,
+                        message: bound_message(&format!(
+                            "set_motor rejected ({}); motor_control rejected ({})",
+                            first_error.class(),
+                            second_error.class()
+                        )),
+                    }),
+                }
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+/// Whether an error is a structured cloud/device rejection (the only PTZ fallback trigger).
+fn is_structured_rejection(error: &CloudError) -> bool {
+    matches!(error.class(), ErrorClass::Rejected)
+}
+
+/// Validates a cloud response envelope (`micloud.py:382-395`).
+///
+/// Checks the top-level `code`, the top-level `error` field and the nested
+/// `result.code`/`result.error`, which is exactly what `_validate_rpc_response` unwraps.
+pub fn validate_envelope(value: &Value, action: &str) -> Result<(), CloudError> {
+    let Some(object) = value.as_object() else {
+        return Err(CloudError::Protocol(format!(
+            "{action}: response is not an object"
+        )));
+    };
+    if let Some(code) = object.get("code").and_then(Value::as_i64)
+        && code != 0
+    {
+        return Err(CloudError::Rejected {
+            code,
+            message: value_message(value),
+        });
+    }
+    if let Some(error) = object.get("error").filter(|error| is_truthy(error)) {
+        return Err(CloudError::DeviceRejected {
+            code: 0,
+            message: bound_message(&format!("{action}: {error}")),
+        });
+    }
+    if let Some(result) = object.get("result").filter(|result| result.is_object()) {
+        if let Some(inner_code) = result.get("code").and_then(Value::as_i64)
+            && inner_code != 0
+        {
+            return Err(CloudError::DeviceRejected {
+                code: inner_code,
+                message: value_message(result),
+            });
+        }
+        if let Some(inner_error) = result.get("error").filter(|error| is_truthy(error)) {
+            return Err(CloudError::DeviceRejected {
+                code: 0,
+                message: bound_message(&format!("{action}: {inner_error}")),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_i64().map(|int| int != 0).unwrap_or(true),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }
+}
+
+fn value_message(value: &Value) -> String {
+    for key in ["message", "desc", "error", "description"] {
+        if let Some(text) = value.get(key).and_then(Value::as_str) {
+            return bound_message(text);
+        }
+    }
+    String::new()
+}
+
+#[async_trait]
+impl CloudClient for MiCloudClient {
+    fn region(&self) -> Region {
+        self.config.region
+    }
+
+    fn token_state(&self) -> TokenState {
+        match self.credentials_snapshot() {
+            Some(credentials) => credentials.state(self.clock.now_ms()),
+            None => TokenState {
+                has_service_token: false,
+                has_pass_token: false,
+                has_ssecurity: false,
+                issued_at_ms: 0,
+                refresh_due_in_ms: None,
+            },
+        }
+    }
+
+    async fn refresh(&self) -> Result<(), CloudError> {
+        self.refresh_single_flight(self.generation.load(Ordering::SeqCst))
+            .await
+    }
+
+    async fn device_list(&self) -> Result<Vec<CloudDevice>, CloudError> {
+        let mut devices = Vec::new();
+        let mut next_start_did: Option<String> = None;
+        for _ in 0..MAX_DEVICE_LIST_PAGES {
+            let page_request = DeviceListPageRequest::new(next_start_did.clone());
+            let data_json = page_request.to_json()?;
+            let response = self
+                .signed_post_json("/v2/home/device_list_page", &data_json)
+                .await?;
+            validate_envelope(&response, "device_list")?;
+            let page: DeviceListResponse = serde_json::from_value(response)
+                .map_err(|error| CloudError::Protocol(format!("device list response: {error}")))?;
+            let result = page.result.unwrap_or_default();
+            devices.extend(result.list);
+            if !result.has_more.unwrap_or(false) {
+                break;
+            }
+            next_start_did = result.next_start_did.filter(|cursor| !cursor.is_empty());
+            if next_start_did.is_none() {
+                break;
+            }
+        }
+        Ok(devices)
+    }
+
+    async fn rpc(&self, did: &str, method: &str, params: Vec<Value>) -> Result<Value, CloudError> {
+        self.rpc_array(did, method, params).await
+    }
+
+    async fn set_power(&self, did: &str, on: bool) -> Result<(), CloudError> {
+        let params = vec![Value::from(if on { "on" } else { "off" })];
+        self.rpc_array(did, "set_power", params).await.map(|_| ())
+    }
+
+    async fn ptz_move(&self, did: &str, direction: PtzDirection) -> Result<(), CloudError> {
+        self.ptz_move_impl(did, direction).await
+    }
+
+    async fn miot_action(&self, action: MiotActionRequest) -> Result<Value, CloudError> {
+        let data_json = action.to_json()?;
+        let response = self
+            .signed_post_json("/miotspec/action", &data_json)
+            .await?;
+        validate_envelope(&response, "miot_action")?;
+        Ok(response)
+    }
+}
+
+/// Host a signed `GET` is addressed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedGetHost {
+    /// `business.smartcamera.api.io.mi.com` (event list, m3u8; `micloud.py:456-458`).
+    Business,
+    /// `processor.smartcamera.api.io.mi.com` (event thumbnails; `events.go` C12).
+    Processor,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::{HttpResponse, TransportError, TransportErrorKind};
+    use crate::test_support::{ManualClock, ScriptedResponse, ScriptedTransport};
+
+    #[tokio::test]
+    async fn proactively_refreshes_when_the_schedule_is_due() {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let new_ssecurity = crate::signing::base64_encode(b"fresh-ssecurity-value");
+        let refresh_body = format!(
+            r#"{{"code":0,"ssecurity":"{new_ssecurity}","location":"http://127.0.0.1:9/sso/loc"}}"#
+        );
+        let transport = ScriptedTransport::new(vec![
+            ok_json(&refresh_body),
+            ScriptedResponse::Response(HttpResponse::new(
+                200,
+                vec![("set-cookie".into(), "serviceToken=fresh; Path=/".into())],
+                b"{}".to_vec(),
+            )),
+            ok_json(r#"{"code":0,"result":{"list":[],"has_more":false}}"#),
+        ]);
+        let credentials = credentials(&clock);
+        let client = MiCloudClient::builder()
+            .endpoints(EndpointSet::loopback_test("http://127.0.0.1:9").expect("test endpoints"))
+            .transport(transport.clone())
+            .clock(clock.clone())
+            .credentials(credentials)
+            .refresh_schedule(RefreshSchedule::after(std::time::Duration::from_secs(60)))
+            .build()
+            .expect("client");
+        assert_eq!(
+            client.token_state().refresh_due_in_ms,
+            Some(60_000),
+            "the schedule is recorded on the credential"
+        );
+        clock.advance(61_000);
+        let devices = client.device_list().await.expect("device list");
+        assert!(devices.is_empty());
+        let stats = client.stats();
+        assert_eq!(
+            stats.refreshes, 1,
+            "proactive refresh happened exactly once"
+        );
+        assert_eq!(
+            stats.requests, 1,
+            "SSO requests are not counted as API requests; only the device-list POST is"
+        );
+        assert_eq!(stats.refresh_failures, 0);
+    }
+
+    fn credentials(clock: &ManualClock) -> Credentials {
+        Credentials::from_login(
+            "1234567890",
+            Some("synthetic-pass-token"),
+            Some("synthetic-service-token"),
+            "c3ludGhldGljLXNzZWN1cml0eQ==",
+            clock.now_ms(),
+        )
+        .expect("credentials")
+    }
+
+    fn ok_json(body: &str) -> ScriptedResponse {
+        ScriptedResponse::Response(HttpResponse::new(
+            200,
+            vec![("content-type".into(), "application/json".into())],
+            body.as_bytes().to_vec(),
+        ))
+    }
+
+    fn status(code: u16) -> ScriptedResponse {
+        ScriptedResponse::Response(HttpResponse::new(code, Vec::new(), Vec::new()))
+    }
+
+    fn transport_error(kind: TransportErrorKind) -> ScriptedResponse {
+        ScriptedResponse::Error(TransportError::new(kind, "synthetic failure"))
+    }
+
+    #[test]
+    fn device_list_payload_matches_upstream_json() {
+        let first = serde_json::to_string(&DeviceListPageRequest::new(None)).expect("json");
+        assert_eq!(
+            first,
+            r#"{"getVirtualModel":false,"getHuamiDevices":0,"get_split_device":false,"support_smart_home":true,"limit":200}"#
+        );
+        let second =
+            serde_json::to_string(&DeviceListPageRequest::new(Some("did-9".into()))).expect("json");
+        assert!(
+            second.ends_with(r#","limit":200,"next_start_did":"did-9"}"#),
+            "{second}"
+        );
+    }
+
+    #[test]
+    fn miot_action_payload_matches_upstream_field_order() {
+        let action = MiotActionRequest::new("did-1", 2, 1, vec![serde_json::json!("on")]);
+        let json = serde_json::to_string(&action).expect("json");
+        assert_eq!(
+            json,
+            r#"{"params":{"did":"did-1","siid":2,"aiid":1,"in":["on"]}}"#
+        );
+    }
+
+    #[test]
+    fn m3u8_payload_matches_upstream_field_order() {
+        let request = CloudM3u8Request::new("did-1", "chuangmi.camera.ipc019", "file-1");
+        let json = serde_json::to_string(&request).expect("json");
+        assert_eq!(
+            json,
+            r#"{"did":"did-1","model":"chuangmi.camera.ipc019","fileId":"file-1","isAlarm":true,"videoCodec":"H265"}"#
+        );
+    }
+
+    #[test]
+    fn ptz_direction_encodes_upstream_opcodes() {
+        assert_eq!(PtzDirection::Up.opcode(), 0);
+        assert_eq!(PtzDirection::Down.opcode(), 1);
+        assert_eq!(PtzDirection::Left.opcode(), 2);
+        assert_eq!(PtzDirection::Right.opcode(), 3);
+        assert_eq!(PtzDirection::Stop.opcode(), 4);
+        assert_eq!(PtzDirection::parse("UP").expect("parse"), PtzDirection::Up);
+        assert_eq!(
+            PtzDirection::parse(" stop ").expect("parse"),
+            PtzDirection::Stop
+        );
+        assert!(PtzDirection::parse("sideways").is_err());
+    }
+
+    #[test]
+    fn protocol_constants_keep_the_upstream_typo() {
+        assert_eq!(CLI_PROTOCOL_HEADER, "x-xiaomi-protocal-flag-cli");
+        assert_eq!(CLI_PROTOCOL_VALUE, "PROTOCAL-HTTP2");
+        assert_eq!(ENCRYPT_HEADER, "MIOT-ENCRYPT-ALGORITHM");
+        assert_eq!(ENCRYPT_VALUE, "ENCRYPT-RC4");
+        assert!(USER_AGENT.contains("xiaomi.smarthome"));
+        assert!(QR_USER_AGENT.contains("com.xiaomi.mihome"));
+    }
+
+    #[test]
+    fn envelope_validation_classifies_cloud_and_device_rejections() {
+        let ok = serde_json::json!({"code": 0, "result": {"list": []}});
+        validate_envelope(&ok, "device_list").expect("ok");
+
+        let rejected = serde_json::json!({"code": 70016, "message": "denied"});
+        let error = validate_envelope(&rejected, "device_list").expect_err("rejected");
+        assert!(matches!(error, CloudError::Rejected { code: 70016, .. }));
+
+        let device_rejected =
+            serde_json::json!({"code": 0, "result": {"code": 3, "message": "motor"}});
+        let error = validate_envelope(&device_rejected, "ptz").expect_err("device rejected");
+        assert!(matches!(error, CloudError::DeviceRejected { code: 3, .. }));
+
+        let not_object = serde_json::json!([1, 2]);
+        assert!(validate_envelope(&not_object, "x").is_err());
+    }
+
+    #[test]
+    fn stats_snapshot_is_readable() {
+        let stats = ClientStats::default();
+        stats.requests.fetch_add(3, Ordering::Relaxed);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.requests, 3);
+        assert_eq!(snapshot.inflight, 0);
+    }
+
+    #[tokio::test]
+    async fn retries_server_errors_only_up_to_the_cap() {
+        let transport = ScriptedTransport::new(vec![
+            status(503),
+            status(500),
+            ok_json(r#"{"code":0,"result":{"list":[]}}"#),
+        ]);
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let client = MiCloudClient::builder()
+            .endpoints(EndpointSet::loopback_test("http://127.0.0.1:9").expect("test"))
+            .transport(transport.clone())
+            .clock(clock.clone())
+            .retry(RetryPolicy {
+                max_attempts: 3,
+                base_delay: std::time::Duration::from_millis(1),
+                max_delay: std::time::Duration::from_millis(2),
+                jitter: false,
+            })
+            .credentials(credentials(&clock))
+            .build()
+            .expect("client");
+        let devices = client.device_list().await.expect("third attempt wins");
+        assert!(devices.is_empty());
+        let stats = client.stats();
+        assert_eq!(stats.requests, 3);
+        assert_eq!(stats.retries, 2);
+        assert_eq!(transport.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_client_errors() {
+        let transport = ScriptedTransport::new(vec![status(400), status(500)]);
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let client = client_with_credentials(transport.clone(), clock);
+        let error = client.device_list().await.expect_err("400 is terminal");
+        assert_eq!(error.class(), ErrorClass::Client);
+        assert_eq!(client.stats().requests, 1);
+        assert_eq!(transport.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_auth_failures_without_a_refresh_token() {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let credentials = Credentials::from_login(
+            "42",
+            None,
+            Some("synthetic-service-token"),
+            "c3ludGhldGljLXNzZWN1cml0eQ==",
+            clock.now_ms(),
+        )
+        .expect("credentials");
+        let transport = ScriptedTransport::new(vec![status(401)]);
+        let client = MiCloudClient::builder()
+            .endpoints(EndpointSet::loopback_test("http://127.0.0.1:9").expect("test"))
+            .transport(transport.clone())
+            .clock(clock)
+            .retry(RetryPolicy::single_attempt())
+            .credentials(credentials)
+            .build()
+            .expect("client");
+        let error = client.device_list().await.expect_err("terminal");
+        assert_eq!(error.class(), ErrorClass::AuthExpired);
+        assert_eq!(client.stats().requests, 1);
+        assert_eq!(client.stats().auth_expired, 1);
+    }
+
+    #[tokio::test]
+    async fn refresh_flows_through_service_login_and_location() {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let transport = ScriptedTransport::new(vec![
+            ok_json(
+                r#"{"code":0,"ssecurity":"bmV3LXNzZWNyaXR5","location":"http://127.0.0.1:9/sso/loc"}"#,
+            ),
+            ScriptedResponse::Response(HttpResponse::new(
+                200,
+                vec![(
+                    "set-cookie".into(),
+                    "serviceToken=new-service-token; Path=/".into(),
+                )],
+                b"{}".to_vec(),
+            )),
+        ]);
+        let client = MiCloudClient::builder()
+            .endpoints(EndpointSet::loopback_test("http://127.0.0.1:9").expect("test"))
+            .transport(transport.clone())
+            .clock(clock.clone())
+            .credentials(credentials(&clock))
+            .build()
+            .expect("client");
+        client.refresh().await.expect("refresh");
+        assert_eq!(client.stats().refreshes, 1);
+        assert!(client.token_state().has_service_token);
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0].url.contains("/sso/pass/serviceLogin"),
+            "{:?}",
+            requests[0].url
+        );
+        assert_eq!(
+            requests[0].header("cookie"),
+            Some("userId=1234567890; passToken=synthetic-pass-token")
+        );
+        assert!(requests[1].url.ends_with("/sso/loc"));
+    }
+
+    #[tokio::test]
+    async fn ptz_falls_back_to_motor_control_only_on_structured_rejection() {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let structured = ok_json(r#"{"code":0,"result":{"code":5,"message":"unsupported"}}"#);
+        let success = ok_json(r#"{"code":0,"result":{"code":0}}"#);
+        let transport = ScriptedTransport::new(vec![structured, success]);
+        let client = client_with_credentials(transport.clone(), clock.clone());
+        client
+            .ptz_move("did-1", PtzDirection::Left)
+            .await
+            .expect("fallback succeeds");
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2, "set_motor then motor_control");
+        assert!(requests[0].url.contains("/home/rpc/did-1"));
+        let body = String::from_utf8(requests[0].body.clone()).expect("body");
+        assert!(body.contains("data="), "{body}");
+
+        // Transport errors must not trigger the fallback; the same request is retried by
+        // the retry policy instead (3 attempts, no `motor_control`).
+        let transport = ScriptedTransport::new(vec![transport_error(TransportErrorKind::Network)]);
+        let client = client_with_credentials(transport.clone(), clock);
+        let error = client
+            .ptz_move("did-1", PtzDirection::Left)
+            .await
+            .expect_err("transport error propagates");
+        assert_eq!(error.class(), ErrorClass::Network);
+        assert_eq!(
+            transport.requests().len(),
+            3,
+            "retried, not switched to motor_control"
+        );
+        assert_eq!(client.stats().retries, 2);
+    }
+
+    #[tokio::test]
+    async fn ptz_reports_a_combined_error_when_both_methods_are_rejected() {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let transport = ScriptedTransport::new(vec![
+            ok_json(r#"{"code":0,"result":{"code":5,"message":"no set_motor"}}"#),
+            ok_json(r#"{"code":0,"result":{"code":6,"message":"no motor_control"}}"#),
+        ]);
+        let client = client_with_credentials(transport.clone(), clock);
+        let error = client
+            .ptz_move("did-1", PtzDirection::Up)
+            .await
+            .expect_err("both rejected");
+        assert!(matches!(error, CloudError::DeviceRejected { .. }));
+        assert_eq!(transport.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn set_power_encodes_on_off() {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let transport = ScriptedTransport::new(vec![
+            ok_json(r#"{"code":0,"result":{}}"#),
+            ok_json(r#"{"code":0,"result":{}}"#),
+        ]);
+        let client = client_with_credentials(transport.clone(), clock);
+        client.set_power("did-1", true).await.expect("on");
+        client.set_power("did-1", false).await.expect("off");
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            let body = String::from_utf8(request.body.clone()).expect("body");
+            assert!(body.contains("data="), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn paginates_the_device_list_until_has_more_is_false() {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let page_one = ok_json(
+            r#"{"code":0,"result":{"list":[{"did":"d1","name":"One","model":"chuangmi.camera.ipc019"}],"has_more":true,"next_start_did":"d1"}}"#,
+        );
+        let page_two = ok_json(
+            r#"{"code":0,"result":{"list":[{"did":"d2","name":"Two","model":"mijia.camera.v1"}],"has_more":false}}"#,
+        );
+        let transport = ScriptedTransport::new(vec![page_one, page_two]);
+        let client = client_with_credentials(transport.clone(), clock);
+        let devices = client.device_list().await.expect("pages");
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[1].did, "d2");
+        assert_eq!(transport.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn signed_get_decodes_a_plain_playlist() {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let playlist = "#EXTM3U\n#EXTINF:2,\nseg.mp4\n";
+        let transport = ScriptedTransport::new(vec![ScriptedResponse::Response(
+            HttpResponse::new(200, Vec::new(), playlist.as_bytes().to_vec()),
+        )]);
+        let client = client_with_credentials(transport.clone(), clock);
+        let text = client
+            .cloud_m3u8("did-1", "chuangmi.camera.ipc019", "file-1", true)
+            .await
+            .expect("playlist");
+        // The decoder trims ASCII whitespace exactly like Python `str.strip()`
+        // (`micloud.py:341`).
+        assert_eq!(text, playlist.trim_end());
+        let request = transport.requests().remove(0);
+        assert_eq!(request.method, HttpMethod::Get);
+        assert!(request.url.contains("/common/app/m3u8?"), "{}", request.url);
+        assert!(request.body.is_empty());
+        assert_eq!(request.header(ENCRYPT_HEADER), Some(ENCRYPT_VALUE));
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_leaves_no_inflight_state() {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let transport = ScriptedTransport::new(vec![ScriptedResponse::Never]);
+        let client = Arc::new(client_with_credentials(transport, clock));
+        let pending = {
+            let client = client.clone();
+            tokio::spawn(async move { client.device_list().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(client.stats().inflight, 1);
+        pending.abort();
+        let _ = pending.await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(client.stats().inflight, 0);
+    }
+
+    fn client_with_credentials(
+        transport: Arc<ScriptedTransport>,
+        clock: Arc<ManualClock>,
+    ) -> MiCloudClient {
+        let credentials = credentials(&clock);
+        MiCloudClient::builder()
+            .endpoints(EndpointSet::loopback_test("http://127.0.0.1:9").expect("test endpoints"))
+            .transport(transport)
+            .clock(clock)
+            .retry(RetryPolicy {
+                max_attempts: 3,
+                base_delay: std::time::Duration::from_millis(1),
+                max_delay: std::time::Duration::from_millis(2),
+                jitter: false,
+            })
+            .credentials(credentials)
+            .build()
+            .expect("client")
+    }
+}

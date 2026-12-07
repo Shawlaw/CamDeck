@@ -1,0 +1,30 @@
+{
+  "generated_by": "generate_golden_vectors.py",
+  "upstream": "micloud.py:79-83",
+  "vectors": [
+    {
+      "name": "snonce-0",
+      "ssecurity_b64": "Y2FtZGVjay1jMDYtc3ludGhldGljLXNzZWN1cml0eS0wMDAx",
+      "nonce_b64": "wY2UAN0UcGUBuoFA",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8="
+    },
+    {
+      "name": "snonce-1",
+      "ssecurity_b64": "Y2FtZGVjay1jMDYtc3ludGhldGljLXNzZWN1cml0eS0wMDAyLXdpdGgtbG9uZ2VyLWJvZHk=",
+      "nonce_b64": "81bcf/fgizsBuoFB",
+      "s_nonce_b64": "sbWYoKxm4ShfGz9mS+p80yNyJ/uNrf5DK8rk9vpdqag="
+    },
+    {
+      "name": "snonce-2",
+      "ssecurity_b64": "Y2FtZGVjay1jMDYtc3ludGhldGljLXNzZWN1cml0eS0wMDAx",
+      "nonce_b64": "81bcf/fgizsBuoFB",
+      "s_nonce_b64": "gDu/NNhYtDT5mBwLVmIzBECZ/1bUMdB9jpwPAWj40oA="
+    },
+    {
+      "name": "snonce-3",
+      "ssecurity_b64": "eA==",
+      "nonce_b64": "eQ==",
+      "s_nonce_b64": "dppObQADGJx+lsXZt+gQoNEcOhKDJSfslLD4bSd/Uco="
+    }
+  ]
+}

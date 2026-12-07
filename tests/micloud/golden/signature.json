@@ -1,0 +1,218 @@
+{
+  "generated_by": "generate_golden_vectors.py",
+  "upstream": "micloud.py:86-92",
+  "vectors": [
+    {
+      "name": "data-only-post",
+      "method": "POST",
+      "uri": "/v2/home/device_list_page",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=",
+      "params": [
+        [
+          "data",
+          "{\"limit\":200}"
+        ]
+      ],
+      "signature_b64": "T+7hy9HARJT21XsNK+g7UvDdfAw="
+    },
+    {
+      "name": "data-only-get",
+      "method": "GET",
+      "uri": "/common/app/m3u8",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=",
+      "params": [
+        [
+          "data",
+          "{\"limit\":200}"
+        ]
+      ],
+      "signature_b64": "s7vJZ2EVsHcsEusmbzBl5rULHGc="
+    },
+    {
+      "name": "sorted-vs-insertion-post",
+      "method": "POST",
+      "uri": "/v2/home/device_list_page",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=",
+      "params": [
+        [
+          "z",
+          "last"
+        ],
+        [
+          "a",
+          "first"
+        ],
+        [
+          "m",
+          "middle"
+        ],
+        [
+          "data",
+          "{}"
+        ]
+      ],
+      "signature_b64": "68EHtZ6BuNZmCeJY7nZBF/JaXz8="
+    },
+    {
+      "name": "sorted-vs-insertion-get",
+      "method": "GET",
+      "uri": "/common/app/m3u8",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=",
+      "params": [
+        [
+          "z",
+          "last"
+        ],
+        [
+          "a",
+          "first"
+        ],
+        [
+          "m",
+          "middle"
+        ],
+        [
+          "data",
+          "{}"
+        ]
+      ],
+      "signature_b64": "7kD2RgEJcCTLdVMcjbI1yJYYpMM="
+    },
+    {
+      "name": "encrypted-shape-post",
+      "method": "POST",
+      "uri": "/v2/home/device_list_page",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=",
+      "params": [
+        [
+          "data",
+          "Y2lwaGVyLWRhdGE="
+        ],
+        [
+          "rc4_hash__",
+          "Y2lwaGVyLWhhc2g="
+        ]
+      ],
+      "signature_b64": "OvJAIshRhGP034tsPs/rOFI5SGg="
+    },
+    {
+      "name": "encrypted-shape-get",
+      "method": "GET",
+      "uri": "/common/app/m3u8",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=",
+      "params": [
+        [
+          "data",
+          "Y2lwaGVyLWRhdGE="
+        ],
+        [
+          "rc4_hash__",
+          "Y2lwaGVyLWhhc2g="
+        ]
+      ],
+      "signature_b64": "rwpL6v/vfLXJEw7LMcALe9eZBzE="
+    },
+    {
+      "name": "empty-value-post",
+      "method": "POST",
+      "uri": "/v2/home/device_list_page",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=",
+      "params": [
+        [
+          "data",
+          ""
+        ],
+        [
+          "rc4_hash__",
+          ""
+        ]
+      ],
+      "signature_b64": "Gbl35lrcJ6zHhsFLSXbRYqwM6f0="
+    },
+    {
+      "name": "empty-value-get",
+      "method": "GET",
+      "uri": "/common/app/m3u8",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=",
+      "params": [
+        [
+          "data",
+          ""
+        ],
+        [
+          "rc4_hash__",
+          ""
+        ]
+      ],
+      "signature_b64": "+e3zz4DN6jRsEjyRtjG7mB02EjM="
+    },
+    {
+      "name": "special-chars-post",
+      "method": "POST",
+      "uri": "/v2/home/device_list_page",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=",
+      "params": [
+        [
+          "data",
+          "a b+c/d=e&f"
+        ],
+        [
+          "rc4_hash__",
+          "+/="
+        ]
+      ],
+      "signature_b64": "yQpqz4MmzObX8E11wJ9rZ6r7X8s="
+    },
+    {
+      "name": "special-chars-get",
+      "method": "GET",
+      "uri": "/common/app/m3u8",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=",
+      "params": [
+        [
+          "data",
+          "a b+c/d=e&f"
+        ],
+        [
+          "rc4_hash__",
+          "+/="
+        ]
+      ],
+      "signature_b64": "vxtdi/TaZnBXTp9ZtmdUL8BOTO4="
+    },
+    {
+      "name": "unicode-post",
+      "method": "POST",
+      "uri": "/v2/home/device_list_page",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=",
+      "params": [
+        [
+          "data",
+          "摄像头"
+        ],
+        [
+          "rc4_hash__",
+          "值"
+        ]
+      ],
+      "signature_b64": "YF4o2kdPSjmksPVfFvXaGv+KaY0="
+    },
+    {
+      "name": "unicode-get",
+      "method": "GET",
+      "uri": "/common/app/m3u8",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=",
+      "params": [
+        [
+          "data",
+          "摄像头"
+        ],
+        [
+          "rc4_hash__",
+          "值"
+        ]
+      ],
+      "signature_b64": "YOhHAZEnu7W9K1dzc2iaFbskbMU="
+    }
+  ]
+}
