@@ -1,0 +1,452 @@
+/**
+ * Runtime schema validation for the IPC boundary.
+ *
+ * The renderer is the least trusted part of the app: even though the Rust side validates
+ * every argument and returns typed errors, the client also validates (a) arguments before
+ * sending, so an obvious UI bug fails fast with a typed error, and (b) every response, so
+ * a malformed payload cannot poison the store. The same schemas validate the committed
+ * Rust contract fixture in `tests/ipc-contract.spec.ts`.
+ *
+ * No third-party validation library is used: the schema language below is intentionally
+ * tiny, synchronous and dependency-free (no remote resources, no eval).
+ */
+
+import {
+  COMMAND_NAMES,
+  GRID_CAPACITY,
+  type AboutInfo,
+  type Account,
+  type AppOrigin,
+  type Capabilities,
+  type CapabilityGrant,
+  type CommandName,
+  type Device,
+  type DeviceList,
+  type EnginePins,
+  type EngineStatus,
+  type FeatureSummary,
+  type IpcErrorPayload,
+  type Layout,
+  type PickedDir,
+  type PlayerPolicy,
+  type PlayerStats,
+  type Settings,
+  type ShutdownState,
+  type StatsAccepted,
+  type UpstreamPins,
+  type WindowState,
+} from "./types";
+
+export class ValidationError extends Error {
+  readonly path: string;
+
+  constructor(path: string, message: string) {
+    super(`${path}: ${message}`);
+    this.name = "ValidationError";
+    this.path = path;
+  }
+}
+
+export type Schema<T> = (value: unknown, path: string) => T;
+
+function fail(path: string, message: string): never {
+  throw new ValidationError(path, message);
+}
+
+export const string: Schema<string> = (value, path) =>
+  typeof value === "string" ? value : fail(path, "expected string");
+
+export const boolean: Schema<boolean> = (value, path) =>
+  typeof value === "boolean" ? value : fail(path, "expected boolean");
+
+export const integer: Schema<number> = (value, path) =>
+  typeof value === "number" && Number.isInteger(value) ? value : fail(path, "expected integer");
+
+export const nonNegativeInteger: Schema<number> = (value, path) => {
+  const parsed = integer(value, path);
+  return parsed >= 0 ? parsed : fail(path, "expected non-negative integer");
+};
+
+export const finiteNumber: Schema<number> = (value, path) =>
+  typeof value === "number" && Number.isFinite(value) ? value : fail(path, "expected number");
+
+export function oneOf<const T extends readonly string[]>(values: T): Schema<T[number]> {
+  return (value, path) =>
+    typeof value === "string" && (values as readonly string[]).includes(value)
+      ? (value as T[number])
+      : fail(path, `expected one of ${values.join("|")}`);
+}
+
+export function literal<const T extends string | number | boolean>(expected: T): Schema<T> {
+  return (value, path) => (value === expected ? expected : fail(path, `expected ${String(expected)}`));
+}
+
+export function nullable<T>(inner: Schema<T>): Schema<T | null> {
+  return (value, path) => (value === null ? null : inner(value, path));
+}
+
+export function optional<T>(inner: Schema<T>, fallback: T): Schema<T> {
+  return (value, path) => (value === undefined || value === null ? fallback : inner(value, path));
+}
+
+export function arrayOf<T>(item: Schema<T>, maxLength = 10_000): Schema<T[]> {
+  return (value, path) => {
+    if (!Array.isArray(value)) fail(path, "expected array");
+    if (value.length > maxLength) fail(path, "array too long");
+    return value.map((entry, index) => item(entry, `${path}[${index}]`));
+  };
+}
+
+export type Shape = Record<string, Schema<unknown>>;
+
+export function object<S extends Shape>(
+  shape: S,
+): Schema<{ [K in keyof S]: ReturnType<S[K]> }> {
+  return (value, path) => {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      fail(path, "expected object");
+    }
+    const record = value as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      if (!(key in shape)) fail(`${path}.${key}`, "unknown field");
+    }
+    const out: Record<string, unknown> = {};
+    for (const [key, schema] of Object.entries(shape)) {
+      out[key] = schema(record[key], `${path}.${key}`);
+    }
+    return out as { [K in keyof S]: ReturnType<S[K]> };
+  };
+}
+
+export function looseObject<S extends Shape>(
+  shape: S,
+): Schema<{ [K in keyof S]: ReturnType<S[K]> }> {
+  return (value, path) => {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      fail(path, "expected object");
+    }
+    const record = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [key, schema] of Object.entries(shape)) {
+      out[key] = schema(record[key], `${path}.${key}`);
+    }
+    return out as { [K in keyof S]: ReturnType<S[K]> };
+  };
+}
+
+export const ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export const opaqueId: Schema<string> = (value, path) => {
+  const parsed = string(value, path);
+  return ID_PATTERN.test(parsed) ? parsed : fail(path, "invalid id characters");
+};
+
+export const hexSha256: Schema<string> = (value, path) => {
+  const parsed = string(value, path);
+  return /^[0-9a-f]{64}$/.test(parsed) ? parsed : fail(path, "expected sha256 hex");
+};
+
+export const hexSha1: Schema<string> = (value, path) => {
+  const parsed = string(value, path);
+  return /^[0-9a-f]{40}$/.test(parsed) ? parsed : fail(path, "expected commit sha");
+};
+
+// --------------------------------------------------------------------------- schemas
+
+export const gridSize = oneOf(["one", "four", "nine", "sixteen"] as const);
+export const cameraState = oneOf(["loading", "online", "offline", "error"] as const);
+export const authState = oneOf(["valid", "expired", "signed_out"] as const);
+export const region = oneOf(["cn", "de", "i2", "ru", "sg", "us"] as const);
+export const dataSource = oneOf(["mock", "live"] as const);
+export const theme = oneOf(["dark", "light"] as const);
+export const locale = oneOf(["zh_cn", "en_us"] as const);
+export const engineState = oneOf(["stopped", "starting", "ready", "error", "unavailable"] as const);
+export const engineReason = oneOf([
+  "not_started",
+  "supervisor_not_integrated",
+  "unreachable",
+  "crashed",
+] as const);
+export const originAllocation = oneOf(["ephemeral", "fixed_env"] as const);
+export const pickKind = oneOf(["snapshot", "recording"] as const);
+
+export const capabilitiesSchema: Schema<Capabilities> = object({
+  ptz: boolean,
+  dualLens: boolean,
+  sdPlayback: boolean,
+  audio: boolean,
+  talk: boolean,
+  h265: boolean,
+  snapshot: boolean,
+  recording: boolean,
+});
+
+export const deviceSchema: Schema<Device> = object({
+  id: opaqueId,
+  name: string,
+  model: string,
+  state: cameraState,
+  capabilities: capabilitiesSchema,
+  lensCount: nonNegativeInteger,
+  shared: boolean,
+});
+
+export const accountSchema: Schema<Account> = object({
+  accountId: opaqueId,
+  displayName: string,
+  region,
+  sharedDeviceCount: nonNegativeInteger,
+  authState,
+});
+
+export const deviceListSchema: Schema<DeviceList> = object({
+  devices: arrayOf(deviceSchema, 200),
+  account: accountSchema,
+  fetchedAtMs: nonNegativeInteger,
+  source: dataSource,
+});
+
+export const layoutSchema: Schema<Layout> = (value, path) => {
+  const parsed = object({
+    grid: gridSize,
+    slots: arrayOf(nullable(opaqueId), 16),
+    fullscreenSlot: nullable(nonNegativeInteger),
+  })(value, path);
+  const capacity = GRID_CAPACITY[parsed.grid];
+  if (parsed.slots.length !== capacity) {
+    fail(`${path}.slots`, `expected ${capacity} slots for grid ${parsed.grid}`);
+  }
+  if (parsed.fullscreenSlot !== null) {
+    if (parsed.fullscreenSlot >= capacity) fail(`${path}.fullscreenSlot`, "out of range");
+    if (parsed.slots[parsed.fullscreenSlot] === null) {
+      fail(`${path}.fullscreenSlot`, "points at an empty slot");
+    }
+  }
+  return parsed;
+};
+
+export const settingsSchema: Schema<Settings> = (value, path) => {
+  const parsed = object({
+    locale,
+    theme,
+    defaultMuted: boolean,
+    rememberLayout: boolean,
+    autoLayout: boolean,
+    zoomPercent: integer,
+    snapshotDir: nullable(string),
+    recordingDir: nullable(string),
+  })(value, path);
+  if (parsed.zoomPercent < 80 || parsed.zoomPercent > 140) {
+    fail(`${path}.zoomPercent`, "out of range 80..140");
+  }
+  return parsed;
+};
+
+export const engineStatusSchema: Schema<EngineStatus> = (value, path) => {
+  const parsed = object({
+    state: engineState,
+    reason: nullable(engineReason),
+    port: nullable(integer),
+  })(value, path);
+  if (parsed.state === "ready" && (parsed.port === null || parsed.port === 0)) {
+    fail(`${path}.port`, "ready engine needs a port");
+  }
+  return parsed;
+};
+
+export const appOriginSchema: Schema<AppOrigin> = object({
+  origin: string,
+  scheme: literal("http"),
+  host: literal("127.0.0.1"),
+  port: integer,
+  allocation: originAllocation,
+});
+
+export const pickedDirSchema: Schema<PickedDir> = object({
+  path: string,
+  kind: pickKind,
+});
+
+export const windowStateSchema: Schema<WindowState> = object({ fullscreen: boolean });
+
+export const shutdownStateSchema: Schema<ShutdownState> = object({ accepted: boolean });
+
+export const capabilityScope = oneOf(["playback", "audio"] as const);
+
+export const capabilityGrantSchema: Schema<CapabilityGrant> = object({
+  streamId: opaqueId,
+  scope: capabilityScope,
+  token: string,
+  expiresAtMs: nonNegativeInteger,
+});
+
+export const playbackTransport = oneOf(["mse", "webrtc"] as const);
+export const playerAudioState = oneOf(["muted", "playing", "unavailable"] as const);
+
+const MAX_FRAME_COUNT = 10_000_000_000;
+const MAX_VIDEO_DIMENSION = 16_384;
+
+export const playerStatsSchema: Schema<PlayerStats> = (value, path) => {
+  const parsed = object({
+    transport: nullable(playbackTransport),
+    firstFrameMs: nullable(nonNegativeInteger),
+    presentedFrames: nonNegativeInteger,
+    decodedFrames: nonNegativeInteger,
+    droppedFrames: nonNegativeInteger,
+    width: nonNegativeInteger,
+    height: nonNegativeInteger,
+    audioState: playerAudioState,
+    audioEnergy: finiteNumber,
+    capabilityExpiresAtMs: nullable(nonNegativeInteger),
+    fallbackCount: nonNegativeInteger,
+  })(value, path);
+  for (const key of ["presentedFrames", "decodedFrames", "droppedFrames"] as const) {
+    if (parsed[key] > MAX_FRAME_COUNT) fail(`${path}.${key}`, "out of range");
+  }
+  if (parsed.width > MAX_VIDEO_DIMENSION || parsed.height > MAX_VIDEO_DIMENSION) {
+    fail(`${path}.width`, "out of range");
+  }
+  if (!(parsed.audioEnergy >= 0 && parsed.audioEnergy <= 1)) {
+    fail(`${path}.audioEnergy`, "out of range 0..1");
+  }
+  if (parsed.fallbackCount > 1) fail(`${path}.fallbackCount`, "at most one fallback");
+  return parsed;
+};
+
+export const statsAcceptedSchema: Schema<StatsAccepted> = object({ accepted: boolean });
+
+export const upstreamPinsSchema: Schema<UpstreamPins> = object({
+  repository: string,
+  tag: string,
+  commit: hexSha1,
+  recordedAt: string,
+});
+
+export const enginePinsSchema: Schema<EnginePins> = object({
+  repository: string,
+  baseCommit: hexSha1,
+  baseCommitFile: hexSha1,
+  baseCommitMatchesLock: boolean,
+  patchPath: string,
+  patchSha256: hexSha256,
+  patchLockSha256: hexSha256,
+  patchHashMatchesLock: boolean,
+  license: string,
+});
+
+export const featureSummarySchema: Schema<FeatureSummary> = (value, path) => {
+  const parsed = object({
+    total: nonNegativeInteger,
+    implemented: nonNegativeInteger,
+    absent: nonNegativeInteger,
+    deferred: nonNegativeInteger,
+    required: nonNegativeInteger,
+    notApplicable: nonNegativeInteger,
+    gridSixteenForkOnly: boolean,
+  })(value, path);
+  if (parsed.implemented + parsed.absent !== parsed.total) {
+    fail(`${path}.total`, "upstream state counts do not add up");
+  }
+  if (parsed.required + parsed.deferred + parsed.notApplicable !== parsed.total) {
+    fail(`${path}.total`, "port target counts do not add up");
+  }
+  return parsed;
+};
+
+export const playerPolicySchema: Schema<PlayerPolicy> = object({
+  primary: string,
+  fallback: string,
+  audio: string,
+  nativeBackend: boolean,
+  adr: string,
+  integratedBy: string,
+});
+
+export const aboutInfoSchema: Schema<AboutInfo> = object({
+  appName: string,
+  appVersion: string,
+  appChannel: string,
+  upstream: upstreamPinsSchema,
+  engine: enginePinsSchema,
+  features: featureSummarySchema,
+  player: playerPolicySchema,
+  dataSource,
+});
+
+const errorDetailSchemas: Record<IpcErrorPayload["code"], Schema<Record<string, unknown>>> = {
+  invalid_argument: object({ field: string, reason: string }),
+  not_picked: object({ kind: pickKind }),
+  cancelled: object({ kind: pickKind }),
+  unavailable: object({
+    component: oneOf(["device_service", "engine_supervisor", "file_picker", "ui_server"] as const),
+    reason: oneOf(["not_integrated", "unreachable", "auth_required"] as const),
+  }),
+  persistence: object({
+    operation: oneOf(["load_settings", "save_settings", "load_layout", "save_layout"] as const),
+  }),
+  internal: object({ reason: string }),
+};
+
+export function ipcErrorSchema(value: unknown, path = "$error"): IpcErrorPayload {
+  const shape = object({ code: oneOf(Object.keys(errorDetailSchemas) as [string, ...string[]]), detail: looseObject({}) });
+  const parsed = shape(value, path);
+  const detailSchema = errorDetailSchemas[parsed.code as IpcErrorPayload["code"]];
+  const detail = detailSchema((value as { detail: unknown }).detail, `${path}.detail`);
+  return { code: parsed.code, detail } as IpcErrorPayload;
+}
+
+export const commandResultSchemas: Record<CommandName, Schema<unknown>> = {
+  app_origin: appOriginSchema,
+  about_info: aboutInfoSchema,
+  device_list: deviceListSchema,
+  device_reconnect: deviceSchema,
+  account_switch: accountSchema,
+  account_logout: accountSchema,
+  engine_status: engineStatusSchema,
+  layout_get: layoutSchema,
+  layout_set: layoutSchema,
+  settings_get: settingsSchema,
+  settings_set: settingsSchema,
+  snapshot_dir_pick: pickedDirSchema,
+  window_set_fullscreen: windowStateSchema,
+  shutdown: shutdownStateSchema,
+  issue_capability: capabilityGrantSchema,
+  report_player_stats: statsAcceptedSchema,
+};
+
+export const emptyArgs = object({});
+
+export const commandArgSchemas: Record<CommandName, Schema<unknown>> = {
+  app_origin: emptyArgs,
+  about_info: emptyArgs,
+  device_list: object({ refresh: optional(boolean, false) }),
+  device_reconnect: object({ deviceId: opaqueId }),
+  account_switch: object({ accountId: opaqueId }),
+  account_logout: emptyArgs,
+  engine_status: emptyArgs,
+  layout_get: emptyArgs,
+  layout_set: object({ layout: layoutSchema }),
+  settings_get: emptyArgs,
+  settings_set: object({ settings: settingsSchema }),
+  snapshot_dir_pick: object({ kind: pickKind }),
+  window_set_fullscreen: object({ enabled: boolean }),
+  shutdown: emptyArgs,
+  issue_capability: object({ streamId: opaqueId, scope: capabilityScope }),
+  report_player_stats: object({ stats: playerStatsSchema }),
+};
+
+function isCommandName(value: string): value is CommandName {
+  return (COMMAND_NAMES as readonly string[]).includes(value);
+}
+
+/** Validates a result payload for `command`. */
+export function validateCommandResult(command: string, value: unknown): unknown {
+  if (!isCommandName(command)) fail("$command", `unknown command ${command}`);
+  return commandResultSchemas[command](value, `$.${command}`);
+}
+
+/** Validates an argument payload for `command` (used before invoking). */
+export function validateCommandArgs(command: string, value: unknown): unknown {
+  if (!isCommandName(command)) fail("$command", `unknown command ${command}`);
+  return commandArgSchemas[command](value, `$.${command}.args`);
+}

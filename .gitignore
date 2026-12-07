@@ -47,9 +47,14 @@ Thumbs.db
 /target/
 /node_modules/
 /apps/web/dist/
+/apps/web/dist-flag16/
 /apps/web/node_modules/
+/apps/web/coverage/
+/apps/web/.vite/
 /apps/desktop/target/
 /apps/desktop/src-tauri/target/
+/apps/desktop/src-tauri/gen/
+/apps/desktop/src-tauri/icons/icon.ico
 **/*.tsbuildinfo
 
 # C03 playback PoC (poc/tauri-player): generated assets and build outputs stay out

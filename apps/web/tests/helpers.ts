@@ -1,0 +1,262 @@
+/**
+ * Test helpers: a fake typed IPC client (mirrors the Rust command semantics) and an app
+ * mount helper. The fake is stateful so layout/settings/account flows can be asserted end
+ * to end without a Rust process.
+ */
+import { flushPromises, mount, type VueWrapper } from "@vue/test-utils";
+import { nextTick } from "vue";
+import { vi } from "vitest";
+
+import App from "../src/App.vue";
+import { IpcFailure, type IpcClient } from "../src/ipc/client";
+import type {
+  Account,
+  CommandArgs,
+  CommandName,
+  CommandResult,
+  Device,
+  DeviceList,
+  Layout,
+  PickedDir,
+  Settings,
+} from "../src/ipc/types";
+import { createAppStore, type AppStore } from "../src/stores/app";
+import { STORE_KEY } from "../src/stores/context";
+import {
+  fixtureAbout,
+  fixtureAccount,
+  fixtureDevices,
+  fixtureEngine,
+  fixtureLayout,
+  fixtureOrigin,
+  fixtureSettings,
+} from "./fixtures";
+
+export interface RecordedCall {
+  command: CommandName;
+  args: unknown;
+}
+
+export interface FakeIpcOptions {
+  devices?: Device[];
+  account?: Account;
+  layout?: Layout;
+  settings?: Settings;
+  engine?: typeof fixtureEngine;
+  about?: typeof fixtureAbout;
+  /** Inject a failure for the next N calls of a command. */
+  failures?: Partial<Record<CommandName, IpcFailure[]>>;
+}
+
+export interface FakeIpc {
+  client: IpcClient;
+  calls: RecordedCall[];
+  state: {
+    devices: Device[];
+    account: Account;
+    layout: Layout;
+    settings: Settings;
+    engine: typeof fixtureEngine;
+    pickedDirs: Set<string>;
+  };
+  failNext: (command: CommandName, error: IpcFailure) => void;
+  callsFor: (command: CommandName) => unknown[];
+}
+
+const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
+  const failures = new Map<CommandName, IpcFailure[]>();
+  for (const [command, list] of Object.entries(options.failures ?? {})) {
+    failures.set(command as CommandName, [...(list ?? [])]);
+  }
+  const state = {
+    devices: clone(options.devices ?? fixtureDevices),
+    account: clone(options.account ?? fixtureAccount),
+    layout: clone(options.layout ?? fixtureLayout),
+    settings: clone(options.settings ?? fixtureSettings),
+    engine: clone(options.engine ?? fixtureEngine),
+    pickedDirs: new Set<string>(),
+  };
+  const calls: RecordedCall[] = [];
+
+  function handler(command: CommandName, args: Record<string, unknown>): unknown {
+    switch (command) {
+      case "app_origin":
+        return clone(fixtureOrigin);
+      case "about_info":
+        return clone(options.about ?? fixtureAbout);
+      case "device_list":
+        return {
+          devices: clone(state.devices),
+          account: clone(state.account),
+          fetchedAtMs: 1_765_000_000_000,
+          source: "mock",
+        } satisfies DeviceList;
+      case "device_reconnect": {
+        const device = state.devices.find((entry) => entry.id === args.deviceId);
+        if (!device) throw IpcFailure.fromUnknown({ code: "invalid_argument", detail: { field: "deviceId", reason: "unknown" } });
+        device.state = "online";
+        return clone(device);
+      }
+      case "account_switch": {
+        const accountId = String(args.accountId);
+        state.account = { ...state.account, accountId, displayName: `Fixture ${accountId}`, authState: "valid" };
+        if (accountId === "fixture-account-02" || accountId === "demo-account-02") {
+          state.devices = clone(fixtureDevices).filter((device) => device.id === "fixture-cam-e");
+        }
+        return clone(state.account);
+      }
+      case "account_logout":
+        state.account = { ...state.account, authState: "signed_out", displayName: "" };
+        state.devices = [];
+        return clone(state.account);
+      case "engine_status":
+        return clone(state.engine);
+      case "layout_get":
+        return clone(state.layout);
+      case "layout_set": {
+        const layout = args.layout as Layout;
+        if (layout.slots.length !== { one: 1, four: 4, nine: 9, sixteen: 16 }[layout.grid]) {
+          throw IpcFailure.fromUnknown({
+            code: "invalid_argument",
+            detail: { field: "layout.slots", reason: "capacity_mismatch" },
+          });
+        }
+        state.layout = clone(layout);
+        return clone(state.layout);
+      }
+      case "settings_get":
+        return clone(state.settings);
+      case "settings_set": {
+        const settings = args.settings as Settings;
+        if (settings.zoomPercent < 80 || settings.zoomPercent > 140) {
+          throw IpcFailure.fromUnknown({
+            code: "invalid_argument",
+            detail: { field: "settings.zoomPercent", reason: "out_of_range" },
+          });
+        }
+        for (const [key, kind] of [
+          ["snapshotDir", "snapshot"],
+          ["recordingDir", "recording"],
+        ] as const) {
+          const value = settings[key];
+          if (value && value !== state.settings[key] && !state.pickedDirs.has(value)) {
+            throw IpcFailure.fromUnknown({ code: "not_picked", detail: { kind } });
+          }
+        }
+        state.settings = clone(settings);
+        return clone(state.settings);
+      }
+      case "snapshot_dir_pick": {
+        const kind = String(args.kind) as PickedDir["kind"];
+        const path = kind === "snapshot" ? "C:\\Fixture\\snapshots" : "C:\\Fixture\\recordings";
+        state.pickedDirs.add(path);
+        return { path, kind } satisfies PickedDir;
+      }
+      case "window_set_fullscreen": {
+        return { fullscreen: Boolean(args.enabled) };
+      }
+      case "shutdown":
+        return { accepted: true };
+      case "issue_capability": {
+        const streamId = String(args.streamId);
+        return {
+          streamId,
+          scope: String(args.scope),
+          token: `fixture-capability-${streamId}`,
+          expiresAtMs: 1_765_000_060_000,
+        };
+      }
+      case "report_player_stats":
+        return { accepted: true };
+      default:
+        throw IpcFailure.internal("unhandled_command");
+    }
+  }
+
+  const client: IpcClient = {
+    transport: "fake",
+    async call<K extends CommandName>(command: K, args?: CommandArgs<K>): Promise<CommandResult<K>> {
+      calls.push({ command, args: args ?? {} });
+      const queued = failures.get(command);
+      if (queued && queued.length > 0) {
+        throw queued.shift();
+      }
+      return handler(command, (args ?? {}) as Record<string, unknown>) as CommandResult<K>;
+    },
+  };
+
+  return {
+    client,
+    calls,
+    state,
+    failNext(command, error) {
+      const list = failures.get(command) ?? [];
+      list.push(error);
+      failures.set(command, list);
+    },
+    callsFor(command) {
+      return calls.filter((call) => call.command === command).map((call) => call.args);
+    },
+  };
+}
+
+export interface MountOptions {
+  bootstrap?: boolean;
+  tileDelayMs?: number;
+  enginePollMs?: number;
+  toastMs?: number;
+}
+
+export interface MountedApp {
+  wrapper: VueWrapper;
+  store: AppStore;
+  ipc: FakeIpc;
+}
+
+/** Mounts the full app against a fake IPC client. */
+export async function mountApp(
+  ipc: FakeIpc = createFakeIpc(),
+  options: MountOptions = {},
+): Promise<MountedApp> {
+  const store = createAppStore({
+    ipc: ipc.client,
+    tileDelayMs: options.tileDelayMs ?? 0,
+    enginePollMs: options.enginePollMs ?? 0,
+    toastMs: options.toastMs ?? 0,
+  });
+  const wrapper = mount(App, {
+    global: {
+      provide: { [STORE_KEY as symbol]: store },
+    },
+    attachTo: document.body,
+  });
+  if (options.bootstrap !== false) {
+    await store.bootstrap();
+    await settle();
+  }
+  return { wrapper, store, ipc };
+}
+
+/** Flushes microtasks, Vue updates and zero-delay timers. */
+export async function settle(ms = 5): Promise<void> {
+  await flushPromises();
+  await nextTick();
+  await new Promise((resolve) => setTimeout(resolve, ms));
+  await flushPromises();
+  await nextTick();
+}
+
+/** Dispatches a window keydown event and flushes the resulting state. */
+export async function press(
+  init: KeyboardEventInit & { key: string },
+  target: EventTarget = window,
+): Promise<KeyboardEvent> {
+  const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+  target.dispatchEvent(event);
+  await settle();
+  return event;
+}
+
+export { vi };

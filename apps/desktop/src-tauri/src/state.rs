@@ -1,0 +1,477 @@
+//! Shared desktop-shell state.
+//!
+//! `AppState` is cloned into Tauri's managed state and into background tasks; it owns the
+//! service seams, the persisted settings/layout stores, the picker allowlist and the
+//! loopback origin. It deliberately contains no WebView handle: command logic can be
+//! tested without a running Tauri app.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use crate::buildinfo;
+use crate::engine::EngineLifecycle;
+use crate::ipc::types::{
+    validate_layout, validate_player_stats, validate_settings_shape, Account, AboutInfo,
+    AppOrigin, CapabilityGrant, CapabilityScope, DataSource, Device, DeviceList, EngineStatus,
+    IpcError, IpcResult, Layout, PickKind, PickedDir, PlayerStatsDto, PersistOperation, Settings,
+    ShutdownState, StatsAccepted,
+};
+use crate::player::PlayerBridge;
+use crate::services::device::DeviceService;
+use crate::services::store::JsonStore;
+
+/// Default layout for a fresh profile: an empty 4-grid (upstream's most common start).
+pub fn default_layout() -> Layout {
+    Layout::default()
+}
+
+/// Handle to the desktop shell state.
+#[derive(Clone)]
+pub struct AppState {
+    inner: Arc<AppStateInner>,
+}
+
+struct AppStateInner {
+    origin: AppOrigin,
+    devices: Arc<dyn DeviceService>,
+    engine: Arc<dyn EngineLifecycle>,
+    players: Arc<dyn PlayerBridge>,
+    settings: JsonStore<Settings>,
+    layout: JsonStore<Layout>,
+    picked_dirs: Mutex<BTreeSet<PathBuf>>,
+}
+
+impl AppState {
+    /// Creates the state from its services and persisted stores.
+    pub fn new(
+        origin: AppOrigin,
+        devices: Arc<dyn DeviceService>,
+        engine: Arc<dyn EngineLifecycle>,
+        players: Arc<dyn PlayerBridge>,
+        settings: JsonStore<Settings>,
+        layout: JsonStore<Layout>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(AppStateInner {
+                origin,
+                devices,
+                engine,
+                players,
+                settings,
+                layout,
+                picked_dirs: Mutex::new(BTreeSet::new()),
+            }),
+        }
+    }
+
+    /// Creates a fully in-memory state (tests, previews, screenshot harness).
+    pub fn in_memory(
+        origin: AppOrigin,
+        devices: Arc<dyn DeviceService>,
+        engine: Arc<dyn EngineLifecycle>,
+        players: Arc<dyn PlayerBridge>,
+    ) -> Self {
+        Self::new(
+            origin,
+            devices,
+            engine,
+            players,
+            JsonStore::load(None, "settings"),
+            JsonStore::load(None, "layout"),
+        )
+    }
+
+    /// The loopback origin the page is served from. C08 must pass this exact string as the
+    /// engine's CORS `api.origin` (ADR-0004 §3.8).
+    pub fn origin(&self) -> &AppOrigin {
+        &self.inner.origin
+    }
+
+    /// Provenance of the device data.
+    pub fn data_source(&self) -> DataSource {
+        self.inner.devices.source()
+    }
+
+    /// Device list command.
+    pub fn device_list(&self, refresh: bool) -> IpcResult<DeviceList> {
+        let list = self.inner.devices.list(refresh)?;
+        if list.source != self.inner.devices.source() {
+            return Err(IpcError::Internal {
+                reason: "device_source_mismatch".to_string(),
+            });
+        }
+        Ok(list)
+    }
+
+    /// Reconnect one device.
+    pub fn device_reconnect(&self, device_id: &str) -> IpcResult<Device> {
+        crate::ipc::types::validate_id("deviceId", device_id)?;
+        self.inner.devices.reconnect(device_id)
+    }
+
+    /// Switch account.
+    pub fn account_switch(&self, account_id: &str) -> IpcResult<Account> {
+        crate::ipc::types::validate_id("accountId", account_id)?;
+        self.inner.devices.switch_account(account_id)
+    }
+
+    /// Sign out.
+    pub fn account_logout(&self) -> IpcResult<Account> {
+        self.inner.devices.logout()
+    }
+
+    /// Current layout.
+    pub fn layout_get(&self) -> IpcResult<Layout> {
+        let layout = self.inner.layout.get();
+        validate_layout(&layout)?;
+        Ok(layout)
+    }
+
+    /// Replace the layout after validation and persist it.
+    pub fn layout_set(&self, layout: Layout) -> IpcResult<Layout> {
+        validate_layout(&layout)?;
+        self.inner
+            .layout
+            .set(layout.clone(), PersistOperation::SaveLayout)?;
+        Ok(layout)
+    }
+
+    /// Current settings.
+    pub fn settings_get(&self) -> IpcResult<Settings> {
+        let settings = self.inner.settings.get();
+        validate_settings_shape(&settings)?;
+        Ok(settings)
+    }
+
+    /// Replace settings after validation and persist them.
+    pub fn settings_set(&self, settings: Settings) -> IpcResult<Settings> {
+        self.validate_settings(&settings)?;
+        self.inner
+            .settings
+            .set(settings.clone(), PersistOperation::SaveSettings)?;
+        Ok(settings)
+    }
+
+    /// Full settings validation: shape plus the picker allowlist and filesystem checks.
+    pub fn validate_settings(&self, settings: &Settings) -> IpcResult<()> {
+        validate_settings_shape(settings)?;
+        let current = self.inner.settings.get();
+        self.validate_dir(
+            "settings.snapshotDir",
+            PickKind::Snapshot,
+            settings.snapshot_dir.as_deref(),
+            current.snapshot_dir.as_deref(),
+        )?;
+        self.validate_dir(
+            "settings.recordingDir",
+            PickKind::Recording,
+            settings.recording_dir.as_deref(),
+            current.recording_dir.as_deref(),
+        )?;
+        Ok(())
+    }
+
+    fn validate_dir(
+        &self,
+        field: &str,
+        kind: PickKind,
+        candidate: Option<&str>,
+        current: Option<&str>,
+    ) -> IpcResult<()> {
+        let Some(raw) = candidate else {
+            return Ok(());
+        };
+        let canonical = canonical_dir(field, raw)?;
+        if current.and_then(|value| canonical_dir(field, value).ok()).as_ref() == Some(&canonical) {
+            return Ok(());
+        }
+        let picked = self
+            .inner
+            .picked_dirs
+            .lock()
+            .expect("picker allowlist lock")
+            .contains(&canonical);
+        if picked {
+            Ok(())
+        } else {
+            Err(IpcError::NotPicked { kind })
+        }
+    }
+
+    /// Records a directory returned by the native picker and returns the canonical form.
+    pub fn record_picked_dir(&self, kind: PickKind, raw: &Path) -> IpcResult<PickedDir> {
+        let raw_str = raw.to_string_lossy();
+        let canonical = canonical_dir("pickedDir", &raw_str)?;
+        self.inner
+            .picked_dirs
+            .lock()
+            .expect("picker allowlist lock")
+            .insert(canonical.clone());
+        Ok(PickedDir {
+            path: canonical.to_string_lossy().into_owned(),
+            kind,
+        })
+    }
+
+    /// Engine status command. A malformed status from an implementation is an internal
+    /// error, never a crash and never raw text.
+    pub fn engine_status(&self) -> IpcResult<EngineStatus> {
+        let status = self.inner.engine.status();
+        crate::ipc::types::validate_engine_status(&status)?;
+        Ok(status)
+    }
+
+    /// About payload.
+    pub fn about(&self) -> AboutInfo {
+        buildinfo::about_info(self.data_source())
+    }
+
+    /// Releases the engine and child processes. Idempotent; C08 replaces the placeholder.
+    pub fn shutdown(&self) -> IpcResult<()> {
+        self.inner.engine.shutdown()
+    }
+
+    /// Control-API `shutdown`: releases engine/player resources and acknowledges. The
+    /// process exits on the window-close path (C08 may use this to flush before exit).
+    pub fn shutdown_state(&self) -> IpcResult<ShutdownState> {
+        self.shutdown()?;
+        Ok(ShutdownState { accepted: true })
+    }
+
+    /// Mints a one-stream capability through the player bridge (C08 implements minting).
+    pub fn issue_capability(
+        &self,
+        stream_id: &str,
+        scope: CapabilityScope,
+    ) -> IpcResult<CapabilityGrant> {
+        crate::ipc::types::validate_id("streamId", stream_id)?;
+        self.inner.players.issue_capability(stream_id, scope)
+    }
+
+    /// Accepts one bounded playback statistics sample (local only; no telemetry).
+    pub fn report_player_stats(&self, stats: &PlayerStatsDto) -> IpcResult<StatsAccepted> {
+        validate_player_stats(stats)?;
+        self.inner.players.report_stats(stats)
+    }
+
+    /// Test/preview helper: number of directories in the picker allowlist.
+    pub fn picked_dir_count(&self) -> usize {
+        self.inner
+            .picked_dirs
+            .lock()
+            .expect("picker allowlist lock")
+            .len()
+    }
+}
+
+fn canonical_dir(field: &str, raw: &str) -> IpcResult<PathBuf> {
+    crate::ipc::types::validate_path_shape(field, raw)?;
+    let canonical = Path::new(raw)
+        .canonicalize()
+        .map_err(|_| IpcError::invalid(field, "not_found"))?;
+    if !canonical.is_dir() {
+        return Err(IpcError::invalid(field, "not_directory"));
+    }
+    Ok(canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{MockEngine, MockEngineScenario};
+    use crate::ipc::types::{
+        CameraState, Component, EngineState, GridSize, Locale, OriginAllocation, Theme,
+        UnavailableReason,
+    };
+    use crate::services::device::UnavailableDeviceService;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn origin() -> AppOrigin {
+        AppOrigin {
+            origin: "http://127.0.0.1:53211".to_string(),
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 53211,
+            allocation: OriginAllocation::Ephemeral,
+        }
+    }
+
+    fn state(devices: Arc<dyn DeviceService>) -> AppState {
+        AppState::in_memory(
+            origin(),
+            devices,
+            Arc::new(MockEngine::new(MockEngineScenario::Ready)),
+            Arc::new(crate::player::MockPlayer),
+        )
+    }
+
+    #[derive(Default)]
+    struct StubDevices {
+        reconnect_calls: AtomicUsize,
+        list_calls: AtomicUsize,
+    }
+
+    impl DeviceService for StubDevices {
+        fn source(&self) -> DataSource {
+            DataSource::Mock
+        }
+
+        fn list(&self, _refresh: bool) -> IpcResult<DeviceList> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(DeviceList {
+                devices: Vec::new(),
+                account: crate::services::device::demo_account(crate::ipc::types::AuthState::Valid),
+                fetched_at_ms: 1,
+                source: DataSource::Mock,
+            })
+        }
+
+        fn reconnect(&self, device_id: &str) -> IpcResult<Device> {
+            self.reconnect_calls.fetch_add(1, Ordering::SeqCst);
+            crate::ipc::types::validate_id("deviceId", device_id)?;
+            Ok(Device {
+                id: device_id.to_string(),
+                name: "x".into(),
+                model: "m".into(),
+                state: CameraState::Online,
+                capabilities: Default::default(),
+                lens_count: 1,
+                shared: false,
+            })
+        }
+
+        fn switch_account(&self, account_id: &str) -> IpcResult<Account> {
+            crate::ipc::types::validate_id("accountId", account_id)?;
+            Ok(crate::services::device::demo_account(crate::ipc::types::AuthState::Valid))
+        }
+
+        fn logout(&self) -> IpcResult<Account> {
+            Ok(Account {
+                account_id: "signed-out".into(),
+                display_name: String::new(),
+                region: crate::ipc::types::Region::Cn,
+                shared_device_count: 0,
+                auth_state: crate::ipc::types::AuthState::SignedOut,
+            })
+        }
+    }
+
+    #[test]
+    fn unavailable_device_service_surfaces_typed_error() {
+        let state = state(Arc::new(UnavailableDeviceService));
+        assert_eq!(
+            state.device_list(false).map(|_| ()),
+            Err(IpcError::unavailable(
+                Component::DeviceService,
+                UnavailableReason::NotIntegrated
+            ))
+        );
+        assert_eq!(state.data_source(), DataSource::Live);
+    }
+
+    #[test]
+    fn layout_roundtrip_and_validation() {
+        let state = state(Arc::new(StubDevices::default()));
+        let initial = state.layout_get().expect("initial layout");
+        assert_eq!(initial.slots.len(), 4);
+
+        let mut layout = default_layout();
+        layout.grid = GridSize::Nine;
+        layout.slots = vec![None; 9];
+        layout.slots[0] = Some("demo-cam-01".into());
+        layout.fullscreen_slot = Some(0);
+        let saved = state.layout_set(layout.clone()).expect("save layout");
+        assert_eq!(saved, layout);
+        assert_eq!(state.layout_get().expect("load layout"), layout);
+
+        let mut bad = layout.clone();
+        bad.slots.pop();
+        assert!(state.layout_set(bad).is_err());
+    }
+
+    #[test]
+    fn settings_roundtrip_and_defaults() {
+        let state = state(Arc::new(StubDevices::default()));
+        let initial = state.settings_get().expect("settings");
+        assert_eq!(initial.locale, Locale::ZhCn);
+        assert_eq!(initial.theme, Theme::Dark);
+        assert!(initial.default_muted, "ADR-0004 freezes mute-by-default");
+        assert_eq!(initial.zoom_percent, 100);
+
+        let mut settings = initial;
+        settings.locale = Locale::EnUs;
+        settings.theme = Theme::Light;
+        settings.zoom_percent = 120;
+        let saved = state.settings_set(settings).expect("save settings");
+        assert_eq!(saved.locale, Locale::EnUs);
+        assert_eq!(state.settings_get().expect("reload").zoom_percent, 120);
+    }
+
+    #[test]
+    fn settings_reject_unpicked_directories_but_accept_picked_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = state(Arc::new(StubDevices::default()));
+        let selected = dir.path().join("snapshots");
+        std::fs::create_dir_all(&selected).expect("mkdir");
+
+        let mut settings = state.settings_get().expect("settings");
+        settings.snapshot_dir = Some(selected.to_string_lossy().into_owned());
+        assert_eq!(
+            state.settings_set(settings.clone()).map(|_| ()),
+            Err(IpcError::NotPicked { kind: PickKind::Snapshot })
+        );
+
+        let picked = state
+            .record_picked_dir(PickKind::Snapshot, &selected)
+            .expect("record picker result");
+        assert_eq!(picked.kind, PickKind::Snapshot);
+        assert_eq!(state.picked_dir_count(), 1);
+        state.settings_set(settings).expect("accepted after picking");
+    }
+
+    #[test]
+    fn settings_reject_missing_directories() {
+        let state = state(Arc::new(StubDevices::default()));
+        let mut settings = state.settings_get().expect("settings");
+        settings.snapshot_dir = Some("C:\\definitely-not-here-c07\\snaps".into());
+        assert!(matches!(
+            state.settings_set(settings).unwrap_err(),
+            IpcError::InvalidArgument { .. }
+        ));
+    }
+
+    #[test]
+    fn engine_status_comes_from_the_lifecycle_seam() {
+        let state = state(Arc::new(StubDevices::default()));
+        let status = state.engine_status().expect("status");
+        assert_eq!(status.state, EngineState::Ready);
+        assert_eq!(status.port, Some(crate::engine::MOCK_ENGINE_PORT));
+        state.shutdown().expect("shutdown");
+        assert_eq!(
+            state.engine_status().expect("status after shutdown").state,
+            EngineState::Stopped
+        );
+        state.shutdown().expect("idempotent shutdown");
+    }
+
+    #[test]
+    fn about_uses_repository_pins_and_data_source() {
+        let stub = Arc::new(StubDevices::default());
+        let state = state(stub);
+        let about = state.about();
+        assert_eq!(about.data_source, DataSource::Mock);
+        assert_eq!(about.upstream.commit.len(), 40);
+        assert!(about.engine.patch_hash_matches_lock);
+    }
+
+    #[test]
+    fn reconnect_goes_through_id_validation() {
+        let stub = Arc::new(StubDevices::default());
+        let state = state(stub.clone());
+        assert!(state.device_reconnect("demo-cam-03").is_ok());
+        assert_eq!(stub.reconnect_calls.load(Ordering::SeqCst), 1);
+        assert!(state.device_reconnect("bad id").is_err());
+        assert_eq!(stub.reconnect_calls.load(Ordering::SeqCst), 1);
+    }
+}

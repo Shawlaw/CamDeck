@@ -1,0 +1,229 @@
+{
+  "commands": [
+    "account_logout",
+    "account_switch",
+    "app_origin",
+    "about_info",
+    "device_list",
+    "device_reconnect",
+    "engine_status",
+    "issue_capability",
+    "layout_get",
+    "layout_set",
+    "report_player_stats",
+    "settings_get",
+    "settings_set",
+    "shutdown",
+    "snapshot_dir_pick",
+    "window_set_fullscreen"
+  ],
+  "generatedBy": "apps/desktop/src-tauri/tests/ipc_contract.rs",
+  "schemaVersion": 1,
+  "types": {
+    "aboutInfo": {
+      "appChannel": "mock-preview",
+      "appName": "CamDeck Fork",
+      "appVersion": "0.1.0-dev.1",
+      "dataSource": "mock",
+      "engine": {
+        "baseCommit": "e220416fd477324be6d4e85491b1b2903a8bf4ee",
+        "baseCommitFile": "e220416fd477324be6d4e85491b1b2903a8bf4ee",
+        "baseCommitMatchesLock": true,
+        "license": "MIT",
+        "patchHashMatchesLock": true,
+        "patchLockSha256": "b0362b9a382db8a6ae39f50f6542f418ef1fee806052687019dd4c6ac1f86aac",
+        "patchPath": "engine_patch/go2rtc_camdeck.patch",
+        "patchSha256": "b0362b9a382db8a6ae39f50f6542f418ef1fee806052687019dd4c6ac1f86aac",
+        "repository": "AlexxIT/go2rtc"
+      },
+      "features": {
+        "absent": 6,
+        "deferred": 8,
+        "gridSixteenForkOnly": true,
+        "implemented": 39,
+        "notApplicable": 2,
+        "required": 35,
+        "total": 45
+      },
+      "player": {
+        "adr": "docs/adr/0004-player-decision.md",
+        "audio": "WebRTC PCMA/PCMU audio-only consumer, muted by default",
+        "fallback": "WebRTC H.264 (bounded, once per open)",
+        "integratedBy": "C08",
+        "nativeBackend": false,
+        "primary": "MSE H.264 (fMP4 fetch -> MediaSource)"
+      },
+      "upstream": {
+        "commit": "8c5312809f805c6e5caa08323ac07c88eaab0b14",
+        "recordedAt": "2026-12-07T05:12:00Z",
+        "repository": "lovemelong1/CamDeck",
+        "tag": "v0.4.4"
+      }
+    },
+    "account": {
+      "accountId": "demo-account-01",
+      "authState": "valid",
+      "displayName": "Demo account",
+      "region": "cn",
+      "sharedDeviceCount": 1
+    },
+    "appOrigin": {
+      "allocation": "ephemeral",
+      "host": "127.0.0.1",
+      "origin": "http://127.0.0.1:53100",
+      "port": 53100,
+      "scheme": "http"
+    },
+    "capabilityGrant": {
+      "expiresAtMs": 1765000060000,
+      "scope": "playback",
+      "streamId": "demo-cam-01",
+      "token": "fixture-mock-token"
+    },
+    "device": {
+      "capabilities": {
+        "audio": true,
+        "dualLens": false,
+        "h265": false,
+        "ptz": true,
+        "recording": true,
+        "sdPlayback": true,
+        "snapshot": true,
+        "talk": false
+      },
+      "id": "demo-cam-01",
+      "lensCount": 1,
+      "model": "demo.camera.h264",
+      "name": "Demo camera A",
+      "shared": false,
+      "state": "online"
+    },
+    "deviceList": {
+      "account": {
+        "accountId": "demo-account-01",
+        "authState": "valid",
+        "displayName": "Demo account",
+        "region": "cn",
+        "sharedDeviceCount": 1
+      },
+      "devices": [
+        {
+          "capabilities": {
+            "audio": true,
+            "dualLens": false,
+            "h265": false,
+            "ptz": true,
+            "recording": true,
+            "sdPlayback": true,
+            "snapshot": true,
+            "talk": false
+          },
+          "id": "demo-cam-01",
+          "lensCount": 1,
+          "model": "demo.camera.h264",
+          "name": "Demo camera A",
+          "shared": false,
+          "state": "online"
+        }
+      ],
+      "fetchedAtMs": 1765000000000,
+      "source": "mock"
+    },
+    "engineStatus": {
+      "port": null,
+      "reason": "supervisor_not_integrated",
+      "state": "unavailable"
+    },
+    "errors": [
+      {
+        "code": "invalid_argument",
+        "detail": {
+          "field": "layout.slots",
+          "reason": "capacity_mismatch"
+        }
+      },
+      {
+        "code": "not_picked",
+        "detail": {
+          "kind": "snapshot"
+        }
+      },
+      {
+        "code": "cancelled",
+        "detail": {
+          "kind": "recording"
+        }
+      },
+      {
+        "code": "unavailable",
+        "detail": {
+          "component": "device_service",
+          "reason": "not_integrated"
+        }
+      },
+      {
+        "code": "persistence",
+        "detail": {
+          "operation": "save_settings"
+        }
+      },
+      {
+        "code": "internal",
+        "detail": {
+          "reason": "unexpected"
+        }
+      }
+    ],
+    "layout": {
+      "fullscreenSlot": 0,
+      "grid": "nine",
+      "slots": [
+        "demo-cam-01",
+        null,
+        null,
+        null,
+        "demo-cam-02",
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    "pickedDir": {
+      "kind": "snapshot",
+      "path": "C:\\CamDeckDemo\\snapshots"
+    },
+    "playerStats": {
+      "audioEnergy": 0.0,
+      "audioState": "muted",
+      "capabilityExpiresAtMs": 1765000060000,
+      "decodedFrames": 305,
+      "droppedFrames": 2,
+      "fallbackCount": 0,
+      "firstFrameMs": 420,
+      "height": 1080,
+      "presentedFrames": 300,
+      "transport": "mse",
+      "width": 1920
+    },
+    "settings": {
+      "autoLayout": true,
+      "defaultMuted": true,
+      "locale": "zh_cn",
+      "recordingDir": "C:\\CamDeckDemo\\recordings",
+      "rememberLayout": true,
+      "snapshotDir": null,
+      "theme": "dark",
+      "zoomPercent": 100
+    },
+    "shutdownState": {
+      "accepted": true
+    },
+    "statsAccepted": {
+      "accepted": true
+    },
+    "windowState": {
+      "fullscreen": true
+    }
+  }
+}

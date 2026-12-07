@@ -1,0 +1,190 @@
+//! Rust ↔ TypeScript IPC contract test.
+//!
+//! The desktop app test builds a canonical fixture from the Rust wire types and compares
+//! it with the committed fixture `apps/web/tests/fixtures/ipc_contract.json`. The vitest
+//! suite reads the same file and validates it with the hand-maintained TS schemas, so a
+//! field rename on either side fails a test instead of silently breaking the UI.
+//!
+//! Run with `UPDATE_IPC_FIXTURES=1 cargo test --test ipc_contract` after an intentional
+//! wire change, then commit the fixture and update the TS schema in the same commit.
+
+use std::fs;
+use std::path::PathBuf;
+
+use serde_json::{json, Value};
+
+use camdeck_desktop::buildinfo;
+use camdeck_desktop::ipc::types::{
+    Account, AppOrigin, AuthState, CameraState, Capabilities, CapabilityGrant, CapabilityScope,
+    DataSource, Device, DeviceList, EngineReason, EngineState, EngineStatus, GridSize, IpcError,
+    Layout, Locale, OriginAllocation, PickKind, PickedDir, PlaybackTransport, PlayerAudioState,
+    PlayerStatsDto, Region, Settings, ShutdownState, StatsAccepted, Theme, WindowState, COMMANDS,
+};
+
+fn fixture_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/tests/fixtures/ipc_contract.json")
+}
+
+fn sample_device() -> Device {
+    Device {
+        id: "demo-cam-01".to_string(),
+        name: "Demo camera A".to_string(),
+        model: "demo.camera.h264".to_string(),
+        state: CameraState::Online,
+        capabilities: Capabilities {
+            ptz: true,
+            dual_lens: false,
+            sd_playback: true,
+            audio: true,
+            talk: false,
+            h265: false,
+            snapshot: true,
+            recording: true,
+        },
+        lens_count: 1,
+        shared: false,
+    }
+}
+
+fn sample_account() -> Account {
+    Account {
+        account_id: "demo-account-01".to_string(),
+        display_name: "Demo account".to_string(),
+        region: Region::Cn,
+        shared_device_count: 1,
+        auth_state: AuthState::Valid,
+    }
+}
+
+fn build_fixture() -> Value {
+    let device_list = DeviceList {
+        devices: vec![sample_device()],
+        account: sample_account(),
+        fetched_at_ms: 1_765_000_000_000,
+        source: DataSource::Mock,
+    };
+    let layout = Layout {
+        grid: GridSize::Nine,
+        slots: {
+            let mut slots = vec![None; 9];
+            slots[0] = Some("demo-cam-01".to_string());
+            slots[4] = Some("demo-cam-02".to_string());
+            slots
+        },
+        fullscreen_slot: Some(0),
+    };
+    let settings = Settings {
+        locale: Locale::ZhCn,
+        theme: Theme::Dark,
+        default_muted: true,
+        remember_layout: true,
+        auto_layout: true,
+        zoom_percent: 100,
+        snapshot_dir: None,
+        recording_dir: Some("C:\\CamDeckDemo\\recordings".to_string()),
+    };
+    let engine = EngineStatus {
+        state: EngineState::Unavailable,
+        reason: Some(EngineReason::SupervisorNotIntegrated),
+        port: None,
+    };
+    let about = buildinfo::about_info(DataSource::Mock);
+    let app_origin = AppOrigin {
+        origin: "http://127.0.0.1:53100".to_string(),
+        scheme: "http".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 53100,
+        allocation: OriginAllocation::Ephemeral,
+    };
+    json!({
+        "schemaVersion": 1,
+        "generatedBy": "apps/desktop/src-tauri/tests/ipc_contract.rs",
+        "commands": COMMANDS,
+        "types": {
+            "appOrigin": app_origin,
+            "deviceList": device_list,
+            "device": sample_device(),
+            "account": sample_account(),
+            "layout": layout,
+            "settings": settings,
+            "engineStatus": engine,
+            "aboutInfo": about,
+            "pickedDir": PickedDir {
+                path: "C:\\CamDeckDemo\\snapshots".to_string(),
+                kind: PickKind::Snapshot,
+            },
+            "windowState": WindowState { fullscreen: true },
+            "shutdownState": ShutdownState { accepted: true },
+            "capabilityGrant": CapabilityGrant {
+                stream_id: "demo-cam-01".to_string(),
+                scope: CapabilityScope::Playback,
+                token: "fixture-mock-token".to_string(),
+                expires_at_ms: 1_765_000_060_000,
+            },
+            "statsAccepted": StatsAccepted { accepted: true },
+            "playerStats": PlayerStatsDto {
+                transport: Some(PlaybackTransport::Mse),
+                first_frame_ms: Some(420),
+                presented_frames: 300,
+                decoded_frames: 305,
+                dropped_frames: 2,
+                width: 1920,
+                height: 1080,
+                audio_state: PlayerAudioState::Muted,
+                audio_energy: 0.0,
+                capability_expires_at_ms: Some(1_765_000_060_000),
+                fallback_count: 0,
+            },
+            "errors": [
+                IpcError::invalid("layout.slots", "capacity_mismatch"),
+                IpcError::NotPicked { kind: PickKind::Snapshot },
+                IpcError::Cancelled { kind: PickKind::Recording },
+                IpcError::unavailable(
+                    camdeck_desktop::ipc::types::Component::DeviceService,
+                    camdeck_desktop::ipc::types::UnavailableReason::NotIntegrated,
+                ),
+                IpcError::Persistence {
+                    operation: camdeck_desktop::ipc::types::PersistOperation::SaveSettings
+                },
+                IpcError::Internal { reason: "unexpected".to_string() },
+            ],
+        }
+    })
+}
+
+#[test]
+fn ipc_fixture_matches_the_committed_contract() {
+    let fixture = build_fixture();
+    let path = fixture_path();
+    if std::env::var("UPDATE_IPC_FIXTURES").as_deref() == Ok("1") {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create fixture dir");
+        }
+        fs::write(&path, serde_json::to_vec_pretty(&fixture).expect("serialize"))
+            .expect("write fixture");
+        println!("updated {}", path.display());
+        return;
+    }
+    let raw = fs::read_to_string(&path).unwrap_or_else(|err| {
+        panic!(
+            "missing IPC fixture {}: {err}. Run UPDATE_IPC_FIXTURES=1 cargo test --test ipc_contract",
+            path.display()
+        )
+    });
+    let committed: Value = serde_json::from_str(&raw).expect("fixture is valid JSON");
+    assert_eq!(
+        committed, fixture,
+        "the committed IPC fixture drifted from the Rust wire types; regenerate with \
+         UPDATE_IPC_FIXTURES=1 cargo test --test ipc_contract and update \
+         apps/web/src/ipc/validate.ts in the same commit"
+    );
+}
+
+#[test]
+fn command_surface_is_explicit() {
+    assert_eq!(COMMANDS.len(), 16);
+    assert!(COMMANDS.contains(&"app_origin"));
+    assert!(COMMANDS.contains(&"about_info"));
+    assert!(!COMMANDS.iter().any(|name| name.starts_with("player_")));
+}
