@@ -6,6 +6,9 @@ import json
 import subprocess
 import unittest
 
+import support
+from support import note
+
 import gh_client
 from gh_client import (
     CliBackend,
@@ -17,7 +20,6 @@ from gh_client import (
     make_backend,
     parse_api_raw,
 )
-from support import note
 
 TARGET = "Shawlaw/CamDeck"
 

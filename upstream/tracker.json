@@ -2,8 +2,8 @@
   "schema_version": 1,
   "tracker": "independent-porting-baseline",
   "description": "Human-owned porting baseline for CamDeck Fork. Independent of the consumer's scan cursor: a scan seeing a commit never advances this file, and this file never advances the consumer's cursor. Updated only by a reviewable PR that links the downstream commit/PR and test evidence.",
-  "recorded_at": "2026-12-07T06:50:00Z",
-  "recorded_by": "C12 (task/c12-upstreamsync)",
+  "recorded_at": "2026-12-07T08:05:00Z",
+  "recorded_by": "C12 (task/c12-upstreamsync, review repair round 1)",
   "target_repository": "Shawlaw/CamDeck",
   "not_the_scan_cursor": true,
   "rules": [
@@ -11,6 +11,7 @@
     "status=pending is a placeholder, not a disposition: it is neither ported nor equivalent nor not-applicable",
     "deferred and blocked are never counted as done (PROTOCOL.md §处置与关闭)",
     "only a done disposition (ported | equivalent | not-applicable) with evidence may move the baseline",
+    "tag re-points/history rewrites are recorded as explicit history-reset events; they never silently replace prior observations",
     "never copy permissions, commands, runner names or secrets from upstream or issue text"
   ],
   "upstreams": {
@@ -29,9 +30,9 @@
         "note": "main observed at fork time by C00/C01; recorded for reference only, not ported or tested by C12"
       },
       "observed": {
-        "main_commit": "27203584b9b301e5ee4c9981336f9047206a45d4",
-        "as_of": "2026-12-07T06:45:00Z",
-        "source": "gh api repos/lovemelong1/CamDeck/commits/main ; gh api repos/lovemelong1/CamDeck/compare/8c53128...main ; gh api repos/lovemelong1/CamDeck/git/refs/tags"
+        "main_commit": "f6f7a46c9599a2804925a4e6960b22aed081ddfb",
+        "as_of": "2026-12-07T08:05:00Z",
+        "source": "gh api repos/lovemelong1/CamDeck/commits/main ; gh api repos/lovemelong1/CamDeck/git/ref/tags/v0.4.6 ; gh api repos/lovemelong1/CamDeck/git/tags/87fd10baed26eae7e9c4147c0cdad46ad6e15e85 ; gh api repos/lovemelong1/CamDeck/compare/27203584b9b301e5ee4c9981336f9047206a45d4...main"
       },
       "observed_tags": [
         {
@@ -43,10 +44,35 @@
         },
         {
           "tag": "v0.4.6",
-          "tag_object": "463c28e99e454202def7080bb4862d9464d1d062",
-          "target_commit": "27203584b9b301e5ee4c9981336f9047206a45d4",
+          "tag_object": "87fd10baed26eae7e9c4147c0cdad46ad6e15e85",
+          "target_commit": "f6f7a46c9599a2804925a4e6960b22aed081ddfb",
           "observed_after_baseline": true,
-          "status": "pending"
+          "status": "pending",
+          "repointed_at": "2026-12-07T07:05:28Z",
+          "previous": {
+            "tag_object": "463c28e99e454202def7080bb4862d9464d1d062",
+            "target_commit": "27203584b9b301e5ee4c9981336f9047206a45d4",
+            "observed_at": "2026-12-07T06:50:00Z"
+          },
+          "note": "annotated tag object was replaced at 2026-12-07T07:05:28Z: 463c28e9 (->27203584) became 87fd10ba (->f6f7a46). This is a tag re-point / history-reset event; the previous observation is kept, not overwritten, and the new target stays pending."
+        }
+      ],
+      "history_resets": [
+        {
+          "kind": "tag-repoint",
+          "ref": "refs/tags/v0.4.6",
+          "from": {
+            "tag_object": "463c28e99e454202def7080bb4862d9464d1d062",
+            "target_commit": "27203584b9b301e5ee4c9981336f9047206a45d4"
+          },
+          "to": {
+            "tag_object": "87fd10baed26eae7e9c4147c0cdad46ad6e15e85",
+            "target_commit": "f6f7a46c9599a2804925a4e6960b22aed081ddfb"
+          },
+          "repointed_at": "2026-12-07T07:05:28Z",
+          "observed_at": "2026-12-07T08:05:00Z",
+          "status": "pending",
+          "consumer_expectation": "a scanner tracking refs/tags/v0.4.6 detects the non-fast-forward update and creates exactly one upstream.history-reset task; the ported baseline must not advance automatically"
         }
       ],
       "items": [
@@ -92,7 +118,29 @@
           "disposition": null,
           "downstream_sha": null,
           "pr": null,
-          "note": "tag v0.4.6; upstream main head at observation time; not evaluated by C12"
+          "note": "former v0.4.6 tag target (tag object 463c28e9, since replaced); no longer upstream main; not evaluated by C12"
+        },
+        {
+          "kind": "commit",
+          "id": "f6f7a46c9599a2804925a4e6960b22aed081ddfb",
+          "title": "fix(nas-web): use canonical CamDeck emerald logo & favicon",
+          "committed_at": "2026-12-07T07:05:28Z",
+          "status": "pending",
+          "disposition": null,
+          "downstream_sha": null,
+          "pr": null,
+          "note": "upstream main head and new v0.4.6 tag target at 08:05Z observation; not evaluated by C12"
+        },
+        {
+          "kind": "history-reset",
+          "id": "refs/tags/v0.4.6:463c28e9->87fd10ba",
+          "title": "v0.4.6 annotated tag re-created: 463c28e9 (->27203584) replaced by 87fd10ba (->f6f7a46)",
+          "committed_at": null,
+          "status": "pending",
+          "disposition": null,
+          "downstream_sha": null,
+          "pr": null,
+          "note": "real history-reset event observed at 2026-12-07T07:05:28Z; a scanner tracking refs/tags/v0.4.6 must produce exactly one upstream.history-reset task and must not advance the ported baseline"
         }
       ]
     },

@@ -111,10 +111,25 @@ class Policy:
                 f"upstream {upstream.id!r}: repository {upstream.repository!r} is not in the "
                 "trusted allowlist (policy.toml [allowlist].repositories)"
             )
-        if upstream.ref != "default" and upstream.ref not in self.allowlist_refs:
+        if upstream.ref != "default":
+            self.check_resolved_ref(upstream.ref, upstream_id=upstream.id)
+
+    def check_resolved_ref(self, ref: str, *, upstream_id: str = "?") -> None:
+        """Require a *fully resolved* ref (``refs/heads/...``/``refs/tags/...``) to be allowlisted.
+
+        ``ref = "default"`` cannot be checked at configuration time because the mirror's
+        HEAD is only known at scan time, so the scanner must call this method after
+        resolving the default ref and before reading any commit data.
+        """
+        if ref == "default" or not ref.startswith(("refs/heads/", "refs/tags/")):
             raise ConfigError(
-                f"upstream {upstream.id!r}: ref {upstream.ref!r} is not in the trusted "
-                "allowlist (policy.toml [allowlist].refs)"
+                f"upstream {upstream_id!r}: ref must be resolved to a full refs/heads/... or "
+                f"refs/tags/... ref before the allowlist check, got {ref!r}"
+            )
+        if ref not in self.allowlist_refs:
+            raise ConfigError(
+                f"upstream {upstream_id!r}: resolved ref {ref!r} is not in the trusted "
+                "allowlist (policy.toml [allowlist].refs); refusing to read this upstream ref"
             )
 
 
@@ -375,6 +390,13 @@ def load_policy(path: str | os.PathLike[str]) -> Policy:
         _ref(source, name, f"allowlist.refs[{index}]")
         for index, name in enumerate(string_list("refs", "allowlist.refs"))
     )
+    if "default" in refs:
+        _error(
+            source,
+            "allowlist.refs",
+            "allowlist entries must be fully qualified refs; 'default' is only valid in "
+            "config.toml [[upstream]].ref and is resolved before this check",
+        )
     if "rate_limit" not in document:
         _error(source, "rate_limit", "missing required [rate_limit] table")
     rate_table = _table(source, document["rate_limit"], "rate_limit")

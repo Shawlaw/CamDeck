@@ -6,10 +6,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import disposition
 import support
-from ledger import Ledger
 from support import note
+
+import disposition
+from ledger import Ledger
 
 UPSTREAM_ID = "camdeck"
 SHA_A = "a" * 40

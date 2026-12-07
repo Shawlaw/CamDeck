@@ -7,10 +7,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import disposition
-import scan
 import support
 from support import BareUpstream, build_harness, make_config, make_policy, note
+
+import disposition
+import scan
 
 TARGET = support.TARGET_REPO
 UPSTREAM = support.UPSTREAM_REPO

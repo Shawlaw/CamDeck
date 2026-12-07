@@ -15,9 +15,10 @@ import unittest
 from pathlib import Path
 from unittest import mock as mock_module
 
-import scan
 import support
 from support import BareUpstream, build_harness, note
+
+import scan
 
 TARGET = support.TARGET_REPO
 UPSTREAM = support.UPSTREAM_REPO

@@ -114,5 +114,23 @@ class StrictLoaderTests(unittest.TestCase):
             consumer_config.load_policy(policy_path)
 
 
+    def test_g10_allowlist_refs_must_be_fully_qualified(self) -> None:
+        policy_path = support.write_policy(self.root / "policy.toml", refs='"default"')
+        note("ASSERT policy.toml allowlist refs cannot be 'default' (resolved before the check)")
+        with self.assertRaises(consumer_config.ConfigError):
+            consumer_config.load_policy(policy_path)
+
+    def test_g11_resolved_ref_check(self) -> None:
+        policy = consumer_config.load_policy(
+            support.write_policy(self.root / "policy.toml")
+        )
+        note("ASSERT the policy exposes a full-ref allowlist check for resolved defaults")
+        policy.check_resolved_ref("refs/heads/main")
+        with self.assertRaises(consumer_config.ConfigError):
+            policy.check_resolved_ref("refs/heads/release")
+        with self.assertRaises(consumer_config.ConfigError):
+            policy.check_resolved_ref("default")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -333,6 +333,70 @@ class IssueCreationTests(ScanTestCase):
         self.assertIn("allowlist", str(caught.exception))
 
 
+    def test_s13_default_ref_outside_allowlist_is_refused(self) -> None:
+        feature = BareUpstream(self.tmp / "upstream-feature", branch="feature")
+        base = feature.commit("baseline on a non-allowlisted branch")
+        feature.push()
+        policy = make_policy(refs=("refs/heads/main",))
+        config = make_config(ref="default", policy=policy)
+        harness = build_harness(
+            self.tmp / "harness-feature",
+            upstream=feature,
+            config=config,
+            policy=policy,
+            seed_cursor=base,
+        )
+        self.addCleanup(harness.ledger.close)
+        plan = harness.scanner.plan()
+        note("ASSERT a resolved 'default' ref outside the allowlist is refused at plan time")
+        self.assertEqual(plan[0].kind, "error")
+        self.assertIn("allowlist", plan[0].reason)
+        self.assertIn("refs/heads/feature", plan[0].reason)
+        result = harness.scanner.scan()
+        self.assertEqual(result.state, "BLOCKED")
+        self.assertEqual(harness.issues(), [])
+        self.assertEqual(harness.mock.requests, [])
+        self.assertEqual(harness.ledger.workflow_state(), "BLOCKED")
+        note("ASSERT the explicit-ref path is still refused (defence in depth)")
+        explicit = make_config(ref="refs/heads/feature", policy=policy)
+        with self.assertRaises(Exception) as caught:
+            scan.Scanner(
+                explicit,
+                policy=policy,
+                ledger=harness.ledger,
+                backend=harness.backend,
+                mirrors={explicit.upstreams[0].id: feature.bare},
+                now=harness.clock,
+            )
+        self.assertIn("allowlist", str(caught.exception))
+
+    def test_s14_edited_body_with_display_text_still_dedupes(self) -> None:
+        self.upstream.commit("feat: synthetic one")
+        c2 = self.upstream.commit("fix: synthetic two")
+        self.upstream.push()
+        harness = self.make(seed_cursor=self.base)
+        harness.scanner.scan()
+        issue = harness.issues()[0]
+        edited = (
+            "# Context\n\nAdded by a maintainer (display only).\n\n"
+            + issue.body
+            + "\n## Notes\n\n- display-only note\n"
+        )
+        harness.mock.set_issue_body(TARGET, issue.number, edited)
+        harness.ledger.close()
+        posts_before = len([r for r in harness.mock.requests if r["method"] == "POST"])
+        ledger, scanner = self.new_scanner(harness, self.tmp / "ledger-edited", self.base)
+        result = scanner.scan()
+        note("ASSERT an edited body with display text still dedupes by task_id (no duplicate)")
+        self.assertEqual(result.state, "READY")
+        self.assertEqual(len(result.adopted), 1)
+        self.assertEqual(len(harness.issues()), 1)
+        self.assertEqual(
+            len([r for r in harness.mock.requests if r["method"] == "POST"]), posts_before
+        )
+        self.assertEqual(ledger.cursor("camdeck"), c2)
+
+
 class DryRunCliTests(ScanTestCase):
     def test_s11_dry_run_writes_nothing(self) -> None:
         self.upstream.commit("feat: synthetic one")
@@ -392,6 +456,33 @@ class DryRunCliTests(ScanTestCase):
             )
         note(f"ASSERT dry-run without --mirror exits 2 (got {exit_code})")
         self.assertEqual(exit_code, 2)
+
+    def test_s15_dry_run_refuses_unallowlisted_resolved_default_ref(self) -> None:
+        feature = BareUpstream(self.tmp / "upstream-feature-cli", branch="feature")
+        feature.commit("baseline on a non-allowlisted branch")
+        feature.push()
+        config_path = support.write_config(self.tmp / "config-default.toml", ref="default")
+        policy_path = support.write_policy(self.tmp / "policy-main.toml")
+        ledger_dir = self.tmp / "ledger-cli"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            exit_code = scan.main(
+                [
+                    "--config",
+                    str(config_path),
+                    "--policy",
+                    str(policy_path),
+                    "--ledger-dir",
+                    str(ledger_dir),
+                    "--mirror",
+                    f"camdeck={feature.bare}",
+                    "--dry-run",
+                ]
+            )
+        note(f"ASSERT dry-run refuses an unallowlisted resolved default ref (exit {exit_code})")
+        self.assertEqual(exit_code, 7)
+        self.assertIn("allowlist", stderr.getvalue())
+        self.assertFalse(ledger_dir.exists(), "a refused dry run must not create the ledger")
 
 
 if __name__ == "__main__":

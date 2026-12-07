@@ -10,9 +10,11 @@ from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from pathlib import Path
 
+import support
+from support import BareUpstream, FakeClock, build_harness, note
+
 import gh_client
 import scan
-import support
 from gh_client import (
     CliBackend,
     Forbidden,
@@ -26,7 +28,6 @@ from gh_client import (
     parse_link_next,
     parse_retry_after,
 )
-from support import BareUpstream, FakeClock, build_harness, note
 
 TARGET = support.TARGET_REPO
 
@@ -121,6 +122,28 @@ class MockFailureTests(unittest.TestCase):
         retry = self.harness.scanner.scan()
         self.assertEqual(retry.state, "READY")
         self.assertEqual(len(self.harness.issues()), 1)
+
+    def test_r17_write_path_refuses_real_backend_under_disabled_config(self) -> None:
+        self.add_commit()
+
+        def must_not_call(*args, **kwargs):
+            raise AssertionError("gh must not be called while execution_owner='disabled'")
+
+        backend = CliBackend(allow_create=True, runner=must_not_call)
+        scanner = scan.Scanner(
+            self.harness.config,
+            policy=self.harness.policy,
+            ledger=self.harness.ledger,
+            backend=backend,
+            mirrors={self.harness.upstream_id: self.upstream.bare},
+            now=self.clock,
+        )
+        result = scanner.scan()
+        note("ASSERT the write path itself refuses a real backend while execution_owner=disabled")
+        self.assertEqual(result.state, "BLOCKED")
+        self.assertIn("execution_owner", result.reason)
+        self.assertEqual(self.harness.issues(), [])
+        self.assertFalse(any(r["method"] == "POST" for r in self.harness.mock.requests))
 
 
 class ResponseClassifierTests(unittest.TestCase):
@@ -233,7 +256,7 @@ class CliBackendGuardTests(unittest.TestCase):
 
 
 class CliApplyGuardTests(unittest.TestCase):
-    def test_r13_apply_without_allow_create_exits_2(self) -> None:
+    def test_r14_apply_without_allow_create_exits_2(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -260,6 +283,73 @@ class CliApplyGuardTests(unittest.TestCase):
         note(f"ASSERT --apply without --allow-create exits 2 (got {code})")
         self.assertEqual(code, 2)
         self.assertIn("allow-create", stderr.getvalue())
+
+    def test_r15_apply_refused_when_execution_owner_disabled(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        import contextlib
+        import io
+
+        config_path = support.write_config(
+            root / "config.toml", execution_owner="disabled", scan_owner="local"
+        )
+        policy_path = support.write_policy(root / "policy.toml")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = scan.main(
+                [
+                    "--config",
+                    str(config_path),
+                    "--policy",
+                    str(policy_path),
+                    "--ledger-dir",
+                    str(root / "ledger"),
+                    "--mirror",
+                    "camdeck=/nonexistent",
+                    "--apply",
+                    "--allow-create",
+                    "--backend",
+                    "cli",
+                ]
+            )
+        note(f"ASSERT --apply refuses execution_owner='disabled' (exit {code})")
+        self.assertEqual(code, 2)
+        self.assertIn("execution_owner", stderr.getvalue())
+        self.assertIn("disabled", stderr.getvalue())
+
+    def test_r16_apply_refused_when_execution_owner_mismatches_backend(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        import contextlib
+        import io
+
+        config_path = support.write_config(
+            root / "config.toml", execution_owner="cloud", scan_owner="disabled"
+        )
+        policy_path = support.write_policy(root / "policy.toml")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = scan.main(
+                [
+                    "--config",
+                    str(config_path),
+                    "--policy",
+                    str(policy_path),
+                    "--ledger-dir",
+                    str(root / "ledger"),
+                    "--mirror",
+                    "camdeck=/nonexistent",
+                    "--apply",
+                    "--allow-create",
+                    "--backend",
+                    "cli",
+                ]
+            )
+        note(f"ASSERT --apply refuses an executor/backend mismatch (exit {code})")
+        self.assertEqual(code, 2)
+        self.assertIn("does not match", stderr.getvalue())
 
 
 if __name__ == "__main__":

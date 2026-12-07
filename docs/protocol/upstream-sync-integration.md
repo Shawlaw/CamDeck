@@ -134,7 +134,10 @@ concurrency:
 - No secrets: the caller uses the repository `GITHUB_TOKEN`; no PAT, no token input, no
   environment dump, no issue-body echo.
 - `execution_owner` in `config.toml` stays `"disabled"`; enabling execution is a separate,
-  explicitly authorized change.
+  explicitly authorized change. The C12 consumer enforces this on the write path:
+  `scan --apply` exits 2 while `execution_owner = "disabled"` (or when it does not match the
+  selected backend), and a real `gh` backend refuses to create an issue under a disabled
+  owner even if the flags are passed.
 - The authority action/workflow reference is pinned by full commit SHA; `tools.lock.toml`
   records it. Never `@main`, never a tag until the tag is resolved to a reviewed SHA.
 - Config path: `tools/upstream-sync/config.toml` (authority schema 1.0.0); local policy

@@ -5,6 +5,8 @@ from __future__ import annotations
 import unittest
 
 import support
+from support import note
+
 from scan import (
     MAX_BODY_BYTES,
     ContractError,
@@ -190,6 +192,49 @@ class BodyTests(unittest.TestCase):
             parse_body("")
         with self.assertRaises(ContractError):
             parse_body("x" * (MAX_BODY_BYTES + 1))
+
+    def test_b09_display_text_outside_envelope_allowed(self) -> None:
+        envelope = make_envelope()
+        body = render_body(envelope)
+        decorated = (
+            "# Upstream range\n\nHuman-readable summary added by a maintainer.\n\n"
+            + body
+            + "\n## Summary\n\n- first item\n- second item\n\n```\nnot the envelope\n```\n"
+        )
+        note("ASSERT display-only text before/after the marker pair is allowed and ignored")
+        parsed = parse_body(decorated)
+        self.assertEqual(parsed, envelope)
+        self.assertEqual(content_sha256(parsed), content_sha256(envelope))
+
+    def test_b10_content_inside_markers_rejected(self) -> None:
+        body = render_body(make_envelope())
+        tampered = body.replace(
+            "\n```\n<!-- /issue-task -->", "\nstray prose inside the markers\n```\n<!-- /issue-task -->", 1
+        )
+        note("ASSERT non-envelope content *between* the markers is refused")
+        with self.assertRaises(ContractError):
+            parse_body(tampered)
+
+    def test_b11_multiple_envelopes_with_display_text_rejected(self) -> None:
+        first = render_body(make_envelope())
+        second = render_body(make_envelope(event_key="another-range"))
+        note("ASSERT two marker pairs are refused even with display text between them")
+        with self.assertRaises(ContractError):
+            parse_body("# title\n" + first + "\n" + second + "\ntail\n")
+
+    def test_b12_envelope_must_sit_inside_markers(self) -> None:
+        body = render_body(make_envelope())
+        orphans = body.replace("<!-- issue-task:v1 -->", "").replace("<!-- /issue-task -->", "")
+        note("ASSERT an envelope without its markers is refused")
+        with self.assertRaises(ContractError):
+            parse_body("display\n" + orphans + "\n")
+
+    def test_b13_whole_body_size_cap(self) -> None:
+        body = render_body(make_envelope())
+        oversized = body + "x" * (MAX_BODY_BYTES + 1)
+        note("ASSERT the 64 KiB cap applies to the whole body, not only the envelope")
+        with self.assertRaises(ContractError):
+            parse_body(oversized)
 
     def test_b08_parse_returns_only_schema_fields(self) -> None:
         envelope = make_envelope()

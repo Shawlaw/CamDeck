@@ -46,6 +46,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 import disposition
 from config import Config, ConfigError, Policy, load_config_and_policy
 from gh_client import (
+    CliBackend,
     Forbidden,
     GitHubBackend,
     GitHubError,
@@ -67,16 +68,12 @@ MAX_COMMITS = 250
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONTRACT_DIR = REPO_ROOT / "contracts" / "issue-task" / "v1"
 
-_BODY_RE = re.compile(
-    r"\A[ \t]*"
-    + re.escape(MARKER_OPEN)
-    + r"[ \t]*\r?\n[ \t]*"
+_ENVELOPE_RE = re.compile(
+    r"\A[ \t]*\r?\n?[ \t]*"
     + re.escape(FENCE)
-    + r"[ \t]*\r?\n(.*?)\r?\n[ \t]*"
+    + r"[ \t]*\r?\n(?P<json>.*)\r?\n[ \t]*"
     + re.escape("```")
-    + r"[ \t]*\r?\n[ \t]*"
-    + re.escape(MARKER_CLOSE)
-    + r"[ \t]*\r?\n?\Z",
+    + r"[ \t]*\r?\n?[ \t]*\Z",
     re.DOTALL,
 )
 
@@ -356,12 +353,19 @@ def _reject_constant(name: str) -> Any:
 
 
 def parse_body(text: str | bytes) -> dict[str, Any]:
-    """Parse an issue body strictly; return only the validated envelope.
+    """Parse an issue body and return only the validated envelope.
 
-    Rejects: oversized bodies (>64 KiB), multiple/absent markers, more than one fenced
-    JSON object, duplicate JSON keys, NaN/Infinity, unknown schema version (schema
-    ``const``), extra fields (``additionalProperties: false``) and mismatched task ids.
-    The returned dict is schema-validated, so callers may only consume known fields.
+    ``PROTOCOL.md`` allows display-only content elsewhere in the body: exactly one
+    ``<!-- issue-task:v1 -->`` marker must enclose exactly one fenced ``json`` object,
+    followed by exactly one ``<!-- /issue-task -->`` marker.  Leading/trailing display
+    text (titles, summaries, code blocks) is ignored, never interpreted.  Rejected:
+    multiple or absent markers, anything other than the single envelope *between* the
+    markers, duplicate JSON keys, NaN/Infinity, unknown schema version (schema ``const``),
+    extra fields (``additionalProperties: false``) and mismatched task ids.
+
+    The 64 KiB cap applies to the **whole issue body** (``PROTOCOL.md`` "解析限制 64 KiB"),
+    which also bounds the envelope JSON.  The returned dict is schema-validated, so callers
+    may only consume known fields.
     """
     raw = text.encode("utf-8") if isinstance(text, str) else text
     if len(raw) > MAX_BODY_BYTES:
@@ -372,18 +376,26 @@ def parse_body(text: str | bytes) -> dict[str, Any]:
         decoded = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ContractError("issue body is not valid UTF-8") from exc
-    if decoded.count(MARKER_OPEN) != 1:
+    opens = decoded.count(MARKER_OPEN)
+    closes = decoded.count(MARKER_CLOSE)
+    if opens != 1:
         raise ContractError("issue body must contain exactly one issue-task:v1 marker")
-    if decoded.count(MARKER_CLOSE) != 1:
+    if closes != 1:
         raise ContractError("issue body must contain exactly one /issue-task marker")
-    if decoded.count(FENCE) != 1:
-        raise ContractError("issue body must contain exactly one fenced json object")
-    match = _BODY_RE.match(decoded)
+    open_at = decoded.index(MARKER_OPEN)
+    close_at = decoded.index(MARKER_CLOSE)
+    if close_at < open_at:
+        raise ContractError("issue-task marker must appear before /issue-task marker")
+    inner = decoded[open_at + len(MARKER_OPEN) : close_at]
+    match = _ENVELOPE_RE.match(inner)
     if match is None:
-        raise ContractError("issue body is not '<marker><fenced json><marker>'")
+        raise ContractError(
+            "content between the issue-task markers must be exactly one fenced json object; "
+            "display text is only allowed outside the markers"
+        )
     try:
         payload = json.loads(
-            match.group(1),
+            match.group("json"),
             object_pairs_hook=_no_duplicate_keys,
             parse_constant=_reject_constant,
         )
@@ -492,10 +504,13 @@ class Scanner:
             mirror = self.mirrors[upstream.id]
             try:
                 ref = mirror.default_ref() if upstream.ref == "default" else upstream.ref
+                # A "default" ref is only known now: enforce the trusted ref allowlist
+                # before any commit/tree data is read from the mirror.
+                self.policy.check_resolved_ref(ref, upstream_id=upstream.id)
                 head = mirror.resolve(ref)
-            except MirrorError as exc:
+            except (MirrorError, ConfigError) as exc:
                 actions.append(
-                    PlannedAction(upstream.id, "error", reason=f"mirror unavailable: {exc}")
+                    PlannedAction(upstream.id, "error", reason=f"upstream refused: {exc}")
                 )
                 continue
             cursor = self.ledger.cursor(upstream.id)
@@ -815,6 +830,16 @@ class Scanner:
         return None
 
     def _handle_create(self, action: PlannedAction) -> dict[str, Any]:
+        # Defence in depth: the CLI refuses --apply for a disabled execution_owner, and the
+        # write path itself refuses a real backend under the same configuration so a caller
+        # cannot bypass the flag check by constructing CliBackend directly.
+        if isinstance(self.backend, CliBackend) and not self.config.execution_enabled:
+            reason = (
+                "execution_owner='disabled': the write path is disabled by configuration; "
+                "set execution_owner to 'local' or 'cloud' only after owner authorization"
+            )
+            self._record_state("BLOCKED", reason)
+            raise PolicyError(reason)
         envelope = self.build_action_envelope(action.upstream_id, action)
         body = render_body(envelope)
         expected_content = content_sha256(envelope)
@@ -988,6 +1013,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if args.apply:
+        expected_owner = "local" if args.backend == "cli" else "cloud"
+        if not config.execution_enabled:
+            print(
+                "upstream-sync-scan: refusing --apply: execution_owner='disabled' in "
+                f"{args.config}; enabling the write path requires an owner-authorized "
+                "configuration change",
+                file=sys.stderr,
+            )
+            return 2
+        if config.execution_owner != expected_owner:
+            print(
+                f"upstream-sync-scan: refusing --apply: execution_owner={config.execution_owner!r} "
+                f"does not match the {args.backend} backend (expected {expected_owner!r})",
+                file=sys.stderr,
+            )
+            return 2
     for upstream in config.upstreams:
         if upstream.id not in mirrors:
             print(
@@ -1005,12 +1047,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             mirrors=mirrors,
         )
         planned = [action.as_dict() for action in scanner.plan()]
+        errors = [item for item in planned if item["kind"] == "error"]
         if args.json:
             print(json.dumps({"mode": "dry-run", "actions": planned}, indent=2, sort_keys=True))
         else:
             print(f"dry-run plan  config={args.config}  ledger={args.ledger_dir}")
             for item in planned:
                 print(f"  {item['upstream_id']}: {item['kind']} {item['reason']}".rstrip())
+        if errors:
+            for item in errors:
+                print(f"upstream-sync-scan: refused: {item['reason']}", file=sys.stderr)
+            return 7
         return 0
 
     from gh_client import make_backend  # local import keeps --dry-run free of subprocess code

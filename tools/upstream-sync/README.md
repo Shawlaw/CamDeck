@@ -34,14 +34,21 @@ real wiring is recorded as `BLOCKED_DEPENDENCY` in
 - **No upstream execution.** Only `symbolic-ref`, `rev-parse`, `merge-base`, `rev-list`
   and `cat-file` are allowed over the mirror. Commit messages and diffs are never parsed
   into actions; the plan is a function of config + commit graph + ledger.
-- **Untrusted issue text is data only.** A body is parsed only to recover one schema-valid
-  envelope; duplicate keys, multiple envelopes, oversized bodies (>64 KiB), unknown schema
-  and malformed JSON are refused. Hostile prose, fake envelopes and "grant merge" text
-  cannot change the action list (see `tests/test_hostile.py`).
+- **Untrusted issue text is data only.** A body must contain exactly one marker pair with
+  exactly one fenced `json` envelope between the markers; display-only text elsewhere
+  (titles, summaries, code blocks) is allowed and ignored, never interpreted. Duplicate
+  keys, multiple envelopes, content between the markers, unknown schema and malformed JSON
+  are refused; the 64 KiB cap applies to the whole body (see `tests/test_hostile.py`).
 - **Fail-closed allowlist.** A repository/ref in `config.toml` that is absent from
-  `policy.toml` is refused before any read.
+  `policy.toml` is refused before any read. `ref = "default"` is resolved from the mirror
+  HEAD and the **resolved full ref** is checked against the allowlist before commit data is
+  read (a mirror whose HEAD is outside the allowlist is refused).
 - **Read-only by default.** `CliBackend.create_issue` raises unless the operator passed
   `--allow-create`; `scan --apply` additionally requires the CLI backend.
+- **Execution-owner gate.** `scan --apply` is refused (exit 2) while
+  `execution_owner = "disabled"` (the shipped default), and the write path itself refuses a
+  real `gh` backend under a disabled/mismatched owner — the flags alone cannot bypass the
+  configuration.
 - **Crash-safe ordering.** `intent` is appended before the issue write, then
   `issue_created`/`issue_adopted`, then `cursor`; a crash in between converges on rerun
   (dedupe finds the existing issue, including closed ones) without a second issue.

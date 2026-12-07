@@ -300,6 +300,14 @@ class MockGitHub:
                 return
         raise NotFound(f"{repo}#{number}: unknown issue")
 
+    def set_issue_body(self, repo: str, number: int, body: str) -> None:
+        """Edit an issue body (e.g. a human appending display-only context)."""
+        for item in self._issues[repo]:
+            if item["number"] == number:
+                item["body"] = body
+                return
+        raise NotFound(f"{repo}#{number}: unknown issue")
+
     # -- failure injection -------------------------------------------------
     def enqueue(self, status: int, *, headers: Mapping[str, str] | None = None, payload: Any = None) -> None:
         self.failures.append(
