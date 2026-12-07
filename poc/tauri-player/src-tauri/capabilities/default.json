@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal capability for the C03 PoC main window: core defaults only. No fs, shell, http, process or updater plugin is installed, so the webview cannot read files, spawn processes or load remote URLs.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

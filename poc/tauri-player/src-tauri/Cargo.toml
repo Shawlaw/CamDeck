@@ -1,0 +1,26 @@
+[package]
+name = "camdeck-poc-player"
+version = "0.1.0"
+description = "CamDeck Fork C03 playback PoC — minimal Tauri 2 shell"
+authors = ["CamDeck Fork contributors"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.77"
+publish = false
+
+# Own workspace: the root Cargo workspace must not build the PoC app.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde_json = "1"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = "s"
+strip = "symbols"
+panic = "abort"
