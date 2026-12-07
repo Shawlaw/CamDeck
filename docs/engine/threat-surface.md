@@ -59,12 +59,15 @@ branches used `InsecureSkipVerify`. Now:
   exit 2, no listener and **no dial**; Go tests `TestDialRejectsNonPlainTransport` and
   `TestDoRefusesInsecureHTTPX`.
 
-Accepted residual (recorded, not over-claimed): the Xiaomi local protocol's PSK-only
-DTLS (`pkg/tutk/dtls`, reached only through the product `xiaomi:` path) sets
-`InsecureSkipVerify`/`InsecureSkipVerifyHello`; there is no X.509 certificate to verify
-and the peer is authenticated by the configured pass-token PSK. It is not reachable from
-request data or source text and is unchanged by C10b. No certificate-based TLS path in
-the shipped engine retains an `InsecureSkipVerify` option.
+Accepted residual (recorded, not over-claimed): the PSK-only DTLS package
+`pkg/tutk/dtls` is **not in the shipped minimal engine** — it is compiled only in the
+non-shipped C02 reference build, its only importer is `pkg/wyze` (excluded from the
+minimal build), and the compiled `pkg/tutk` used by the Xiaomi legacy/MISS paths imports
+no `crypto/tls` or `pion/dtls`. That package sets `InsecureSkipVerify` for a PSK-only
+DTLS handshake whose PSK is derived from the Wyze ENR/MAC (`CalculateAuthKey`/
+`DerivePSK`), not a Xiaomi pass-token; with PSK-only ciphers there is no X.509
+certificate to verify. The shipped invariant (no executable `InsecureSkipVerify` in the
+compiled module packages) therefore holds; C10b does not change this package.
 
 ## Removed engines surface (negative-test index)
 
