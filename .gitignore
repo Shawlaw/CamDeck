@@ -51,3 +51,12 @@ Thumbs.db
 /apps/desktop/target/
 /apps/desktop/src-tauri/target/
 **/*.tsbuildinfo
+
+# C03 playback PoC (poc/tauri-player): generated assets and build outputs stay out
+# of git; the icon is generated from scripts/poc/make_icon.py, the web bundle from
+# `npm run build`, the exe/installer from cargo/tauri.
+/poc/tauri-player/web/node_modules/
+/poc/tauri-player/web/dist/
+/poc/tauri-player/src-tauri/target/
+/poc/tauri-player/src-tauri/gen/
+/poc/tauri-player/src-tauri/icons/icon.ico

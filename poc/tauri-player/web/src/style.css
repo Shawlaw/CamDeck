@@ -1,0 +1,153 @@
+:root {
+  color-scheme: dark;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  font-size: 13px;
+  background: #101418;
+  color: #d8e0e8;
+}
+body {
+  margin: 0;
+}
+#app {
+  min-height: 100vh;
+  padding: 14px 18px 24px;
+  box-sizing: border-box;
+}
+header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: baseline;
+  border-bottom: 1px solid #2b3540;
+  padding-bottom: 8px;
+  margin-bottom: 12px;
+}
+h1 {
+  font-size: 17px;
+  margin: 0;
+  font-weight: 600;
+}
+.badge {
+  background: #1d2b36;
+  border: 1px solid #31485c;
+  border-radius: 4px;
+  padding: 1px 7px;
+  font-size: 11px;
+  color: #8fc6ea;
+  font-family: Consolas, monospace;
+}
+.status {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin: 8px 0 10px;
+  font-size: 13px;
+}
+.status .dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #6b7784;
+}
+.status.running .dot {
+  background: #e0a93b;
+}
+.status.done .dot {
+  background: #4fbf72;
+}
+.status.error .dot {
+  background: #d0534f;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 12px;
+  margin-bottom: 14px;
+}
+th,
+td {
+  border-bottom: 1px solid #232c34;
+  padding: 4px 7px;
+  text-align: left;
+  vertical-align: top;
+}
+th {
+  color: #93a4b4;
+  font-weight: 500;
+  background: #161c22;
+}
+td.mono {
+  font-family: Consolas, monospace;
+  font-size: 11.5px;
+}
+.PASS {
+  color: #5fd184;
+}
+.FAIL {
+  color: #f07a72;
+}
+.EXPECTED_REJECTION {
+  color: #e0b95f;
+}
+.UNEXPECTED_PASS {
+  color: #6fc8f0;
+}
+.BLOCKED {
+  color: #b48ef0;
+}
+.grid {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+}
+.grid.tiles-1 {
+  grid-template-columns: 1fr;
+  max-width: 720px;
+}
+.grid.tiles-4 {
+  grid-template-columns: repeat(2, 1fr);
+}
+.grid.tiles-9 {
+  grid-template-columns: repeat(3, 1fr);
+}
+.tile {
+  position: relative;
+  background: #05080a;
+  border: 1px solid #2a3843;
+  border-radius: 4px;
+  overflow: hidden;
+  min-height: 80px;
+}
+.tile.failed {
+  border-color: #7d2b27;
+}
+.tile video {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: #05080a;
+}
+.tile-title {
+  position: absolute;
+  top: 2px;
+  left: 4px;
+  font-size: 10px;
+  color: #9fb4c6;
+  background: rgba(0, 0, 0, 0.55);
+  padding: 0 3px;
+  border-radius: 3px;
+  z-index: 1;
+}
+.meta {
+  color: #7c8b99;
+  font-size: 11px;
+  font-family: Consolas, monospace;
+}
+pre {
+  background: #0a0e12;
+  border: 1px solid #232c34;
+  padding: 8px;
+  overflow: auto;
+  max-height: 220px;
+  font-size: 11px;
+}
