@@ -149,6 +149,8 @@ pub struct MockConfig {
     pub login: LoginOutcomeScript,
     /// Whether request headers must match the upstream values.
     pub check_headers: bool,
+    /// Artificial delay before answering `pass/serviceLogin` (sign-out race test).
+    pub refresh_delay: Option<Duration>,
 }
 
 impl Default for MockConfig {
@@ -170,6 +172,7 @@ impl Default for MockConfig {
             long_poll: VecDeque::new(),
             login: LoginOutcomeScript::Success,
             check_headers: true,
+            refresh_delay: None,
         }
     }
 }
@@ -228,6 +231,7 @@ pub struct MockCloud {
 
 enum Action {
     Respond(MockResponse),
+    Delay(Duration, MockResponse),
     Hang,
 }
 
@@ -265,6 +269,10 @@ impl MockCloud {
                     };
                     let response = match action {
                         Action::Respond(response) => response,
+                        Action::Delay(delay, response) => {
+                            tokio::time::sleep(delay).await;
+                            response
+                        }
                         Action::Hang => {
                             // Never answer; the client must hit its own timeout.
                             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -385,7 +393,11 @@ fn route(inner: &mut Inner, request: &RecordedRequest) -> Action {
         return Action::Respond(location(inner));
     }
     if path == "/sso/pass/serviceLogin" {
-        return Action::Respond(service_login(inner));
+        let response = service_login(inner);
+        return match inner.config.refresh_delay {
+            Some(delay) => Action::Delay(delay, response),
+            None => Action::Respond(response),
+        };
     }
     if path == "/sso/pass/serviceLoginAuth2" {
         return Action::Respond(service_login_auth2(inner));

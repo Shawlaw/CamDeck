@@ -23,6 +23,7 @@ use crate::region::Region;
 use crate::signing::{HttpMethod, parse_json, strip_xiaomi_prefix};
 use crate::token::Clock;
 use serde_json::Value;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,7 +49,10 @@ pub const SSO_CODE_INVALID_CREDENTIAL: i64 = 70016;
 pub const SSO_CODE_TWO_FACTOR: i64 = 70022;
 
 /// A parsed SSO JSON response.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` is hand-written: SSO payloads carry `passToken`, `ssecurity`, `serviceToken`
+/// and the account id, so a derived `Debug` would print credentials (C06-R03).
+#[derive(Clone, PartialEq)]
 pub struct SsoJson {
     /// Parsed JSON document (after stripping the `&&&START&&&` prefix).
     pub value: Value,
@@ -56,6 +60,48 @@ pub struct SsoJson {
     pub status: u16,
     /// Response headers of the final response (cookies are scraped from the jar instead).
     pub headers: Vec<(String, String)>,
+}
+
+impl fmt::Debug for SsoJson {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SsoJson")
+            .field("status", &self.status)
+            .field("code", &self.code())
+            .field("value", &redact_sso_value(&self.value))
+            .field("headers", &crate::http::redacted_headers(&self.headers))
+            .finish()
+    }
+}
+
+/// SSO JSON keys whose values are credentials or personal data.
+const SSO_SENSITIVE_KEYS: [&str; 8] = [
+    "passToken",
+    "ssecurity",
+    "serviceToken",
+    "yetAnotherServiceToken",
+    "cookie",
+    "userId",
+    "cUserId",
+    "user",
+];
+
+/// Recursively replaces sensitive SSO fields with `<redacted>` for diagnostics.
+fn redact_sso_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, field) in map {
+                if SSO_SENSITIVE_KEYS.contains(&key.as_str()) {
+                    out.insert(key.clone(), Value::String("<redacted>".to_string()));
+                } else {
+                    out.insert(key.clone(), redact_sso_value(field));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_sso_value).collect()),
+        other => other.clone(),
+    }
 }
 
 impl SsoJson {

@@ -31,7 +31,7 @@
 //!   the caller's [`camdeck_security::SecretBytes`] and is exposed exactly once, when the
 //!   hash is computed.
 //!
-//! The whole flow is exercised against the loopback mock only (`tests/mock_login.rs`).
+//! The whole flow is exercised against the loopback mock only (`tests/login_flow.rs`).
 
 use crate::error::CloudError;
 use crate::http::CookieJar;

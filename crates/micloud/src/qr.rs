@@ -13,7 +13,7 @@
 //! | long-poll (`65 s` timeout) | `micloud.py:169-178` | [`QrLoginSession::poll_once`] |
 //! | transient codes `70016/70022/87001` | `micloud.py:208-211` | [`crate::sso::QR_TRANSIENT_CODES`] |
 //! | `desc` contains `timeout` → keep waiting | `micloud.py:213-214` | [`is_transient_description`] |
-//! | success: `userId/passToken/ssecurity`, follow `location`, read `serviceToken` cookie | `micloud.py:181-205` | [`QrLoginSession::complete`] |
+//! | success: `userId/passToken/ssecurity`, follow `location`, read `serviceToken` cookie | `micloud.py:181-205` | `QrLoginSession::complete` |
 //! | 240 s deadline → `expired` | `micloud.py:170`, `:229-230` | [`QrLoginSession::wait_for_result`] |
 //!
 //! The session id and `deviceId` are random, exactly like upstream (`micloud.py:108-119`);
@@ -232,7 +232,7 @@ impl QrLoginSession {
 
     /// Creates the QR session (`GET longPolling/loginUrl`).
     ///
-    /// On success the session is `Waiting` and [`Self::start_url`]'s `lp` URL is stored
+    /// On success the session is `Waiting` and the create-URL helper's `lp` URL is stored
     /// for [`Self::poll_once`].
     pub async fn start(&mut self) -> Result<QrStart, CloudError> {
         if self.cancelled {
@@ -307,18 +307,18 @@ impl QrLoginSession {
         let (json, response) = match result {
             Ok(value) => value,
             Err(error) => {
-                return match error.class() {
-                    crate::error::ErrorClass::Network | crate::error::ErrorClass::Timeout => {
-                        // Transient: upstream keeps polling (`micloud.py:218-227`).
-                        self.error = Some(error.to_string());
-                        Ok(QrPollOutcome::Waiting)
-                    }
-                    _ => {
-                        self.status = QrStatus::Error;
-                        self.error = Some(error.to_string());
-                        Err(error)
-                    }
-                };
+                // Upstream keeps polling on transport failures *and* on HTTP error
+                // statuses: `urllib.request` raises `HTTPError` (a `URLError` subclass)
+                // for 4xx/5xx, so the `except URLError: sleep(2); continue` branch at
+                // `micloud.py:218-227` swallows them all. Only a malformed payload or a
+                // local configuration error is terminal (`except Exception: status=error`).
+                if is_transient_qr_poll_error(&error) {
+                    self.error = Some(error.to_string());
+                    return Ok(QrPollOutcome::Waiting);
+                }
+                self.status = QrStatus::Error;
+                self.error = Some(error.to_string());
+                return Err(error);
             }
         };
         self.jar.store_from(&response);
@@ -422,6 +422,24 @@ impl QrLoginSession {
 /// Whether a QR `desc` means "keep waiting" (`micloud.py:213-214`).
 pub fn is_transient_description(description: &str) -> bool {
     description.to_ascii_lowercase().contains("timeout")
+}
+
+/// Whether a failed long-poll request is transient (keep polling) or terminal.
+///
+/// Upstream's long-poll loop treats **every** `urllib` `URLError` as transient — that
+/// includes HTTP 4xx/5xx because `HTTPError` subclasses `URLError` — and only gives up on
+/// a non-URL exception such as a JSON decode error (`micloud.py:218-227`). This helper
+/// mirrors that split so a transient SSO hiccup does not kill the QR session.
+pub fn is_transient_qr_poll_error(error: &CloudError) -> bool {
+    matches!(
+        error.class(),
+        crate::error::ErrorClass::Network
+            | crate::error::ErrorClass::Timeout
+            | crate::error::ErrorClass::RateLimited
+            | crate::error::ErrorClass::Server
+            | crate::error::ErrorClass::Client
+            | crate::error::ErrorClass::PermissionDenied
+    )
 }
 
 #[cfg(test)]
@@ -600,5 +618,58 @@ mod tests {
         assert!(is_transient_description("Login timeout"));
         assert!(is_transient_description("TIMEOUT"));
         assert!(!is_transient_description("qr expired"));
+    }
+
+    #[tokio::test]
+    async fn long_poll_keeps_waiting_on_http_error_statuses() {
+        // Upstream swallows every `HTTPError` (a `URLError`) in the long-poll loop, so a
+        // 5xx/429/403 must not kill the QR session (micloud.py:218-227).
+        let transport = ReplayTransport::new(vec![
+            json_response(
+                "&&&START&&&{\"code\":0,\"qr\":\"https://qr.xiaomi.com/a.png\",\"loginUrl\":\"https://l\",\"lp\":\"http://127.0.0.1:9/sso/lp\"}",
+            ),
+            HttpResponse::new(503, Vec::new(), Vec::new()),
+            HttpResponse::new(429, vec![("retry-after".into(), "1".into())], Vec::new()),
+            HttpResponse::new(403, Vec::new(), Vec::new()),
+            json_response("&&&START&&&{\"code\":70016}"),
+        ]);
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let mut session = QrLoginSession::new(context(transport, clock)).expect("session");
+        session.start().await.expect("start");
+        assert_eq!(session.status(), QrStatus::Waiting);
+        for _ in 0..3 {
+            assert_eq!(
+                session
+                    .poll_once()
+                    .await
+                    .expect("HTTP errors are transient"),
+                QrPollOutcome::Waiting
+            );
+            assert_eq!(session.status(), QrStatus::Waiting);
+        }
+        assert_eq!(
+            session.poll_once().await.expect("waiting code"),
+            QrPollOutcome::Waiting
+        );
+        assert_eq!(session.status(), QrStatus::Waiting);
+    }
+
+    #[tokio::test]
+    async fn malformed_long_poll_body_is_terminal() {
+        // A JSON decode failure is the one class upstream does *not* retry.
+        let transport = ReplayTransport::new(vec![HttpResponse::new(
+            200,
+            Vec::new(),
+            b"this is not json".to_vec(),
+        )]);
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let mut session = QrLoginSession::new(context(transport, clock)).expect("session");
+        session.lp_url = Some("http://127.0.0.1:9/sso/lp".to_string());
+        let error = session
+            .poll_once()
+            .await
+            .expect_err("malformed body is terminal");
+        assert_eq!(error.class(), crate::error::ErrorClass::Protocol);
+        assert_eq!(session.status(), QrStatus::Error);
     }
 }

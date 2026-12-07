@@ -82,6 +82,15 @@ exclusively through `SecretStore`. A refresh persists **before** installing the 
 if the store fails, the refresh fails closed and the old credential stays. There is no file,
 environment or config fallback anywhere in the crate.
 
+The same rule now covers the wire types (C06-R03 repair): `HttpRequest`, `HttpResponse` and
+`SsoJson` have hand-written `Debug` implementations that redact `Cookie`/`Set-Cookie`, drop
+URL query strings and print bodies as a length, so an accidental `tracing::debug!("{request:?}")`
+cannot print the refresh `passToken` or the SSO `serviceToken`.
+
+*Rejected:* keeping derived `Debug` on the wire types (the invariant was only true for
+`Credentials`, not for everything a log line can reach); a feature-gated "debug headers"
+switch (an easy way to turn a leak back on).
+
 *Rejected:* keeping upstream's `config.json` shape (plaintext, two writers) and encrypting
 it with DPAPI (same protection boundary, more code); storing the blob in a second cache file
 for "offline" use (a plaintext-capable path).
@@ -98,6 +107,21 @@ honest.
 
 *Rejected:* per-request refresh (thundering herd on a 401 storm — proven by the concurrency
 test); unbounded retries (rate-limit budget); retrying 401 (hides a revoked credential).
+
+### 6a. Sign-out is authoritative over an in-flight refresh (C06-R01 repair)
+
+A refresh that is already on the wire when the user signs out must not resurrect the
+credential. `sign_out()` publishes a `signed_out` intent flag first, then takes the refresh
+mutex; the refresh re-checks the flag **and** the generation counter after its SSO
+round-trip, while still holding the mutex, and aborts before `SecretStore::store` or
+`set_credentials`. Re-login (`install_credentials`/`load_credentials`) clears the flag.
+The regression is a real concurrency test with a delayed mock refresh
+(`tests/signout_race.rs`), not a unit-test mock of the race.
+
+*Rejected:* relying on the generation counter alone (a refresh could pass the check just
+before sign-out bumps it and still persist after the delete); taking the mutex in
+`sign_out()` without the flag (it would block until the refresh completed, and the refresh
+would still install the credential the user just rejected).
 
 ### 7. Second auth stack: port the state machine, inject the credential hash, do not invent it
 

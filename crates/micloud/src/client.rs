@@ -55,7 +55,7 @@ use camdeck_security::SecretStore;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// User agent for signed API calls: the Android Mi Home client (`micloud.py:26`).
@@ -86,6 +86,13 @@ pub const MAX_DEVICE_LIST_PAGES: usize = 10;
 
 /// Page size requested from `/v2/home/device_list_page` (`micloud.py:362`).
 pub const DEVICE_LIST_PAGE_SIZE: i64 = 200;
+
+/// Reason reported when a request or refresh is attempted after [`MiCloudClient::sign_out`].
+///
+/// Sign-out is terminal for the current session: an in-flight refresh that observes it
+/// aborts without persisting (C06-R01), and later calls fail with this reason instead of
+/// silently re-authenticating.
+const SIGNED_OUT: &str = "account was signed out";
 
 /// Configuration for one client instance.
 #[derive(Debug, Clone, Default)]
@@ -386,6 +393,11 @@ pub struct MiCloudClient {
     store: Option<Arc<dyn SecretStore>>,
     refresh_lock: tokio::sync::Mutex<()>,
     generation: AtomicU64,
+    /// Set by [`MiCloudClient::sign_out`] and cleared by a new login/load.
+    ///
+    /// An in-flight refresh checks this flag while holding `refresh_lock`, so a
+    /// sign-out that happens during the SSO round-trip is never undone.
+    signed_out: AtomicBool,
     stats: Arc<ClientStats>,
     catalog: DeviceProfileCatalog,
     sso: SsoContext,
@@ -398,6 +410,7 @@ impl std::fmt::Debug for MiCloudClient {
             .field("endpoints", &self.endpoints)
             .field("has_credentials", &self.credentials_snapshot().is_some())
             .field("has_store", &self.store.is_some())
+            .field("signed_out", &self.signed_out.load(Ordering::SeqCst))
             .finish_non_exhaustive()
     }
 }
@@ -522,6 +535,7 @@ impl MiCloudClientBuilder {
             store: self.store,
             refresh_lock: tokio::sync::Mutex::new(()),
             generation: AtomicU64::new(0),
+            signed_out: AtomicBool::new(false),
             stats: Arc::new(ClientStats::default()),
             catalog: self.catalog.unwrap_or_default(),
             sso,
@@ -601,28 +615,41 @@ impl MiCloudClient {
     }
 
     /// Loads (or reloads) the credential for `user_id` from the secret store.
+    ///
+    /// The builder's [`RefreshSchedule`] is applied to the loaded credential, and a
+    /// previous sign-out is cleared: loading a credential means the account is signed in
+    /// again.
     pub async fn load_credentials(&self, user_id: &str) -> Result<TokenState, CloudError> {
         let store = self
             .store
             .as_ref()
             .ok_or(CloudError::NotConfigured("no secret store is configured"))?;
-        let credentials =
-            token_ops::load(store.as_ref(), user_id)
-                .await?
-                .ok_or(CloudError::NotConfigured(
-                    "no credential stored for this account",
-                ))?;
+        // Serialize with any in-flight refresh: a load must not be overwritten by a
+        // refresh that started before it.
+        let _guard = self.refresh_lock.lock().await;
+        let credentials = token_ops::load(store.as_ref(), user_id)
+            .await?
+            .ok_or(CloudError::NotConfigured(
+                "no credential stored for this account",
+            ))?
+            .with_schedule(self.config.refresh);
         let state = credentials.state(self.clock.now_ms());
+        self.signed_out.store(false, Ordering::SeqCst);
         self.set_credentials(Some(Arc::new(credentials)));
         self.generation.fetch_add(1, Ordering::SeqCst);
         Ok(state)
     }
 
     /// Installs a credential set (for example straight from a QR login) and persists it.
+    ///
+    /// The builder's [`RefreshSchedule`] is applied, and a previous sign-out is cleared.
     pub async fn install_credentials(&self, credentials: Credentials) -> Result<(), CloudError> {
+        let credentials = credentials.with_schedule(self.config.refresh);
+        let _guard = self.refresh_lock.lock().await;
         if let Some(store) = &self.store {
             token_ops::persist(store.as_ref(), &credentials).await?;
         }
+        self.signed_out.store(false, Ordering::SeqCst);
         self.set_credentials(Some(Arc::new(credentials)));
         self.generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -630,9 +657,20 @@ impl MiCloudClient {
 
     /// Signs out: removes the stored secret and wipes the in-memory credential.
     ///
+    /// Sign-out **wins over an in-flight refresh**: the intent flag is published first, the
+    /// refresh re-checks it (and the generation) after its SSO round-trip while still
+    /// holding `refresh_lock`, and therefore aborts without persisting or installing a
+    /// credential. Sign-out then takes the same lock before deleting the stored secret, so
+    /// the store and memory cannot end up holding a token the user signed out of
+    /// (regression test `sign_out_during_refresh_is_not_undone`, C06-R01).
+    ///
     /// The Xiaomi-side session is **not** revoked by this call; the user must revoke it in
     /// the Mi Home app (`docs/upstream/credential-flow.md` §7 S8).
     pub async fn sign_out(&self) -> Result<(), CloudError> {
+        // Publish the intent before waiting for the lock: a refresh that finishes its
+        // network call from here on observes the flag and aborts.
+        self.signed_out.store(true, Ordering::SeqCst);
+        let _guard = self.refresh_lock.lock().await;
         let snapshot = {
             let mut guard = self
                 .credentials
@@ -855,6 +893,9 @@ impl MiCloudClient {
 
     /// Returns a usable credential, refreshing proactively when due.
     async fn credentials_for_request(&self) -> Result<(Arc<Credentials>, u64), CloudError> {
+        if self.signed_out.load(Ordering::SeqCst) {
+            return Err(CloudError::NotConfigured(SIGNED_OUT));
+        }
         let generation = self.generation.load(Ordering::SeqCst);
         let credentials = self
             .credentials_snapshot()
@@ -868,6 +909,9 @@ impl MiCloudClient {
         // `server.py:1475-1479`).
         match self.refresh_single_flight(generation).await {
             Ok(()) => {
+                if self.signed_out.load(Ordering::SeqCst) {
+                    return Err(CloudError::NotConfigured(SIGNED_OUT));
+                }
                 let refreshed = self
                     .credentials_snapshot()
                     .ok_or(CloudError::NotConfigured(
@@ -879,7 +923,7 @@ impl MiCloudClient {
                 Ok((refreshed, self.generation.load(Ordering::SeqCst)))
             }
             Err(error) => {
-                if credentials.is_usable() {
+                if credentials.is_usable() && !self.signed_out.load(Ordering::SeqCst) {
                     // A transient SSO outage must not break an otherwise working session;
                     // a genuine expiry still surfaces as AuthExpired on the 401 path.
                     Ok((credentials, generation))
@@ -893,12 +937,21 @@ impl MiCloudClient {
     /// Refreshes the credential once, even when many callers race.
     ///
     /// Returns `Ok(())` when the credential at `observed_generation` has already been
-    /// replaced, so concurrent callers only wait for the winner instead of refreshing again.
+    /// replaced, so concurrent callers only wait for the winner instead of refreshing
+    /// again. A refresh that races a sign-out aborts instead of resurrecting the
+    /// credential (C06-R01).
     async fn refresh_single_flight(&self, observed_generation: u64) -> Result<(), CloudError> {
+        if self.signed_out.load(Ordering::SeqCst) {
+            return Err(CloudError::NotConfigured(SIGNED_OUT));
+        }
         if self.generation.load(Ordering::SeqCst) != observed_generation {
             return Ok(());
         }
         let _guard = self.refresh_lock.lock().await;
+        // Re-check under the lock: sign-out or another writer may have won while we waited.
+        if self.signed_out.load(Ordering::SeqCst) {
+            return Err(CloudError::NotConfigured(SIGNED_OUT));
+        }
         if self.generation.load(Ordering::SeqCst) != observed_generation {
             return Ok(());
         }
@@ -907,6 +960,17 @@ impl MiCloudClient {
             .ok_or(CloudError::NotConfigured("no account credential is loaded"))?;
         match self.perform_refresh(&credentials).await {
             Ok(refreshed) => {
+                // Re-check after the network round-trip and before persisting/installing:
+                // the state must still be the one we observed. Sign-out always wins; any
+                // other generation movement means another writer already installed a newer
+                // credential, which the caller will re-read.
+                if self.signed_out.load(Ordering::SeqCst) {
+                    self.stats.refresh_failures.fetch_add(1, Ordering::Relaxed);
+                    return Err(CloudError::NotConfigured(SIGNED_OUT));
+                }
+                if self.generation.load(Ordering::SeqCst) != observed_generation {
+                    return Ok(());
+                }
                 if let Some(store) = &self.store
                     && let Err(error) = token_ops::persist(store.as_ref(), &refreshed).await
                 {
@@ -1577,5 +1641,131 @@ mod tests {
             .credentials(credentials)
             .build()
             .expect("client")
+    }
+
+    #[tokio::test]
+    async fn second_401_after_refresh_is_auth_expired_and_does_not_loop() {
+        // C06 residual note (b): a successful refresh that is followed by another 401 must
+        // terminate as AuthExpired, without refreshing again or retrying.
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let new_ssecurity = crate::signing::base64_encode(b"post-refresh-ssecurity");
+        let refresh_body = format!(
+            r#"{{"code":0,"ssecurity":"{new_ssecurity}","location":"http://127.0.0.1:9/sso/loc"}}"#
+        );
+        let transport = ScriptedTransport::new(vec![
+            status(401),
+            ok_json(&refresh_body),
+            ScriptedResponse::Response(HttpResponse::new(
+                200,
+                vec![("set-cookie".into(), "serviceToken=refreshed-token".into())],
+                b"{}".to_vec(),
+            )),
+            status(401),
+        ]);
+        let client = client_with_credentials(transport.clone(), clock);
+
+        let error = client
+            .device_list()
+            .await
+            .expect_err("second 401 is terminal");
+        assert_eq!(error.class(), ErrorClass::AuthExpired);
+        assert_eq!(client.stats().auth_expired, 1);
+        assert_eq!(client.stats().refreshes, 1, "refresh happened exactly once");
+        assert_eq!(client.stats().requests, 2, "two API attempts, no third");
+        assert_eq!(
+            transport.requests().len(),
+            4,
+            "401, refresh, location, replay 401 — and nothing else"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_credentials_applies_the_builder_refresh_schedule() {
+        // C06-R02: the builder's RefreshSchedule must win over the credential's default
+        // horizon when a credential is installed.
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let client = MiCloudClient::builder()
+            .endpoints(EndpointSet::loopback_test("http://127.0.0.1:9").expect("test endpoints"))
+            .transport(ScriptedTransport::new(Vec::new()))
+            .clock(clock.clone())
+            .refresh_schedule(RefreshSchedule::after(std::time::Duration::from_secs(60)))
+            .build()
+            .expect("client");
+        client
+            .install_credentials(credentials(&clock))
+            .await
+            .expect("install");
+        assert_eq!(client.token_state().refresh_due_in_ms, Some(60_000));
+    }
+
+    #[tokio::test]
+    async fn load_credentials_applies_the_builder_refresh_schedule() {
+        // C06-R02: a persisted credential may carry a stale/default horizon; loading it
+        // must apply the builder schedule.
+        use camdeck_security::store::MemorySecretStore;
+
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let store = Arc::new(MemorySecretStore::default());
+        crate::token::persist(store.as_ref(), &credentials(&clock))
+            .await
+            .expect("persist");
+        let client = MiCloudClient::builder()
+            .endpoints(EndpointSet::loopback_test("http://127.0.0.1:9").expect("test endpoints"))
+            .transport(ScriptedTransport::new(Vec::new()))
+            .clock(clock)
+            .secret_store(store)
+            .refresh_schedule(RefreshSchedule::after(std::time::Duration::from_secs(30)))
+            .build()
+            .expect("client");
+        let state = client
+            .load_credentials("synthetic-uid-42")
+            .await
+            .expect("load");
+        assert_eq!(state.refresh_due_in_ms, Some(30_000));
+    }
+
+    #[tokio::test]
+    async fn refresh_request_debug_never_contains_the_pass_token() {
+        // C06-R03: the refresh request carries `Cookie: userId=…; passToken=…`; its Debug
+        // must redact the header and the URL query.
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let transport = ScriptedTransport::new(vec![
+            ok_json(
+                r#"{"code":0,"ssecurity":"cG9zdC1yZWZyZXNoLXNzZWNyZWN1cml0eQ==","location":"http://127.0.0.1:9/sso/loc"}"#,
+            ),
+            ScriptedResponse::Response(HttpResponse::new(
+                200,
+                vec![("set-cookie".into(), "serviceToken=refreshed-token".into())],
+                b"{}".to_vec(),
+            )),
+        ]);
+        let client = client_with_credentials(transport.clone(), clock.clone());
+        let current = credentials(&clock);
+        let refreshed = client.perform_refresh(&current).await.expect("refresh");
+        assert_eq!(refreshed.expose_service_token(), Some("refreshed-token"));
+
+        let requests = transport.requests();
+        let debug = format!("{:?}", requests[0]);
+        assert!(
+            !debug.contains("synthetic-pass-token"),
+            "refresh Debug leaked the passToken: {debug}"
+        );
+        assert!(!debug.contains("userId="), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.contains("pass/serviceLogin"), "{debug}");
+
+        let response_debug = format!(
+            "{:?}",
+            HttpResponse::new(
+                200,
+                vec![("set-cookie".into(), "serviceToken=refreshed-token".into())],
+                b"{}".to_vec(),
+            )
+        );
+        assert!(
+            !response_debug.contains("refreshed-token"),
+            "{response_debug}"
+        );
+        assert!(response_debug.contains("<redacted>"), "{response_debug}");
     }
 }

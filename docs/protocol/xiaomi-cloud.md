@@ -218,6 +218,12 @@ Init ──start()──► Waiting ──poll_once()──► Waiting (transien
   carries `Cookie: deviceId=<16 chars>; sdkVersion=3.9` (`micloud.py:146`).
 - Transient codes `70016`, `70022`, `87001` keep polling (`micloud.py:208-211`); a `desc`
   containing "timeout" also keeps polling (`micloud.py:213-214`).
+- Transport failures **and every HTTP error status** (4xx/5xx/429) keep polling, matching
+  upstream: the long-poll loop catches `urllib.error.URLError`, and `HTTPError` is a
+  subclass of it (`micloud.py:218-227`). Only a payload that cannot be decoded is terminal
+  (`except Exception: status=error`); helper `qr::is_transient_qr_poll_error`, unit test
+  `long_poll_keeps_waiting_on_http_error_statuses`, integration test
+  `tests/qr_login.rs`.
 - Success reads `userId`, `passToken`, `ssecurity` and follows `location` to collect the
   `serviceToken` cookie (`micloud.py:181-205`); a failure on the location hop is tolerated
   exactly like upstream's `except HTTPError: pass` (`micloud.py:195-196`).
@@ -243,11 +249,24 @@ Triggers:
 | Missing `serviceToken`/`ssecurity` | refresh is mandatory; failure → `AuthExpired` |
 | HTTP 401 on a signed call | refresh once, replay once; a second 401 → `AuthExpired`; no refresh token → `AuthExpired` immediately |
 | Explicit `CloudClient::refresh()` | refresh now |
+| Sign-out during a refresh (`sign_out()`) | sign-out **wins**: the refresh aborts without persisting or installing (see below) |
 
 **Single flight**: a caller enters the refresh mutex with the generation it observed, so
 concurrent callers wait for the winner instead of refreshing again. Proven by
 `tests/refresh_concurrency.rs` (`eight_concurrent_calls_refresh_exactly_once`: 8 concurrent
 device-list calls ⇒ exactly 1 `serviceLogin` and 1 `location` request at the server).
+
+**A 401 after a successful refresh is terminal**: the replay is allowed once; if it also
+returns 401 the caller sees `AuthExpired` with no further refresh or retry
+(`second_401_after_refresh_is_auth_expired_and_does_not_loop`).
+
+**Sign-out wins over an in-flight refresh** (C06-R01 fix): `sign_out()` publishes a
+`signed_out` intent flag, then takes the refresh mutex. A refresh re-checks that flag **and**
+the generation counter after its SSO round-trip, while still holding the mutex, and aborts
+without writing to the store or installing the credential; sign-out then deletes the stored
+entry. The race is covered by
+`tests/signout_race.rs::sign_out_during_delayed_refresh_is_not_undone` (delayed mock
+refresh, sign-out in flight, final `store_len == 0` and `has_service_token == false`).
 
 Server-side TTL was never observable upstream and is listed as unconfirmed
 (`docs/upstream/credential-flow.md` §8); the 12 h horizon is a client policy, not a protocol
@@ -262,6 +281,13 @@ constant.
 - `Debug` for `Credentials`/`TokenState` shows flags and timestamps only.
   `expose_service_token()`/`expose_pass_token()`/`expose_ssecurity_b64()` are the explicit,
   grep-able read paths (mirroring `SecretBytes::expose_secret`).
+- **Transport and SSO types are redacted too** (C06-R03): `HttpRequest`, `HttpResponse` and
+  `SsoJson` have hand-written `Debug` implementations that replace `Cookie`/`Set-Cookie`
+  values with `<redacted>`, drop URL query strings and print bodies as a length. A derived
+  `Debug` would otherwise print `passToken`/`serviceToken` from the refresh-cookie request,
+  the SSO `Set-Cookie` response and the QR long-poll JSON. Covered by
+  `tests/persistence.rs::secrets_never_appear_in_debug_output` and
+  `refresh_request_debug_never_contains_the_pass_token`.
 - Sign-out deletes the secret-store entry and wipes the in-memory credential; the
   Xiaomi-side session is **not** revoked and the UI must say so
   (`docs/upstream/credential-flow.md` §7 S8).
@@ -326,11 +352,16 @@ constant.
 | `TwoFactorRequired` | SSO wants a verification code | no (needs input) | `apiAuth` verify field |
 | `QrExpired` | QR session expired/cancelled | no | `micloud.py:229-230` |
 | `NotConfigured` | missing token/region/secret store | no | `micloud.py:306-308`, `:451-452` |
-| `Cancelled` | caller dropped the future | no | fork (tokio) |
+
+Cancellation has no error class: a dropped future simply stops the request and the in-flight
+gauge is decremented by a drop guard (`cancelled_request_leaves_no_inflight_state`); the
+`Cancel`-shaped variant from an earlier draft was removed because nothing could construct it
+(C06-R04).
 
 Retry policy: `RetryPolicy { max_attempts (default 3), base_delay, max_delay, jitter }`;
-exponential backoff, `Retry-After` honoured but capped by `max_delay`, jitter from the OS
-CSPRNG (±25 %). Auth failures are never retried; a 401 gets one refresh + one replay.
+exponential backoff, `Retry-After` honoured but capped by `max_delay`; CSPRNG jitter adds
+0–25 % extra delay (never negative). Auth failures are never retried; a 401 gets one
+refresh + one replay (`second_401_after_refresh_is_auth_expired_and_does_not_loop`).
 
 Timeouts: `Timeouts { connect (default 10 s), request (default 15 s) }` — upstream used
 `timeout=15` on every call (`micloud.py:149`, `:340`, `:435`). The client wraps each
@@ -387,16 +418,18 @@ Python (packaging must exclude `tests/`).
 - records every request and any violation; success tests call `assert_no_violations()`;
 - scripted scenarios: success, expired token (401 → refresh → success), rate limit
   (429 + `Retry-After`), 5xx, timeout/hang, malformed body, wrong region host, paged device
-  list, dual-lens device, PTZ structured rejection/fallback, tampered signature/payload.
+  list, dual-lens device, PTZ structured rejection/fallback, tampered signature/payload,
+  delayed refresh (for the sign-out race).
 
 | Test file | Scenario coverage |
 |---|---|
 | `tests/golden_vectors.rs` | 8 tests over the 43 vectors |
 | `tests/mock_scenarios.rs` | 15 tests: success, paging, dual-lens slots, refresh, 429, 5xx, hang/timeout, malformed body, wrong region, PTZ fallback, signed GET, tampering |
 | `tests/refresh_concurrency.rs` | 8 concurrent calls ⇒ 1 refresh; no redundant refresh |
+| `tests/signout_race.rs` | delayed refresh + sign-out in flight ⇒ store stays empty, no credential installed, no cloud traffic after sign-out; re-login clears the signed-out flag |
 | `tests/qr_login.rs` | transient codes, timeout description, success, expired, cancel, single poll |
 | `tests/login_flow.rs` | credential success, captcha, two-factor, wrong credential; credential never sent |
-| `tests/persistence.rs` | SecretStore round-trip, sign-out, fail-closed store, redacted Debug, no filesystem writes |
+| `tests/persistence.rs` | SecretStore round-trip, sign-out, fail-closed store, redacted Debug (credentials, requests, responses, SSO JSON), no filesystem writes |
 
 ## 11. What the mock proves, and what it does not
 
@@ -422,6 +455,9 @@ Raw logs (gitignored) live in `.agent-local/evidence/C06/`:
 | `03-clippy.log` / `.exit.txt` | `cargo clippy -p camdeck-micloud --no-deps --all-features --all-targets -- -D warnings` → exit 0 |
 | `04-workspace-check.log` / `.exit.txt` | `cargo check --workspace --all-features` → exit 0 |
 | `05-core-test.log` / `.exit.txt` | `cargo test -p camdeck-core` (after the additive `Camera.shared_from` field) → exit 0 |
+| `06-no-default-features.log` / `.exit.txt` | `cargo check -p camdeck-micloud --no-default-features` → exit 0 |
+| `08-doc-checker.log` / `.exit.txt` | `py -3 scripts/analysis/check_upstream_docs.py` → exit 0 |
+| `09-cargo-doc.log` / `.exit.txt` | `RUSTDOCFLAGS="-D warnings" cargo doc -p camdeck-micloud --no-deps` → exit 0, zero warnings |
 
 ---
 

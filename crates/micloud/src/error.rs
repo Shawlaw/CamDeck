@@ -24,7 +24,6 @@
 //! | [`ErrorClass::TwoFactorRequired`] | SSO wants a verification code | **no** (needs input) | `engine_patch` `apiAuth` verify form field |
 //! | [`ErrorClass::QrExpired`] | QR session timed out / cancelled upstream | **no** | `micloud.py:229-230` |
 //! | [`ErrorClass::NotConfigured`] | missing token/region/secret store | **no** | `micloud.py:306-308`, `:451-452` |
-//! | [`ErrorClass::Cancelled`] | caller dropped the future or aborted the task | **no** | new (tokio) |
 //!
 //! Only `Network`, `Timeout`, `RateLimited` and `Server` are retried
 //! ([`CloudError::is_retryable`]); an authentication failure is never retried
@@ -77,8 +76,6 @@ pub enum ErrorClass {
     QrExpired,
     /// The client is not usable (no token, no secret store, unknown region).
     NotConfigured,
-    /// The operation was cancelled by the caller.
-    Cancelled,
 }
 
 impl ErrorClass {
@@ -111,7 +108,6 @@ impl ErrorClass {
             Self::TwoFactorRequired => "two_factor_required",
             Self::QrExpired => "qr_expired",
             Self::NotConfigured => "not_configured",
-            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -221,9 +217,6 @@ pub enum CloudError {
     /// Credential persistence failed (fail closed, never a plaintext fallback).
     #[error("credential store failed: {0}")]
     Secret(#[from] camdeck_security::SecretError),
-    /// The caller cancelled the operation.
-    #[error("cloud request cancelled")]
-    Cancelled,
 }
 
 fn format_code(code: Option<i64>) -> String {
@@ -259,7 +252,6 @@ impl CloudError {
             Self::QrExpired => ErrorClass::QrExpired,
             Self::NotConfigured(_) | Self::InvalidRegion(_) => ErrorClass::NotConfigured,
             Self::Secret(_) => ErrorClass::NotConfigured,
-            Self::Cancelled => ErrorClass::Cancelled,
         }
     }
 
@@ -314,7 +306,6 @@ mod tests {
             ErrorClass::TwoFactorRequired,
             ErrorClass::QrExpired,
             ErrorClass::NotConfigured,
-            ErrorClass::Cancelled,
         ] {
             assert!(!class.is_retryable(), "{class} must not be retryable");
         }

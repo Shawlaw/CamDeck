@@ -12,9 +12,10 @@ publish.workspace = true
 # Tests of this crate run the same transport against a plaintext loopback mock.
 default = ["net-reqwest"]
 net-reqwest = ["dep:reqwest"]
-# Enables test-only helpers re-exported from camdeck-security (in-memory store).
-# Never enable this in a release build.
-test-support = ["camdeck-security/test-support"]
+# NOTE: there is deliberately no `test-support` feature here. The in-memory secret store
+# used by this crate's tests comes from the `camdeck-security` *dev-dependency* below
+# (`features = ["test-support"]`), so a release build of `camdeck-micloud` cannot enable a
+# plaintext store by accident.
 
 [dependencies]
 camdeck-core = { path = "../core" }

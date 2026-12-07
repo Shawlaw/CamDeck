@@ -34,7 +34,11 @@ use std::fmt;
 use std::time::Duration;
 
 /// One HTTP request as the transport receives it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is hand-written: the request carries the account cookie
+/// (`userId`/`passToken`/`serviceToken`) and the signed form body, so a derived `Debug`
+/// would print credentials into any log that formats a request (C06-R03).
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpRequest {
     /// Method (`POST` for signed form calls, `GET` for SSO and signed query calls).
     pub method: HttpMethod,
@@ -44,6 +48,17 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     /// Request body (`POST` form encoding); empty for `GET`.
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("url", &redacted_url(&self.url))
+            .field("headers", &redacted_headers(&self.headers))
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 impl HttpRequest {
@@ -80,7 +95,10 @@ impl HttpRequest {
 }
 
 /// One HTTP response as the transport returns it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is hand-written: `Set-Cookie` carries `serviceToken`/`cUserId`, so a derived
+/// `Debug` would print credentials into any log that formats a response (C06-R03).
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     /// HTTP status code.
     pub status: u16,
@@ -89,6 +107,61 @@ pub struct HttpResponse {
     pub headers: Vec<(String, String)>,
     /// Raw response body.
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("headers", &redacted_headers(&self.headers))
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+/// Whether a header value must never be formatted into a log line.
+///
+/// Covers the request cookie (account id + `passToken`/`serviceToken`), the SSO
+/// `Set-Cookie` response and the standard authorization headers.
+pub(crate) fn is_sensitive_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "cookie" | "set-cookie" | "authorization" | "proxy-authorization"
+    )
+}
+
+/// Header list with sensitive values replaced by `<redacted>`.
+pub(crate) fn redacted_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            if is_sensitive_header(name) {
+                (name.clone(), "<redacted>".to_string())
+            } else {
+                (name.clone(), value.clone())
+            }
+        })
+        .collect()
+}
+
+/// URL with the query string and fragment removed (they can carry the account id, as in
+/// the SSO `location`/`serviceLogin` hops) and the path bounded.
+pub(crate) fn redacted_url(url: &str) -> String {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let mut base = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment)
+        .to_string();
+    const MAX: usize = 160;
+    if base.len() > MAX {
+        base.truncate(MAX);
+        base.push('…');
+    }
+    if without_fragment.contains('?') {
+        base.push_str("?<redacted>");
+    }
+    base
 }
 
 impl HttpResponse {

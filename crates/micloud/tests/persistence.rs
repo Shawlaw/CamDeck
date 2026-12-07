@@ -99,6 +99,72 @@ async fn secrets_never_appear_in_debug_output() {
     assert_eq!(tag.len(), 32);
     assert!(!tag.contains(SYNTHETIC_USER_ID));
     assert!(tag.chars().all(|character| character.is_ascii_hexdigit()));
+
+    // C06-R03: transport and SSO types carry credentials; their Debug must redact them.
+    let request = camdeck_micloud::HttpRequest::new(
+        camdeck_micloud::HttpMethod::Get,
+        format!(
+            "https://account.xiaomi.com/pass/serviceLogin?sid=xiaomiio&userId={SYNTHETIC_USER_ID}"
+        ),
+    )
+    .with_header(
+        "cookie",
+        format!("userId={SYNTHETIC_USER_ID}; passToken={SYNTHETIC_PASS_TOKEN}"),
+    )
+    .with_header("user-agent", camdeck_micloud::client::QR_USER_AGENT);
+    let request_debug = format!("{request:?}");
+    assert!(
+        !request_debug.contains(SYNTHETIC_PASS_TOKEN),
+        "{request_debug}"
+    );
+    assert!(
+        !request_debug.contains(SYNTHETIC_USER_ID),
+        "{request_debug}"
+    );
+    assert!(request_debug.contains("<redacted>"), "{request_debug}");
+    assert!(
+        request_debug.contains("pass/serviceLogin"),
+        "the path stays visible for debugging: {request_debug}"
+    );
+
+    let response = camdeck_micloud::HttpResponse::new(
+        200,
+        vec![(
+            "set-cookie".to_string(),
+            format!("serviceToken={SYNTHETIC_SERVICE_TOKEN}; Path=/"),
+        )],
+        b"{}".to_vec(),
+    );
+    let response_debug = format!("{response:?}");
+    assert!(
+        !response_debug.contains(SYNTHETIC_SERVICE_TOKEN),
+        "{response_debug}"
+    );
+    assert!(response_debug.contains("<redacted>"), "{response_debug}");
+
+    let sso = camdeck_micloud::SsoJson {
+        value: serde_json::json!({
+            "code": 0,
+            "userId": SYNTHETIC_USER_ID,
+            "passToken": SYNTHETIC_PASS_TOKEN,
+            "ssecurity": "synthetic-ssecurity-value",
+            "desc": "ok"
+        }),
+        status: 200,
+        headers: Vec::new(),
+    };
+    let sso_debug = format!("{sso:?}");
+    assert!(!sso_debug.contains(SYNTHETIC_PASS_TOKEN), "{sso_debug}");
+    assert!(!sso_debug.contains(SYNTHETIC_USER_ID), "{sso_debug}");
+    assert!(
+        !sso_debug.contains("synthetic-ssecurity-value"),
+        "{sso_debug}"
+    );
+    assert!(sso_debug.contains("<redacted>"), "{sso_debug}");
+    assert!(
+        sso_debug.contains("\"desc\""),
+        "non-secret fields stay visible"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

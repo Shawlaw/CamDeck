@@ -26,7 +26,7 @@
 //! Upstream has **no** shared/family-account implementation (C01 evidence: inventory.md
 //! §2.7, feature-matrix DEV-02). The port therefore does not claim one. What it does
 //! provide is a data-model hook — [`CloudDevice::shared_from`] and
-//! [`crate::core::Camera::shared_from`] — so that a future implementation can record
+//! [`camdeck_core::Camera::shared_from`] — so that a future implementation can record
 //! provenance without reshaping the model. The hook is always `None` for devices parsed
 //! from the cloud response, because the response carries no owner field the account can
 //! act on.
