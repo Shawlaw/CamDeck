@@ -156,6 +156,11 @@ if (-not $SkipEngine) {
         $work = Join-Path $Scratch 'engine-work'
         $binary = Join-Path $Scratch 'engine\go2rtc.exe'
         $provenance = Join-Path $Scratch 'engine\provenance.json'
+        # The pin check resolves `go` through PATH, so expose an explicit -GoPath first.
+        $goDir = Split-Path -Parent $go
+        if ($goDir -and (($env:PATH -split ';') -notcontains $goDir)) {
+            $env:PATH = "$goDir;$env:PATH"
+        }
         PinCheck 'go-engine' 'go'
         Step 'go-engine' 'build_engine.py (host target)' {
             $buildArgs = @('scripts/engine/build_engine.py', '--target', 'windows/amd64',

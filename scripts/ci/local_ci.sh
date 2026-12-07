@@ -119,6 +119,16 @@ if [ "$SKIP_ENGINE" -eq 0 ]; then
     BINARY="$SCRATCH/engine/go2rtc"
     PROVENANCE="$SCRATCH/engine/provenance.json"
     TARGET="${ENGINE_TARGET:-linux/amd64}"
+    # The pin check resolves `go` through PATH, so expose an explicit GO=... first.
+    case "$GO" in
+      */*)
+        GO_DIR="$(dirname "$GO")"
+        case ":$PATH:" in
+          *":$GO_DIR:"*) ;;
+          *) PATH="$GO_DIR:$PATH"; export PATH ;;
+        esac
+        ;;
+    esac
     pin_check go-engine go
     BUILD_ARGS=(scripts/engine/build_engine.py --target "$TARGET" \
       --work "$WORK" --output "$BINARY" --provenance "$PROVENANCE" --go "$GO")

@@ -300,10 +300,16 @@ NODE_DIR=/opt/node-v24.23.0 bash scripts/ci/local_ci.sh
 
 Both run the same commands as the workflows (including `check_tool_pins.py` for
 python/rust/node/go and the `scripts/ci/tests` suite) and print one line per step with its
-exit code. `-SkipToolPins` / `--skip-tool-pins` exists only for a machine that cannot
-install the pinned versions; it is printed as skipped, never as a pass. Results recorded
-on 2026-12-07 in worktree `task/c11-ci` at reviewed base commit
-`2552d587770aac84dead82445080c9aca555da16`:
+exit code. Point the helpers at the pinned tools with `-Python`, `-NodePath` and
+`-GoPath` (PowerShell) or `PYTHON`, `NODE_DIR` and `GO` (bash); the pin checks resolve the
+tools through `PATH`, so the helpers prepend those directories themselves.
+`-SkipToolPins` / `--skip-tool-pins` exists only for a machine that cannot install the
+pinned versions; it is printed as skipped, never as a pass. `validate_workflows.py` needs
+PyYAML from the hash-locked `requirements-ci.txt`
+(`pip install --require-hashes -r requirements-ci.txt`), otherwise it exits 2. Results recorded
+on 2026-12-07 in worktree `task/c11-ci` at head
+`813de55db3e0c09f12100f8228014a4bd8ca080a` (the results table below includes the
+repair-round rows, so it cannot be reproduced at the earlier `2552d58`):
 
 | Job | Command | Exit | Note |
 |---|---|---|---|
@@ -315,7 +321,7 @@ on 2026-12-07 in worktree `task/c11-ci` at reviewed base commit
 | `rust` | `check_tool_pins.py --tool rust` | 0 | `expected 1.95.0, found 1.95.0` |
 | `rust` | `cargo fmt --all --check` | 0 | green since the integrator commit (see history note) |
 | `rust` | `cargo clippy --workspace --all-targets -- -D warnings` | 0 | green since the integrator commit (checks were **not** loosened) |
-| `rust` | `cargo test --workspace` | 0 | 22 test binaries, 0 failed — but see the known flaky test below |
+| `rust` | `cargo test --workspace` | 0 | 22 test binaries, 0 failed (the former flaky test is fixed — see section 7) |
 | `docs` | `python scripts/analysis/check_upstream_docs.py` | 0 | `RESULT PASS — 512 check(s) passed` (one citation removed with the two deleted workflows) |
 | `contract` | `python contracts/issue-task/verify_vendored.py` | 0 | 13 files, `SHA256SUMS` pinned digest, byte-identical to task-pack copy |
 | `contract` | `python contracts/issue-task/v1/verify_contract.py` | 0 | `contract hashes, fixtures and task_id OK` |
@@ -370,27 +376,29 @@ green"), and at `2552d58` both commands exit 0 with the **unchanged** `-D warnin
 `--all-targets` flags. The history is kept here so the green state is not mistaken for
 "the checks were relaxed".
 
-### Known flaky test (pre-existing, not introduced here)
+### Former flake: fixed deterministically at `813de55`
 
-`cargo test --workspace` fails intermittently (~5 %, measured 5/100 runs) in
+While validating this CI, repeated runs exposed a pre-existing ~5 % flake (5/100 runs) in
 `crates/security/src/token.rs::tests::tampering_is_rejected`:
 
 ```text
-thread 'token::tests::tampering_is_rejected' panicked at crates\security\src\token.rs:474:9:
 assertion `left == right` failed
   left: Malformed
  right: InvalidMac
 ```
 
-Root cause: the test flips the **last** base64url character of a 32-byte MAC. 256 bits
-encode to 43 characters, so the last character has only 4 significant bits; when it is
-`A`, flipping it to `B` changes only non-canonical trailing bits, the strict decoder
-rejects the encoding as `Malformed`, and the test's `assert_eq!(…, InvalidMac)` fails.
-The token is still **rejected** in both paths, so this is a test defect, not an
-authentication bypass. It is not silenced with retries; the follow-up (in the crate's own
-task) is to mutate a character in the middle of the MAC, or to accept
-`Malformed | InvalidMac` and add a separate test that non-canonical encodings are
-rejected. Until then the `rust` job has a ~5 % flake rate.
+Root cause: the test flipped the **last** base64url character of a 32-byte MAC. 256 bits
+encode to 43 characters, so the last character carries non-canonical trailing bits; when it
+was `A`, flipping it to `B` changed only those bits, the strict decoder rejected the
+encoding as `Malformed`, and the `assert_eq!(…, InvalidMac)` failed. The token was
+**rejected** in both paths, so it was a test defect, not an authentication bypass.
+
+Fixed by the integrator commit `813de55` ("test(security): make tampering_is_rejected
+deterministic"): the `InvalidMac` case now flips a character in the middle of the MAC, and a
+separate assertion requires the non-canonical trailing-character encoding to be rejected
+(`Malformed | InvalidMac`). The fix **strengthens** the test — it was not solved with
+retries and no checker was relaxed. Evidence: 60/60 consecutive runs of the single test
+pass, `cargo test --workspace` is green, and `cargo fmt`/`clippy -D warnings` stay green.
 
 ### What is BLOCKED here
 
@@ -501,9 +509,9 @@ must satisfy:
 
 ## 10. Known gaps and follow-ups
 
-* `token::tests::tampering_is_rejected` is flaky (~5 %); see section 7. It must be fixed in
-  the crate's own task — the fix is a test change, not a CI retry, because retries would
-  hide it.
+* ~~`token::tests::tampering_is_rejected` is flaky (~5 %)~~ — resolved at `813de55`
+  deterministically (middle-MAC mutation plus an explicit non-canonical-encoding case); see
+  section 7. No retry policy was added.
 * `package.yml` has never run: the `tauri-cli 2.13.0` invocation, NSIS/MSI output and the
   macOS DMG step (which needs an `.icns`; only `icon.ico` is generated today) are unproven
   until the first owner-dispatched run. Fix the macOS icon in the packaging task rather
