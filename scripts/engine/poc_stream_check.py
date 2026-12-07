@@ -1358,15 +1358,58 @@ def main(argv: list[str] | None = None) -> int:
               f"(evidence: {EVIDENCE.root})")
         return 0 if all_ok else 1
     finally:
+        # Always tear down every process this script started, including when a
+        # check failed early (e.g. wait_health timeout): a failed run must not leave
+        # an engine/camera process behind.
         if sampler is not None:
             sampler.stop()
-        stop_publishers(publishers)
-        for inst in engines.values():
-            inst.close()
+        cleanup: dict = {}
+        for role, inst in engines.items():
+            pid = inst.proc.pid if inst.proc is not None else None
+            entry: dict = {"pid": pid, "started": pid is not None}
+            if pid is None:
+                entry["alive_after_cleanup"] = False
+                inst.close()
+                cleanup[role] = entry
+                continue
+            try:
+                entry["children_before_cleanup"] = process_children(pid)
+                inst.stop_terminate()
+                entry["exit_code"] = inst.proc.poll() if inst.proc else None
+                entry["alive_after_cleanup"] = process_is_alive(pid)
+            except Exception as exc:  # noqa: BLE001 - cleanup must not mask the error
+                entry["error"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                inst.close()
+            cleanup[role] = entry
+        try:
+            stop_publishers(publishers)
+        except Exception as exc:  # noqa: BLE001
+            cleanup.setdefault("publishers", {})["error"] = \
+                f"{type(exc).__name__}: {exc}"
         for path_name in ("engine.log", "camera.log"):
             src = workdir / path_name
             if src.is_file():
-                (EVIDENCE.root / f"90_{path_name}").write_bytes(src.read_bytes())
+                try:
+                    (EVIDENCE.root / f"90_{path_name}").write_bytes(src.read_bytes())
+                except Exception:  # noqa: BLE001
+                    pass
+        if EVIDENCE is not None:
+            cleanup["all_terminated"] = all(
+                entry.get("alive_after_cleanup") is False
+                for entry in cleanup.values() if isinstance(entry, dict)
+                and "alive_after_cleanup" in entry)
+            try:
+                EVIDENCE.write_json("92_cleanup.json", cleanup,
+                                    "process cleanup (always runs; proves no engine "
+                                    "survives, including failed runs)")
+            except Exception:  # noqa: BLE001
+                pass
+            log("cleanup: " + ", ".join(
+                f"{role} pid={entry.get('pid')} "
+                f"alive_after_cleanup={entry.get('alive_after_cleanup')}"
+                for role, entry in cleanup.items() if isinstance(entry, dict)
+                and "pid" in entry))
 
 
 if __name__ == "__main__":

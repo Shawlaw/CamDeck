@@ -3,7 +3,10 @@
 - Status: **PASS_WITH_FINDINGS** (functional matrix green; two documented findings, see §10)
 - Task: C02 (engine reproducible PoC), branch `task/c02-engine-poc`, base `9d73ac0`
 - Date: 2026-12-07
-- Machine: Windows 11 (`10.0.26100`), Go `go1.27.4 windows/amd64`, ffmpeg `8.0.1` (gyan.dev essentials)
+- Review: repair round 1 (review `c02-review-r1`) — C02-R01 single flags pin, C02-R02 host OS
+  header, C02-R03 lock timestamp, C02-R04 always-run process cleanup; evidence refreshed.
+- Machine: host `Windows-11-10.0.28000-SP0` (from `00_environment.json` / `05_provenance_*.json`),
+  pinned Windows SDK `10.0.26100.0`, Go `go1.27.4 windows/amd64`, ffmpeg `8.0.1` (gyan.dev essentials)
 - Evidence: `<repo>/.agent-local/evidence/C02/` (gitignored). Every claim below maps to one of
   the files in the index in §12; the sha256 of each evidence file is in
   `99_evidence_manifest.json`.
@@ -55,7 +58,7 @@ emits a JSON provenance record.
 | `git apply` only | `git apply --check` recorded, then `git apply` | acceptance requires the check output |
 | build without `-buildvcs=false` | **`-buildvcs=false`** | binary must not depend on git state |
 | runs `go test -race` before building | tests are a separate, explicit step | `-race` needs cgo, unavailable here |
-| flags `-trimpath -ldflags=-s -w` | pinned flags `CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -buildvcs=false -ldflags=-s -w` | matches `tools.lock.toml` |
+| flags `-trimpath -ldflags=-s -w` | pinned flags `CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -buildvcs=false -ldflags=-s -w` | single authoritative flags pin (`tools.lock.toml` + `engine/upstream.lock.toml`), see §3.1 |
 | no provenance | JSON provenance (go version, base SHA, patch SHA, files, flags, size, SHA-256) | auditability |
 | pins not verified | refuses to build on any pin/lock mismatch (exit 2) | fail closed |
 
@@ -63,7 +66,7 @@ emits a JSON provenance record.
 
 ## 3. Reproducibility results
 
-Four **independent** source trees at the same pinned commit were built for windows/amd64:
+Five **independent** source trees at the same pinned commit were built for windows/amd64:
 
 | Build | Source tree | Go cache | Size (bytes) | SHA-256 |
 |---|---|---|---|---|
@@ -71,10 +74,28 @@ Four **independent** source trees at the same pinned commit were built for windo
 | B | fresh clone B + patch | warm | 21 406 720 | `9baef1a3cd4754f0d09c54c5a0fa0cb552802a22d2c0121b5834f17bb1b0ecc0` |
 | C | fresh clone C + patch | **empty `GOCACHE` (cold)** | 21 406 720 | `9baef1a3cd4754f0d09c54c5a0fa0cb552802a22d2c0121b5834f17bb1b0ecc0` |
 | D | fresh clone D + patch (after the final script edit) | warm | 21 406 720 | `9baef1a3cd4754f0d09c54c5a0fa0cb552802a22d2c0121b5834f17bb1b0ecc0` |
+| E | fresh clone E + patch (post-repair recheck, C02-R01..R04) | warm | 21 406 720 | `9baef1a3cd4754f0d09c54c5a0fa0cb552802a22d2c0121b5834f17bb1b0ecc0` |
 
-**All four hashes are identical**, including the cold-cache build, i.e. the output depends only
+**All five hashes are identical**, including the cold-cache build, i.e. the output depends only
 on pinned inputs + toolchain + flags (`06_build_matrix.json`, `05_provenance_*.json`,
-`07_build_log.txt`).
+`07_build_log.txt`, `07_build_recheck.txt`).
+
+### 3.1 Single authoritative flags pin (`-buildvcs=false` correction)
+
+C02 review round 1 (C02-R01) found that `tools.lock.toml [upstreams].engine_build_flags` still
+listed the upstream invocation **without** `-buildvcs=false`, although the C02 builder pins it.
+The two invocations were measured on the same patched tree to make the consequence explicit
+(`07_tools_lock_flags_diff.txt`):
+
+| Invocation on the same dirty/patched tree | Size (bytes) | SHA-256 |
+|---|---|---|
+| `CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -ldflags=-s -w` (old `tools.lock.toml` value) | 21 407 744 | `a033391b6766b819c057373328f538d000873665008f48bef273f2473a12bd49` |
+| `CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -buildvcs=false -ldflags=-s -w` (pinned) | 21 406 720 | `9baef1a3cd4754f0d09c54c5a0fa0cb552802a22d2c0121b5834f17bb1b0ecc0` |
+
+Without `-buildvcs=false`, Go stamps the dirty VCS state into the binary, so the hash is not
+reproducible from the pinned source inputs alone. `tools.lock.toml` was corrected to the actual
+invocation and now names `scripts/engine/build_engine.py` as the authoritative builder; the same
+flags are recorded in `engine/upstream.lock.toml [build].flags`. One flags pin, two records.
 
 Cross-compilation (same flags, CGO disabled):
 
@@ -171,9 +192,9 @@ Media is generated with ffmpeg lavfi (`01_media_generation.json`):
 
 | Source | WebRTC signalling | MSE / fMP4 |
 |---|---|---|
-| H.264 | **PASS** — SDP answer: `m=video ... sendonly`, H264/90000; 1 ICE candidate `127.0.0.1:… typ host`; consumer sender codec `h264`, 521 RTP packets pushed | **PASS** — HTTP 200, 997 696 bytes, ffprobe `h264` **114 frames** in a 4 s capture |
-| H.265 | **PASS** — SDP answer: `m=video ... sendonly`, H265/90000; 1 loopback host candidate; consumer sender codec `hevc`, 147 RTP packets | **PASS** — HTTP 200, 259 107 bytes, ffprobe `hevc` **110 frames** |
-| G.711 A-law | **PASS** — SDP answer: `m=audio ... sendonly`, PCMA/8000 (video `inactive`); 1 loopback host candidate; consumer sender codec `pcm_alaw`, 35 RTP packets | **UNSUPPORTED** — HTTP 500 `streams: codecs not matched: audio:PCMA => video:H264, video:H265, audio:AAC` |
+| H.264 | **PASS** — SDP answer: `m=video ... sendonly`, H264/90000; 1 ICE candidate `127.0.0.1:… typ host`; consumer sender codec `h264`, 515 RTP packets pushed | **PASS** — HTTP 200, 1 005 874 bytes, ffprobe `h264` **115 frames** in a 4 s capture |
+| H.265 | **PASS** — SDP answer: `m=video ... sendonly`, H265/90000; 1 loopback host candidate; consumer sender codec `hevc`, 146 RTP packets | **PASS** — HTTP 200, 250 338 bytes, ffprobe `hevc` **107 frames** |
+| G.711 A-law | **PASS** — SDP answer: `m=audio ... sendonly`, PCMA/8000 (video `inactive`); 1 loopback host candidate; consumer sender codec `pcm_alaw`, 36 RTP packets | **UNSUPPORTED** — HTTP 500 `streams: codecs not matched: audio:PCMA => video:H264, video:H265, audio:AAC` |
 
 Additional evidence captured for each source (`10_rtsp_publishers.json`,
 `22_webrtc_<src>_streams.json`, `30_mse_<src>_response.json`, `31_mse_<src>_ffprobe.json`):
@@ -231,19 +252,25 @@ security boundary.
 
 | Metric | Value |
 |---|---|
-| PoC wall clock (media generation + 3 sources × WebRTC/MSE + shutdown checks) | 28.8 s |
+| PoC wall clock (media generation + 3 sources × WebRTC/MSE + shutdown checks) | 27.8 s |
 | Engine binary size (windows/amd64) | 21 406 720 bytes |
-| Engine RSS peak / mean (serving 3 consumers, 1 RTSP client per stream) | 35.5 MB / 26.9 MB |
-| Engine RSS right after start | 15.5 MB |
-| WebRTC SDP exchange latency per source | 0.77–0.85 s |
-| MSE capture per source | 4 s (`duration=4`), 1.00 MB (H264) / 0.26 MB (H265) |
+| Engine RSS peak / mean (serving 3 consumers, 1 RTSP client per stream) | 34.7 MB / 26.4 MB |
+| Engine RSS right after start | 15.2 MB |
+| WebRTC SDP exchange latency per source | 0.77–0.83 s |
+| MSE capture per source | 4 s (`duration=4`), 1.01 MB (H264) / 0.25 MB (H265) |
 | Graceful stop (`POST /api/exit?code=0`) | exit code **0** for both instances |
 | Signal stop (`CTRL_BREAK_EVENT` → `SIGINT`) | exit code **0**, log line `exit with signal: interrupt`, no orphan process |
 
 No orphan child processes: `children_before_shutdown` is empty for both instances, both PIDs are
 gone after shutdown (`pids_alive_after_shutdown: false`), no leftover children were found and
 `no_orphans: true`; the signal instance likewise reports `pid_alive_after_signal: false`
-(`50_shutdown.json`, `51_signal_shutdown.json`). ffmpeg publishers are owned by the test harness
+(`50_shutdown.json`, `51_signal_shutdown.json`, and `92_cleanup.json` from the always-run
+`finally` block: every engine PID has `alive_after_cleanup: false`).
+
+The cleanup path itself is tested negatively (C02-R04): with a fake engine that answers
+`-version` but never becomes healthy, the script exits **1** after ~24 s and its `finally`
+block terminates the started process; `tasklist` afterwards reports no `fake_engine.exe`
+(`52_cleanup_failure_path.txt`, demo `92_cleanup.json`). ffmpeg publishers are owned by the test harness
 and are terminated after the run.
 
 ---
@@ -320,10 +347,12 @@ Evidence root: `<repo>/.agent-local/evidence/C02/` (outside the worktree, gitign
 | `02_engine_configs.yaml` | exact camera/engine configs used (temporary, loopback only) |
 | `03_config_loopback_check.json` | no STUN/TURN, all listeners/sources loopback |
 | `04_engine_start.json` | PIDs of camera + engine instances |
-| `05_provenance_*.json` | full builder provenance for builds A, B, C (cold cache), mac, linux |
-| `06_build_matrix.json` | per-target size/SHA-256, flags, equal-hash verdict |
+| `05_provenance_*.json` | full builder provenance for builds A, B, C (cold cache), D, E (post-repair recheck), mac, linux |
+| `06_build_matrix.json` | per-target size/SHA-256 for five windows builds + two cross-compiles, flags, equal-hash verdict |
 | `06_patch_apply_check.txt` | `git apply --check` / `git apply` output + applied file list |
-| `07_build_log.txt` | raw builder log for all four build invocations |
+| `07_build_log.txt` | raw builder log for the A/B/C/mac/linux build invocations |
+| `07_build_recheck.txt` | post-repair windows/amd64 rebuild: same size/SHA-256 as canonical |
+| `07_tools_lock_flags_diff.txt` | `-buildvcs=false` correction: old vs pinned flags hash on the same tree (C02-R01) |
 | `08_repo_binary_policy.json` | no tracked binaries; `/bin/` gitignore proof |
 | `09_pin_refusal_test.txt` | builder exits 2 on tampered lock (no output) |
 | `10_go_test_vet.log` | go test / vet / race command outputs and exit codes |
@@ -340,6 +369,8 @@ Evidence root: `<repo>/.agent-local/evidence/C02/` (outside the worktree, gitign
 | `40_network_sockets.json` | per-PID TCP listeners/connections + UDP endpoints, wildcard analysis |
 | `50_shutdown.json` | graceful `/api/exit?code=0` — exit code 0, children before/after, `no_orphans: true` |
 | `51_signal_shutdown.json` | CTRL_BREAK_EVENT → `exit with signal: interrupt`, exit code 0, PID gone, no children |
+| `52_cleanup_failure_path.txt` | failed-run demonstration: fake engine, exit 1, no surviving process (C02-R04) |
+| `92_cleanup.json` | always-run cleanup: per-engine PID `alive_after_cleanup`, `all_terminated` |
 | `60_metrics.json` | wall clock, RSS samples, binary sizes, port map |
 | `90_engine.log`, `90_camera.log` | engine stdout/stderr for the recorded run |
 | `summary.json` | machine-readable matrix, checks, findings, limitations |
