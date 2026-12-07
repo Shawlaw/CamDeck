@@ -89,6 +89,9 @@ REQUIRED_JOBS: dict[str, dict[str, tuple[str, ...]]] = {
         "contract": (
             "contracts/issue-task/verify_vendored.py",
             "contracts/issue-task/v1/verify_contract.py",
+            "tools/cross-repo/contract_consumer.py",
+            "tools/cross-repo/integration_policy.py",
+            "-m unittest discover -s tools/cross-repo/tests",
         ),
         "upstream-sync": ("-m unittest discover -s tools/upstream-sync/tests",),
         "web": (

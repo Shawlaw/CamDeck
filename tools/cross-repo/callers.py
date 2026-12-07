@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""Caller contracts CamDeck Fork controls for the two sibling authorities (C13).
+
+The two authority repositories publish a *frozen contract* (UpstreamSync) and a planned
+*consumer* (AgentLoop); neither publishes a ``workflow_call`` reusable workflow yet.  What
+we can do today is define — and pin with tests — the **caller side we control**:
+
+* the exact interface CamDeck will require from the authority workflow (inputs, outputs,
+  permissions, failure semantics, versioning);
+* the SHA-pin rules (full 40-hex commit, never ``main``/``latest``/a tag);
+* the install plan, including the owner authorization needed before anything runs;
+* the exact ``BLOCKED_DEPENDENCY`` evidence when the authority artifact does not exist.
+
+Nothing in this module installs a caller: ``available_caller_workflows()`` must show a
+published reusable workflow in the lock before :func:`render_caller_yaml` will produce a
+``uses:`` line.  Installing one is a reviewed change, not a runtime decision.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+TOOL_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TOOL_DIR.parents[1]
+if str(TOOL_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOL_DIR))
+
+import authority_lock  # noqa: E402
+
+HEX40 = re.compile(r"^[0-9a-f]{40}$")
+CONTRACT_VERSION_REQUIRED = "1.0.0"
+
+
+@dataclass(frozen=True)
+class CallerSpec:
+    """The caller-side contract we require from one authority and will install ourselves."""
+
+    caller_id: str
+    authority_key: str
+    title: str
+    consumes_contract: str
+    # What the authority must publish before a caller may exist.
+    required_workflow_call: bool
+    planned_authority_workflows: tuple[str, ...]
+    # What we will install (our repository, reviewed change).
+    install_workflow_path: str
+    triggers: tuple[str, ...]
+    permissions: dict[str, str]
+    inputs: dict[str, str]
+    observable_outputs: tuple[str, ...]
+    failure_semantics: tuple[str, ...]
+    blocked_dependency_ids: tuple[str, ...]
+    owner_authorization: tuple[str, ...]
+    extra_preconditions: tuple[str, ...] = ()
+    forbidden_permissions: tuple[str, ...] = ("contents: write", "pull-requests: write", "actions: write")
+
+
+CALLERS: tuple[CallerSpec, ...] = (
+    CallerSpec(
+        caller_id="upstreamsync-watch",
+        authority_key="upstreamsync",
+        title="UpstreamSync watch caller (issue-task production)",
+        consumes_contract="issue-task/v1@1.0.0",
+        required_workflow_call=True,
+        planned_authority_workflows=(
+            ".github/workflows/watch.yml",
+            ".github/workflows/scheduler-example.yml",
+        ),
+        install_workflow_path=".github/workflows/upstream-sync.yml",
+        triggers=("workflow_dispatch", "schedule:17 */6 * * *"),
+        permissions={"contents": "read", "issues": "write"},
+        inputs={
+            "config": "tools/upstream-sync/config.toml",
+            "dry-run": "true (until the owner authorizes a live run)",
+            "target-repository": "Shawlaw/CamDeck",
+        },
+        observable_outputs=(
+            "one contract-checked issue per new upstream commit range/release/advisory",
+            "deterministic task id (`task-<sha256>`) reused on every re-run",
+            "QUOTA_WAIT state surfaced on 429/403 with Retry-After, never a busy loop",
+            "no silent baseline advance on history rewrite",
+        ),
+        failure_semantics=(
+            "fail closed: no issue is created when the contract or the authority lookup fails",
+            "idempotent: a re-run never creates a duplicate issue (ledger + issue body task id)",
+            "read-only outside `issues: write`: no push, no release, no tag, no workflow edit",
+            "non-zero exit on contract violation; QUOTA_WAIT is a state, not a success",
+        ),
+        blocked_dependency_ids=("BD-UPSTREAMSYNC-REUSABLE-WORKFLOW", "BD-UPSTREAMSYNC-PUBLISHED-CLI", "BD-OWNER-ENABLES-ACTIONS"),
+        owner_authorization=(
+            "owner enables GitHub Actions (docs/ci/README.md section 8)",
+            "owner authorizes the install PR (independent reviewer names base/head SHAs)",
+            "owner authorizes the first scheduled dry run against an isolated sandbox repo",
+        ),
+        extra_preconditions=(
+            "`schedule` is a forbidden trigger in scripts/ci/validate_workflows.py today: the "
+            "install PR must extend the reviewed allowlist/trigger policy in the same change",
+            "scripts/ci/verify_action_pins.py currently understands only action refs; the install "
+            "PR must teach it the `owner/repo/.github/workflows/x.yml@<sha>` reusable-workflow form "
+            "and add a `[reusable_workflows]` table to tools.lock.toml",
+        ),
+    ),
+    CallerSpec(
+        caller_id="agentloop-issue-task",
+        authority_key="agentloop",
+        title="AgentLoop issue-task consumer caller (execution bridge)",
+        consumes_contract="issue-task/v1@1.0.0",
+        required_workflow_call=True,
+        planned_authority_workflows=(),
+        install_workflow_path=".github/workflows/agentloop.yml",
+        triggers=("workflow_dispatch",),
+        permissions={"contents": "read", "issues": "write"},
+        inputs={
+            "issue-number": "the contract-checked issue to process (never free text)",
+            "sandbox-repository": "owner-authorized private sandbox repo (E11)",
+            "dry-run": "true until the owner authorizes live execution",
+        },
+        observable_outputs=(
+            "head-bound review verdict (base/head SHAs) stored in the issue/ledger",
+            "task state transition recorded through the issue-task envelope",
+            "no merge without explicit owner approval",
+        ),
+        failure_semantics=(
+            "fail closed on missing/unverifiable authorization (issue author, run id, task id)",
+            "fail closed when test selection is empty or unresolvable (AgentLoop #3 behaviour)",
+            "verdict invalidated when base/head changes; CI re-runs on the exact head",
+            "no model output is treated as authorization; no secret or raw log leaves the sandbox",
+        ),
+        blocked_dependency_ids=("BD-AGENTLOOP-REUSABLE-WORKFLOW", "BD-REAL-SANDBOX-LOOP-EVIDENCE", "BD-OWNER-ENABLES-ACTIONS"),
+        owner_authorization=(
+            "owner enables GitHub Actions (docs/ci/README.md section 8)",
+            "owner provides a private sandbox repository and authorizes a dispatch there",
+            "owner authorizes live execution explicitly (AgentLoop defaults to disabled)",
+            "owner resolves the missing AgentLoop license before consuming its workflow",
+        ),
+        extra_preconditions=(
+            "AgentLoop must publish a `workflow_call` reusable workflow with a documented "
+            "input/output interface; its `tests.yml`/`contract.yml` are its own CI",
+            "AgentLoop has no LICENSE file at the observed head: consuming its workflow/code "
+            "needs an explicit license before the caller is installed",
+        ),
+    ),
+)
+
+
+def load_lock(path: Path = authority_lock.DEFAULT_LOCK) -> dict[str, Any]:
+    return authority_lock.load_lock(path)
+
+
+def available_caller_workflows(lock: dict[str, Any], spec: CallerSpec) -> list[str]:
+    """Authority workflow paths at the observed head that declare ``workflow_call``."""
+    authority = lock["authorities"][spec.authority_key]
+    return [entry["path"] for entry in authority["workflows"] if entry.get("workflow_call") is True]
+
+
+def evaluate(spec: CallerSpec, lock: dict[str, Any]) -> dict[str, Any]:
+    """Offline readiness check: can this caller be installed from a pinned authority SHA?"""
+    authority = lock["authorities"][spec.authority_key]
+    reusable_paths = available_caller_workflows(lock, spec)
+    missing: list[str] = []
+    if spec.required_workflow_call and not reusable_paths:
+        missing.append("published workflow_call reusable workflow")
+    if authority.get("reusable_workflow") is None:
+        missing.append("locked reusable-workflow commit (full 40-hex SHA) in the authority lock")
+    if spec.authority_key == "agentloop" and not authority.get("license_file_present"):
+        missing.append("explicit license for the authority repository")
+    if spec.authority_key == "upstreamsync":
+        revision = (lock["contract"].get("version") or "")
+        if revision != spec.consumes_contract.split("@", 1)[-1]:
+            missing.append(f"contract version {revision} != caller requirement {spec.consumes_contract}")
+    dependencies = {
+        item["id"]: item for item in lock["blocked_dependencies"] if item["id"] in spec.blocked_dependency_ids
+    }
+    not_blocked = sorted(set(spec.blocked_dependency_ids) - set(dependencies))
+    if not_blocked:
+        missing.append("unrecorded blocked dependency id(s): " + ", ".join(not_blocked))
+    status = "READY_FOR_OWNER_AUTHORIZATION" if not missing else "BLOCKED_DEPENDENCY"
+    return {
+        "caller_id": spec.caller_id,
+        "title": spec.title,
+        "authority": authority["repository"],
+        "authority_observed_head": authority["observed_head"],
+        "authority_observed_at_utc": authority["observed_at_utc"],
+        "contract": spec.consumes_contract,
+        "status": status,
+        "missing": missing,
+        "evidence": {
+            "observed_workflows": [
+                {"path": entry["path"], "workflow_call": entry["workflow_call"]}
+                for entry in authority["workflows"]
+            ],
+            "tags": authority["tags"],
+            "releases": authority["releases"],
+            "planned_authority_workflows": list(spec.planned_authority_workflows),
+        },
+        "blocked_dependencies": [
+            {
+                "id": dependency_id,
+                "required_artifact": dependencies[dependency_id]["required_artifact"],
+                "unblock_condition": dependencies[dependency_id]["unblock_condition"],
+            }
+            for dependency_id in spec.blocked_dependency_ids
+            if dependency_id in dependencies
+        ],
+        "install_plan": install_plan(spec, lock),
+    }
+
+
+def install_plan(spec: CallerSpec, lock: dict[str, Any]) -> dict[str, Any]:
+    """The reviewed-change plan for installing this caller once the authority publishes."""
+    authority = lock["authorities"][spec.authority_key]
+    # The workflow path is known only after publication; the planned name is a placeholder.
+    workflow_path = (
+        spec.planned_authority_workflows[0]
+        if spec.planned_authority_workflows
+        else "<published reusable workflow path>"
+    )
+    return {
+        "caller_workflow_path": spec.install_workflow_path,
+        "authority_workflow": f"{authority['repository']}/{workflow_path}",
+        "uses_template": f"{authority['repository']}/{workflow_path}@<FULL_40_HEX_COMMIT_SHA>",
+        "sha_pin": {
+            "rule": "full 40-hex commit of the authority repository; the tag is resolved once "
+            "and recorded next to the SHA",
+            "current": None,
+            "forbidden": ["main", "latest", "branch name", "mutable tag", "short sha"],
+            "recorded_in": "tools.lock.toml ([reusable_workflows], added by the install PR)",
+        },
+        "triggers": list(spec.triggers),
+        "permissions": dict(spec.permissions),
+        "forbidden_permissions": list(spec.forbidden_permissions),
+        "concurrency": f"{spec.caller_id}-${{{{ github.repository }}}} with cancel-in-progress: false",
+        "inputs": dict(spec.inputs),
+        "observable_outputs": list(spec.observable_outputs),
+        "failure_semantics": list(spec.failure_semantics),
+        "preconditions": [
+            "authority publishes workflow_call at a full commit SHA",
+            "the resolved SHA is reviewed and recorded in tools.lock.toml before first use",
+            "scripts/ci/validate_workflows.py allowlist + scripts/ci/verify_action_pins.py support "
+            "the `owner/repo/.github/workflows/x.yml@<sha>` reusable-workflow reference",
+            *spec.extra_preconditions,
+        ],
+        "owner_authorization": list(spec.owner_authorization),
+        "verification": [
+            "python tools/cross-repo/callers.py --json <evidence>",
+            "python scripts/ci/validate_workflows.py",
+            "python scripts/ci/verify_action_pins.py --workflows-only",
+            "dry run with dry-run=true against the owner-authorized sandbox repo before any live run",
+        ],
+        "rollback": "delete the caller workflow or leave it workflow_dispatch-only; never force-push "
+        "the ledger and never delete issues to reset dedupe",
+    }
+
+
+def render_caller_yaml(spec: CallerSpec, sha: str) -> str:
+    """Render the reviewed caller workflow for a *pinned* authority commit.
+
+    Refuses anything that is not a full 40-hex commit: an unpinned caller is the exact
+    failure mode this task is meant to prevent, and it is deliberately not renderable.
+    """
+    if HEX40.match(sha) is None:
+        raise ValueError(
+            f"{sha!r} is not a full 40-hex commit SHA; the caller must be pinned to an immutable commit"
+        )
+    if not spec.planned_authority_workflows:
+        raise ValueError(
+            f"{spec.caller_id}: the authority has not published a reusable workflow path yet; "
+            "there is nothing to pin"
+        )
+    workflow_path = spec.planned_authority_workflows[0]
+    authority_repo = {
+        "upstreamsync": "Shawlaw/UpstreamSync",
+        "agentloop": "Shawlaw/AgentLoop",
+    }[spec.authority_key]
+    permissions = "\n".join(f"  {key}: {value}" for key, value in spec.permissions.items())
+    inputs = "\n".join(f"      {key}: {value!r}" for key, value in spec.inputs.items())
+    triggers = []
+    for trigger in spec.triggers:
+        if trigger.startswith("schedule:"):
+            triggers.append(f"  schedule:\n    - cron: \"{trigger.split(':', 1)[1]}\"")
+        else:
+            triggers.append(f"  {trigger}: {{}}")
+    return (
+        f"# Generated install plan for {spec.caller_id}: NOT installed until the owner authorizes.\n"
+        f"name: {spec.caller_id}\n"
+        "on:\n"
+        + "\n".join(triggers)
+        + "\n\npermissions:\n"
+        + permissions
+        + f"\n\nconcurrency:\n  group: {spec.caller_id}-${{{{ github.repository }}}}\n  cancel-in-progress: false\n\n"
+        "jobs:\n"
+        f"  {spec.caller_id}:\n"
+        f"    uses: {authority_repo}/{workflow_path}@{sha}\n"
+        "    permissions:\n"
+        + "\n".join(f"      {key}: {value}" for key, value in spec.permissions.items())
+        + ("\n    with:\n" + inputs if spec.inputs else "")
+        + "\n"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Evaluate the caller contracts for the two authorities")
+    parser.add_argument("--lock", type=Path, default=authority_lock.DEFAULT_LOCK)
+    parser.add_argument("--json", type=Path, default=None)
+    parser.add_argument("--render", choices=[spec.caller_id for spec in CALLERS], default=None)
+    parser.add_argument("--sha", default=None, help="full 40-hex authority commit for --render")
+    args = parser.parse_args(argv)
+
+    try:
+        lock = load_lock(args.lock)
+    except (authority_lock.LockError, authority_lock.ContractViolation) as exc:
+        print(f"FAIL {exc}", file=sys.stderr)
+        return 2
+
+    if args.render is not None:
+        spec = next(spec for spec in CALLERS if spec.caller_id == args.render)
+        if args.sha is None:
+            print(
+                f"BLOCKED_DEPENDENCY {spec.caller_id}: no authority workflow to install; "
+                "pass --sha only after the authority publishes workflow_call",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            sys.stdout.write(render_caller_yaml(spec, args.sha))
+        except ValueError as exc:
+            print(f"FAIL {exc}", file=sys.stderr)
+            return 1
+        return 0
+
+    report = {
+        "schema": "camdeck.cross-repo.callers/v1",
+        "callers": [evaluate(spec, lock) for spec in CALLERS],
+        "blocked": [item["id"] for item in lock["blocked_dependencies"]],
+    }
+    if args.json is not None:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    failed = False
+    for caller in report["callers"]:
+        print(f"{caller['status']}  {caller['caller_id']}  ({caller['authority']})")
+        print(f"  observed head {caller['authority_observed_head']} at {caller['authority_observed_at_utc']}")
+        print("  authority workflows: " + ", ".join(
+            f"{item['path']} workflow_call={item['workflow_call']}" for item in caller["evidence"]["observed_workflows"]
+        ))
+        for missing in caller["missing"]:
+            print(f"  missing: {missing}")
+        for dependency in caller["blocked_dependencies"]:
+            print(f"  {dependency['id']}: {dependency['required_artifact']}")
+        if caller["status"] != "BLOCKED_DEPENDENCY":
+            failed = True
+    print(
+        "RESULT: both callers are BLOCKED_DEPENDENCY; install plan recorded in tools/cross-repo/authority-lock.json"
+    )
+    if failed:
+        print("FAIL a caller claims readiness without a published+lockspec reusable workflow", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

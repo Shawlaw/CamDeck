@@ -55,7 +55,7 @@ tool-version assertion in every tool job.
 | `policy` | ubuntu-latest | 10 | `check_tool_pins.py --tool python`, `validate_workflows.py`, `verify_action_pins.py --workflows-only`, `unittest discover -s scripts/ci/tests`, hash-locked pip install |
 | `rust` (matrix) | ubuntu-latest, windows-latest | 40 | `check_tool_pins.py --tool rust`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`; Windows-only step runs the `camdeck-security` suite (Credential Manager backend) |
 | `docs` | ubuntu-latest | 10 | `python scripts/analysis/check_upstream_docs.py` |
-| `contract` | ubuntu-latest | 10 | `contracts/issue-task/verify_vendored.py` **and** `contracts/issue-task/v1/verify_contract.py` (two independent implementations) |
+| `contract` | ubuntu-latest | 10 | `contracts/issue-task/verify_vendored.py` **and** `contracts/issue-task/v1/verify_contract.py` (two independent implementations), `tools/cross-repo/contract_consumer.py` (C13 offline authority lock), `tools/cross-repo/integration_policy.py`, and the `tools/cross-repo/tests` suite |
 | `upstream-sync` | ubuntu-latest | 20 | `python -m unittest discover -s tools/upstream-sync/tests -v` |
 | `web` | ubuntu-latest | 20 | `check_tool_pins.py --tool node`, `npm ci`, `npm run typecheck` (`vue-tsc --noEmit`), `npm test` (vitest), `npm run build` |
 | `go-engine` | ubuntu-latest | 40 | `check_tool_pins.py --tool go`, layered `scripts/engine/build_engine.py --target linux/amd64`, second independent build + byte-identical comparison, `go test -race -count=1 ./internal/... ./pkg/...`, SHA-256 manifest, artifact upload |
@@ -309,6 +309,9 @@ on 2026-12-07 in worktree `task/c11-ci` at reviewed base commit
 | `docs` | `python scripts/analysis/check_upstream_docs.py` | 0 | `RESULT PASS — 512 check(s) passed` (one citation removed with the two deleted workflows) |
 | `contract` | `python contracts/issue-task/verify_vendored.py` | 0 | 13 files, `SHA256SUMS` pinned digest, byte-identical to task-pack copy |
 | `contract` | `python contracts/issue-task/v1/verify_contract.py` | 0 | `contract hashes, fixtures and task_id OK` |
+| `contract` | `python tools/cross-repo/contract_consumer.py` | 0 | `RESULT PASS: vendored contract matches the pinned authority lock`; the authority CLI reports `BLOCKED_DEPENDENCY` where no published CLI exists (C13) |
+| `contract` | `python tools/cross-repo/integration_policy.py` | 0 | `RESULT PASS: 7 cross-repo integration policy checks` |
+| `contract` | `python -m unittest discover -s tools/cross-repo/tests` | 0 | 42 tests, `OK` (C13) |
 | `upstream-sync` | `python -m unittest discover -s tools/upstream-sync/tests` | 0 | 109 tests, `OK` |
 | `web` | `check_tool_pins.py --tool node` | 0 | `expected 24.23.0, found 24.23.0` |
 | `web` | `npm ci` / `npm run typecheck` / `npm test` / `npm run build` | 0 | typecheck clean, 82 tests passed, `vite build` produced `dist/` |
@@ -503,6 +506,10 @@ must satisfy:
   local `[toolchains]` node pin (`25.8.1`) intentionally differs from the CI pin
   (`24.23.0`): local reproduction of the web job needs `-NodePath`/`NODE_DIR`, and the
   helper prints the pin check result instead of silently using the local Node.
-* C13 (caller integration with UpstreamSync/AgentLoop reusable workflows) remains
-  `BLOCKED_DEPENDENCY`: neither sibling repository publishes a pinned `workflow_call`
-  reusable workflow yet. This CI does not depend on them.
+* C13 (caller integration with UpstreamSync/AgentLoop reusable workflows) is implemented as
+  far as the authorities allow: the offline contract consumer, the caller contracts and the
+  cross-repo policy tests now run in the `contract` job
+  (`tools/cross-repo/`, [`docs/integration/cross-repo.md`](../integration/cross-repo.md)).
+  Installing either caller remains `BLOCKED_DEPENDENCY`: neither sibling repository
+  publishes a pinned `workflow_call` reusable workflow, and UpstreamSync publishes no
+  tag/release. This CI does not depend on them.

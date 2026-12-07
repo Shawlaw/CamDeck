@@ -119,6 +119,25 @@ python_requirements = "requirements-ci.txt"
 "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9" = "v7.0.2"
 
 # Bodies of the public protocols this repo consumes are pinned by commit + manifest hash.
+# The machine-readable lock (tools/cross-repo/authority-lock.json) is the fixture the C13
+# consumer/policy tests verify offline; the values below must agree with it
+# (`python tools/cross-repo/integration_policy.py` fails otherwise).
 [protocols]
 issue_task_v1_authority = "UpstreamSync/contracts/issue-task/v1"
-issue_task_v1_status = "frozen 1.0.0; consumer wiring pending authority publication (see C12)"
+issue_task_v1_authority_commit = "f9a36ced026acfc596de4193cd2715e1fb7c3f85"
+issue_task_v1_authority_head_observed = "ab6ea4adaf01f96483bcb79ffc9cfae384bdbc6c"
+issue_task_v1_sha256sums = "bdaff671c15819434da84adce211ec20ffad945ab4de9ec4d433c95e3ec61240"
+issue_task_v1_lock = "tools/cross-repo/authority-lock.json"
+issue_task_v1_status = "frozen 1.0.0; vendored and verified offline; no tag/release and no workflow_call caller workflow at the authority (C13 BLOCKED_DEPENDENCY)"
+agentloop_repository = "Shawlaw/AgentLoop"
+agentloop_head_observed = "f574b1fab681680708dd660de7021f5b2791a876"
+agentloop_contract_version_vendored = "1.0.0"
+agentloop_caller_status = "BLOCKED_DEPENDENCY: no workflow_call reusable workflow and no license file (C13)"
+
+# Reusable workflows this repository is allowed to call, once the authorities publish them.
+# Format: "owner/repo/path/to/workflow.yml@<40-hex commit sha>" = "<tag or milestone>".
+# This table stays EMPTY until an authority publishes a `workflow_call` workflow and the
+# install PR (see docs/integration/cross-repo.md) teaches scripts/ci/validate_workflows.py
+# and scripts/ci/verify_action_pins.py about reusable-workflow references. No workflow may
+# reference an entry that is not listed here.
+[reusable_workflows]

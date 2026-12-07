@@ -59,7 +59,7 @@ The hashes below are the SHA-256 of the vendored bytes and match `SHA256SUMS` in
 
 ## Verification
 
-Three independent checks must pass; all are reproducible offline from this checkout
+Four independent checks must pass; all are reproducible offline from this checkout
 (paths are relative to the CamDeck workspace root, where `.agent-local/` lives; the
 `--authority` copy is optional but is what C12 used for byte-identity):
 
@@ -76,7 +76,29 @@ upstream-sync contract verify --path contracts/issue-task/v1
 
 # 3. Standalone verifier shipped by the authority (stdlib + jsonschema):
 python contracts/issue-task/v1/verify_contract.py
+
+# 4. C13 consumer: the committed authority lock (tools/cross-repo/authority-lock.json) is
+#    verified offline against the vendored bytes, the pin table below, tools.lock.toml and
+#    verify_vendored.py; it also re-runs the authority CLI when one is installed.
+python tools/cross-repo/contract_consumer.py \
+  --authority .agent-local/build/C12/authority-UpstreamSync
+python tools/cross-repo/integration_policy.py     # 7 offline cross-repo policy checks
 ```
+
+Check 4 is the C13 wiring and the one CI runs on every change
+(`tools/cross-repo/`, [`docs/integration/cross-repo.md`](../../docs/integration/cross-repo.md)).
+It is **independent** of `verify_vendored.py`: both recompute the hashes, so a defect in one
+cannot hide in the other.
+
+### Re-vendoring (a reviewed change, never an edit in place)
+
+The v1 tree is strict (`additionalProperties: false`), so any byte change needs a negotiated
+re-vendor. One reviewed PR updates all of: the vendored bytes, `v1/SHA256SUMS`,
+`contracts/issue-task/VENDORED.md`, `verify_vendored.py`'s constants,
+`tools.lock.toml` `[protocols]`, `tools/cross-repo/authority-lock.json`, and the pins in
+`tools/upstream-sync/tests/test_contract.py`. `python tools/cross-repo/integration_policy.py`
+fails while any of them disagree, and its negative tests prove a partial bump (new commit or
+new version or new digest without new bytes) is rejected.
 
 `.gitattributes` marks `contracts/issue-task/v1/**` as `-text`, so a Windows checkout
 (`core.autocrlf=true`) cannot convert line endings and break the hash pin.
