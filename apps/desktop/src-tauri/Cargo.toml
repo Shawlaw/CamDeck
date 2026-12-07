@@ -1,0 +1,48 @@
+[package]
+name = "camdeck-desktop"
+version = "0.1.0-dev.1"
+description = "CamDeck Fork desktop shell (Tauri 2) — loopback-served Vue UI, typed IPC."
+authors = ["CamDeck Fork contributors"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.77"
+publish = false
+
+# Own workspace: the root Cargo workspace (crates/**) must not build or pin the desktop
+# app, and the desktop app must never leak into the library workspace build used by
+# `cargo test --workspace` on the crates (ADR-0001 §7: apps are separate workspaces).
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+sha2 = "0.10"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+# Native folder picker for the snapshot/recording directory settings. It runs in the
+# Rust process, not in the WebView: the renderer can never pass an arbitrary path, only
+# ask for a picker and receive the user's selection. Default features pull in the Linux
+# xdg-portal stack; the desktop target is Windows, so they are disabled and the
+# Windows common-controls v6 dialog is used.
+rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"] }
+
+[dev-dependencies]
+urlpattern = "0.6"
+tempfile = "3"
+
+[features]
+default = []
+# Compiles the synthetic MockDeviceService used by UI development, the screenshot
+# harness and tests. Release builds must not enable this feature; `about_info` and
+# `device_list` report the data source so a mock build is never mistaken for live data.
+mock-backend = []
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = "s"
+strip = "symbols"
+panic = "abort"

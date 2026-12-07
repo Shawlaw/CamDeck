@@ -1,0 +1,776 @@
+/**
+ * Reactive application store.
+ *
+ * Framework-light (Vue `reactive`/`computed`, no Pinia) so it can be created per test and
+ * injected. All IPC calls go through the typed `IpcClient`; every failure becomes a typed
+ * `IpcFailure` and is surfaced as a localized toast/banner instead of an unhandled
+ * rejection. Timers are explicit and cleared by `dispose()`.
+ *
+ * State model:
+ *  * `devices`/`account` — last device list from the core (C06 seam);
+ *  * `layout`/`tiles` — grid slots plus one tile state per slot. Tile lifecycle here is
+ *    UI state only: C07 has no player, so `ready` means "player interface ready", never
+ *    "live video";
+ *  * `engine` — typed engine status from the supervisor seam;
+ *  * `settings` — persisted shell settings (locale/theme/mute/layout/zoom/dirs);
+ *  * `toasts`/banners — transient feedback.
+ */
+
+import { computed, reactive, type ComputedRef } from "vue";
+
+import { IpcFailure, isTauriShell, type IpcClient } from "../ipc/client";
+import {
+  GRID_CAPACITY,
+  GRID_ORDER,
+  type AboutInfo,
+  type AppOrigin,
+  type CommandArgs,
+  type CommandName,
+  type CommandResult,
+  type Device,
+  type DeviceList,
+  type EngineStatus,
+  type GridSize,
+  type Layout,
+  type PickedDir,
+  type PickKind,
+  type Settings,
+} from "../ipc/types";
+import { translate, type MessageKey } from "../i18n/locales";
+
+export type View = "live" | "settings" | "about";
+
+export type TilePhase =
+  | "idle"
+  | "connecting"
+  | "ready"
+  | "reconnecting"
+  | "error"
+  | "stopped"
+  | "unsupported";
+
+export type TileFailure = "device_offline" | "device_error" | null;
+
+export interface TileState {
+  slot: number;
+  deviceId: string | null;
+  phase: TilePhase;
+  attempt: number;
+  failure: TileFailure;
+  muted: boolean;
+}
+
+export type ToastKind = "info" | "success" | "warning" | "error";
+
+export interface ToastState {
+  id: number;
+  kind: ToastKind;
+  message: string;
+}
+
+export interface BannerState {
+  id: string;
+  kind: "error" | "warning" | "info";
+  title: string;
+  message: string;
+  action?: { label: string; action: "retry_engine" | "relogin" | "retry_devices" | "refresh_engine" };
+  dismissible: boolean;
+}
+
+export interface AppStoreState {
+  bootPhase: "loading" | "ready";
+  view: View;
+  immersive: boolean;
+  shortcutsVisible: boolean;
+  devices: Device[];
+  devicePhase: "loading" | "ready" | "error";
+  deviceError: string | null;
+  account: DeviceList["account"] | null;
+  layout: Layout;
+  tiles: TileState[];
+  settings: Settings;
+  engine: EngineStatus;
+  engineBannerDismissed: boolean;
+  about: AboutInfo | null;
+  origin: AppOrigin | null;
+  appFullscreen: boolean;
+  tileFullscreenSlot: number | null;
+  toasts: ToastState[];
+  transport: string;
+  tauriShell: boolean;
+}
+
+export const DEFAULT_SETTINGS: Settings = {
+  locale: "zh_cn",
+  theme: "dark",
+  defaultMuted: true,
+  rememberLayout: true,
+  autoLayout: true,
+  zoomPercent: 100,
+  snapshotDir: null,
+  recordingDir: null,
+};
+
+export const DEFAULT_ENGINE: EngineStatus = {
+  state: "unavailable",
+  reason: "supervisor_not_integrated",
+  port: null,
+};
+
+const DEFAULT_LAYOUT: Layout = { grid: "four", slots: [null, null, null, null], fullscreenSlot: null };
+
+export interface StoreOptions {
+  ipc: IpcClient;
+  /** Delay for the simulated per-tile connect transition (ms). */
+  tileDelayMs?: number;
+  /** Engine status poll interval (ms); 0 disables polling (tests). */
+  enginePollMs?: number;
+  /** Toast auto-dismiss delay (ms); 0 disables auto-dismiss (tests). */
+  toastMs?: number;
+}
+
+export function gridForCount(count: number): GridSize {
+  if (count <= 1) return "one";
+  if (count <= 4) return "four";
+  if (count <= 9) return "nine";
+  return "sixteen";
+}
+
+function emptyTile(slot: number, muted: boolean): TileState {
+  return { slot, deviceId: null, phase: "idle", attempt: 0, failure: null, muted };
+}
+
+function resizeTiles(tiles: TileState[], capacity: number, defaultMuted: boolean): TileState[] {
+  const next = tiles.slice(0, capacity);
+  while (next.length < capacity) next.push(emptyTile(next.length, defaultMuted));
+  return next;
+}
+
+export interface AppStore {
+  state: AppStoreState;
+  slots: ComputedRef<(Device | null)[]>;
+  occupiedCount: ComputedRef<number>;
+  gridCapacity: ComputedRef<number>;
+  inGrid: ComputedRef<Set<string>>;
+  banners: ComputedRef<BannerState[]>;
+  engineLabelKey: ComputedRef<MessageKey>;
+  t: (key: MessageKey, params?: Record<string, string | number>) => string;
+  bootstrap: () => Promise<void>;
+  refreshDevices: () => Promise<void>;
+  refreshEngine: () => Promise<void>;
+  setView: (view: View) => void;
+  toggleImmersive: () => void;
+  toggleShortcuts: () => void;
+  addDevice: (deviceId: string) => Promise<void>;
+  removeDevice: (slot: number) => Promise<void>;
+  setGrid: (grid: GridSize) => Promise<void>;
+  setAutoLayout: (enabled: boolean) => Promise<void>;
+  setTileFullscreen: (slot: number | null) => void;
+  toggleAppFullscreen: () => Promise<void>;
+  retryTile: (slot: number) => Promise<void>;
+  stopTile: (slot: number) => void;
+  resumeTile: (slot: number) => void;
+  toggleMute: (slot: number) => void;
+  deviceReconnect: (deviceId: string) => Promise<void>;
+  switchAccount: (accountId: string) => Promise<void>;
+  relogin: () => Promise<void>;
+  logout: () => Promise<void>;
+  updateSettings: (patch: Partial<Settings>) => Promise<void>;
+  setLocale: (locale: Settings["locale"]) => Promise<void>;
+  setTheme: (theme: Settings["theme"]) => Promise<void>;
+  zoomBy: (delta: 10 | -10) => Promise<void>;
+  resetZoom: () => Promise<void>;
+  pickDir: (kind: PickKind) => Promise<void>;
+  deferredFeature: (featureKey: MessageKey) => void;
+  dismissBanner: () => void;
+  dismissToast: (id: number) => void;
+  describeFailure: (failure: unknown) => string;
+  dispose: () => void;
+}
+
+export function createAppStore(options: StoreOptions): AppStore {
+  const { ipc } = options;
+  const tileDelayMs = options.tileDelayMs ?? 500;
+  const enginePollMs = options.enginePollMs ?? 5000;
+  const toastMs = options.toastMs ?? 4500;
+
+  const state = reactive<AppStoreState>({
+    bootPhase: "loading",
+    view: "live",
+    immersive: false,
+    shortcutsVisible: false,
+    devices: [],
+    devicePhase: "loading",
+    deviceError: null,
+    account: null,
+    layout: { ...DEFAULT_LAYOUT, slots: [...DEFAULT_LAYOUT.slots] },
+    tiles: [emptyTile(0, true), emptyTile(1, true), emptyTile(2, true), emptyTile(3, true)],
+    settings: { ...DEFAULT_SETTINGS },
+    engine: { ...DEFAULT_ENGINE },
+    engineBannerDismissed: false,
+    about: null,
+    origin: null,
+    appFullscreen: false,
+    tileFullscreenSlot: null,
+    toasts: [],
+    transport: ipc.transport,
+    tauriShell: isTauriShell(),
+  });
+
+  const tileTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  const toastTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  let enginePoll: ReturnType<typeof setInterval> | null = null;
+  let toastSeq = 1;
+
+  const slots = computed<(Device | null)[]>(() =>
+    state.layout.slots.map((id) => (id ? state.devices.find((device) => device.id === id) ?? null : null)),
+  );
+  const occupiedCount = computed(() => state.layout.slots.filter((slot) => slot !== null).length);
+  const gridCapacity = computed(() => GRID_CAPACITY[state.layout.grid]);
+  const inGrid = computed(() => new Set(state.layout.slots.filter((slot): slot is string => slot !== null)));
+  const engineLabelKey = computed<MessageKey>(() => {
+    switch (state.engine.state) {
+      case "ready":
+        return "engine.ready";
+      case "starting":
+        return "engine.stopped";
+      case "stopped":
+        return "engine.stopped";
+      case "error":
+        return "engine.error";
+      default:
+        return "engine.unavailable";
+    }
+  });
+  const banners = computed<BannerState[]>(() => {
+    const list: BannerState[] = [];
+    if (state.devicePhase === "error" && state.deviceError) {
+      list.push({
+        id: "devices",
+        kind: "error",
+        title: t("deviceList.error"),
+        message: state.deviceError,
+        action: { label: t("action.retry"), action: "retry_devices" },
+        dismissible: false,
+      });
+    }
+    if (state.account?.authState === "expired") {
+      list.push({
+        id: "auth",
+        kind: "warning",
+        title: t("account.expired"),
+        message: t("account.expiredHint"),
+        action: { label: t("action.relogin"), action: "relogin" },
+        dismissible: false,
+      });
+    }
+    if (
+      (state.engine.state === "error" || state.engine.state === "unavailable") &&
+      !state.engineBannerDismissed
+    ) {
+      const reason = state.engine.reason ? t(`engine.reason.${state.engine.reason}` as MessageKey) : "";
+      list.push({
+        id: "engine",
+        kind: state.engine.state === "error" ? "error" : "info",
+        title: `${t("engine.title")} · ${t(engineLabelKey.value)}`,
+        message:
+          state.engine.state === "error"
+            ? t("engine.errorHint")
+            : `${t("engine.unavailableHint")}${reason ? ` (${reason})` : ""}`,
+        action: {
+          label: t("engine.retry"),
+          action: state.engine.state === "error" ? "retry_engine" : "refresh_engine",
+        },
+        dismissible: true,
+      });
+    }
+    return list;
+  });
+
+  function t(key: MessageKey, params?: Record<string, string | number>): string {
+    return translate(state.settings.locale, key, params);
+  }
+
+  function describeFailure(failure: unknown): string {
+    if (!(failure instanceof IpcFailure)) return t("error.internal");
+    switch (failure.code) {
+      case "invalid_argument":
+        return t("error.invalid_argument");
+      case "not_picked":
+        return t("error.not_picked");
+      case "cancelled":
+        return t("error.cancelled");
+      case "unavailable": {
+        const component = String((failure.detail as { component?: string }).component ?? "");
+        const reason = String((failure.detail as { reason?: string }).reason ?? "");
+        const componentLabel = component ? t(`error.${component}` as MessageKey) : "";
+        const reasonLabel = reason ? t(`error.${reason}` as MessageKey) : "";
+        return [t("error.unavailable"), componentLabel, reasonLabel].filter(Boolean).join(" · ");
+      }
+      case "persistence":
+        return t("error.persistence");
+      default:
+        return t("error.internal");
+    }
+  }
+
+  async function safeCall<K extends CommandName>(
+    command: K,
+    args: CommandArgs<K>,
+  ): Promise<{ ok: true; value: CommandResult<K> } | { ok: false; error: IpcFailure }> {
+    try {
+      return { ok: true, value: (await ipc.call(command, args)) as CommandResult<K> };
+    } catch (error) {
+      return { ok: false, error: IpcFailure.fromUnknown(error) };
+    }
+  }
+
+  function pushToast(kind: ToastKind, message: string): void {
+    const id = toastSeq++;
+    state.toasts.push({ id, kind, message });
+    if (toastMs > 0) {
+      const timer = setTimeout(() => dismissToast(id), toastMs);
+      toastTimers.set(id, timer);
+    }
+  }
+
+  function dismissToast(id: number): void {
+    const timer = toastTimers.get(id);
+    if (timer) clearTimeout(timer);
+    toastTimers.delete(id);
+    state.toasts = state.toasts.filter((toast) => toast.id !== id);
+  }
+
+  function clearTileTimer(slot: number): void {
+    const timer = tileTimers.get(slot);
+    if (timer) clearTimeout(timer);
+    tileTimers.delete(slot);
+  }
+
+  function deviceAtSlot(slot: number): Device | null {
+    const id = state.layout.slots[slot];
+    if (!id) return null;
+    return state.devices.find((device) => device.id === id) ?? null;
+  }
+
+  function tileAt(slot: number): TileState {
+    if (!state.tiles[slot]) state.tiles[slot] = emptyTile(slot, state.settings.defaultMuted);
+    return state.tiles[slot]!;
+  }
+
+  function scheduleTile(slot: number, delayMs: number, apply: () => void): void {
+    clearTileTimer(slot);
+    const timer = setTimeout(() => {
+      tileTimers.delete(slot);
+      apply();
+    }, delayMs);
+    tileTimers.set(slot, timer);
+  }
+
+  /**
+   * Starts (or restarts) the UI-side tile lifecycle for one slot.
+   *
+   * This is deliberately not a player: `ready` means the player interface is ready and
+   * C08 must attach the renderer. H.265 devices get the explicit ADR-0004 "conditional"
+   * state, never an endless spinner.
+   */
+  function startTile(slot: number, phase: TilePhase = "connecting"): void {
+    const tile = tileAt(slot);
+    const device = deviceAtSlot(slot);
+    clearTileTimer(slot);
+    if (!device) {
+      tile.deviceId = null;
+      tile.phase = "idle";
+      tile.failure = null;
+      tile.attempt = 0;
+      return;
+    }
+    tile.deviceId = device.id;
+    tile.failure = null;
+    tile.muted = state.settings.defaultMuted;
+    if (device.capabilities.h265) {
+      tile.phase = "unsupported";
+      return;
+    }
+    if (device.state === "offline" || device.state === "error") {
+      tile.phase = "error";
+      tile.failure = device.state === "offline" ? "device_offline" : "device_error";
+      return;
+    }
+    tile.phase = phase;
+    scheduleTile(slot, tileDelayMs, () => {
+      if (tile.deviceId === device.id && state.layout.slots[slot] === device.id) {
+        tile.phase = "ready";
+      }
+    });
+  }
+
+  function syncTiles(): void {
+    const capacity = gridCapacity.value;
+    state.tiles = resizeTiles(state.tiles, capacity, state.settings.defaultMuted);
+    for (let slot = 0; slot < capacity; slot += 1) {
+      const device = deviceAtSlot(slot);
+      if (!device) {
+        clearTileTimer(slot);
+        state.tiles[slot] = emptyTile(slot, state.settings.defaultMuted);
+        continue;
+      }
+      const existing = state.tiles[slot];
+      if (!existing || existing.deviceId !== device.id || existing.phase === "idle") {
+        startTile(slot);
+      }
+    }
+    if (state.tileFullscreenSlot !== null && state.tileFullscreenSlot >= capacity) {
+      state.tileFullscreenSlot = null;
+    }
+  }
+
+  function updateDevice(updated: Device): void {
+    const index = state.devices.findIndex((device) => device.id === updated.id);
+    if (index >= 0) state.devices[index] = updated;
+    for (let slot = 0; slot < state.layout.slots.length; slot += 1) {
+      if (state.layout.slots[slot] === updated.id) startTile(slot);
+    }
+  }
+
+  async function persistLayout(next: Layout): Promise<void> {
+    if (!state.settings.rememberLayout) return;
+    const response = await safeCall("layout_set", { layout: next });
+    if (response.ok) state.layout = response.value;
+  }
+
+  function autoFillGrid(): void {
+    const capacity: GridSize = gridForCount(Math.max(1, Math.min(state.devices.length, 16)));
+    const capacityCount = GRID_CAPACITY[capacity];
+    const slots: (string | null)[] = state.devices.slice(0, capacityCount).map((device) => device.id);
+    while (slots.length < capacityCount) slots.push(null);
+    state.layout = { grid: capacity, slots, fullscreenSlot: null };
+    syncTiles();
+  }
+
+  async function loadDevices(refresh: boolean): Promise<void> {
+    state.devicePhase = "loading";
+    const response = await safeCall("device_list", { refresh });
+    if (!response.ok) {
+      state.devicePhase = "error";
+      state.deviceError = describeFailure(response.error);
+      return;
+    }
+    state.devices = response.value.devices;
+    state.account = response.value.account;
+    state.devicePhase = "ready";
+    state.deviceError = null;
+    syncTiles();
+  }
+
+  async function refreshDevices(): Promise<void> {
+    const response = await safeCall("device_list", { refresh: true });
+    if (!response.ok) {
+      state.devicePhase = "error";
+      state.deviceError = describeFailure(response.error);
+      return;
+    }
+    state.devices = response.value.devices;
+    state.account = response.value.account;
+    state.devicePhase = "ready";
+    state.deviceError = null;
+    syncTiles();
+  }
+
+  async function refreshEngine(): Promise<void> {
+    const response = await safeCall("engine_status", {});
+    if (!response.ok) {
+      state.engine = { state: "error", reason: "unreachable", port: null };
+      return;
+    }
+    state.engine = response.value;
+    if (state.engine.state === "ready") state.engineBannerDismissed = false;
+  }
+
+  async function persistSettings(patch: Partial<Settings>, notify: boolean): Promise<void> {
+    const previous = state.settings;
+    const optimistic: Settings = { ...previous, ...patch };
+    state.settings = optimistic;
+    const response = await safeCall("settings_set", { settings: optimistic });
+    if (!response.ok) {
+      state.settings = previous;
+      pushToast("error", describeFailure(response.error));
+      return;
+    }
+    state.settings = response.value;
+    if (notify) pushToast("success", t("toast.settingsSaved"));
+  }
+
+  function startEnginePoll(): void {
+    if (enginePollMs <= 0 || enginePoll) return;
+    enginePoll = setInterval(() => {
+      void refreshEngine();
+    }, enginePollMs);
+  }
+
+  const store: AppStore = {
+    state,
+    slots,
+    occupiedCount,
+    gridCapacity,
+    inGrid,
+    banners,
+    engineLabelKey,
+    t,
+    async bootstrap() {
+      state.bootPhase = "loading";
+      const settings = await safeCall("settings_get", {});
+      if (settings.ok) state.settings = settings.value;
+      const [layoutResult, engineResult, originResult, aboutResult] = await Promise.all([
+        safeCall("layout_get", {}),
+        safeCall("engine_status", {}),
+        safeCall("app_origin", {}),
+        safeCall("about_info", {}),
+      ]);
+      if (layoutResult.ok) state.layout = layoutResult.value;
+      if (engineResult.ok) state.engine = engineResult.value;
+      if (originResult.ok) state.origin = originResult.value;
+      if (aboutResult.ok) state.about = aboutResult.value;
+      await loadDevices(false);
+
+      const persistedOccupied = state.layout.slots.filter((slot) => slot !== null).length;
+      const capacityMatches = state.layout.slots.length === GRID_CAPACITY[state.layout.grid];
+      const respectPersisted =
+        state.settings.rememberLayout && capacityMatches && (persistedOccupied > 0 || !state.settings.autoLayout);
+      if (respectPersisted) {
+        if (state.settings.autoLayout) {
+          const grid = gridForCount(persistedOccupied);
+          state.layout = {
+            grid,
+            slots: [...state.layout.slots].slice(0, GRID_CAPACITY[grid]),
+            fullscreenSlot: null,
+          };
+        }
+        syncTiles();
+      } else {
+        autoFillGrid();
+      }
+      state.bootPhase = "ready";
+      startEnginePoll();
+    },
+    refreshDevices,
+    refreshEngine,
+    setView(view) {
+      state.view = view;
+      state.immersive = false;
+      if (view !== "live") state.tileFullscreenSlot = null;
+    },
+    toggleImmersive() {
+      state.immersive = !state.immersive;
+      if (state.immersive) state.view = "live";
+    },
+    toggleShortcuts() {
+      state.shortcutsVisible = !state.shortcutsVisible;
+    },
+    async addDevice(deviceId) {
+      if (inGrid.value.has(deviceId)) {
+        pushToast("info", t("deviceList.added"));
+        return;
+      }
+      let slots = [...state.layout.slots];
+      let index = slots.indexOf(null);
+      if (index < 0) {
+        const currentIndex = GRID_ORDER.indexOf(state.layout.grid);
+        const nextGrid = GRID_ORDER[currentIndex + 1];
+        if (!nextGrid) {
+          pushToast("warning", t("deviceList.full"));
+          return;
+        }
+        slots = slots.concat(Array(GRID_CAPACITY[nextGrid] - slots.length).fill(null));
+        state.layout = { grid: nextGrid, slots, fullscreenSlot: null };
+        index = slots.indexOf(null);
+      }
+      slots[index] = deviceId;
+      const next: Layout = { grid: state.layout.grid, slots, fullscreenSlot: null };
+      if (state.settings.autoLayout) {
+        next.grid = gridForCount(slots.filter((slot) => slot !== null).length);
+      }
+      state.layout = next;
+      syncTiles();
+      await persistLayout(next);
+    },
+    async removeDevice(slot) {
+      if (!state.layout.slots[slot]) return;
+      clearTileTimer(slot);
+      const slots = [...state.layout.slots];
+      slots[slot] = null;
+      const next: Layout = {
+        grid: state.settings.autoLayout
+          ? gridForCount(Math.max(1, slots.filter((entry) => entry !== null).length))
+          : state.layout.grid,
+        slots: slots.slice(0, state.settings.autoLayout ? GRID_CAPACITY[gridForCount(Math.max(1, slots.filter((entry) => entry !== null).length))] : slots.length),
+        fullscreenSlot: null,
+      };
+      while (next.slots.length < GRID_CAPACITY[next.grid]) next.slots.push(null);
+      state.layout = next;
+      syncTiles();
+      await persistLayout(next);
+    },
+    async setGrid(grid) {
+      const capacity = GRID_CAPACITY[grid];
+      const slots = [...state.layout.slots].slice(0, capacity);
+      while (slots.length < capacity) slots.push(null);
+      const next: Layout = { grid, slots, fullscreenSlot: null };
+      state.layout = next;
+      syncTiles();
+      if (state.settings.autoLayout) {
+        await store.updateSettings({ autoLayout: false });
+      }
+      await persistLayout(next);
+    },
+    async setAutoLayout(enabled) {
+      await store.updateSettings({ autoLayout: enabled });
+      if (enabled) {
+        if (occupiedCount.value === 0) {
+          autoFillGrid();
+        } else {
+          const grid = gridForCount(occupiedCount.value);
+          const slots = [...state.layout.slots].slice(0, GRID_CAPACITY[grid]);
+          while (slots.length < GRID_CAPACITY[grid]) slots.push(null);
+          state.layout = { grid, slots, fullscreenSlot: null };
+          syncTiles();
+          await persistLayout(state.layout);
+        }
+      }
+    },
+    setTileFullscreen(slot) {
+      state.tileFullscreenSlot = slot;
+    },
+    async toggleAppFullscreen() {
+      const response = await safeCall("window_set_fullscreen", { enabled: !state.appFullscreen });
+      if (!response.ok) {
+        pushToast("error", t("toast.fullscreenFailed"));
+        return;
+      }
+      state.appFullscreen = response.value.fullscreen;
+    },
+    async retryTile(slot) {
+      const device = deviceAtSlot(slot);
+      const tile = tileAt(slot);
+      if (!device) return;
+      tile.attempt += 1;
+      if (device.state === "online" && !device.capabilities.h265) {
+        startTile(slot, "reconnecting");
+        return;
+      }
+      tile.phase = "reconnecting";
+      const response = await safeCall("device_reconnect", { deviceId: device.id });
+      if (!response.ok) {
+        tile.phase = "error";
+        tile.failure = device.state === "offline" ? "device_offline" : "device_error";
+        pushToast("error", describeFailure(response.error));
+        return;
+      }
+      updateDevice(response.value);
+      startTile(slot, "connecting");
+      if (response.value.state === "online") pushToast("success", t("toast.deviceRecovered"));
+    },
+    stopTile(slot) {
+      const tile = tileAt(slot);
+      if (!tile.deviceId) return;
+      clearTileTimer(slot);
+      tile.phase = "stopped";
+    },
+    resumeTile(slot) {
+      startTile(slot);
+    },
+    toggleMute(slot) {
+      const tile = tileAt(slot);
+      tile.muted = !tile.muted;
+    },
+    async deviceReconnect(deviceId) {
+      const response = await safeCall("device_reconnect", { deviceId });
+      if (!response.ok) {
+        pushToast("error", describeFailure(response.error));
+        return;
+      }
+      updateDevice(response.value);
+      if (response.value.state === "online") pushToast("success", t("toast.deviceRecovered"));
+    },
+    async switchAccount(accountId) {
+      const response = await safeCall("account_switch", { accountId });
+      if (!response.ok) {
+        pushToast("error", describeFailure(response.error));
+        return;
+      }
+      state.account = response.value;
+      await refreshDevices();
+      pushToast("success", t("toast.accountSwitched"));
+    },
+    async relogin() {
+      if (!state.account) return;
+      await store.switchAccount(state.account.accountId);
+    },
+    async logout() {
+      const response = await safeCall("account_logout", {});
+      if (!response.ok) {
+        pushToast("error", describeFailure(response.error));
+        return;
+      }
+      state.account = response.value;
+      state.devices = [];
+      state.devicePhase = "ready";
+      state.layout = { ...DEFAULT_LAYOUT, slots: [...DEFAULT_LAYOUT.slots] };
+      syncTiles();
+      pushToast("success", t("toast.loggedOut"));
+    },
+    async updateSettings(patch) {
+      await persistSettings(patch, true);
+    },
+    async setLocale(locale) {
+      await persistSettings({ locale }, true);
+    },
+    async setTheme(theme) {
+      await persistSettings({ theme }, true);
+    },
+    async zoomBy(delta) {
+      const next = state.settings.zoomPercent + delta;
+      if (next > 140) {
+        pushToast("info", t("toast.zoomLimit"));
+        return;
+      }
+      if (next < 80) {
+        pushToast("info", t("toast.zoomMin"));
+        return;
+      }
+      await persistSettings({ zoomPercent: next }, false);
+    },
+    async resetZoom() {
+      await persistSettings({ zoomPercent: 100 }, false);
+    },
+    async pickDir(kind) {
+      const response = await safeCall("snapshot_dir_pick", { kind });
+      if (!response.ok) {
+        if (response.error.code !== "cancelled") pushToast("error", describeFailure(response.error));
+        return;
+      }
+      const picked: PickedDir = response.value;
+      await store.updateSettings(
+        kind === "snapshot" ? { snapshotDir: picked.path } : { recordingDir: picked.path },
+      );
+    },
+    deferredFeature(featureKey) {
+      pushToast("info", t("toast.deferred", { feature: t(featureKey) }));
+    },
+    dismissBanner() {
+      state.engineBannerDismissed = true;
+    },
+    dismissToast,
+    describeFailure,
+    dispose() {
+      for (const timer of tileTimers.values()) clearTimeout(timer);
+      for (const timer of toastTimers.values()) clearTimeout(timer);
+      tileTimers.clear();
+      toastTimers.clear();
+      if (enginePoll) clearInterval(enginePoll);
+      enginePoll = null;
+    },
+  };
+
+  return store;
+}

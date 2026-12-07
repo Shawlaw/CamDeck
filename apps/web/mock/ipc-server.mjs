@@ -1,0 +1,552 @@
+// Synthetic loopback mock backend for the CamDeck web UI.
+//
+// This is the browser-side counterpart of the Rust shell's same-origin control API. It
+// serves `POST /api/ipc` with the exact typed command surface, so the real UI code path
+// (client.ts → LoopbackTransport) runs unchanged in Vite dev, in vitest integration tests
+// and in the headless-Edge screenshot harness. No account, token, network or real camera
+// data is involved: every device is a demo fixture and the About SHAs are read from the
+// repository pins (see pins.mjs).
+//
+// Node-only file (uses node:fs via pins.mjs); never bundled into the app.
+
+import { readPins } from "./pins.mjs";
+
+export const DEMO_DEVICES = [
+  {
+    id: "demo-cam-01",
+    name: "Demo camera A",
+    model: "demo.camera.h264",
+    state: "online",
+    capabilities: {
+      ptz: true,
+      dualLens: false,
+      sdPlayback: true,
+      audio: true,
+      talk: false,
+      h265: false,
+      snapshot: true,
+      recording: true,
+    },
+    lensCount: 1,
+    shared: false,
+  },
+  {
+    id: "demo-cam-02",
+    name: "Demo camera B",
+    model: "demo.camera.dual",
+    state: "online",
+    capabilities: {
+      ptz: false,
+      dualLens: true,
+      sdPlayback: false,
+      audio: true,
+      talk: false,
+      h265: false,
+      snapshot: true,
+      recording: false,
+    },
+    lensCount: 2,
+    shared: false,
+  },
+  {
+    id: "demo-cam-03",
+    name: "Demo camera C",
+    model: "demo.camera.h264",
+    state: "offline",
+    capabilities: {
+      ptz: true,
+      dualLens: false,
+      sdPlayback: false,
+      audio: true,
+      talk: false,
+      h265: false,
+      snapshot: false,
+      recording: false,
+    },
+    lensCount: 1,
+    shared: false,
+  },
+  {
+    id: "demo-cam-04",
+    name: "Demo camera D",
+    model: "demo.camera.h264",
+    state: "error",
+    capabilities: {
+      ptz: false,
+      dualLens: false,
+      sdPlayback: false,
+      audio: true,
+      talk: false,
+      h265: false,
+      snapshot: true,
+      recording: false,
+    },
+    lensCount: 1,
+    shared: false,
+  },
+  {
+    id: "demo-cam-05",
+    name: "Demo camera E (H.265)",
+    model: "demo.camera.h265",
+    state: "online",
+    capabilities: {
+      ptz: false,
+      dualLens: false,
+      sdPlayback: true,
+      audio: true,
+      talk: false,
+      h265: true,
+      snapshot: true,
+      recording: false,
+    },
+    lensCount: 1,
+    shared: false,
+  },
+  {
+    id: "demo-cam-06",
+    name: "Demo doorbell F",
+    model: "demo.doorbell",
+    state: "online",
+    capabilities: {
+      ptz: false,
+      dualLens: false,
+      sdPlayback: false,
+      audio: true,
+      talk: false,
+      h265: false,
+      snapshot: true,
+      recording: false,
+    },
+    lensCount: 1,
+    shared: true,
+  },
+  {
+    id: "demo-cam-07",
+    name: "Demo camera G",
+    model: "demo.camera.h264",
+    state: "online",
+    capabilities: {
+      ptz: true,
+      dualLens: false,
+      sdPlayback: true,
+      audio: true,
+      talk: false,
+      h265: false,
+      snapshot: true,
+      recording: true,
+    },
+    lensCount: 1,
+    shared: false,
+  },
+];
+
+const GRID_CAPACITY = { one: 1, four: 4, nine: 9, sixteen: 16 };
+const SCENARIOS = new Set([
+  "ready",
+  "loading",
+  "engine_down",
+  "auth_expired",
+  "empty",
+  "signed_out",
+]);
+const ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export function demoAccount(authState = "valid") {
+  return {
+    accountId: "demo-account-01",
+    displayName: "Demo account",
+    region: "cn",
+    sharedDeviceCount: 1,
+    authState,
+  };
+}
+
+const DEFAULT_SETTINGS = {
+  locale: "zh_cn",
+  theme: "dark",
+  defaultMuted: true,
+  rememberLayout: true,
+  autoLayout: true,
+  zoomPercent: 100,
+  snapshotDir: null,
+  recordingDir: null,
+};
+
+const DEFAULT_LAYOUT = {
+  grid: "four",
+  slots: [null, null, null, null],
+  fullscreenSlot: null,
+};
+
+const clone = (value) => JSON.parse(JSON.stringify(value));
+
+function invalid(field, reason) {
+  return { ok: false, error: { code: "invalid_argument", detail: { field, reason } } };
+}
+
+function notPicked(kind) {
+  return { ok: false, error: { code: "not_picked", detail: { kind } } };
+}
+
+function validateId(field, value) {
+  if (typeof value !== "string" || !ID_PATTERN.test(value)) {
+    return invalid(field, "invalid_characters");
+  }
+  return null;
+}
+
+function validateLayout(layout) {
+  if (!layout || typeof layout !== "object" || Array.isArray(layout)) return invalid("layout", "invalid_shape");
+  const capacity = GRID_CAPACITY[layout.grid];
+  if (!capacity) return invalid("layout.grid", "unknown_variant");
+  if (!Array.isArray(layout.slots) || layout.slots.length !== capacity) {
+    return invalid("layout.slots", "capacity_mismatch");
+  }
+  for (const [index, slot] of layout.slots.entries()) {
+    if (slot === null) continue;
+    const failure = validateId(`layout.slots[${index}]`, slot);
+    if (failure) return failure;
+  }
+  if (layout.fullscreenSlot !== null) {
+    if (!Number.isInteger(layout.fullscreenSlot) || layout.fullscreenSlot >= capacity) {
+      return invalid("layout.fullscreenSlot", "out_of_range");
+    }
+    if (layout.slots[layout.fullscreenSlot] === null) {
+      return invalid("layout.fullscreenSlot", "empty_slot");
+    }
+  }
+  return null;
+}
+
+function validateSettings(settings, pickedDirs, current) {
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
+    return invalid("settings", "invalid_shape");
+  }
+  if (!["zh_cn", "en_us"].includes(settings.locale)) return invalid("settings.locale", "unknown_variant");
+  if (!["dark", "light"].includes(settings.theme)) return invalid("settings.theme", "unknown_variant");
+  for (const key of ["defaultMuted", "rememberLayout", "autoLayout"]) {
+    if (typeof settings[key] !== "boolean") return invalid(`settings.${key}`, "expected_boolean");
+  }
+  if (!Number.isInteger(settings.zoomPercent) || settings.zoomPercent < 80 || settings.zoomPercent > 140) {
+    return invalid("settings.zoomPercent", "out_of_range");
+  }
+  for (const [key, kind] of [
+    ["snapshotDir", "snapshot"],
+    ["recordingDir", "recording"],
+  ]) {
+    const value = settings[key];
+    if (value === null) continue;
+    if (typeof value !== "string" || value.length === 0 || value.length > 1024) {
+      return invalid(`settings.${key}`, "invalid_shape");
+    }
+    if (!/^[A-Za-z]:[\\/]/.test(value) && !value.startsWith("/")) {
+      return invalid(`settings.${key}`, "not_absolute");
+    }
+    if (value !== current[key] && !pickedDirs.has(value)) return notPicked(kind);
+  }
+  return null;
+}
+
+/**
+ * Creates the mock backend.
+ *
+ * @param {{scenario?: string, origin?: string}} [options]
+ */
+export function createMockBackend(options = {}) {
+  const pins = options.pins ?? readPins();
+  let scenario = SCENARIOS.has(options.scenario) ? options.scenario : "ready";
+  let origin = options.origin ?? "http://127.0.0.1:4317";
+  const state = {
+    devices: clone(DEMO_DEVICES),
+    account: demoAccount(),
+    layout: clone(DEFAULT_LAYOUT),
+    settings: clone(DEFAULT_SETTINGS),
+    pickedDirs: new Set(),
+    fullscreen: false,
+    shutdownCalls: 0,
+    statsSamples: 0,
+  };
+
+  function applyScenario(name) {
+    scenario = name;
+    if (name === "empty") {
+      state.devices = [];
+    } else {
+      state.devices = clone(DEMO_DEVICES);
+    }
+    if (name === "auth_expired") {
+      state.account = demoAccount("expired");
+    } else if (name === "signed_out") {
+      state.account = { ...demoAccount("signed_out"), displayName: "" };
+      state.devices = [];
+    } else if (name !== "empty") {
+      state.account = demoAccount("valid");
+    }
+  }
+
+  applyScenario(scenario);
+
+  function deviceList() {
+    return {
+      devices: clone(state.devices),
+      account: clone(state.account),
+      fetchedAtMs: 1_765_000_000_000,
+      source: "mock",
+    };
+  }
+
+  function engineStatus() {
+    if (scenario === "engine_down") {
+      return { state: "error", reason: "unreachable", port: null };
+    }
+    return { state: "ready", reason: null, port: 39201 };
+  }
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  async function handle(command, payload = {}) {
+    switch (command) {
+      case "app_origin": {
+        const url = new URL(origin);
+        return {
+          ok: true,
+          data: {
+            origin,
+            scheme: url.protocol.replace(":", ""),
+            host: url.hostname,
+            port: Number(url.port || 80),
+            allocation: "ephemeral",
+          },
+        };
+      }
+      case "about_info":
+        return { ok: true, data: { ...clone(pins), dataSource: scenario === "empty" ? "mock" : "mock" } };
+      case "device_list": {
+        if (scenario === "loading") await sleep(1500);
+        return { ok: true, data: deviceList() };
+      }
+      case "device_reconnect": {
+        const failure = validateId("deviceId", payload?.deviceId);
+        if (failure) return failure;
+        const device = state.devices.find((entry) => entry.id === payload.deviceId);
+        if (!device) return invalid("deviceId", "unknown");
+        device.state = "online";
+        return { ok: true, data: clone(device) };
+      }
+      case "account_switch": {
+        const failure = validateId("accountId", payload?.accountId);
+        if (failure) return failure;
+        if (!["demo-account-01", "demo-account-02"].includes(payload.accountId)) {
+          return invalid("accountId", "unknown");
+        }
+        state.account =
+          payload.accountId === "demo-account-01"
+            ? demoAccount("valid")
+            : { ...demoAccount("valid"), accountId: "demo-account-02", displayName: "Demo account 2", region: "sg", sharedDeviceCount: 0 };
+        state.devices =
+          payload.accountId === "demo-account-01"
+            ? clone(DEMO_DEVICES)
+            : clone(DEMO_DEVICES.filter((device) => device.id === "demo-cam-05"));
+        if (scenario === "auth_expired" || scenario === "signed_out") scenario = "ready";
+        return { ok: true, data: clone(state.account) };
+      }
+      case "account_logout": {
+        state.account = { ...demoAccount("signed_out"), displayName: "" };
+        state.devices = [];
+        return { ok: true, data: clone(state.account) };
+      }
+      case "engine_status":
+        return { ok: true, data: engineStatus() };
+      case "layout_get":
+        return { ok: true, data: clone(state.layout) };
+      case "layout_set": {
+        const failure = validateLayout(payload?.layout);
+        if (failure) return failure;
+        state.layout = clone(payload.layout);
+        return { ok: true, data: clone(state.layout) };
+      }
+      case "settings_get":
+        return { ok: true, data: clone(state.settings) };
+      case "settings_set": {
+        const failure = validateSettings(payload?.settings, state.pickedDirs, state.settings);
+        if (failure) return failure;
+        state.settings = clone(payload.settings);
+        return { ok: true, data: clone(state.settings) };
+      }
+      case "snapshot_dir_pick": {
+        const kind = payload?.kind;
+        if (!["snapshot", "recording"].includes(kind)) return invalid("kind", "unknown_variant");
+        const path =
+          kind === "snapshot"
+            ? "C:\\CamDeckDemo\\snapshots"
+            : "C:\\CamDeckDemo\\recordings";
+        state.pickedDirs.add(path);
+        return { ok: true, data: { path, kind } };
+      }
+      case "window_set_fullscreen": {
+        if (typeof payload?.enabled !== "boolean") return invalid("enabled", "expected_boolean");
+        state.fullscreen = payload.enabled;
+        return { ok: true, data: { fullscreen: state.fullscreen } };
+      }
+      case "shutdown": {
+        state.shutdownCalls += 1;
+        return { ok: true, data: { accepted: true } };
+      }
+      case "issue_capability": {
+        const failure = validateId("streamId", payload?.streamId);
+        if (failure) return failure;
+        if (!["playback", "audio"].includes(payload?.scope)) {
+          return invalid("scope", "unknown_variant");
+        }
+        return {
+          ok: true,
+          data: {
+            streamId: payload.streamId,
+            scope: payload.scope,
+            token: `mock-capability-${payload.scope}-${payload.streamId}`,
+            expiresAtMs: 1_765_000_060_000,
+          },
+        };
+      }
+      case "report_player_stats": {
+        const stats = payload?.stats;
+        if (!stats || typeof stats !== "object" || Array.isArray(stats)) {
+          return invalid("stats", "invalid_shape");
+        }
+        const counters = ["presentedFrames", "decodedFrames", "droppedFrames", "width", "height", "fallbackCount"];
+        for (const key of counters) {
+          if (!Number.isInteger(stats[key]) || stats[key] < 0) {
+            return invalid(`stats.${key}`, "expected_integer");
+          }
+        }
+        if (stats.fallbackCount > 1) return invalid("stats.fallbackCount", "out_of_range");
+        if (typeof stats.audioEnergy !== "number" || !(stats.audioEnergy >= 0 && stats.audioEnergy <= 1)) {
+          return invalid("stats.audioEnergy", "out_of_range");
+        }
+        state.statsSamples += 1;
+        return { ok: true, data: { accepted: true } };
+      }
+      default:
+        return invalid("command", "unknown");
+    }
+  }
+
+  return {
+    handle,
+    setScenario(name) {
+      if (!SCENARIOS.has(name)) throw new Error(`unknown mock scenario ${name}`);
+      applyScenario(name);
+    },
+    getScenario() {
+      return scenario;
+    },
+    setOrigin(next) {
+      origin = next;
+    },
+    origin() {
+      return origin;
+    },
+    snapshot() {
+      return {
+        scenario,
+        origin,
+        account: clone(state.account),
+        devices: clone(state.devices),
+        layout: clone(state.layout),
+        settings: clone(state.settings),
+        pickedDirs: [...state.pickedDirs],
+        fullscreen: state.fullscreen,
+        shutdownCalls: state.shutdownCalls,
+        statsSamples: state.statsSamples,
+      };
+    },
+  };
+}
+
+// ------------------------------------------------------------------ HTTP glue
+
+function sendJson(res, status, value) {
+  const body = JSON.stringify(value);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(body);
+}
+
+function readBody(req, limit = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(Object.assign(new Error("payload too large"), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+/**
+ * Handles one mock HTTP request (`/api/ipc`, `/mock/scenario`, `/mock/state`).
+ * Returns true when handled, false when the caller should continue with its own routes.
+ */
+export async function serveMockRequest(backend, req, res) {
+  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+  if (url.pathname === "/mock/scenario" && req.method === "POST") {
+    try {
+      const body = JSON.parse(await readBody(req));
+      backend.setScenario(String(body.scenario));
+      sendJson(res, 200, { ok: true, scenario: backend.getScenario() });
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: { message: String(error) } });
+    }
+    return true;
+  }
+  if (url.pathname === "/mock/state" && req.method === "GET") {
+    sendJson(res, 200, backend.snapshot());
+    return true;
+  }
+  if (url.pathname !== "/api/ipc") return false;
+  if (req.method !== "POST") {
+    sendJson(res, 405, { ok: false, error: { code: "invalid_argument", detail: { field: "method", reason: "post_required" } } });
+    return true;
+  }
+  backend.setOrigin(`http://${req.headers.host ?? "127.0.0.1"}`);
+  let envelope;
+  try {
+    const text = await readBody(req);
+    const body = JSON.parse(text);
+    if (typeof body?.command !== "string" || body.payload === undefined) {
+      sendJson(res, 400, invalid("payload", "expected_command_envelope"));
+      return true;
+    }
+    envelope = await backend.handle(body.command, body.payload);
+  } catch (error) {
+    const status = error?.status ?? 400;
+    sendJson(res, status, invalid("payload", status === 413 ? "too_large" : "malformed_request"));
+    return true;
+  }
+  sendJson(res, 200, envelope);
+  return true;
+}
+
+/** Connect-style middleware for the Vite dev/preview server. */
+export function mockMiddleware(backend) {
+  return (req, res, next) => {
+    serveMockRequest(backend, req, res)
+      .then((handled) => {
+        if (!handled) next();
+      })
+      .catch((error) => {
+        sendJson(res, 500, { ok: false, error: { code: "internal", detail: { reason: String(error) } } });
+      });
+  };
+}

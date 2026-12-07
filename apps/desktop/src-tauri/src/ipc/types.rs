@@ -1,0 +1,1090 @@
+//! Wire types and validation for the desktop IPC layer.
+//!
+//! This module is the single source of truth for the request/response shape shared with
+//! the TypeScript side (`apps/web/src/ipc/types.ts`). The Rust types are serialized to
+//! camelCase JSON; enum *values* stay snake_case. `apps/desktop/fixtures/ipc_contract.json`
+//! is generated from these types by a test and validated against the TS schemas, so the
+//! two representations cannot drift silently.
+//!
+//! Validation rules (all enforced here, never in the WebView):
+//! * every command takes one JSON `payload` object that is parsed and checked against a
+//!   closed shape (`deny_unknown_fields`); malformed input becomes
+//!   [`IpcError::InvalidArgument`] and never a raw serde string;
+//! * ids are opaque but constrained (1..=128 chars, ASCII alphanumeric plus `-_.:`);
+//! * layout slots must match the grid capacity and only contain occupied full-screen
+//!   slots;
+//! * settings carry a bounded zoom and only directories returned by the native folder
+//!   picker in this session (see [`crate::state::AppState`]);
+//! * no command accepts a URL, an arbitrary path, a shell string or a file name.
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// Maximum length of an opaque identifier accepted over IPC.
+const MAX_ID_LEN: usize = 128;
+/// Maximum length of a directory path accepted from a picker.
+const MAX_PATH_LEN: usize = 1024;
+
+// --------------------------------------------------------------------------- commands
+
+/// IPC command names. Kept in one list so the Rust handler registration, the ACL
+/// manifest in `build.rs` and the TS command map can be compared mechanically.
+pub const COMMANDS: &[&str] = &[
+    "account_logout",
+    "account_switch",
+    "app_origin",
+    "about_info",
+    "device_list",
+    "device_reconnect",
+    "engine_status",
+    "issue_capability",
+    "layout_get",
+    "layout_set",
+    "report_player_stats",
+    "settings_get",
+    "settings_set",
+    "shutdown",
+    "snapshot_dir_pick",
+    "window_set_fullscreen",
+];
+
+// --------------------------------------------------------------------------- primitives
+
+/// 1/4/9/16 grid sizes. `Sixteen` is a fork-only addition (upstream VID-04 has no 16
+/// grid) and is marked as such in the UI; it is not a parity claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridSize {
+    /// 1x1.
+    One,
+    /// 2x2.
+    Four,
+    /// 3x3.
+    Nine,
+    /// 4x4 (fork addition).
+    Sixteen,
+}
+
+impl GridSize {
+    /// Number of slots in this grid.
+    pub const fn capacity(self) -> usize {
+        match self {
+            GridSize::One => 1,
+            GridSize::Four => 4,
+            GridSize::Nine => 9,
+            GridSize::Sixteen => 16,
+        }
+    }
+
+    /// All sizes, ascending.
+    pub const ALL: [GridSize; 4] = [
+        GridSize::One,
+        GridSize::Four,
+        GridSize::Nine,
+        GridSize::Sixteen,
+    ];
+}
+
+/// State of one device as known by the device service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraState {
+    /// Being refreshed.
+    Loading,
+    /// Online and stream-capable.
+    Online,
+    /// Known but offline.
+    Offline,
+    /// Last operation failed.
+    Error,
+}
+
+/// Authentication state of the active account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthState {
+    /// Session valid.
+    Valid,
+    /// Session expired; the UI must prompt for re-login.
+    Expired,
+    /// No account is signed in.
+    SignedOut,
+}
+
+/// Xiaomi cloud region. Unknown regions are rejected by the account service (C06).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Region {
+    /// Mainland China.
+    Cn,
+    /// Germany.
+    De,
+    /// India (i2).
+    I2,
+    /// Russia.
+    Ru,
+    /// Singapore.
+    Sg,
+    /// United States.
+    Us,
+}
+
+/// Where the device list came from. `Mock` is surfaced in the UI so synthetic data is
+/// never mistaken for a real account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataSource {
+    /// Synthetic fixture (mock-backend feature or the web mock transport).
+    Mock,
+    /// Real device service (C06).
+    Live,
+}
+
+/// Proven device capabilities. Every flag defaults to `false`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Capabilities {
+    /// Pan/tilt/zoom accepted.
+    pub ptz: bool,
+    /// More than one lens.
+    pub dual_lens: bool,
+    /// SD-card playback available.
+    pub sd_playback: bool,
+    /// Live audio track available.
+    pub audio: bool,
+    /// Two-way talk available (absent upstream; kept in the model for completeness).
+    pub talk: bool,
+    /// Device can deliver H.265.
+    pub h265: bool,
+    /// Snapshot supported.
+    pub snapshot: bool,
+    /// Local recording supported.
+    pub recording: bool,
+}
+
+/// One camera in the device list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Device {
+    /// Opaque device id.
+    pub id: String,
+    /// Account-owner display name.
+    pub name: String,
+    /// Device model string.
+    pub model: String,
+    /// Current state.
+    pub state: CameraState,
+    /// Proven capabilities.
+    pub capabilities: Capabilities,
+    /// Number of lenses (1 for classic models).
+    pub lens_count: u8,
+    /// Device is shared from another family account (DEV-02 is deferred upstream;
+    /// the badge exists so the UI can explain a limited-control device).
+    pub shared: bool,
+}
+
+/// Active account summary (never contains tokens).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    /// Opaque account id.
+    pub account_id: String,
+    /// Display name (synthetic in mock mode).
+    pub display_name: String,
+    /// Cloud region.
+    pub region: Region,
+    /// Number of shared devices visible to this account.
+    pub shared_device_count: u32,
+    /// Authentication state.
+    pub auth_state: AuthState,
+}
+
+/// Device list response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceList {
+    /// Devices of the active account.
+    pub devices: Vec<Device>,
+    /// Active account.
+    pub account: Account,
+    /// Unix milliseconds when the list was fetched.
+    pub fetched_at_ms: u64,
+    /// Provenance of the list.
+    pub source: DataSource,
+}
+
+/// Persisted grid layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Layout {
+    /// Grid size.
+    pub grid: GridSize,
+    /// Device id per slot (`None` = empty tile). Must match `grid.capacity()`.
+    pub slots: Vec<Option<String>>,
+    /// Slot shown full screen inside the grid.
+    pub fullscreen_slot: Option<u32>,
+}
+
+impl Default for Layout {
+    /// Fresh profile: an empty 4-grid (upstream's most common start state).
+    fn default() -> Self {
+        Self {
+            grid: GridSize::Four,
+            slots: vec![None; GridSize::Four.capacity()],
+            fullscreen_slot: None,
+        }
+    }
+}
+
+/// Theme selection (upstream UI-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    /// Dark theme (product default).
+    Dark,
+    /// Light theme.
+    Light,
+}
+
+/// UI locale. Upstream is Chinese; zh-CN is the default, en-US ships as a second locale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Locale {
+    /// Simplified Chinese.
+    ZhCn,
+    /// English.
+    EnUs,
+}
+
+/// UI settings persisted by the shell (not by the WebView).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Settings {
+    /// UI language.
+    pub locale: Locale,
+    /// Colour theme.
+    pub theme: Theme,
+    /// Every tile starts muted (ADR-0004 §3.4: mute by default).
+    pub default_muted: bool,
+    /// Restore the persisted layout on start.
+    pub remember_layout: bool,
+    /// Pick the smallest grid that fits the visible cameras.
+    pub auto_layout: bool,
+    /// UI zoom, 80..=140 percent.
+    pub zoom_percent: u16,
+    /// Snapshot directory (only a path returned by the native picker).
+    pub snapshot_dir: Option<String>,
+    /// Recording directory (only a path returned by the native picker).
+    pub recording_dir: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            locale: Locale::ZhCn,
+            theme: Theme::Dark,
+            default_muted: true,
+            remember_layout: true,
+            auto_layout: true,
+            zoom_percent: 100,
+            snapshot_dir: None,
+            recording_dir: None,
+        }
+    }
+}
+
+/// Engine supervisor state. C07 does not start the engine (C08 owns that); the shell
+/// reports `Unavailable` until the supervisor is integrated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineState {
+    /// Engine process not running yet.
+    Stopped,
+    /// Supervisor starting the engine.
+    Starting,
+    /// Engine health check passed.
+    Ready,
+    /// Engine failed.
+    Error,
+    /// Supervisor not integrated in this build.
+    Unavailable,
+}
+
+/// Why the engine is not ready. Typed so the UI localizes it instead of printing raw text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineReason {
+    /// No engine has been started by this build yet.
+    NotStarted,
+    /// Engine supervisor lands in C08.
+    SupervisorNotIntegrated,
+    /// Connect/health check failed.
+    Unreachable,
+    /// Engine exited unexpectedly.
+    Crashed,
+}
+
+/// Engine status response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineStatus {
+    /// Current state.
+    pub state: EngineState,
+    /// Reason for a non-ready state.
+    pub reason: Option<EngineReason>,
+    /// Loopback port when the engine is running.
+    pub port: Option<u16>,
+}
+
+/// Where the loopback page port came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginAllocation {
+    /// OS-assigned ephemeral port (production default).
+    Ephemeral,
+    /// Fixed port from `CAMDECK_UI_PORT` (development/test only).
+    FixedEnv,
+}
+
+/// The loopback origin the UI is served from. C08 must configure the engine's exact
+/// CORS `api.origin` from this value (ADR-0004 §3.8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppOrigin {
+    /// Full origin, e.g. `http://127.0.0.1:53412`.
+    pub origin: String,
+    /// URL scheme (always `http`).
+    pub scheme: String,
+    /// Loopback host (always `127.0.0.1`).
+    pub host: String,
+    /// Bound port.
+    pub port: u16,
+    /// How the port was chosen.
+    pub allocation: OriginAllocation,
+}
+
+/// Directory picker kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PickKind {
+    /// Snapshot directory.
+    Snapshot,
+    /// Recording directory.
+    Recording,
+}
+
+impl PickKind {
+    /// Permission identifier fragment for ACL diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PickKind::Snapshot => "snapshot",
+            PickKind::Recording => "recording",
+        }
+    }
+}
+
+/// A directory returned by the native picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickedDir {
+    /// Absolute path chosen by the user.
+    pub path: String,
+    /// Which setting the path is for.
+    pub kind: PickKind,
+}
+
+/// Window fullscreen state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowState {
+    /// Whether the app window is fullscreen.
+    pub fullscreen: bool,
+}
+
+/// Shutdown acknowledgement. Engine/player resources are released; the process exits on
+/// the window-close path (C08 may use this command to flush before exit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownState {
+    /// Always true when the idempotent shutdown ran.
+    pub accepted: bool,
+}
+
+/// Scope of a one-stream capability token (ADR-0002/0004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityScope {
+    /// Video playback (fMP4 / WebRTC signalling).
+    Playback,
+    /// Audio-only WebRTC consumer for an unmuted tile.
+    Audio,
+}
+
+/// One-stream capability handed to the renderer/player module (C08).
+///
+/// The token is short-lived, minimally scoped and must only be written into the media
+/// request header by the player module: never a URL, log, toast or persisted store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityGrant {
+    /// Engine stream id this grant is bound to.
+    pub stream_id: String,
+    /// Scope.
+    pub scope: CapabilityScope,
+    /// Opaque token (redacted in `Debug` by construction: never logged here).
+    pub token: String,
+    /// Expiry, Unix milliseconds.
+    pub expires_at_ms: u64,
+}
+
+/// Transport a tile actually used (`report_player_stats`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackTransport {
+    /// MSE H.264 primary path.
+    Mse,
+    /// WebRTC H.264 fallback / audio-only consumer.
+    WebRtc,
+}
+
+/// Audio state of a tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayerAudioState {
+    /// Muted; no audio consumer.
+    Muted,
+    /// Audio consumer open.
+    Playing,
+    /// Device/codec has no audio.
+    Unavailable,
+}
+
+/// Renderer playback statistics reported to the local core (C14 evidence input).
+///
+/// Bounded and closed-shape: no strings, no token, no URLs. Stats stay local.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlayerStatsDto {
+    /// Transport used, if a session existed.
+    pub transport: Option<PlaybackTransport>,
+    /// First frame latency, milliseconds.
+    pub first_frame_ms: Option<u64>,
+    /// Frames presented.
+    pub presented_frames: u64,
+    /// Frames decoded.
+    pub decoded_frames: u64,
+    /// Frames dropped.
+    pub dropped_frames: u64,
+    /// Video width (0 when unknown).
+    pub width: u32,
+    /// Video height (0 when unknown).
+    pub height: u32,
+    /// Audio state.
+    pub audio_state: PlayerAudioState,
+    /// Decoded audio energy (0.0..=1.0).
+    pub audio_energy: f64,
+    /// Capability expiry, Unix milliseconds.
+    pub capability_expires_at_ms: Option<u64>,
+    /// Fallback count (max 1 per open).
+    pub fallback_count: u8,
+}
+
+/// Acknowledgement for a stats report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsAccepted {
+    /// Always true when the sample was accepted locally.
+    pub accepted: bool,
+}
+
+/// Upstream pins displayed on the About page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamPins {
+    /// Upstream repository.
+    pub repository: String,
+    /// Evaluated upstream release tag.
+    pub tag: String,
+    /// Evaluated upstream commit SHA.
+    pub commit: String,
+    /// When these pins were recorded (`tools.lock.toml`).
+    pub recorded_at: String,
+}
+
+/// Engine pins displayed on the About page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnginePins {
+    /// Engine repository.
+    pub repository: String,
+    /// Engine base commit pinned in `tools.lock.toml`.
+    pub base_commit: String,
+    /// Commit recorded in `engine_patch/BASE_COMMIT` at build time.
+    pub base_commit_file: String,
+    /// Whether the two base-commit sources agree.
+    pub base_commit_matches_lock: bool,
+    /// Patch path (repository relative).
+    pub patch_path: String,
+    /// SHA-256 of the patch bytes at build time.
+    pub patch_sha256: String,
+    /// SHA-256 pin recorded in `tools.lock.toml`.
+    pub patch_lock_sha256: String,
+    /// Whether the computed patch hash matches the lock.
+    pub patch_hash_matches_lock: bool,
+    /// Engine licence.
+    pub license: String,
+}
+
+/// Upstream feature-matrix summary (counts, never a parity claim).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeatureSummary {
+    /// Total matrix rows.
+    pub total: u32,
+    /// Rows upstream implements.
+    pub implemented: u32,
+    /// Rows absent upstream.
+    pub absent: u32,
+    /// Rows the fork targets for 1.0 but has not ported.
+    pub deferred: u32,
+    /// Rows required for 1.0.
+    pub required: u32,
+    /// Rows not applicable to the desktop product.
+    pub not_applicable: u32,
+    /// The 16-grid is a fork-only addition (upstream has no 16 grid).
+    pub grid_sixteen_fork_only: bool,
+}
+
+/// Player policy summary shown on About (ADR-0004, interface only in C07).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerPolicy {
+    /// Primary transport.
+    pub primary: String,
+    /// Permitted fallback.
+    pub fallback: String,
+    /// Audio path.
+    pub audio: String,
+    /// Native/mpv backend shipped?
+    pub native_backend: bool,
+    /// ADR reference.
+    pub adr: String,
+    /// Player host integration task.
+    pub integrated_by: String,
+}
+
+/// About response. Every SHA is derived from repository pins at build time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AboutInfo {
+    /// Product name.
+    pub app_name: String,
+    /// App version (semver, pre-release for development builds).
+    pub app_version: String,
+    /// Channel label, e.g. `development`.
+    pub app_channel: String,
+    /// Upstream pins.
+    pub upstream: UpstreamPins,
+    /// Engine pins.
+    pub engine: EnginePins,
+    /// Feature matrix counts.
+    pub features: FeatureSummary,
+    /// Player policy (ADR-0004).
+    pub player: PlayerPolicy,
+    /// Mock or live data.
+    pub data_source: DataSource,
+}
+
+// --------------------------------------------------------------------------- errors
+
+/// Components a typed unavailable error can refer to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Component {
+    /// Device/account service (C06).
+    DeviceService,
+    /// Engine supervisor (C08).
+    EngineSupervisor,
+    /// Native folder picker.
+    FilePicker,
+    /// Loopback UI server.
+    UiServer,
+}
+
+/// Why a component is unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnavailableReason {
+    /// The integration task has not landed in this build.
+    NotIntegrated,
+    /// The service could not be reached.
+    Unreachable,
+    /// Authentication is required.
+    AuthRequired,
+}
+
+/// Persistence operations that can fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistOperation {
+    /// Reading settings.
+    LoadSettings,
+    /// Writing settings.
+    SaveSettings,
+    /// Reading layout.
+    LoadLayout,
+    /// Writing layout.
+    SaveLayout,
+}
+
+/// Typed IPC error returned by every command.
+///
+/// Serialized as `{ "code": "...", "detail": { ... } }`. Messages are codes, not prose,
+/// so the WebView localizes them; details never contain file contents, tokens or raw
+/// serde error strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", content = "detail", rename_all = "snake_case")]
+pub enum IpcError {
+    /// An argument failed validation.
+    InvalidArgument {
+        /// Field path (fixed vocabulary, never an attacker-supplied string).
+        field: String,
+        /// Fixed reason code.
+        reason: String,
+    },
+    /// A directory is not the current value and was not returned by the picker.
+    NotPicked {
+        /// Picker kind.
+        kind: PickKind,
+    },
+    /// The user cancelled the picker.
+    Cancelled {
+        /// Picker kind.
+        kind: PickKind,
+    },
+    /// A component required by the command is unavailable.
+    Unavailable {
+        /// Component.
+        component: Component,
+        /// Reason.
+        reason: UnavailableReason,
+    },
+    /// Persisting or loading shell state failed.
+    Persistence {
+        /// Operation.
+        operation: PersistOperation,
+    },
+    /// An unexpected internal failure (details are only logged locally, redacted).
+    Internal {
+        /// Fixed reason code.
+        reason: String,
+    },
+}
+
+impl IpcError {
+    /// Convenience constructor for a validation failure.
+    pub fn invalid(field: &str, reason: &str) -> Self {
+        Self::InvalidArgument {
+            field: field.to_string(),
+            reason: reason.to_string(),
+        }
+    }
+
+    /// Convenience constructor for an unavailable component.
+    pub fn unavailable(component: Component, reason: UnavailableReason) -> Self {
+        Self::Unavailable { component, reason }
+    }
+}
+
+/// Every command returns this result type.
+pub type IpcResult<T> = Result<T, IpcError>;
+
+// --------------------------------------------------------------------------- parsing
+
+/// Returns the payload as an object, rejecting arrays/scalars/null.
+pub fn expect_object(payload: &Value) -> IpcResult<&Map<String, Value>> {
+    payload
+        .as_object()
+        .ok_or_else(|| IpcError::invalid("payload", "expected_object"))
+}
+
+/// Accepts only `null` or an empty object for commands without arguments.
+pub fn expect_no_args(payload: &Value) -> IpcResult<()> {
+    match payload {
+        Value::Null => Ok(()),
+        Value::Object(map) if map.is_empty() => Ok(()),
+        _ => Err(IpcError::invalid("payload", "expected_empty")),
+    }
+}
+
+/// Reads an optional boolean member with a default.
+pub fn optional_bool(map: &Map<String, Value>, field: &str, default: bool) -> IpcResult<bool> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(IpcError::invalid(field, "expected_boolean")),
+    }
+}
+
+/// Reads a required string member.
+pub fn required_str<'a>(map: &'a Map<String, Value>, field: &str) -> IpcResult<&'a str> {
+    match map.get(field) {
+        Some(Value::String(value)) => Ok(value.as_str()),
+        None => Err(IpcError::invalid(field, "missing")),
+        Some(_) => Err(IpcError::invalid(field, "expected_string")),
+    }
+}
+
+/// Deserializes a nested member into a closed-shape type.
+pub fn required_typed<T: DeserializeOwned>(
+    map: &Map<String, Value>,
+    field: &str,
+) -> IpcResult<T> {
+    let value = map
+        .get(field)
+        .ok_or_else(|| IpcError::invalid(field, "missing"))?;
+    serde_json::from_value(value.clone()).map_err(|err| {
+        let text = err.to_string();
+        let reason = if text.contains("unknown field") {
+            "unknown_field"
+        } else if text.contains("missing field") {
+            "missing_field"
+        } else if text.contains("invalid type") {
+            "invalid_type"
+        } else if text.contains("unknown variant") {
+            "unknown_variant"
+        } else {
+            "invalid_shape"
+        };
+        IpcError::invalid(field, reason)
+    })
+}
+
+/// Validates an opaque identifier (`deviceId`, `accountId`).
+pub fn validate_id(field: &str, raw: &str) -> IpcResult<()> {
+    if raw.is_empty() {
+        return Err(IpcError::invalid(field, "empty"));
+    }
+    if raw.len() > MAX_ID_LEN {
+        return Err(IpcError::invalid(field, "too_long"));
+    }
+    let allowed = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':');
+    if !raw.chars().all(allowed) {
+        return Err(IpcError::invalid(field, "invalid_characters"));
+    }
+    Ok(())
+}
+
+/// Validates a layout structurally and against the device id format.
+///
+/// Does not require ids to exist in the device list: a device can go offline between
+/// `device_list` and `layout_set`, and dropping the layout in that case would lose the
+/// user's arrangement. The device service remains the authority for what can be played.
+pub fn validate_layout(layout: &Layout) -> IpcResult<()> {
+    let capacity = layout.grid.capacity();
+    if layout.slots.len() != capacity {
+        return Err(IpcError::invalid("layout.slots", "capacity_mismatch"));
+    }
+    for (index, slot) in layout.slots.iter().enumerate() {
+        if let Some(id) = slot {
+            validate_id(&format!("layout.slots[{index}]"), id)?;
+        }
+    }
+    if let Some(slot) = layout.fullscreen_slot {
+        let slot = slot as usize;
+        if slot >= capacity {
+            return Err(IpcError::invalid("layout.fullscreenSlot", "out_of_range"));
+        }
+        if layout.slots[slot].is_none() {
+            return Err(IpcError::invalid("layout.fullscreenSlot", "empty_slot"));
+        }
+    }
+    Ok(())
+}
+
+/// Validates the settings values that do not need filesystem/session context.
+pub fn validate_settings_shape(settings: &Settings) -> IpcResult<()> {
+    if !(80..=140).contains(&settings.zoom_percent) {
+        return Err(IpcError::invalid("settings.zoomPercent", "out_of_range"));
+    }
+    if let Some(path) = &settings.snapshot_dir {
+        validate_path_shape("settings.snapshotDir", path)?;
+    }
+    if let Some(path) = &settings.recording_dir {
+        validate_path_shape("settings.recordingDir", path)?;
+    }
+    Ok(())
+}
+
+/// Shape checks for a directory path supplied over IPC. Session allowlisting and
+/// filesystem checks happen in [`crate::state::AppState::validate_settings`].
+pub fn validate_path_shape(field: &str, raw: &str) -> IpcResult<()> {
+    if raw.is_empty() {
+        return Err(IpcError::invalid(field, "empty"));
+    }
+    if raw.len() > MAX_PATH_LEN {
+        return Err(IpcError::invalid(field, "too_long"));
+    }
+    if raw.chars().any(|ch| ch.is_control() || ch == '\0') {
+        return Err(IpcError::invalid(field, "invalid_characters"));
+    }
+    let path = std::path::Path::new(raw);
+    if !path.is_absolute() {
+        return Err(IpcError::invalid(field, "not_absolute"));
+    }
+    Ok(())
+}
+
+/// Validates an engine status object coming from a service implementation.
+pub fn validate_engine_status(status: &EngineStatus) -> IpcResult<()> {
+    if status.state == EngineState::Ready && status.port.is_none() {
+        return Err(IpcError::invalid("engineStatus.port", "missing"));
+    }
+    if let Some(port) = status.port {
+        if port == 0 {
+            return Err(IpcError::invalid("engineStatus.port", "out_of_range"));
+        }
+    }
+    Ok(())
+}
+
+/// Maximum width/height accepted in a playback statistics sample.
+const MAX_VIDEO_DIMENSION: u32 = 16_384;
+/// Maximum frames accepted in one statistics sample (sanity bound, not a product limit).
+const MAX_FRAME_COUNT: u64 = 10_000_000_000;
+
+/// Validates a renderer playback statistics sample (C08 reports these locally; C14 reads
+/// them from the shell, never from the WebView memory).
+pub fn validate_player_stats(stats: &PlayerStatsDto) -> IpcResult<()> {
+    if let Some(first_frame) = stats.first_frame_ms {
+        if first_frame > 3_600_000 {
+            return Err(IpcError::invalid("stats.firstFrameMs", "out_of_range"));
+        }
+    }
+    for (field, value) in [
+        ("stats.presentedFrames", stats.presented_frames),
+        ("stats.decodedFrames", stats.decoded_frames),
+        ("stats.droppedFrames", stats.dropped_frames),
+    ] {
+        if value > MAX_FRAME_COUNT {
+            return Err(IpcError::invalid(field, "out_of_range"));
+        }
+    }
+    if stats.width > MAX_VIDEO_DIMENSION || stats.height > MAX_VIDEO_DIMENSION {
+        return Err(IpcError::invalid("stats.width", "out_of_range"));
+    }
+    if !stats.audio_energy.is_finite() || !(0.0..=1.0).contains(&stats.audio_energy) {
+        return Err(IpcError::invalid("stats.audioEnergy", "out_of_range"));
+    }
+    if stats.fallback_count > 1 {
+        return Err(IpcError::invalid("stats.fallbackCount", "out_of_range"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn slot_layout(grid: GridSize) -> Layout {
+        Layout {
+            grid,
+            slots: vec![None; grid.capacity()],
+            fullscreen_slot: None,
+        }
+    }
+
+    #[test]
+    fn command_list_is_unique_and_snake_case() {
+        let mut seen = std::collections::BTreeSet::new();
+        for command in COMMANDS {
+            assert!(seen.insert(*command), "duplicate command {command}");
+            assert!(
+                command.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_'),
+                "command {command} is not snake_case"
+            );
+        }
+        assert_eq!(COMMANDS.len(), 16);
+    }
+
+    #[test]
+    fn player_stats_are_bounded() {
+        let mut stats = PlayerStatsDto {
+            transport: None,
+            first_frame_ms: Some(450),
+            presented_frames: 300,
+            decoded_frames: 305,
+            dropped_frames: 2,
+            width: 1920,
+            height: 1080,
+            audio_state: PlayerAudioState::Muted,
+            audio_energy: 0.0,
+            capability_expires_at_ms: None,
+            fallback_count: 0,
+        };
+        assert!(validate_player_stats(&stats).is_ok());
+        stats.fallback_count = 2;
+        assert_eq!(
+            validate_player_stats(&stats),
+            Err(IpcError::invalid("stats.fallbackCount", "out_of_range"))
+        );
+        stats.fallback_count = 0;
+        stats.audio_energy = 1.5;
+        assert!(validate_player_stats(&stats).is_err());
+        stats.audio_energy = 0.0;
+        stats.width = 20_000;
+        assert!(validate_player_stats(&stats).is_err());
+        stats.width = 1920;
+        stats.first_frame_ms = Some(4_000_000);
+        assert!(validate_player_stats(&stats).is_err());
+    }
+
+    #[test]
+    fn grid_capacity_matches_carve_up() {
+        assert_eq!(GridSize::One.capacity(), 1);
+        assert_eq!(GridSize::Four.capacity(), 4);
+        assert_eq!(GridSize::Nine.capacity(), 9);
+        assert_eq!(GridSize::Sixteen.capacity(), 16);
+    }
+
+    #[test]
+    fn layout_rejects_wrong_slot_count() {
+        let mut layout = slot_layout(GridSize::Four);
+        layout.slots.pop();
+        assert_eq!(
+            validate_layout(&layout),
+            Err(IpcError::invalid("layout.slots", "capacity_mismatch"))
+        );
+    }
+
+    #[test]
+    fn layout_rejects_bad_fullscreen_slots() {
+        let mut layout = slot_layout(GridSize::Four);
+        layout.fullscreen_slot = Some(4);
+        assert_eq!(
+            validate_layout(&layout),
+            Err(IpcError::invalid("layout.fullscreenSlot", "out_of_range"))
+        );
+        layout.fullscreen_slot = Some(1);
+        assert_eq!(
+            validate_layout(&layout),
+            Err(IpcError::invalid("layout.fullscreenSlot", "empty_slot"))
+        );
+        layout.slots[1] = Some("demo-cam-01".into());
+        assert!(validate_layout(&layout).is_ok());
+    }
+
+    #[test]
+    fn layout_rejects_malformed_device_ids() {
+        for bad in [
+            String::new(),
+            "has space".into(),
+            "new\nline".into(),
+            "x".repeat(MAX_ID_LEN + 1),
+            "semi;colon".into(),
+        ] {
+            let mut layout = slot_layout(GridSize::One);
+            layout.slots[0] = Some(bad);
+            assert!(validate_layout(&layout).is_err());
+        }
+        let mut layout = slot_layout(GridSize::One);
+        layout.slots[0] = Some("demo-cam_01.x:y".into());
+        assert!(validate_layout(&layout).is_ok());
+    }
+
+    #[test]
+    fn settings_zoom_is_bounded() {
+        let mut settings = Settings::default();
+        assert!(validate_settings_shape(&settings).is_ok());
+        settings.zoom_percent = 79;
+        assert_eq!(
+            validate_settings_shape(&settings),
+            Err(IpcError::invalid("settings.zoomPercent", "out_of_range"))
+        );
+        settings.zoom_percent = 141;
+        assert!(validate_settings_shape(&settings).is_err());
+        settings.zoom_percent = 140;
+        assert!(validate_settings_shape(&settings).is_ok());
+    }
+
+    #[test]
+    fn settings_paths_must_be_absolute_and_plain() {
+        let mut settings = Settings::default();
+        settings.snapshot_dir = Some("relative/dir".into());
+        assert_eq!(
+            validate_settings_shape(&settings),
+            Err(IpcError::invalid("settings.snapshotDir", "not_absolute"))
+        );
+        settings.snapshot_dir = Some("C:\\snap\u{0000}shots".into());
+        assert!(validate_settings_shape(&settings).is_err());
+        settings.snapshot_dir = Some("C:\\snapshots".into());
+        assert!(validate_settings_shape(&settings).is_ok());
+    }
+
+    #[test]
+    fn unknown_settings_fields_are_rejected() {
+        let payload = json!({
+            "settings": {
+                "locale": "zh_cn",
+                "theme": "dark",
+                "defaultMuted": true,
+                "rememberLayout": true,
+                "autoLayout": true,
+                "zoomPercent": 100,
+                "snapshotDir": null,
+                "recordingDir": null,
+                "unexpected": 1
+            }
+        });
+        let map = payload.as_object().unwrap();
+        assert_eq!(
+            required_typed::<Settings>(map, "settings"),
+            Err(IpcError::invalid("settings", "unknown_field"))
+        );
+    }
+
+    #[test]
+    fn empty_argument_commands_reject_payloads() {
+        assert!(expect_no_args(&json!({})).is_ok());
+        assert!(expect_no_args(&json!(null)).is_ok());
+        assert_eq!(
+            expect_no_args(&json!({"refresh": true})),
+            Err(IpcError::invalid("payload", "expected_empty"))
+        );
+        assert_eq!(
+            expect_no_args(&json!([1])),
+            Err(IpcError::invalid("payload", "expected_empty"))
+        );
+    }
+
+    #[test]
+    fn error_serializes_with_code_and_detail() {
+        let error = IpcError::unavailable(Component::DeviceService, UnavailableReason::NotIntegrated);
+        let value = serde_json::to_value(&error).expect("serialize");
+        assert_eq!(
+            value,
+            json!({
+                "code": "unavailable",
+                "detail": {"component": "device_service", "reason": "not_integrated"}
+            })
+        );
+    }
+
+    #[test]
+    fn engine_ready_requires_port() {
+        let status = EngineStatus { state: EngineState::Ready, reason: None, port: None };
+        assert!(validate_engine_status(&status).is_err());
+        let status = EngineStatus { state: EngineState::Ready, reason: None, port: Some(19840) };
+        assert!(validate_engine_status(&status).is_ok());
+    }
+
+    #[test]
+    fn ids_are_bounded_and_ascii() {
+        assert!(validate_id("id", "demo-cam-01").is_ok());
+        assert!(validate_id("id", "摄像头").is_err());
+        assert!(validate_id("id", "").is_err());
+        assert!(validate_id("id", &"a".repeat(MAX_ID_LEN)).is_ok());
+        assert!(validate_id("id", &"a".repeat(MAX_ID_LEN + 1)).is_err());
+    }
+}

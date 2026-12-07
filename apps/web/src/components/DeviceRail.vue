@@ -1,0 +1,223 @@
+<script setup lang="ts">
+/** Left device rail: account card, device states, capability icons, refresh/actions. */
+import { computed, ref } from "vue";
+
+import Icon from "./Icon.vue";
+import type { IconName } from "./icons";
+import { useAppStore } from "../stores/context";
+import type { Device, Region } from "../ipc/types";
+import type { MessageKey } from "../i18n/locales";
+
+const store = useAppStore();
+const menuOpen = ref(false);
+
+const initial = computed(() => (store.state.account?.displayName || "?").slice(0, 1).toUpperCase());
+const regionKey = computed<MessageKey>(
+  () => `account.region.${(store.state.account?.region ?? "cn") as Region}` as MessageKey,
+);
+const mockSource = computed(() => store.state.about?.dataSource === "mock");
+
+const STATE_KEYS: Record<Device["state"], MessageKey> = {
+  loading: "status.loading",
+  online: "status.online",
+  offline: "status.offline",
+  error: "status.error",
+};
+
+interface CapabilityBadge {
+  key: string;
+  icon: IconName;
+  labelKey: MessageKey;
+}
+
+function capabilityBadges(device: Device): CapabilityBadge[] {
+  const badges: CapabilityBadge[] = [];
+  if (device.capabilities.ptz) badges.push({ key: "ptz", icon: "ptz", labelKey: "deviceList.capability.ptz" });
+  if (device.capabilities.dualLens)
+    badges.push({ key: "dual", icon: "lens", labelKey: "deviceList.capability.dualLens" });
+  if (device.capabilities.sdPlayback)
+    badges.push({ key: "sd", icon: "sd", labelKey: "deviceList.capability.sd" });
+  if (device.capabilities.audio)
+    badges.push({ key: "audio", icon: "unmute", labelKey: "deviceList.capability.audio" });
+  if (device.capabilities.h265)
+    badges.push({ key: "h265", icon: "warning", labelKey: "deviceList.capability.h265" });
+  return badges;
+}
+
+async function toggleDevice(device: Device): Promise<void> {
+  const slot = store.state.layout.slots.indexOf(device.id);
+  if (slot >= 0) await store.removeDevice(slot);
+  else await store.addDevice(device.id);
+}
+
+async function switchAccount(accountId: string): Promise<void> {
+  menuOpen.value = false;
+  await store.switchAccount(accountId);
+}
+
+async function logout(): Promise<void> {
+  menuOpen.value = false;
+  await store.logout();
+}
+</script>
+
+<template>
+  <aside class="rail" :aria-label="store.t('a11y.deviceList')">
+    <div class="rail__head">
+      <div class="rail__title">
+        <Icon name="camera" :size="15" />
+        <h2>{{ store.t('deviceList.title') }}</h2>
+        <span class="pill">{{ store.t('deviceList.count', { count: store.state.devices.length }) }}</span>
+      </div>
+      <button
+        type="button"
+        class="btn btn--icon"
+        data-testid="refresh-devices"
+        :disabled="store.state.devicePhase === 'loading'"
+        :aria-label="store.t('action.refresh')"
+        :title="store.t('action.refresh')"
+        @click="store.refreshDevices()"
+      >
+        <Icon name="refresh" :class="{ spinning: store.state.devicePhase === 'loading' }" />
+      </button>
+    </div>
+
+    <section v-if="store.state.account" class="account-card" data-testid="account-card">
+      <div class="account-card__main">
+        <span class="avatar" aria-hidden="true">{{ initial }}</span>
+        <div class="account-card__text">
+          <strong class="account-card__name">{{ store.state.account.displayName || store.t('account.signedOut') }}</strong>
+          <span class="account-card__meta">
+            {{ store.t(regionKey) }} ·
+            {{ store.t('account.sharedDevices', { count: store.state.account.sharedDeviceCount }) }}
+          </span>
+          <span v-if="mockSource" class="account-card__demo">{{ store.t('account.demoHint') }}</span>
+        </div>
+        <button
+          type="button"
+          class="btn btn--icon"
+          data-testid="account-menu-button"
+          :aria-expanded="menuOpen"
+          :aria-label="store.t('action.switchAccount')"
+          @click="menuOpen = !menuOpen"
+        >
+          <Icon name="chevron-down" :size="14" />
+        </button>
+      </div>
+      <div v-if="menuOpen" class="account-menu" role="menu" data-testid="account-menu">
+        <template v-if="mockSource">
+          <button
+            type="button"
+            role="menuitem"
+            class="account-menu__item"
+            data-testid="account-switch-demo-account-01"
+            @click="switchAccount('demo-account-01')"
+          >
+            <Icon name="user" :size="14" /> Demo account 1
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="account-menu__item"
+            data-testid="account-switch-demo-account-02"
+            @click="switchAccount('demo-account-02')"
+          >
+            <Icon name="user" :size="14" /> Demo account 2
+          </button>
+        </template>
+        <p v-else class="account-menu__note">{{ store.t('error.not_integrated') }}</p>
+        <button
+          type="button"
+          role="menuitem"
+          class="account-menu__item account-menu__item--danger"
+          data-testid="account-logout"
+          @click="logout"
+        >
+          <Icon name="logout" :size="14" /> {{ store.t('action.logout') }}
+        </button>
+      </div>
+    </section>
+
+    <div class="rail__list" role="list">
+      <div v-if="store.state.devicePhase === 'loading'" class="skeleton-list" data-testid="device-list-loading">
+        <div v-for="index in 4" :key="index" class="skeleton" />
+        <p class="rail__hint">{{ store.t('deviceList.loading') }}</p>
+      </div>
+
+      <div v-else-if="store.state.devicePhase === 'error'" class="rail__error" data-testid="device-list-error">
+        <Icon name="warning" :size="20" />
+        <strong>{{ store.t('deviceList.error') }}</strong>
+        <p>{{ store.state.deviceError ?? store.t('deviceList.errorHint') }}</p>
+        <button type="button" class="btn btn--outline btn--small" data-testid="device-list-retry" @click="store.refreshDevices()">
+          {{ store.t('action.retry') }}
+        </button>
+      </div>
+
+      <div v-else-if="store.state.devices.length === 0" class="rail__empty" data-testid="device-list-empty">
+        <Icon name="camera" :size="22" />
+        <strong>{{ store.t('deviceList.empty') }}</strong>
+        <p>{{ store.t('deviceList.emptyHint') }}</p>
+      </div>
+
+      <template v-else>
+        <div
+          v-for="device in store.state.devices"
+          :key="device.id"
+          class="device"
+          :class="[`device--${device.state}`, { 'device--in-grid': store.inGrid.value.has(device.id) }]"
+          role="listitem"
+        >
+          <button
+            type="button"
+            class="device__main"
+            :data-testid="`device-row-${device.id}`"
+            :aria-pressed="store.inGrid.value.has(device.id)"
+            :aria-label="`${device.name} · ${store.t(STATE_KEYS[device.state])}`"
+            @click="toggleDevice(device)"
+          >
+            <span class="dot" :class="`dot--${device.state}`" aria-hidden="true" />
+            <span class="device__text">
+              <span class="device__name">{{ device.name }}</span>
+              <span class="device__model">{{ device.model }}</span>
+            </span>
+            <span v-if="device.shared" class="badge badge--shared" :title="store.t('deviceList.sharedHint')">
+              {{ store.t('deviceList.shared') }}
+            </span>
+            <span v-if="device.lensCount > 1" class="pill pill--tiny">
+              {{ store.t('grid.tile.lensCount', { count: device.lensCount }) }}
+            </span>
+            <Icon v-if="store.inGrid.value.has(device.id)" name="check" :size="14" class="device__check" />
+          </button>
+          <div class="device__meta">
+            <span class="device__state">{{ store.t(STATE_KEYS[device.state]) }}</span>
+            <span
+              v-for="badge in capabilityBadges(device)"
+              :key="badge.key"
+              class="cap"
+              :title="store.t(badge.labelKey)"
+              :aria-label="store.t(badge.labelKey)"
+            >
+              <Icon :name="badge.icon" :size="12" />
+            </span>
+            <span class="device__spacer" />
+            <button
+              v-if="device.state !== 'online'"
+              type="button"
+              class="btn btn--tiny btn--ghost"
+              :data-testid="`device-reconnect-${device.id}`"
+              :title="store.t('deviceList.offlineHint')"
+              @click="store.deviceReconnect(device.id)"
+            >
+              <Icon name="retry" :size="12" /> {{ store.t('action.retry') }}
+            </button>
+          </div>
+        </div>
+      </template>
+    </div>
+
+    <div class="rail__foot">
+      <Icon name="shield" :size="12" />
+      <span>{{ store.t('settings.privacyText') }}</span>
+    </div>
+  </aside>
+</template>

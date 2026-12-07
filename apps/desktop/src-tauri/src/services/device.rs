@@ -1,0 +1,402 @@
+//! Device/account service seam (C06 owns the real implementation).
+//!
+//! The desktop shell never talks to the cloud itself: C06 provides a `DeviceService`
+//! implementation backed by the Rust auth/account layer and the ADR-0002 secret store.
+//! This module defines the seam, a release placeholder that reports the integration as
+//! unavailable, and a feature-gated synthetic implementation used by UI development,
+//! component tests and the screenshot harness. The mock is never compiled into a
+//! release build (`mock-backend` is opt-in and not a default feature).
+
+use std::sync::Mutex;
+
+use crate::ipc::types::{
+    Account, AuthState, CameraState, Capabilities, Component, DataSource, Device, DeviceList,
+    IpcError, IpcResult, Region, UnavailableReason,
+};
+
+/// Device list, reconnect and account commands consumed by the UI.
+pub trait DeviceService: Send + Sync {
+    /// Provenance of this service's data (`Mock` is shown in the UI).
+    fn source(&self) -> DataSource;
+    /// Lists devices, optionally forcing a refresh.
+    fn list(&self, refresh: bool) -> IpcResult<DeviceList>;
+    /// Attempts to bring one device back online.
+    fn reconnect(&self, device_id: &str) -> IpcResult<Device>;
+    /// Switches the active account.
+    fn switch_account(&self, account_id: &str) -> IpcResult<Account>;
+    /// Signs the active account out. Never returns tokens.
+    fn logout(&self) -> IpcResult<Account>;
+}
+
+/// Release placeholder: the device service lands with C06.
+#[derive(Debug, Default)]
+pub struct UnavailableDeviceService;
+
+impl DeviceService for UnavailableDeviceService {
+    fn source(&self) -> DataSource {
+        DataSource::Live
+    }
+
+    fn list(&self, _refresh: bool) -> IpcResult<DeviceList> {
+        Err(IpcError::unavailable(
+            Component::DeviceService,
+            UnavailableReason::NotIntegrated,
+        ))
+    }
+
+    fn reconnect(&self, _device_id: &str) -> IpcResult<Device> {
+        Err(IpcError::unavailable(
+            Component::DeviceService,
+            UnavailableReason::NotIntegrated,
+        ))
+    }
+
+    fn switch_account(&self, _account_id: &str) -> IpcResult<Account> {
+        Err(IpcError::unavailable(
+            Component::DeviceService,
+            UnavailableReason::NotIntegrated,
+        ))
+    }
+
+    fn logout(&self) -> IpcResult<Account> {
+        Err(IpcError::unavailable(
+            Component::DeviceService,
+            UnavailableReason::NotIntegrated,
+        ))
+    }
+}
+
+// --------------------------------------------------------------------------- mock
+
+/// Scenario for the synthetic device service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MockScenario {
+    /// Seven synthetic devices with mixed states/capabilities.
+    Ready,
+    /// Account session expired: re-login required.
+    AuthExpired,
+    /// No devices returned (empty-state coverage).
+    Empty,
+}
+
+impl MockScenario {
+    /// Parses the `CAMDECK_MOCK_SCENARIO` development variable.
+    pub fn from_env(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("auth_expired") => MockScenario::AuthExpired,
+            Some("empty") => MockScenario::Empty,
+            _ => MockScenario::Ready,
+        }
+    }
+}
+
+/// Synthetic device service. All names/ids/models are clearly demo values; there is no
+/// account, token, camera or network call behind it.
+pub struct MockDeviceService {
+    state: Mutex<MockState>,
+}
+
+#[derive(Debug)]
+struct MockState {
+    devices: Vec<Device>,
+    account: Account,
+    reconnect_pending: Vec<String>,
+}
+
+impl MockDeviceService {
+    /// Creates the mock service for one scenario.
+    pub fn new(scenario: MockScenario) -> Self {
+        let devices = demo_devices();
+        let account = demo_account(AuthState::Valid);
+        let account = if scenario == MockScenario::AuthExpired {
+            demo_account(AuthState::Expired)
+        } else {
+            account
+        };
+        let devices = if scenario == MockScenario::Empty {
+            Vec::new()
+        } else {
+            devices
+        };
+        Self {
+            state: Mutex::new(MockState {
+                devices,
+                account,
+                reconnect_pending: vec!["demo-cam-03".to_string(), "demo-cam-04".to_string()],
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MockState> {
+        self.state.lock().expect("mock device service lock")
+    }
+}
+
+impl DeviceService for MockDeviceService {
+    fn source(&self) -> DataSource {
+        DataSource::Mock
+    }
+
+    fn list(&self, _refresh: bool) -> IpcResult<DeviceList> {
+        let state = self.lock();
+        Ok(DeviceList {
+            devices: state.devices.clone(),
+            account: state.account.clone(),
+            fetched_at_ms: 1_765_000_000_000,
+            source: DataSource::Mock,
+        })
+    }
+
+    fn reconnect(&self, device_id: &str) -> IpcResult<Device> {
+        crate::ipc::types::validate_id("deviceId", device_id)?;
+        let mut state = self.lock();
+        if !state.devices.iter().any(|device| device.id == device_id) {
+            return Err(IpcError::invalid("deviceId", "unknown"));
+        }
+        let pending = state.reconnect_pending.iter().any(|id| id == device_id);
+        if pending {
+            state.reconnect_pending.retain(|id| id != device_id);
+        }
+        let device = state
+            .devices
+            .iter_mut()
+            .find(|device| device.id == device_id)
+            .expect("device existence checked above");
+        if pending {
+            device.state = CameraState::Online;
+        }
+        Ok(device.clone())
+    }
+
+    fn switch_account(&self, account_id: &str) -> IpcResult<Account> {
+        crate::ipc::types::validate_id("accountId", account_id)?;
+        let mut state = self.lock();
+        let account = match account_id {
+            "demo-account-01" => demo_account(AuthState::Valid),
+            "demo-account-02" => Account {
+                account_id: "demo-account-02".to_string(),
+                display_name: "Demo account 2".to_string(),
+                region: Region::Sg,
+                shared_device_count: 0,
+                auth_state: AuthState::Valid,
+            },
+            _ => return Err(IpcError::invalid("accountId", "unknown")),
+        };
+        state.account = account.clone();
+        state.devices = if account_id == "demo-account-01" {
+            demo_devices()
+        } else {
+            demo_devices()
+                .into_iter()
+                .filter(|device| device.id == "demo-cam-05")
+                .collect()
+        };
+        Ok(account)
+    }
+
+    fn logout(&self) -> IpcResult<Account> {
+        // Mirrors the C06 contract: a local sign-out clears local state; a server-side
+        // revoke cannot be proven here, so the UI must not claim one.
+        let mut state = self.lock();
+        state.devices.clear();
+        state.account = Account {
+            account_id: "signed-out".to_string(),
+            display_name: String::new(),
+            region: Region::Cn,
+            shared_device_count: 0,
+            auth_state: AuthState::SignedOut,
+        };
+        Ok(state.account.clone())
+    }
+}
+
+/// Synthetic account; no real account or token exists.
+pub fn demo_account(auth_state: AuthState) -> Account {
+    Account {
+        account_id: "demo-account-01".to_string(),
+        display_name: "Demo account".to_string(),
+        region: Region::Cn,
+        shared_device_count: 1,
+        auth_state,
+    }
+}
+
+/// Seven synthetic devices that cover the UI states and capability gates.
+///
+/// * `demo-cam-01` online, full controls
+/// * `demo-cam-02` online, dual lens
+/// * `demo-cam-03` offline (reconnect path)
+/// * `demo-cam-04` error (retry path)
+/// * `demo-cam-05` online, H.265 (must render the explicit unsupported state, ADR-0004)
+/// * `demo-cam-06` online, shared from another account (badge, no PTZ)
+/// * `demo-cam-07` online, snapshot/recording
+pub fn demo_devices() -> Vec<Device> {
+    let mut devices = Vec::new();
+    devices.push(Device {
+        id: "demo-cam-01".to_string(),
+        name: "Demo camera A".to_string(),
+        model: "demo.camera.h264".to_string(),
+        state: CameraState::Online,
+        capabilities: Capabilities {
+            ptz: true,
+            audio: true,
+            snapshot: true,
+            recording: true,
+            sd_playback: true,
+            ..Capabilities::default()
+        },
+        lens_count: 1,
+        shared: false,
+    });
+    devices.push(Device {
+        id: "demo-cam-02".to_string(),
+        name: "Demo camera B".to_string(),
+        model: "demo.camera.dual".to_string(),
+        state: CameraState::Online,
+        capabilities: Capabilities {
+            dual_lens: true,
+            audio: true,
+            snapshot: true,
+            ..Capabilities::default()
+        },
+        lens_count: 2,
+        shared: false,
+    });
+    devices.push(Device {
+        id: "demo-cam-03".to_string(),
+        name: "Demo camera C".to_string(),
+        model: "demo.camera.h264".to_string(),
+        state: CameraState::Offline,
+        capabilities: Capabilities { ptz: true, audio: true, ..Capabilities::default() },
+        lens_count: 1,
+        shared: false,
+    });
+    devices.push(Device {
+        id: "demo-cam-04".to_string(),
+        name: "Demo camera D".to_string(),
+        model: "demo.camera.h264".to_string(),
+        state: CameraState::Error,
+        capabilities: Capabilities { audio: true, snapshot: true, ..Capabilities::default() },
+        lens_count: 1,
+        shared: false,
+    });
+    devices.push(Device {
+        id: "demo-cam-05".to_string(),
+        name: "Demo camera E (H.265)".to_string(),
+        model: "demo.camera.h265".to_string(),
+        state: CameraState::Online,
+        capabilities: Capabilities {
+            h265: true,
+            audio: true,
+            sd_playback: true,
+            snapshot: true,
+            ..Capabilities::default()
+        },
+        lens_count: 1,
+        shared: false,
+    });
+    devices.push(Device {
+        id: "demo-cam-06".to_string(),
+        name: "Demo doorbell F".to_string(),
+        model: "demo.doorbell".to_string(),
+        state: CameraState::Online,
+        capabilities: Capabilities { audio: true, snapshot: true, ..Capabilities::default() },
+        lens_count: 1,
+        shared: true,
+    });
+    devices.push(Device {
+        id: "demo-cam-07".to_string(),
+        name: "Demo camera G".to_string(),
+        model: "demo.camera.h264".to_string(),
+        state: CameraState::Online,
+        capabilities: Capabilities {
+            ptz: true,
+            audio: true,
+            sd_playback: true,
+            snapshot: true,
+            recording: true,
+            ..Capabilities::default()
+        },
+        lens_count: 1,
+        shared: false,
+    });
+    devices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_service_reports_typed_error() {
+        let service = UnavailableDeviceService;
+        assert_eq!(service.source(), DataSource::Live);
+        for result in [
+            service.list(true).map(|_| ()),
+            service.reconnect("demo-cam-01").map(|_| ()),
+            service.switch_account("demo-account-01").map(|_| ()),
+            service.logout().map(|_| ()),
+        ] {
+            assert_eq!(
+                result,
+                Err(IpcError::unavailable(
+                    Component::DeviceService,
+                    UnavailableReason::NotIntegrated
+                ))
+            );
+        }
+    }
+
+    #[cfg(feature = "mock-backend")]
+    #[test]
+    fn mock_lists_synthetic_devices_and_states() {
+        let service = MockDeviceService::new(MockScenario::Ready);
+        let list = service.list(false).expect("list");
+        assert_eq!(list.source, DataSource::Mock);
+        assert_eq!(list.devices.len(), 7);
+        assert!(list.devices.iter().any(|d| d.state == CameraState::Offline));
+        assert!(list.devices.iter().any(|d| d.state == CameraState::Error));
+        assert!(list.devices.iter().any(|d| d.capabilities.dual_lens));
+        assert!(list.devices.iter().any(|d| d.shared));
+        assert_eq!(service.source(), DataSource::Mock);
+    }
+
+    #[cfg(feature = "mock-backend")]
+    #[test]
+    fn mock_reconnect_recovers_offline_device_once() {
+        let service = MockDeviceService::new(MockScenario::Ready);
+        let device = service.reconnect("demo-cam-03").expect("reconnect");
+        assert_eq!(device.state, CameraState::Online);
+        // Already recovered: remains online, no error.
+        let again = service.reconnect("demo-cam-03").expect("reconnect again");
+        assert_eq!(again.state, CameraState::Online);
+        assert!(matches!(
+            service.reconnect("nope").unwrap_err(),
+            IpcError::InvalidArgument { .. }
+        ));
+    }
+
+    #[cfg(feature = "mock-backend")]
+    #[test]
+    fn mock_account_switch_and_logout_are_typed() {
+        let service = MockDeviceService::new(MockScenario::Ready);
+        let account = service.switch_account("demo-account-02").expect("switch");
+        assert_eq!(account.account_id, "demo-account-02");
+        assert_eq!(service.list(false).unwrap().devices.len(), 1);
+        let signed_out = service.logout().expect("logout");
+        assert_eq!(signed_out.auth_state, AuthState::SignedOut);
+        assert!(service.list(false).unwrap().devices.is_empty());
+        assert!(service.switch_account("unknown-account").is_err());
+    }
+
+    #[cfg(feature = "mock-backend")]
+    #[test]
+    fn mock_scenarios_cover_expiry_and_empty() {
+        let expired = MockDeviceService::new(MockScenario::AuthExpired);
+        assert_eq!(expired.list(false).unwrap().account.auth_state, AuthState::Expired);
+        let empty = MockDeviceService::new(MockScenario::Empty);
+        assert!(empty.list(false).unwrap().devices.is_empty());
+        assert_eq!(MockScenario::from_env(Some("auth_expired")), MockScenario::AuthExpired);
+        assert_eq!(MockScenario::from_env(None), MockScenario::Ready);
+    }
+}

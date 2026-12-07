@@ -1,0 +1,513 @@
+//! Typed IPC core: command bodies, the same-origin dispatch envelope, and the window
+//! control seam.
+//!
+//! There is intentionally **no** `#[tauri::command]` surface. C04's gate review found that
+//! a loopback-served page is `Origin::Remote` to Tauri, so `invoke` requires a capability
+//! listing the page origin in `remote.urls` — and a random runtime port cannot be pinned
+//! in a build-time capability. The renderer therefore calls [`crate::server::CONTROL_PATH`]
+//! on the same loopback origin; [`dispatch`] validates the envelope, runs the same pure
+//! command body and returns the same typed error shape. No Tauri capability is granted to
+//! the page at all.
+//!
+//! [`WindowControl`] is the small seam for the two commands that need the host window
+//! (native folder picker, fullscreen). The production implementation uses the Tauri
+//! `AppHandle`; tests use a fake.
+
+use serde::Serialize;
+use serde_json::{json, Value};
+
+pub use crate::ipc::types::{IpcError, IpcResult};
+use crate::ipc::types::{
+    expect_no_args, expect_object, optional_bool, required_str, required_typed, Account,
+    AboutInfo, AppOrigin, CapabilityGrant, CapabilityScope, Device, DeviceList, EngineStatus,
+    Layout, PickKind, PickedDir, PlayerStatsDto, Settings, ShutdownState, StatsAccepted,
+    WindowState,
+};
+use crate::state::AppState;
+
+pub mod types;
+
+/// Command names as exposed by [`dispatch`] (must equal [`types::COMMANDS`]).
+pub const REGISTERED_COMMANDS: &[&str] = types::COMMANDS;
+
+/// Host-window operations the renderer can request through typed commands.
+pub trait WindowControl: Send + Sync + 'static {
+    /// Applies the fullscreen flag to the main window.
+    fn set_fullscreen(&self, enabled: bool) -> IpcResult<WindowState>;
+    /// Opens the native folder picker and returns the chosen directory.
+    fn pick_directory(&self, kind: PickKind) -> IpcResult<std::path::PathBuf>;
+}
+
+/// Command bodies, testable without Tauri.
+pub mod core {
+    use super::*;
+
+    /// Returns the loopback origin the page is served from.
+    pub fn app_origin(state: &AppState) -> IpcResult<AppOrigin> {
+        Ok(state.origin().clone())
+    }
+
+    /// Returns build pins and the upstream feature summary.
+    pub fn about_info(state: &AppState) -> IpcResult<AboutInfo> {
+        Ok(state.about())
+    }
+
+    /// Device list; payload: `{ refresh?: bool }`.
+    pub fn device_list(state: &AppState, payload: &Value) -> IpcResult<DeviceList> {
+        let map = expect_object(payload)?;
+        let refresh = optional_bool(map, "refresh", false)?;
+        state.device_list(refresh)
+    }
+
+    /// Reconnect one device; payload: `{ deviceId: string }`.
+    pub fn device_reconnect(state: &AppState, payload: &Value) -> IpcResult<Device> {
+        let map = expect_object(payload)?;
+        let device_id = required_str(map, "deviceId")?;
+        state.device_reconnect(device_id)
+    }
+
+    /// Switch account; payload: `{ accountId: string }`.
+    pub fn account_switch(state: &AppState, payload: &Value) -> IpcResult<Account> {
+        let map = expect_object(payload)?;
+        let account_id = required_str(map, "accountId")?;
+        state.account_switch(account_id)
+    }
+
+    /// Sign out; no arguments.
+    pub fn account_logout(state: &AppState, payload: &Value) -> IpcResult<Account> {
+        expect_no_args(payload)?;
+        state.account_logout()
+    }
+
+    /// Engine status; no arguments.
+    pub fn engine_status(state: &AppState, payload: &Value) -> IpcResult<EngineStatus> {
+        expect_no_args(payload)?;
+        state.engine_status()
+    }
+
+    /// Current layout; no arguments.
+    pub fn layout_get(state: &AppState, payload: &Value) -> IpcResult<Layout> {
+        expect_no_args(payload)?;
+        state.layout_get()
+    }
+
+    /// Replace layout; payload: `{ layout: Layout }`.
+    pub fn layout_set(state: &AppState, payload: &Value) -> IpcResult<Layout> {
+        let map = expect_object(payload)?;
+        let layout: Layout = required_typed(map, "layout")?;
+        state.layout_set(layout)
+    }
+
+    /// Current settings; no arguments.
+    pub fn settings_get(state: &AppState, payload: &Value) -> IpcResult<Settings> {
+        expect_no_args(payload)?;
+        state.settings_get()
+    }
+
+    /// Replace settings; payload: `{ settings: Settings }`.
+    pub fn settings_set(state: &AppState, payload: &Value) -> IpcResult<Settings> {
+        let map = expect_object(payload)?;
+        let settings: Settings = required_typed(map, "settings")?;
+        state.settings_set(settings)
+    }
+
+    /// Native folder picker; payload: `{ kind: "snapshot" | "recording" }`.
+    ///
+    /// The returned path is added to the session allowlist by the state, so
+    /// `settings_set` only ever accepts directories the user actually picked.
+    pub fn snapshot_dir_pick(
+        state: &AppState,
+        control: &dyn WindowControl,
+        payload: &Value,
+    ) -> IpcResult<PickedDir> {
+        let kind = parse_pick_kind(payload)?;
+        let path = control.pick_directory(kind)?;
+        state.record_picked_dir(kind, &path)
+    }
+
+    /// Apply the fullscreen flag; payload: `{ enabled: bool }`.
+    pub fn window_set_fullscreen(
+        control: &dyn WindowControl,
+        payload: &Value,
+    ) -> IpcResult<WindowState> {
+        let enabled = parse_fullscreen(payload)?;
+        control.set_fullscreen(enabled)
+    }
+
+    /// Release engine/player resources; no arguments. Idempotent.
+    pub fn shutdown(state: &AppState, payload: &Value) -> IpcResult<ShutdownState> {
+        expect_no_args(payload)?;
+        state.shutdown_state()
+    }
+
+    /// Mint a short-lived one-stream capability; payload:
+    /// `{ streamId: string, scope: "playback" | "audio" }`.
+    ///
+    /// C07 defines the contract; C08 mints real tokens. The token is returned over the
+    /// typed control channel and must never be logged or placed in a URL.
+    pub fn issue_capability(state: &AppState, payload: &Value) -> IpcResult<CapabilityGrant> {
+        let map = expect_object(payload)?;
+        let stream_id = required_str(map, "streamId")?;
+        let scope: CapabilityScope = required_typed(map, "scope")?;
+        state.issue_capability(stream_id, scope)
+    }
+
+    /// Accept one bounded playback statistics sample; payload: `{ stats: PlayerStatsDto }`.
+    pub fn report_player_stats(state: &AppState, payload: &Value) -> IpcResult<StatsAccepted> {
+        let map = expect_object(payload)?;
+        let stats: PlayerStatsDto = required_typed(map, "stats")?;
+        state.report_player_stats(&stats)
+    }
+
+    /// Parses the picker kind.
+    pub fn parse_pick_kind(payload: &Value) -> IpcResult<PickKind> {
+        let map = expect_object(payload)?;
+        required_typed::<PickKind>(map, "kind")
+    }
+
+    /// Parses the fullscreen flag.
+    pub fn parse_fullscreen(payload: &Value) -> IpcResult<bool> {
+        let map = expect_object(payload)?;
+        match map.get("enabled") {
+            Some(Value::Bool(enabled)) => Ok(*enabled),
+            None => Err(IpcError::invalid("enabled", "missing")),
+            Some(_) => Err(IpcError::invalid("enabled", "expected_boolean")),
+        }
+    }
+}
+
+/// Dispatches one control-API call and returns the serialized envelope:
+/// `{"ok":true,"data":...}` or `{"ok":false,"error":{code,detail}}`.
+///
+/// Unknown commands and malformed envelopes produce the same typed error shape as any
+/// other validation failure; they never panic and never echo request bytes.
+pub fn dispatch(
+    state: &AppState,
+    control: &dyn WindowControl,
+    command: &str,
+    payload: &Value,
+) -> String {
+    let outcome: IpcResult<Value> = match command {
+        "app_origin" => serialized(core::app_origin(state)),
+        "about_info" => serialized(core::about_info(state)),
+        "device_list" => serialized(core::device_list(state, payload)),
+        "device_reconnect" => serialized(core::device_reconnect(state, payload)),
+        "account_switch" => serialized(core::account_switch(state, payload)),
+        "account_logout" => serialized(core::account_logout(state, payload)),
+        "engine_status" => serialized(core::engine_status(state, payload)),
+        "layout_get" => serialized(core::layout_get(state, payload)),
+        "layout_set" => serialized(core::layout_set(state, payload)),
+        "settings_get" => serialized(core::settings_get(state, payload)),
+        "settings_set" => serialized(core::settings_set(state, payload)),
+        "shutdown" => serialized(core::shutdown(state, payload)),
+        "issue_capability" => serialized(core::issue_capability(state, payload)),
+        "report_player_stats" => serialized(core::report_player_stats(state, payload)),
+        "snapshot_dir_pick" => serialized(core::snapshot_dir_pick(state, control, payload)),
+        "window_set_fullscreen" => serialized(core::window_set_fullscreen(control, payload)),
+        _ => Err(IpcError::invalid("command", "unknown")),
+    };
+    match outcome {
+        Ok(data) => json!({ "ok": true, "data": data }).to_string(),
+        Err(error) => json!({ "ok": false, "error": error }).to_string(),
+    }
+}
+
+fn serialized<T: Serialize>(result: IpcResult<T>) -> IpcResult<Value> {
+    let value = result?;
+    serde_json::to_value(value).map_err(|_| IpcError::Internal {
+        reason: "serialize_response".to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{MockEngine, MockEngineScenario};
+    use crate::ipc::types::{GridSize, OriginAllocation};
+    use crate::services::device::UnavailableDeviceService;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    fn state() -> AppState {
+        AppState::in_memory(
+            AppOrigin {
+                origin: "http://127.0.0.1:53100".to_string(),
+                scheme: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 53100,
+                allocation: OriginAllocation::Ephemeral,
+            },
+            Arc::new(UnavailableDeviceService),
+            Arc::new(MockEngine::new(MockEngineScenario::Ready)),
+            Arc::new(crate::player::MockPlayer),
+        )
+    }
+
+    #[derive(Default)]
+    struct FakeWindowControl {
+        fullscreen: Mutex<bool>,
+        pick_result: Mutex<Option<Result<PathBuf, IpcError>>>,
+        picked: Mutex<Vec<PickKind>>,
+    }
+
+    impl FakeWindowControl {
+        fn accepting(path: &str) -> Self {
+            let control = Self::default();
+            *control.pick_result.lock().unwrap() = Some(Ok(PathBuf::from(path)));
+            control
+        }
+
+        fn cancelling() -> Self {
+            let control = Self::default();
+            *control.pick_result.lock().unwrap() =
+                Some(Err(IpcError::Cancelled { kind: PickKind::Snapshot }));
+            control
+        }
+    }
+
+    impl WindowControl for FakeWindowControl {
+        fn set_fullscreen(&self, enabled: bool) -> IpcResult<WindowState> {
+            *self.fullscreen.lock().unwrap() = enabled;
+            Ok(WindowState { fullscreen: enabled })
+        }
+
+        fn pick_directory(&self, kind: PickKind) -> IpcResult<PathBuf> {
+            self.picked.lock().unwrap().push(kind);
+            self.pick_result
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(Err(IpcError::Cancelled { kind }))
+        }
+    }
+
+    fn envelope_of(command: &str, payload: Value) -> Value {
+        let state = state();
+        let control = FakeWindowControl::default();
+        let raw = dispatch(&state, &control, command, &payload);
+        serde_json::from_str(&raw).expect("valid envelope json")
+    }
+
+    #[test]
+    fn registered_commands_match_the_shared_list() {
+        assert_eq!(REGISTERED_COMMANDS, types::COMMANDS);
+    }
+
+    #[test]
+    fn envelope_has_exactly_ok_and_data_for_success() {
+        let envelope = envelope_of("app_origin", json!({}));
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(envelope["data"]["port"], 53100);
+        assert!(envelope.get("error").is_none());
+    }
+
+    #[test]
+    fn envelope_has_exactly_ok_and_error_for_failure() {
+        let envelope = envelope_of("device_list", json!({"refresh": true}));
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(
+            envelope["error"],
+            json!({
+                "code": "unavailable",
+                "detail": {"component": "device_service", "reason": "not_integrated"}
+            })
+        );
+        assert!(envelope.get("data").is_none());
+    }
+
+    #[test]
+    fn unknown_command_is_a_typed_error() {
+        let envelope = envelope_of("run_shell", json!({}));
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(
+            envelope["error"],
+            json!({"code": "invalid_argument", "detail": {"field": "command", "reason": "unknown"}})
+        );
+    }
+
+    #[test]
+    fn malformed_arguments_are_typed_errors() {
+        let envelope = envelope_of("device_list", json!({"refresh": "yes"}));
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["error"]["code"], "invalid_argument");
+
+        let envelope = envelope_of("layout_get", json!([1, 2]));
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["error"]["detail"]["reason"], "expected_empty");
+    }
+
+    #[test]
+    fn layout_roundtrip_through_dispatch() {
+        let state = state();
+        let control = FakeWindowControl::default();
+        let mut layout = crate::state::default_layout();
+        layout.grid = GridSize::Nine;
+        layout.slots = vec![None; 9];
+        layout.slots[2] = Some("demo-cam-01".into());
+        let raw = dispatch(&state, &control, "layout_set", &json!({"layout": layout}));
+        let envelope: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(envelope["data"]["slots"][2], "demo-cam-01");
+        let raw = dispatch(&state, &control, "layout_get", &json!({}));
+        let envelope: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(envelope["data"]["grid"], "nine");
+    }
+
+    #[test]
+    fn fullscreen_goes_through_the_window_control_seam() {
+        let state = state();
+        let control = FakeWindowControl::default();
+        let raw = dispatch(
+            &state,
+            &control,
+            "window_set_fullscreen",
+            &json!({"enabled": true}),
+        );
+        let envelope: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(envelope["data"]["fullscreen"], true);
+        assert!(*control.fullscreen.lock().unwrap());
+        let raw = dispatch(
+            &state,
+            &control,
+            "window_set_fullscreen",
+            &json!({"enabled": "yes"}),
+        );
+        let envelope: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(envelope["ok"], false);
+    }
+
+    #[test]
+    fn picker_registers_the_directory_for_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let selected = dir.path().join("snapshots");
+        std::fs::create_dir_all(&selected).expect("mkdir");
+        let state = state();
+        let control = FakeWindowControl::accepting(&selected.to_string_lossy());
+        let raw = dispatch(
+            &state,
+            &control,
+            "snapshot_dir_pick",
+            &json!({"kind": "snapshot"}),
+        );
+        let envelope: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(envelope["data"]["kind"], "snapshot");
+        assert_eq!(state.picked_dir_count(), 1);
+
+        let mut settings = state.settings_get().unwrap();
+        settings.snapshot_dir = Some(envelope["data"]["path"].as_str().unwrap().to_string());
+        let raw = dispatch(&state, &control, "settings_set", &json!({"settings": settings}));
+        let envelope: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(envelope["ok"], true);
+    }
+
+    #[test]
+    fn picker_cancel_is_a_typed_error() {
+        let state = state();
+        let control = FakeWindowControl::cancelling();
+        let raw = dispatch(
+            &state,
+            &control,
+            "snapshot_dir_pick",
+            &json!({"kind": "snapshot"}),
+        );
+        let envelope: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            envelope["error"],
+            json!({"code": "cancelled", "detail": {"kind": "snapshot"}})
+        );
+        assert_eq!(state.picked_dir_count(), 0);
+    }
+
+    #[test]
+    fn no_arg_commands_return_settings_and_about() {
+        let envelope = envelope_of("settings_get", json!({}));
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(envelope["data"]["locale"], "zh_cn");
+        assert_eq!(envelope["data"]["defaultMuted"], true);
+        assert_eq!(envelope["data"]["zoomPercent"], 100);
+
+        let envelope = envelope_of("about_info", json!({}));
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(envelope["data"]["appName"], "CamDeck Fork");
+        assert_eq!(envelope["data"]["features"]["gridSixteenForkOnly"], true);
+
+        let envelope = envelope_of("shutdown", json!({}));
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(envelope["data"]["accepted"], true);
+        // Idempotent second call.
+        let envelope = envelope_of("shutdown", json!({}));
+        assert_eq!(envelope["data"]["accepted"], true);
+    }
+
+    #[test]
+    fn capability_and_stats_commands_are_typed() {
+        let state = state();
+        let control = FakeWindowControl::default();
+
+        let envelope: Value = serde_json::from_str(&dispatch(
+            &state,
+            &control,
+            "issue_capability",
+            &json!({"streamId": "demo-cam-01", "scope": "playback"}),
+        ))
+        .unwrap();
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(envelope["data"]["scope"], "playback");
+        let token = envelope["data"]["token"].as_str().unwrap();
+        assert!(token.starts_with("mock-capability-playback-"), "synthetic token");
+
+        let bad_scope: Value = serde_json::from_str(&dispatch(
+            &state,
+            &control,
+            "issue_capability",
+            &json!({"streamId": "demo-cam-01", "scope": "admin"}),
+        ))
+        .unwrap();
+        assert_eq!(bad_scope["ok"], false);
+        assert_eq!(bad_scope["error"]["code"], "invalid_argument");
+
+        let bad_id: Value = serde_json::from_str(&dispatch(
+            &state,
+            &control,
+            "issue_capability",
+            &json!({"streamId": "../etc/passwd", "scope": "audio"}),
+        ))
+        .unwrap();
+        assert_eq!(bad_id["ok"], false);
+
+        let stats = json!({
+            "transport": "mse",
+            "firstFrameMs": 420,
+            "presentedFrames": 300,
+            "decodedFrames": 305,
+            "droppedFrames": 2,
+            "width": 1920,
+            "height": 1080,
+            "audioState": "muted",
+            "audioEnergy": 0.0,
+            "capabilityExpiresAtMs": null,
+            "fallbackCount": 0
+        });
+        let accepted: Value = serde_json::from_str(&dispatch(
+            &state,
+            &control,
+            "report_player_stats",
+            &json!({"stats": stats}),
+        ))
+        .unwrap();
+        assert_eq!(accepted["data"]["accepted"], true);
+
+        let mut invalid_stats = stats.clone();
+        invalid_stats["fallbackCount"] = json!(2);
+        let rejected: Value = serde_json::from_str(&dispatch(
+            &state,
+            &control,
+            "report_player_stats",
+            &json!({"stats": invalid_stats}),
+        ))
+        .unwrap();
+        assert_eq!(rejected["error"]["code"], "invalid_argument");
+    }
+}
