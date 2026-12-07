@@ -4,10 +4,14 @@
 - Owner/executor: the repository owner (or a person the owner explicitly authorizes), on the owner's
   own hardware and account. C14 consumes this checklist and writes the verdict.
 - Frozen architecture under test: `docs/adr/0004-player-decision.md` (ADR-0004) — MSE H.264 primary,
-  WebRTC H.264 fallback, WebRTC audio-only (PCMA/PCMU), mute default, no native/mpv backend.
+  WebRTC H.264 fallback, WebRTC audio-only (PCMA/PCMU), mute default, no native/mpv backend, runtime
+  remote Tauri capability for renderer→core, exact-origin CORS with `X-CamDeck-Capability` preflight.
 - Thresholds are C04 proposals; the owner may change them explicitly before the run, but a changed
   threshold must be recorded in the run report with the reason. A failed threshold blocks the
   corresponding release claim, not the architecture.
+- Repair round 1 (C04-R01…R10) added D0 integration-precondition evidence, D2b fallback fault
+  injection, D5 token-TTL reconnect, D6 multi-unmute and the corresponding T18/T19/T20 items; the
+  measurement/authorization rules are unchanged.
 
 ---
 
@@ -73,6 +77,8 @@ Non-negotiable:
 | App installer/exe | C11 build on the exact commit under test; record commit SHA + CI run | file size + SHA-256 |
 | Engine sidecar | C10/C02 builder output for the same commit, or the pinned C02 build | size + SHA-256 |
 | Synthetic pre-check | C03 harness (`scripts/poc/c03_measure.mjs` + `poc/tauri-player/`) | summary JSON exit code |
+| **C08 integration evidence (B9 precondition)** | C08 production-config integration test: loopback UI + runtime remote Tauri capability/IPC + exact-origin CORS + `OPTIONS` preflight with `X-CamDeck-Capability` + asset-server CSP + runtime-port navigation lock | report path + exit code + the runtime app/engine ports and capability URL pattern used |
+| Dev-only build (fault/TTL/stats hooks) | C08 `--features dev` build; never shipped | build SHA-256 + hook list |
 | C14 runner | **to be built by C14** on the C03 measurement primitives (see §3) | runner commit + smoke test result |
 
 ### 2.3 Tools (record versions in the environment file)
@@ -113,24 +119,37 @@ attribute the failure to the camera.
 
 ### 3.1 The C14 runner (must exist before the gating run)
 
-C03 measured the PoC page from outside. The product app cannot be driven that way without a hook, so
-C14 must build a runner and C08 must expose a **dev-only** metrics path:
+C03 measured the PoC page from outside. The product app cannot be driven that way without hooks, so
+C14 must build a runner and C08 must expose **dev-only** test seams:
 
-1. **C08 requirement (prerequisite):** a hidden/dev-only local export of `PlaybackStats` events (JSONL
-   or on-demand JSON dump) containing at least: tile index, stream id (app-internal, not a DID),
-   transport (`mse`/`webrtc`), `first_frame_ms`, `presented_frames`, `decoded_frames`,
-   `dropped_frames`, `width`/`height`, `audio_state`, `audio_energy`, `fallback_count`,
-   `last_error`, `capability_expires_at`. It must be disabled in release builds (`--features dev` or
-   equivalent) and must never include tokens/URLs/DIDs. If C08 cannot provide it, C14 uses manual
-   stopwatch/process measurements and labels the evidence `confidence: low`; it must not be presented
-   as equivalent to instrumented numbers.
-2. **C14 runner:** a script (Node or PowerShell) that starts the app through the normal production
-   path (supervisor + engine), opens the requested layout, triggers the actions, collects process-tree
-   CPU/RSS samples (same method as `scripts/poc/c03_measure.mjs`), collects the C08 stats events,
-   writes one JSON per item plus a CSV of raw samples, and seals the directory with a SHA-256 manifest.
-   It must reuse the C03 measurement primitives (frame counter, `getVideoPlaybackQuality`,
-   `RTCPeerConnection.getStats`, process-tree sampler) rather than duplicate them.
-3. **Synthetic smoke of the runner** must pass before any real camera is configured.
+1. **C08 requirement (prerequisite):** a dev-only build (`--features dev`, never shipped) that
+   provides:
+   - a local `PlaybackStats` export (JSONL or on-demand JSON dump) containing at least: tile index,
+     stream id (app-internal, not a DID), transport (`mse`/`webrtc`), `first_frame_ms`,
+     `presented_frames`, `decoded_frames`, `dropped_frames`, `width`/`height`, `audio_state`,
+     `audio_energy`, `audio_consumer_open`, `fallback_count`, `fell_back_from`/`fell_back_to`/
+     `fell_back_reason`, `last_error`, `capability_expires_at`; no tokens/URLs/DIDs;
+   - **fault injection for each fallback trigger** in ADR §3.3 (source-open timeout,
+     `addSourceBuffer` failure, append/quota failure, fMP4 HTTP 5xx, no-first-frame), selectable per
+     tile/per run through a dev-only CLI/env switch, with the injected reason surfacing in the
+     `FellBack` event;
+   - a **short token-TTL override** (dev-only, e.g. 5 s) so T20 can test expiry without waiting 300 s;
+   - the normal production build must not expose any of these.
+   If C08 cannot provide them, C14 marks the affected items `BLOCKED` (or `confidence: low` for
+   manually observable UX only); it must not be presented as equivalent to instrumented evidence.
+2. **C08 integration evidence must be attached first (B9):** production-config synthetic test proving
+   the runtime remote capability/IPC commands work from the loopback page under the asset-server CSP,
+   the preflighted media requests with `X-CamDeck-Capability` succeed, and navigation to another
+   loopback port is blocked. Without this attachment the device run is not evidence for the
+   integration route.
+3. **C14 runner:** a script (Node or PowerShell) that starts the app through the normal production
+   path (supervisor + engine), opens the requested layout, triggers the actions (including dev fault
+   injection and short TTL), collects process-tree CPU/RSS samples (same method as
+   `scripts/poc/c03_measure.mjs`), collects the C08 stats events, writes one JSON per item plus a CSV
+   of raw samples, and seals the directory with a SHA-256 manifest. It must reuse the C03 measurement
+   primitives (frame counter, `getVideoPlaybackQuality`, `RTCPeerConnection.getStats`, process-tree
+   sampler) rather than duplicate them.
+4. **Synthetic smoke of the runner** must pass before any real camera is configured.
 
 ### 3.2 Environment JSON (write once per machine, include every item)
 
@@ -185,10 +204,11 @@ app-internal ids or redacted; screenshots of the UI are allowed only when no rea
   environment.json
   manifest.json            # sha256 of every file, generated last
   precheck/                # synthetic pre-check outputs
+  integration/             # C08 B9 evidence (IPC/preflight/CSP/nav-pinning) attached as precondition
   logs/                    # redacted app/engine logs (no tokens/URLs with credentials)
   D0_authorization.md
-  T1.json ... T17.json
-  raw/                     # CSVs: cpu_rss_*.csv, soak_*.csv, audio_*.csv
+  T1.json ... T20.json     # T18 fallback switch (D2b), T19 multi-unmute, T20 token TTL
+  raw/                     # CSVs: cpu_rss_*.csv, soak_*.csv, audio_*.csv, fallback_*.csv
   recordings/              # validation output only (ffprobe JSON / hashes), not the video
   report.md                # C14 run report: result per item + blockers
 ```
@@ -210,6 +230,11 @@ exploratory / decision input (not a release gate by itself).
 4. Install the app on the reference machine using the normal installer; record installed sizes.
 5. Configure the dedicated account and only the test cameras. No shared/family account unless
    explicitly authorized.
+6. **Attach the C08 B9 integration evidence** (§2.2/§3.1 item 2) and the dev-only build: production-config
+   loopback UI + runtime remote Tauri capability/IPC, `OPTIONS` preflight with
+   `X-CamDeck-Capability`, asset-server CSP, navigation pinned to the runtime app port, and the
+   dev fault/TTL hooks. Record the app port, engine port, capability URL pattern and hook switches
+   used for the run; if any is missing the affected items are BLOCKED, not estimated.
 
 ### D1 — Startup, idle, and install size (G for startup/idle; size blocks only the size claim, T1/T17)
 
@@ -239,6 +264,24 @@ exploratory / decision input (not a release gate by itself).
   explicitly labelled if not provable). 9-up resource thresholds are checked in D3.
 - Evidence: `T2.json`, `T3.json`, `T4.json`, `T6.json`, `raw/cpu_rss_1up.csv`.
 
+### D2b — Fallback trigger and switch (G for the fallback claim, T18; C04-R03)
+
+The WebRTC transport itself is measured (C03); the **MSE→WebRTC trigger and switch are not**. This
+item exists only because of that gap.
+
+- Procedure: with one H.264 tile playing, use the dev-only fault injection (§3.1 item 1) to trigger each
+  ADR §3.3 trigger once per run, 5 trials per trigger: (i) `sourceopen` timeout; (ii)
+  `addSourceBuffer` failure; (iii) append/quota failure; (iv) fMP4 HTTP 5xx; (v) no first frame while
+  the engine reports an active consumer. Then run the negative controls: (vi) a 401/403 capability
+  rejection and (vii) an H.265 `CodecUnsupported` case must **not** fall back.
+- Tool: C14 runner + C08 dev fault hook + C08 stats events; process/consumer counts from the core.
+- Metrics per attempt: `FellBack {from, to, reason}` count, fallback first frame, second-fallback
+  count, engine consumer count before/after, orphan count, error shown for negative controls.
+- Threshold: exactly one `FellBack` per open with `from=mse`, `to=webrtc`, `reason` matching the
+  injected fault; fallback first frame within the T3 envelope; **no** second fallback; negative
+  controls do not fall back; 5/5 per trigger; no orphan consumer or peer; no crash.
+- Evidence: `T18.json`, `raw/fallback_*.csv`, event-log excerpt (redacted).
+
 ### D3 — 4-up and 9-up grid (G for 9-up claim, T5/T6)
 
 - Procedure: open 4 tiles (4 cameras or 4 views if fewer cameras — record which), wait 10 s, measure
@@ -264,34 +307,51 @@ exploratory / decision input (not a release gate by itself).
   keep 16-up out of 1.0 unless all 16 reach ≥ 15 fps with ≤ 10 % drops on the reference machine.
 - Evidence: `T16up.json` (exploratory).
 
-### D5 — Reconnect and resilience (G, T7)
+### D5 — Reconnect, resilience and token TTL (G, T7/T20; partial C04-R10)
 
 - Procedure: with one tile playing, (a) block the camera for 10 s (power off camera / disable its
   switch port / temporary firewall rule — record which), then restore; (b) restart the engine via the
   app’s normal engine-restart path if available; (c) lock/unlock the Windows session. Each scenario
   5×. Measure time from restore to first presented frame; check no orphan engine/ffmpeg processes and
   no duplicated tiles.
-- Tool: C14 runner timestamps; `Get-Process` after each scenario; `Get-NetTCPConnection` to confirm
-  no stuck consumers.
+- **Token-TTL scenario (T20):** using the dev short-TTL build (§3.1 item 1), wait past the TTL (e.g. 5 s)
+  with a tile playing, then force a reconnect (network drop or engine restart). Verify: the reopen
+  obtains a **fresh** token and plays; the old token is not reused; an expired token on a **new**
+  request is rejected (HTTP 401 observed in engine logs/dev probe) and the renderer performs exactly
+  one refresh, not a loop. Also verify an established long-lived fMP4 response keeps playing past the
+  TTL (establishment-only semantics, ADR §3.2) — that is the accepted behaviour, not a bug.
+- Tool: C14 runner timestamps + dev short-TTL override + C08 stats (`capability_expires_at`,
+  `last_error`); engine dev log for the 401 (redacted, no token). `Get-Process` after each scenario;
+  `Get-NetTCPConnection` to confirm no stuck consumers.
 - Threshold: recovery first frame ≤ 10 s p50 / ≤ 30 s p95, 5/5 trials, zero orphans, zero crashes,
-  UI shows reconnecting state (not a silent black tile).
-- Evidence: `T7.json`, `raw/reconnect.csv`, post-run process listing.
+  UI shows reconnecting state (not a silent black tile); every reopen carries a fresh token; expired
+  request rejected 401 with exactly one refresh, no retry loop; established response outlives TTL as
+  specified.
+- Evidence: `T7.json`, `T20.json`, `raw/reconnect.csv`, post-run process listing.
 
-### D6 — Audio and mute (G, T8)
+### D6 — Audio, mute and multi-unmute (G, T8/T19; C04-R09)
 
-- Procedure: normal desktop session with speakers/headphones (NOT headless/RDP — C03 could not prove
-  audibility there). Confirm the app starts **muted** and that no audio consumer exists (engine consumer
-  count / C08 stats `audio_state=muted`). Unmute one tile; confirm decoded audio energy > 0 and audible
-  output. A/V sync: preferred method is a synthetic beep+flash test feed (staged, no real household
-  scene) recorded at the same instant; if that is not possible, compare the C08 stats' audio-start and
-  first-frame timestamps and record the method used. Then switch tile, change layout, reconnect: mute
-  state must persist. Re-mute: confirm audio consumer closed.
+- Procedure (single-tile audio): normal desktop session with speakers/headphones (NOT headless/RDP —
+  C03 could not prove audibility there). Confirm the app starts **muted** and that no audio consumer
+  exists (engine consumer count / C08 stats `audio_state=muted`). Unmute one tile; confirm decoded
+  audio energy > 0 and audible output. A/V sync: preferred method is a synthetic beep+flash test feed
+  (staged, no real household scene) recorded at the same instant; if that is not possible, compare
+  the C08 stats' audio-start and first-frame timestamps and record the method used. Then switch tile,
+  change layout, reconnect: mute state must persist. Re-mute: confirm audio consumer closed.
+- **Multi-unmute scenario (T19):** repeat at 1/4/9 tiles with **all** such tiles unmuted. Record per
+  tile: `audio_consumer_open`, engine audio-consumer count, decoded energy, dropouts, and per-tile A/V
+  drift. Verify unmuting tile k does not mute another tile; closing a tile closes its consumer; no
+  duplicate consumers.
 - Tool: C14 runner + C08 stats; a test tone/synthetic audio fixture where possible; `RTCPeerConnection
-  .getStats()` audio energy (C03 method); external `ffmpeg -af volumedetect` on a loopback capture only
-  if it can be done without real media leaving the machine (optional).
+  .getStats()` audio energy (C03 method); engine consumer snapshot from the core; external `ffmpeg -af
+  volumedetect` on a loopback capture only if it can be done without real media leaving the machine
+  (optional).
 - Threshold: default muted = no audio consumer/decode; unmute audible within 1 s; energy > 0; A/V drift
-  ≤ 500 ms at 1-up; mute state survives all transitions above.
-- Evidence: `T8.json`, `raw/audio.csv`; human observation note ("audible, no clipping").
+  ≤ 500 ms at 1-up; mute state survives all transitions above. Multi-unmute: consumer count equals the
+  number of unmuted tiles (no leaks/duplicates), every tile energy > 0, no dropout > 0.5 s in 60 s,
+  per-tile drift ≤ 500 ms; if multi-unmute fails, record FAIL and the product falls back to a
+  C07-enforced concurrent-unmute cap (T19/B14).
+- Evidence: `T8.json`, `T19.json`, `raw/audio.csv`; human observation note ("audible, no clipping").
 
 ### D7 — H.265 / HEVC (G for the H.265 claim, T9)
 
@@ -367,7 +427,10 @@ exploratory / decision input (not a release gate by itself).
 - Procedure: leave a 4-up (preferred) or 9-up layout running for 24 h with the app foreground or
   minimised as the owner would use it; sample every 5 s: per-process CPU, WorkingSet64, PrivateBytes
   for app tree + engine; record crashes, orphan processes, tile error events, and network reconnects.
-  Include a Windows lock/unlock and one camera power cycle during the run (record timestamps).
+  Include a Windows lock/unlock and one camera power cycle during the run (record timestamps). For the
+  last hour of the soak, unmute one tile and keep it unmuted to record the long-run WebRTC audio
+  consumer behaviour alongside the video soak; record its energy/dropouts in a separate
+  `raw/soak_audio.csv` (the C14 runner should own this sampling).
 - Tool (skeleton; run in a separate PowerShell):
   ```powershell
   $out = "C14\raw\soak_$(Get-Date -Format yyyyMMdd_HHmmss).csv"
@@ -423,9 +486,11 @@ Must be executed on real Apple Silicon. Windows results do not transfer.
 
 ### D18 — Evidence sealing and report (G)
 
-1. Generate `manifest.json` with SHA-256 for every evidence file (sorted paths).
-2. Write `report.md`: one row per item with result, threshold, measured summary, evidence filename;
-   list every BLOCKED item with the missing prerequisite; list deviations from this plan.
+1. Generate `manifest.json` with SHA-256 for every evidence file (sorted paths), including the
+   `integration/` directory (C08 B9 evidence) and every `T*.json`/CSV.
+2. Write `report.md`: one row per item (including D2b/T18, D5/T20, D6/T19) with result, threshold,
+   measured summary, evidence filename; list every BLOCKED item with the missing prerequisite; list
+   deviations from this plan.
 3. State explicitly in the report: which release claims are supported, which are not, and that the
    report is not a release authorization.
 4. Keep the evidence local; share only the de-identified report if the owner decides to.
@@ -434,12 +499,20 @@ Must be executed on real Apple Silicon. Windows results do not transfer.
 
 ## 5. Decision rules
 
-- **1.0 Windows player claim** requires: D0–D3, D5–D8, D10–D12, D14, D16, D17, D18 all PASS (D4, D13
-  are decision inputs; D9 only if a dual-lens device is in scope).
+- **1.0 Windows player claim** requires: D0–D3 **including D2b**, D5–D8 **including the D5 token-TTL
+  scenario**, D10–D12, D14, D16, D17, D18 all PASS (D4, D13 are decision inputs; D9 only if a
+  dual-lens device is in scope).
+- **Fallback claim** requires D2b PASS (plus the C08 fault-injection evidence in T18); the bare
+  WebRTC-transport measurement is not sufficient (C04-R03).
+- **Audio/multi-unmute claim** requires D6 PASS including T19; if multi-unmute fails, C07 must
+  restrict concurrent unmute and the reduced claim is recorded (C04-R09).
+- **Reconnect/token claim** requires D5/T20 PASS (C04-R10).
 - **H.265 claim** requires D7 PASS on target hardware; otherwise H.265 is shipped as a conditional
   feature with an explicit unsupported state and excluded from the claim (owner decision).
 - **macOS claim** requires D15 PASS; until then macOS support must not be claimed in README/release
   notes.
+- The **B9 integration precondition** (D0.6) must be attached for any gating item; without it the
+  player evidence covers the C03 loopback configuration only, not production auth/CORS/CSP.
 - Any FAIL/BLOCKED that affects a gating item blocks the corresponding claim; do not re-run until the
   environment is fixed, and do not substitute synthetic numbers for real-device numbers.
 - Thresholds are re-openable by the owner before the run. If they are changed, record old/new values

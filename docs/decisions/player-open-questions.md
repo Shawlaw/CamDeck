@@ -85,21 +85,26 @@ combination MSE video + WebRTC audio is **not yet measured**; sync and the cost 
 per unmuted tile are unknown. The product default is muted, which hides the risk in most sessions.
 
 **Need from owner:** confirm this is acceptable versus (a) budgeting the ffmpeg AAC transcode as a
-product path, or (b) accepting a first-version mute-only player (audio deferred). If accepted, confirm
-the A/V drift threshold C14 should enforce (C04 proposes ≤ 500 ms at 1-up; surveillance audio does not
-need lip-sync).
-**C04 default until answered:** dual transport with mute default; C14 D6 decides whether it is usable.
+product path, or (b) accepting a first-version mute-only player (audio deferred). Also confirm the
+multi-unmute expectation: C04 now freezes that multiple tiles **may** be unmuted (parity with
+upstream's per-tile mute), with the 1/4/9 multi-unmute cost/sync measured by C14 T19; if the owner
+would accept a one-unmuted-tile cap instead, that restriction can be adopted up front. Confirm the A/V
+drift threshold C14 should enforce (C04 proposes ≤ 500 ms at 1-up; surveillance audio does not need
+lip-sync).
+**C04 default until answered:** dual transport with mute default, multi-unmute permitted subject to
+T19; C14 D6 decides whether it is usable.
 
-## Q7 — Is cloud-event / doorbell clip playback (VID-18) in 1.0, and how should it be played? (owner / follow-up decision)
+## Q7 — Is cloud-event / doorbell clip playback (VID-18/VID-19) in 1.0, and how should it be played? (owner / follow-up decision)
 
 C01 lists cloud event/doorbell playback as `required` (VID-18), but it uses Xiaomi HLS clips through
-the engine's cloud-event routes; C03 did not measure HLS at all and ADR-0004 does not decide it. A
-WebView2 player cannot play HLS without an added library (e.g. HLS.js, a new dependency) or an
-engine-side remux.
+the engine's cloud-event routes; the libmpv-era implementation (VID-19, `desktop_app.py:4714`)
+rewritten HLS into `key.key` + `seg_N.mp4` for libmpv. C03 did not measure HLS at all and ADR-0004
+does not decide it. A WebView2 player cannot play HLS without an added library (e.g. HLS.js, a new
+dependency) or an engine-side remux, and the libmpv proxy is not carried over.
 
-**Need from owner:** whether VID-18 is required for 1.0 and, if yes, the preferred approach (MSE +
-HLS.js with a dependency/licence review, or engine-side remux to fMP4). This needs its own small
-decision; it must not be silently dropped. C14 D13 is only a probe, not a decision.
+**Need from owner:** whether VID-18/VID-19 are required for 1.0 and, if yes, the preferred approach
+(MSE + HLS.js with a dependency/licence review, or engine-side remux to fMP4). This needs its own
+small decision; it must not be silently dropped. C14 D13 is only a probe, not a decision.
 **C04 default until answered:** not covered by ADR-0004, not claimed; follow-up decision required
 before 1.0 if the feature is in scope.
 
@@ -122,8 +127,9 @@ frame p50 ≤ 750 ms / p95 ≤ 1500 ms, 9-up all tiles ≤ 8 s, 24 h RSS ≤ 1.2
 C03 measurements, but these are proposals.
 
 **Need from owner:** confirm the Windows floor, the reference machine class, and whether the proposed
-thresholds (or owner-adjusted ones) are the acceptance criteria. A threshold change must be recorded
-with the reason in the C14 report.
+thresholds (or owner-adjusted ones) are the acceptance criteria — including the new fallback-switch
+(T18), multi-unmute (T19) and reconnect-after-TTL (T20) thresholds added by the C04 repair round. A
+threshold change must be recorded with the reason in the C14 report.
 **C04 default until answered:** the ADR-0004 §6 thresholds stand as proposals; C14 reports against
 them and flags any owner deviation.
 
@@ -133,6 +139,9 @@ them and flags any owner deviation.
 
 - Primary/fallback transports, no native/mpv backend, mute default, loopback-origin integration,
   rejection of external STUN/TURN and of the G.711→AAC transcode: frozen in ADR-0004.
+- Renderer→core channel (runtime remote Tauri capability + closed app-command set), exact-origin
+  CORS/`OPTIONS` preflight with `X-CamDeck-Capability`, establishment-only token semantics and the
+  no-proxy-in-1.0 decision: frozen in ADR-0004 §3.2/§3.8/§5.1/§5.4; C08/C10 tests own the proof.
 - 1/4/9 grid semantics, PTZ/dual-lens control plane, snapshot/recording/SD plumbing ownership
   (Rust core): frozen or assigned to C08; only their real-device behaviour is unmeasured.
 - NAS/Docker web edition (NET-01), RTSP relay (NET-02), iOS/macOS native preview apps: deferred by C01,
