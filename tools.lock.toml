@@ -1,0 +1,81 @@
+# Toolchain and source pins for CamDeck Fork.
+#
+# Everything that affects a build is pinned here: exact tool versions, upstream source
+# commits and content hashes of the vendored patch assets. CI must resolve the same
+# versions; local development should install the portable toolcache described below.
+# Update this file in the same PR that changes a pin, and never claim a build was
+# produced by versions different from the ones recorded here.
+
+schema_version = 1
+recorded_at = "2026-12-07T05:12:00Z"
+
+[toolchains]
+# Standalone MSVC install on the Phase-0 machine (no rustup present locally).
+rust = "1.95.0"
+rust_host = "x86_64-pc-windows-msvc"
+cargo = "1.95.0"
+msvc_tools = "14.44.35207"
+windows_sdk = "10.0.26100.0"
+webview2_runtime = "158.0.4370.61"
+
+# Portable Go toolchain, checksum-verified against https://go.dev/dl/?mode=json
+# Installed under .agent-local/toolcache/go/<version> (gitignored, not shipped).
+go = "1.27.4"
+go_archive = "go1.27.4.windows-amd64.zip"
+go_sha256 = "178ab98950ac69ab25069307dc6ade79f3816e414cce95b4da166a115cde1e7e"
+go_source = "https://go.dev/dl/go1.27.4.windows-amd64.zip"
+
+node = "25.8.1"
+npm = "11.21.0"
+pnpm = "10.12.1"
+
+# System python is 3.14.3; the upstream reference implementation is executed in a
+# pinned isolated venv when needed (see scripts/venv.ps1 once created).
+python = "3.14.3"
+
+gh = "2.96.0"
+git = "2.53.0.windows.2"
+ffmpeg = "chocolatey shim (version recorded in docs/upstream/inventory.md)"
+actionlint = "not installed locally; CI pins the actionlint action by full SHA"
+
+[upstreams]
+# Porting baseline: the latest stable upstream release at fork time.
+camdeck_repository = "lovemelong1/CamDeck"
+camdeck_baseline_tag = "v0.4.4"
+camdeck_baseline_tag_object = "b9afd9bc41a999818999afd129d6564f652498cd"
+camdeck_baseline_commit = "8c5312809f805c6e5caa08323ac07c88eaab0b14"
+# Upstream main HEAD observed at fork time (kept for diff reference only).
+camdeck_fork_point_commit = "1c49596e0f03c4791954b8f561cd2b6f16205512"
+camdeck_license = "MIT"
+
+engine_repository = "AlexxIT/go2rtc"
+engine_base_commit = "e220416fd477324be6d4e85491b1b2903a8bf4ee" # == tag v1.10.0
+engine_license = "MIT"
+engine_build_flags = "CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -ldflags=-s -w"
+
+[engine_patch_assets]
+# SHA-256 of the upstream patch assets that reproduce the CamDeck engine build.
+"engine_patch/BASE_COMMIT" = "8424d7d9b2209e516ddf7cd0440bcd3922c7bc57ce2956ad6006b297cf65c28e"
+"engine_patch/go2rtc_camdeck.patch" = "b0362b9a382db8a6ae39f50f6542f418ef1fee806052687019dd4c6ac1f86aac"
+"engine_patch/build_engine.py" = "04d12cd47f5e596841c5a4390e9e24a08de11bc6726f381ccb3329dd539a203c"
+"engine_patch/new_files/internal/api/api_loopback_test.go" = "ab4ac5c5383e2d6d363e3b358c58e23bd30d7c6d9f1aa37bf514d68af3f685c0"
+"engine_patch/new_files/internal/streams/api_race_test.go" = "d20f9055d5ee6ec1b2aaa680e2084362c6a65e55d915008190b9b5356f3cabae"
+"engine_patch/new_files/internal/xiaomi/events.go" = "3a968a201e02ffd82ab3370986e8d21b6a179e4701cf162c54c7a3ccaab6383c"
+"engine_patch/new_files/internal/xiaomi/events_test.go" = "7a0961bc9e118941142b79fdcf313d9d2b2df42bf23e26393942c9a0240efab1"
+"engine_patch/new_files/iosbridge/main.go" = "b9988d16f03fd24f5f491425f2317e4dc0c8d622343a585695396f5fe0087a9d"
+"engine_patch/new_files/pkg/xiaomi/miss/cs2/wan.go" = "173725bc491efec18bf8a6bf66502cce2edf2bf9993d76e22d2490ab6a7b259d"
+"engine_patch/new_files/pkg/xiaomi/miss/cs2/wan_test.go" = "1f4c25939229d69a8e8e38e98cd5920f3a577292fb4e979f33617fa5453d9748"
+"engine_patch/new_files/pkg/xiaomi/miss/producer_test.go" = "4de853a18d114166ceac156eb68dfcd1c76ab33a3e755d3b9f5dc0cf0310c32f"
+
+[licenses]
+"LICENSE" = "0e71a598f6b55630f061bc6a06323afe5d76978a02c4afd16456c267f67578ce"
+"THIRD_PARTY_NOTICES.txt" = "41087e93c6ea65301f28760501d16009bb5220eb951791eb5516bf982279a8d3"
+
+[github_actions]
+# Filled in by the CI task; every action reference must be a full 40-char commit SHA.
+# Example shape: "actions/checkout@<full-sha>" = "v4.3.0"
+
+# Bodies of the public protocols this repo consumes are pinned by commit + manifest hash.
+[protocols]
+issue_task_v1_authority = "UpstreamSync/contracts/issue-task/v1"
+issue_task_v1_status = "frozen 1.0.0; consumer wiring pending authority publication (see C12)"

@@ -1,0 +1,7 @@
+[toolchain]
+# The local Phase-0 toolchain is a standalone MSVC install; CI uses rustup and must
+# resolve the same channel. Keep this pin in sync with tools.lock.toml.
+channel = "1.95.0"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-pc-windows-msvc"]
+profile = "minimal"
