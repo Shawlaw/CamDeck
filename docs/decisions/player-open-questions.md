@@ -17,7 +17,9 @@ parity work nor evidence-backed, and the core `GridSize` enum already contains `
 **Need from owner:** whether 16-up is a 1.0 requirement, a 1.x target, or a design aspiration to drop.
 If it is required, C14 must prove 16 concurrent decodes on target hardware before the player
 architecture is expanded; otherwise C04 keeps 16-up out of the 1.0 claim (deferred, not dropped).
-**C04 default until answered:** 1/4/9 only; 16-up deferred and not claimed.
+C07 may implement the 16-layout code behind the disabled-by-default `deferred_16_grid` flag but must
+not expose or claim it in 1.0 (ADR-0004 §3.6).
+**C04 default until answered:** 1/4/9 only; 16-up deferred and not claimed; C07 flag off.
 
 ## Q2 — What is the H.265 product contract? (owner; affects C10/C11)
 
@@ -142,6 +144,11 @@ them and flags any owner deviation.
 - Renderer→core channel (runtime remote Tauri capability + closed app-command set), exact-origin
   CORS/`OPTIONS` preflight with `X-CamDeck-Capability`, establishment-only token semantics and the
   no-proxy-in-1.0 decision: frozen in ADR-0004 §3.2/§3.8/§5.1/§5.4; C08/C10 tests own the proof.
+- The complete renderer IPC inventory (C07 shell + C08 player commands), core→renderer event channel,
+  `snapshot_dir_pick` as an app-owned native picker (no dialog plugin in 1.0), programmatic
+  window-after-capability order and the Tauri IPC origin in the asset-server CSP: frozen in
+  ADR-0004 §3.8/§5.1; C08's B9 test owns the proof. Account switch/logout commands are UI/mock state
+  in C07; real account commands are a future recorded inventory extension, not an open question now.
 - 1/4/9 grid semantics, PTZ/dual-lens control plane, snapshot/recording/SD plumbing ownership
   (Rust core): frozen or assigned to C08; only their real-device behaviour is unmeasured.
 - NAS/Docker web edition (NET-01), RTSP relay (NET-02), iOS/macOS native preview apps: deferred by C01,

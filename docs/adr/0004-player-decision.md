@@ -8,10 +8,13 @@
 - Related: ADR-0001 (workspace layout; `PlayerBackend` belongs to `crates/player`), ADR-0002
   (secret store + sidecar IPC; session key, signed control API, per-stream capability tokens)
 - Review history: high-tier review r1 (`c04-high-review-r1`, head `a678e712…`) returned **FAIL**
-  with findings C04-R01…R10 against this record. Repair round 1 (this revision) addresses all ten
-  without changing the frozen transport decision or any measurement number; the finding-to-fix map
-  is in Appendix C. A new independent review is required for the repaired head; a review PASS
-  covers that commit only and does not authorize a merge, a release or a parity claim.
+  with findings C04-R01…R10; repair round 1 (`fc758bb…`) addressed all ten. Review r2
+  (`c04-high-review-r2`, head `fc758bb…`) returned **FAIL** with four new findings C04-R2-01…R2-04
+  introduced by the R01 buildability fix; repair round 2 (this revision) addresses them and the
+  C07 16-up alignment note, without changing the frozen transport decision, any measurement number
+  or the PROVISIONAL outcome. The finding-to-fix maps are in Appendix C. A new independent review is
+  required for the repaired head; a review PASS covers that commit only and does not authorize a
+  merge, a release or a parity claim.
 - Inputs: `docs/upstream/{inventory,licensing,feature-matrix,protocol-endpoints,release-artifacts}.md`,
   `docs/engine/poc-report.md` (C02), `docs/poc/tauri-player-report.md` (C03), task-pack
   `DESIGN.md` / `SECURITY.md`, and the raw evidence packs.
@@ -362,12 +365,15 @@ visible desktop; the real-shell pass ran in that same active RDP session. Two co
     D6 currently unmutes one tile only (§3.3; T19).
 14. **Capability-token expiry across reconnect**: no test covers a new request after TTL expiry, the
     one-refresh rule, or the engine's rejection status for an expired token (§3.2/§5.4; T20).
-15. The **production integration/auth path**: loopback UI + runtime remote Tauri capability/IPC +
-    exact-origin CORS + `OPTIONS` preflight carrying the capability header + establish-only token
-    checks. C03 used the test-only wildcard CORS, no capability header and no remote capability
-    (§2.6, §3.8; B9, C08).
+15. The **production integration/auth path**: loopback UI + runtime remote Tauri capability with the
+    complete §5.1 command inventory + core→renderer event channel + programmatic window creation
+    order + exact-origin CORS + `OPTIONS` preflight carrying the capability header + establish-only
+    token checks + Tauri IPC transport under the asset-server CSP. C03 used the test-only wildcard
+    CORS, no capability header, no remote capability and no IPC path (§2.6, §3.8; B9, C08).
 16. The **production CSP and navigation pinning**: the asset-server-owned CSP for the served UI (with
-    the exact runtime engine origin), and the runtime-port-pinned navigation lock (§3.8; C08).
+    the exact runtime app/engine origins **and the Tauri IPC origin**, no port wildcard), the
+    runtime-port-pinned navigation lock, and the absence of a CSP-blocked IPC fetch/`postMessage`
+    fallback (§3.8; B9, C08).
 
 ### 2.11 Author verification performed for this ADR (cheap re-reads, no PoC re-run)
 
@@ -383,7 +389,10 @@ Commands and results (run from this worktree; evidence root outside it):
 | C02 matrix | parse `<EVID>/C02/06_build_matrix.json` | 5 windows builds identical 21,406,720 B; darwin 20,027,794 B; linux 20,914,336 B |
 | Arithmetic checks | scripted | H.265 drops 51/108 = 47.2 %; app-shell MSI + engine raw = 23,397,376 B; libmpv compressed 47,250,483 B = 3.00× 15 MiB / 3.15× 15 MB |
 
-No PoC was re-run, no code or evidence file was modified by C04.
+No PoC was re-run, no code or evidence file was modified by C04. Repair round 2 did not add or change
+any measurement; its buildability facts (permission-id generation, window-creation order, IPC
+origin/fallback, core-event permissions) were read from the installed Tauri 2.13.0 / tauri-utils 2.11.0
+crate sources listed in Appendix A.
 
 ---
 
@@ -526,9 +535,14 @@ before.
 - **1 / 4 / 9 tiles**: in scope; 9 is the largest evidence-backed size (all nine rendered on the test
   host, with the 11 s startup tail and the 6-decoder cap caveat of §2.4). Release claim for 9-up is
   BLOCKED until C14 (§7).
-- **16 tiles**: DESIGN lists it but the upstream app never had it (C01 VID-04) and C03 shows a ~6
-  concurrent-decoder cap; 16-up is **deferred, not silently dropped**, and must not be claimed until
-  C14 proves 16 concurrent decodes on target hardware (open question to the owner about 1.0 scope).
+- **16 tiles**: DESIGN lists it but the upstream app never had it (C01 VID-04), the C03 host shows a
+  ~6 concurrent-decoder cap, and the C07 brief nonetheless requires 1/4/9/**16** layouts. Frozen
+  alignment: C07 **may implement the 16-layout code**, but it must be behind a disabled-by-default
+  `deferred_16_grid` flag (compile/runtime gate); 1.0 builds and the shipped UI must not expose or
+  activate 16-up and must not claim it. Dev/C14 builds may enable the flag only for the exploratory
+  D4 run. Enabling 16-up in a product build requires the Q1 owner decision, C14 evidence that 16
+  concurrent decodes meet the acceptance matrix, and an ADR update — 16-up is deferred, not silently
+  dropped.
 - **Hero layouts** (hero-lr/hero-tb) are layout arrangements of the same per-tile players; they are
   C07 UI scope and need no player change.
 - Fullscreen, aspect fit/fill/stretch, cursor-anchored zoom/pan, and layout persistence are UI/CSS
@@ -556,7 +570,8 @@ before.
 ### 3.8 Integration topology (blocking finding resolved into a design)
 
 The measured constraint (§2.6) forces this shape. Points 1–6 are frozen; the implementation details
-named in points 2 and 3 are buildability requirements found by C04 review r1 (C04-R01/R02).
+named in points 2 and 3 are buildability requirements found by C04 review rounds 1 and 2
+(C04-R01/R02/R2-01..R2-04).
 
 1. **The desktop app serves its web UI from a loopback HTTP origin**, e.g.
    `http://127.0.0.1:<app_port>/`, instead of `tauri://localhost` / `http://tauri.localhost`.
@@ -565,8 +580,10 @@ named in points 2 and 3 are buildability requirements found by C04 review r1 (C0
    serves only the app's own assets, and sends the security headers. **This server owns the CSP for
    the served UI** (`tauri.conf.json` CSP cannot apply to an external-origin page; it remains a
    defence only for any Tauri-local page). The CSP is generated per launch with the exact runtime app
-   and engine origins (no `http://127.0.0.1:*` wildcard) and delivered as a response header (plus a
-   `<meta>` copy), together with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and
+   and engine origins **and the platform Tauri IPC origin** (`http://ipc.localhost` on Windows;
+   `https://ipc.localhost` only if the https scheme is enabled; `ipc:` on macOS/WKWebView), with **no**
+   `http://127.0.0.1:*` port wildcard, and delivered as a response header (plus a `<meta>` copy),
+   together with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and
    `Referrer-Policy: no-referrer`.
 2. **The renderer talks to the engine's own loopback origin** for media/signalling
    (`http://127.0.0.1:<engine_port>`), with a per-stream capability token in the frozen
@@ -586,27 +603,55 @@ named in points 2 and 3 are buildability requirements found by C04 review r1 (C0
    `http://127.0.0.1:<port>` page as a remote origin (`is_local_url` recognizes only the Tauri custom
    protocol, `frontendDist`/`devUrl` URLs and registered custom protocols) and ACL-checks every app
    command from a remote origin; without a matching `remote` capability the invoke is rejected (the
-   C03 PoC documented exactly this at `poc/tauri-player/web/src/config.ts:11-20` and worked around it
-   with `/poc-config.json`). The frozen route:
-   - after choosing and binding the app port, the shell generates one capability with
-     `tauri::ipc::CapabilityBuilder` — `remote("http://127.0.0.1:<app_port>/*")`,
-     `local(false)`, `window("main")`, and **only** the app-command permissions listed below — and
-     adds it with `Manager::add_capability` before navigating the window (`dynamic-acl` is enabled by
-     default in Tauri 2.13; the runtime capability is not written to disk and is gone with the
-     process). B9 must verify the URL pattern against the actual document URL (root/`index.html`) and
-     adjust the pathname component if the root document does not match; a non-matching pattern is a
-     build failure, not a reason to use a wildcard origin.
-   - the app-command permissions are generated at build time via
-     `tauri_build::Attributes::new().app_manifest(AppManifest::new().commands(&[...]))`; no plugin
-     permissions (fs/shell/http/process/updater are not installed) and no generic invoke access are
-     granted;
-   - the static `capabilities/default.json` (`core:default`, `local: true`) stays local-only and
+   C03 PoC documented exactly this at `poc/tauri-player/web/src/config.ts:11-20`).
+   **C04-R2-01/R2-02/R2-03/R2-04 freeze the buildable version of this route:**
+   - **One capability, complete inventory.** The shell generates exactly one capability,
+     `camdeck-main-loopback`, with `remote("http://127.0.0.1:<app_port>/*")`, `local(false)`,
+     `window("main")`, the **generated permission for every command in the closed inventory of
+     §5.1** (C07 shell commands + C08 player commands) and the core-event permissions
+     `core:event:allow-listen` / `core:event:allow-unlisten`. A second capability is not needed
+     because there is one page/window/trust domain; if a future second webview is added it gets its
+     own capability and a new ADR entry.
+   - **Permission identifiers are hyphenated.** tauri-utils 2.11 autogenerates app-command
+     permissions as `allow-{command.replace('_','-')}` (`tauri-utils src/acl/build.rs`) and the ACL
+     `Identifier` accepts only lowercase alphanumerics and hyphens, so the valid names are
+     `allow-device-list`, `allow-layout-get`, `allow-layout-set`, `allow-settings-get`,
+     `allow-settings-set`, `allow-about-info`, `allow-snapshot-dir-pick`, `allow-engine-status`,
+     `allow-shutdown`, `allow-player-open`, `allow-player-close`, `allow-player-set-muted`,
+     `allow-player-refresh-capability`, `allow-player-report-stats` — **not** underscore-separated
+     command-permission names (the underscore is not a valid ACL identifier character and that form
+     would panic in `CapabilityBuilder::permission`). The command
+     functions are registered in `tauri_build::Attributes::new().app_manifest(
+     AppManifest::new().commands(&["device_list", "layout_get", "layout_set", "settings_get",
+     "settings_set", "about_info", "snapshot_dir_pick", "engine_status", "shutdown", "player_open",
+     "player_close", "player_set_muted", "player_refresh_capability", "player_report_stats"]))`;
+     C08 should derive the permission names from the same manifest list rather than duplicate string
+     literals.
+   - **Window-creation order is constrained.** Tauri 2.13's `app::setup` creates every
+     `tauri.conf.json` window with `create: true` *before* the user setup closure runs, and
+     `add_capability` is only available in that closure. The production config must therefore keep
+     `app.windows` empty (or `create: false`), bind the app port and start the asset server, add the
+     runtime capability, and only then create the `main` window programmatically. B9 must assert this
+     order (config has no auto-created window; the first page load can invoke a command).
+   - **IPC transport/CSP is explicit.** Tauri 2.13 delivers IPC by fetching
+     `http://ipc.localhost/<cmd>` on Windows (or `ipc://localhost/<cmd>` on other platforms) and only
+     falls back to `window.ipc.postMessage` when that fetch is blocked. The asset-server CSP must
+     therefore allow the platform IPC origin in `connect-src` — `http://ipc.localhost` on Windows
+     (the default HTTP scheme; `https://ipc.localhost` if the app enables the https scheme), the
+     `ipc:` scheme on macOS/WKWebView — while keeping the exact app/engine origins and **no**
+     loopback-port wildcard. The `postMessage` fallback is not the contract; B9 asserts zero CSP
+     violations on a real invoke and fails if the fallback is taken.
+   - **Permission/lifecycle smoke test (R2-02).** B9 must construct the capability (must not panic),
+     call `add_capability`, create the window, invoke at least one C07 command and one player command
+     from the loopback page (ACL-allowed), assert an unlisted command is denied, and subscribe/
+     unsubscribe the event channel.
+   - The static `capabilities/default.json` (`core:default`, `local: true`) stays local-only and
      grants no app command; the main window never loads a local origin. All renderer→core
-     functionality is the runtime remote capability above;
-   - the renderer must not rely on any Tauri JS API beyond those commands (window/event/plugin APIs
-     from a remote origin stay ACL-blocked); window-level operations the UI needs are either handled
-     by the native shell or added later to the same allowlisted command set with validated arguments;
-   - tokens cross IPC in memory only. The Tauri invoke key is injected into the webview by Tauri and
+     functionality is the runtime remote capability above.
+   - The renderer must not rely on any other Tauri JS API; window/fullscreen handling is the DOM
+     Fullscreen API plus native shell behaviour and the `shutdown` command (§5.1). There is no
+     generic window-command passthrough.
+   - Tokens cross IPC in memory only. The Tauri invoke key is injected into the webview by Tauri and
      is not present in HTML/HTTP, which is why this is preferred over a same-origin HTTP control
      surface (that alternative is rejected in §4).
    - **Navigation lock must pin the runtime port**: `on_navigation` parses the URL and allows only
@@ -614,15 +659,26 @@ named in points 2 and 3 are buildability requirements found by C04 review r1 (C0
      redirects, subframes and `window.open` are blocked. A port-race where the bind fails is handled
      by failing closed and retrying on a new port (the capability is generated for the port actually
      bound).
+   - **Reverse path (core→renderer events, C04-R2-01).** Rust core emits three typed Tauri events the
+     renderer listens to (the only event subscriptions granted): `engine-status`
+     (`{state: Starting|Ready|Restarting|Failed, reason?, engine_version?}`),
+     `player-directive` (`{tile, op: Close | SetMuted{muted} | RefreshCapability, reason?}`) and
+     `session-revoked` (`{reason: Logout | AccountSwitched}`). `Close`/`SetMuted` cover the core-driven
+     reverse operations; `RefreshCapability` asks the renderer to call
+     `player_refresh_capability` before its next request; `EngineRestarted` is delivered as
+     `engine-status` + per-tile `player-directive`/`Close`, and `CapabilityExpired` is normally
+     detected by the renderer via 401 then surfaced to the UI (the event path is for core-originated
+     directives, not a second detection channel).
    - Residual risks to document in C08: XSS in our own UI can invoke the allowlisted commands
-     (mint an audited token for a registered stream, report stats, optional window command) — no
-     file/network/shell access; a same-user native process can attack the loopback asset server or
-     read process memory (ADR-0002 R1 residual, unchanged); a page served from the exact app origin
-     is the only remote content the ACL trusts.
+     (list devices, read/set layout/settings, ask the user for a directory, query status, mint an
+     audited per-stream token, report stats, request shutdown) — no fs/shell/network/arbitrary-path
+     access; a same-user native process can attack the loopback asset server or read process memory
+     (ADR-0002 R1 residual, unchanged); a page served from the exact app origin is the only remote
+     content the ACL trusts.
 4. **The renderer never calls the engine control API.** Control (stream registration, SD play/stop,
    PTZ, snapshot capture, recording, token minting) belongs to the Rust core over the signed control
-   API from ADR-0002; the renderer receives only a one-stream capability token for playback/audio and
-   may report player stats back to the core.
+   API from ADR-0002; the renderer receives only a one-stream capability token for playback/audio,
+   returns player stats to the core, and uses the C07 shell commands of §5.1.
 5. **The engine's `Host` / `Origin` / `Sec-Fetch-Site` middleware stays enabled.** No allowlisting of
    `tauri.localhost`, no disabling of the cross-site check. If an endpoint cannot be served under
    this rule, it goes through the Rust core, not around the middleware.
@@ -634,15 +690,20 @@ named in points 2 and 3 are buildability requirements found by C04 review r1 (C0
    depth, bind loopback, validate `Host` and registered stream ids only, forward only registered
    streams and never accept renderer-supplied URLs — and it requires an ADR update.
 
-CSP/navigation consequences (roll-up): `connect-src`/`media-src` allow only `'self'`, `blob:` and the
-**exact** engine loopback origin; `frame-src 'none'`, `object-src 'none'`, `base-uri 'none'`,
+CSP/navigation consequences (roll-up): `connect-src`/`media-src` allow only `'self'`, `blob:`, the
+**exact** engine loopback origin and the **Tauri IPC origin** (Windows `http://ipc.localhost`,
+`https://ipc.localhost` only if the https scheme is enabled; macOS/WKWebView `ipc:`), with **no
+loopback-port wildcard**; `frame-src 'none'`, `object-src 'none'`, `base-uri 'none'`,
 `form-action 'none'`, `script-src 'self'` (no CDN/remote web content, no inline remote scripts); the
 asset server delivers this CSP (point 1); Tauri capabilities are only the runtime remote capability
-with the allowlisted app commands (point 3), not the PoC's static `core:default`-only posture; the
-navigation lock pins scheme+host+port. C08's first integration test (B9) must prove, with synthetic
-media, that the IPC commands work from the loopback page under that CSP, that the preflighted media
-requests with the capability header succeed, and that navigation to a different loopback port/origin
-is blocked.
+with the complete allowlisted command inventory and core-event listen/unlisten permissions (point 3),
+not the PoC's static `core:default`-only posture; the navigation lock pins scheme+host+port. C08's
+first integration test (B9) must prove, with synthetic media, that (a) the capability is built and
+added without panic and every inventory command's permission resolves, (b) IPC invokes plus event
+listen/unlisten work from the loopback page under that CSP with **no CSP violation** (no `postMessage`
+fallback), (c) the window is created only after the capability exists (config has no auto-created
+window), (d) preflighted media requests with the capability header succeed, and (e) navigation to a
+different loopback port/origin is blocked.
 
 ### 3.9 macOS assumption (BLOCKED, not claimed)
 
@@ -678,6 +739,9 @@ is blocked.
 | 13 | **Same-app loopback reverse proxy for media in 1.0** | Would become a second token verifier/enforcement point beside the engine (ADR-0002 requires engine-side verification), needs its own measured design, and the direct-engine route is the one already measured (C03 loopback run). Removed from 1.0; a future proxy must reuse the C10 verifier, keep engine token enforcement as defence in depth, bind loopback, accept only registered stream ids and never renderer-supplied URLs, and needs an ADR update (§3.8.6). |
 | 14 | **Grant a broad/static Tauri remote capability (or keep the bundled origin and relax checks)** | A static `remote.urls` cannot match a runtime random port without a wildcard that widens the trusted origin; the bundled origin route requires weakening the engine middleware (§4 #6). The frozen route is one **runtime-generated, exact-origin** capability limited to the allowlisted app commands (§3.8.3). |
 | 15 | **Same-origin Rust HTTP control endpoint instead of Tauri IPC** | Avoids remote IPC but creates a second authenticated HTTP surface; the per-launch UI secret would have to be delivered in served HTML (readable by same-user processes), plus CSRF/Host/preflight handling, duplicating capability-minting security. Tauri IPC keeps tokens in memory over an origin-ACL-gated, invoke-key-protected channel. Kept as a fallback option only if the runtime capability proves unusable, which would itself need an ADR update. |
+| 16 | **`tauri-plugin-dialog` for the snapshot/recording directory chooser in 1.0** | Would add a plugin permission surface (`dialog:*`) to the remote capability and a new third-party runtime component for one picker. The frozen route is the `snapshot_dir_pick` app command with the native OS picker; the plugin may be considered only with an explicit capability/permission addition and ADR update. |
+| 17 | **Declare the main window in `tauri.conf.json` with `create: true`** | Tauri's setup creates config-declared windows before the user setup closure, i.e. before the runtime capability and app-port/CSP setup exist; the first page load would be ACL-denied and the CORS/CSP origins would be too late. The frozen route keeps `app.windows` empty and creates `main` programmatically after bind + capability. |
+| 18 | **Rely on Tauri's `window.ipc.postMessage` IPC fallback instead of allowing `http://ipc.localhost` in CSP** | The fetch is Tauri's normal IPC path; the fallback is a recovery path for blocked custom-protocol requests. Depending on it leaves an undocumented CSP-blocked path and an extra console/error surface in every invoke. The frozen route allows the platform IPC origin explicitly and B9 asserts no CSP violation/no fallback. |
 
 ---
 
@@ -693,35 +757,83 @@ documented (`#![deny(missing_docs)]`). The crate will need dependencies on `camd
 and `camdeck-security` (`CapabilityToken`); ADR-0001 already assigns `PlayerBackend` ownership to
 `crates/player`, so this is an internal crate dependency, not a new shared file.
 
-**Renderer↔core bridge (frozen channel; C04-R01 fix).** The renderer is loaded from the app's
-loopback origin, so Tauri 2 treats it as a remote origin and ACL-checks all app commands. The shell
-must add, at runtime and before navigation, exactly one capability:
-`CapabilityBuilder::new("main-loopback-ui")`
-`.remote("http://127.0.0.1:<app_port>/*")`
-`.local(false)`
-`.window("main")`
-`.permission("allow-issue_capability")` (plus the other allowlisted commands below), and register the
-matching app-command permissions at build time via
-`tauri_build::Attributes::new().app_manifest(AppManifest::new().commands(&[...]))`. The command set is
-closed:
+**Renderer↔core bridge and the complete renderer command inventory (C04-R2-01/R2-02).** The renderer
+is loaded from the app's loopback origin, so Tauri 2 treats it as a remote origin and ACL-checks all
+app commands. The shell must build and add, after binding the app port and before creating the main
+window, exactly one capability — `camdeck-main-loopback` — with
+`remote("http://127.0.0.1:<app_port>/*")`, `local(false)`, `window("main")`, the **generated
+permission for every command in the table below**, and the two core-event permissions
+`core:event:allow-listen` / `core:event:allow-unlisten`, i.e.
+`CapabilityBuilder::new("camdeck-main-loopback")`
+`.remote("http://127.0.0.1:<app_port>/*").local(false).window("main")`
+`.permission("allow-device-list") … .permission("allow-player-report-stats")`
+`.permission("core:event:allow-listen").permission("core:event:allow-unlisten")`,
+then `Manager::add_capability(...)`. One capability is sufficient and frozen: the same
+window/page/trust domain serves both the C07 shell commands and the C08 player commands; a second
+capability is only needed if a future second webview is added (new ADR entry).
 
-- `issue_capability(stream_id, ttl_secs) -> capability` — Rust validates that `stream_id` is a
-  registered stream for this session, mints via `camdeck-security` (TTL ≤ 300 s), audits the call and
-  returns the token string for the renderer's next request. This is the **only** way the renderer
-  obtains a token.
-- `report_player_stats(tile, snapshot)` — renderer→core stats/events for the UI and C14 export; no
-  secrets, no URLs, no DID/UIDs.
-- `window_command(op)` — optional, only if C07 needs it (fullscreen/minimise etc.); `op` is a closed
-  enum with validated arguments, no URL/string passthrough.
-- `close`/teardown needs no command: the renderer aborts its own `fetch`/RTCPeerConnection and the
-  core closes the engine consumer when the tile closes.
+**Frozen command inventory (closed set; C07 and C08 implement the same list):**
 
-No other app command may be registered for the WebView; no plugin commands (fs/shell/http/process/
-updater) are installed or permitted. The renderer must not rely on any other Tauri JS API (window,
-event, path, etc.) — from a remote origin they stay ACL-blocked by design. If C07 needs an additional
-window/UI operation, it is added to this same closed set with a validated enum, never as a generic
-invoke. The Tauri invoke key is injected by Tauri into the page; tokens cross IPC in memory only and
-are not persisted, logged or placed in URLs.
+| Command | Owner | Arguments → returns | Notes |
+|---|---|---|---|
+| `device_list` | C07 shell | `{account_id?}` → `DeviceList` | states loading/online/offline/error, shared-account flag, capabilities; mock backend feature-gated; no URLs/tokens |
+| `layout_get` | C07 shell | `()` → `LayoutState` | persisted layout, validated enums |
+| `layout_set` | C07 shell | `LayoutState` → `LayoutState` | validated slots/grid/camera ids only |
+| `settings_get` | C07 shell | `()` → `Settings` | media dirs, default mute, theme, layout persistence; no secrets |
+| `settings_set` | C07 shell | `SettingsPatch` → `Settings` | dirs only from the picker/validated existing roots; no arbitrary path |
+| `about_info` | C07 shell | `()` → `AboutInfo` | app version, upstream evaluated SHA, engine SHA + patch hash, feature-matrix summary, fork disclaimer; read from build/lock metadata, never hardcoded |
+| `snapshot_dir_pick` | C07 shell | `()` → `Option<DirectoryPath>` | **app command using the native OS directory picker** (see decision below) |
+| `engine_status` | C07 shell | `()` → `EngineStatus` | state/version/SHA/reason; same payload shape as the `engine-status` event |
+| `shutdown` | C07 shell | `()` → `ShutdownAck` | idempotent orderly shutdown; called by the renderer on window close; the Rust `CloseRequested` handler also calls the same path |
+| `player_open` | C08 player | `{tile, stream_id, muted}` → `{session_id, capability, expires_at}` | validates the stream is registered for this session, mints a one-stream token (TTL ≤ 300 s), audits the call; **the only renderer source of capability tokens** |
+| `player_close` | C08 player | `{tile}` → `()` | idempotent; aborts fetch/peer connection and closes the engine consumer |
+| `player_set_muted` | C08 player | `{tile, muted}` → `()` | opens/closes the tile's WebRTC audio consumer |
+| `player_refresh_capability` | C08 player | `{tile}` → `{capability, expires_at}` | token for the **next** request only (§3.2) |
+| `player_report_stats` | C08 player | `{tile, snapshot}` → `()` | stats/`FellBack`/error events for UI and C14 export; no tokens/URLs/DIDs |
+
+The corresponding generated permission identifiers are the hyphenated forms
+`allow-device-list`, `allow-layout-get`, `allow-layout-set`, `allow-settings-get`,
+`allow-settings-set`, `allow-about-info`, `allow-snapshot-dir-pick`, `allow-engine-status`,
+`allow-shutdown`, `allow-player-open`, `allow-player-close`, `allow-player-set-muted`,
+`allow-player-refresh-capability`, `allow-player-report-stats`. Command functions are declared in
+`tauri_build::Attributes::new().app_manifest(AppManifest::new().commands(&["device_list",
+"layout_get", "layout_set", "settings_get", "settings_set", "about_info", "snapshot_dir_pick",
+"engine_status", "shutdown", "player_open", "player_close", "player_set_muted",
+"player_refresh_capability", "player_report_stats"]))`; the permission names must be derived from
+that same list, not hand-copied. Underscore-separated command-permission names are invalid and would
+panic in `CapabilityBuilder::permission` (tauri-utils 2.11 generates
+`allow-{command.replace('_','-')}` and the ACL identifier only allows lowercase alphanumerics and
+hyphens).
+
+**Core→renderer event path (reverse direction, frozen).** The renderer subscribes to exactly three
+typed Tauri events (only `listen`/`unlisten` are granted; `emit` from the renderer is not):
+
+| Event | Payload | Consumer action |
+|---|---|---|
+| `engine-status` | `{state: Starting\|Ready\|Restarting\|Failed, reason?, engine_version?}` | update the engine banner; on `Restarting`/`Failed` show state, on `Ready` allow reopen |
+| `player-directive` | `{tile, op: Close \| SetMuted{muted} \| RefreshCapability, reason?}` | core-driven `close`/`set_muted`; `RefreshCapability` triggers `player_refresh_capability` before the next request |
+| `session-revoked` | `{reason: Logout \| AccountSwitched}` | close all tiles, clear in-memory capability strings, return to auth UI |
+
+`EngineRestarted` is delivered as `engine-status` plus per-tile `player-directive`/`Close`;
+`CapabilityExpired` is normally detected by the renderer from HTTP 401 and surfaced to the UI — the
+event channel is for core-originated directives, not a second detection channel. `player_report_stats`
+carries renderer→core player events (`FellBack`, errors) for UI/C14 evidence.
+
+**Directory chooser decision (C04-R2-01).** `snapshot_dir_pick` is an **app command** implemented by
+the shell with the OS-native directory picker; **no `tauri-plugin-dialog` is installed and no
+`dialog:*` permission is granted** in 1.0. Reason: keeps the plugin/permission surface minimal, keeps
+path validation in one app-owned command, and keeps the capability contract single. The C07 brief
+permits the dialog plugin but does not require it; if C07 later needs it, it requires an explicit
+capability/permission addition and an ADR update (recorded), not a silent plugin install.
+
+**Closed-set rule.** Exactly these 14 commands may be registered for the main WebView; any addition
+changes the AppManifest list, the runtime capability permissions and this inventory in the same ADR
+update. C07's mock `MockDeviceService` may simulate account switching/logout in UI state without IPC;
+real account switch/logout commands belong to C06/C08 and are a future inventory extension, not a
+silent command. No plugin commands (fs/shell/http/process/updater/dialog) are installed or permitted.
+The renderer must not use any other Tauri JS API (window/event/path/plugin) — from a remote origin
+they stay ACL-blocked. The Tauri invoke key is injected into the page; tokens cross IPC in memory only
+and are not persisted, logged or placed in URLs.
 
 Minimum surface (names are C08's choice; semantics are frozen):
 
@@ -730,22 +842,26 @@ Minimum surface (names are C08's choice; semantics are frozen):
     transport_policy: TransportPolicy, deadline }`.
   - `TransportPolicy::MsePrimary` (normal) or `WebRtc` (only the fallback decision of §3.3, never
     user-selectable).
-  - Capability is passed as the already-minted `camdeck_security::token::CapabilityToken`; the
-    renderer must call `expose_token()` only when writing the request header; the token must not be
-    logged, stored, put in a URL or included in error strings.
+  - The renderer gets this session through `player_open`, which returns the minted
+    `camdeck_security::token::CapabilityToken`; the renderer must call `expose_token()` only when
+    writing the request header; the token must not be logged, stored, put in a URL or included in
+    error strings.
 - `close(handle)` — idempotent; stops the fMP4 reader/`MediaSource` or the peer connection, closes the
   audio consumer, releases decoder buffers; a closed tile must not keep an engine consumer alive.
+  Renderer command: `player_close`.
 - `stats(handle) -> PlaybackStats` — at least: `transport` (`Mse`/`WebRtc`), `first_frame_ms`,
   `presented_frames`, `decoded_frames`, `dropped_frames`, `width`, `height`, `audio_state`
   (`Muted`/`Playing`/`Unavailable`), `audio_energy`, `last_error`, `capability_expires_at`,
   `fallback_count`. Source: `requestVideoFrameCallback`, `getVideoPlaybackQuality`,
-  `RTCPeerConnection.getStats` (same primitives as C03's harness).
+  `RTCPeerConnection.getStats` (same primitives as C03's harness). Renderer command:
+  `player_report_stats`.
 - `set_muted(handle, bool)` — opens/closes the WebRTC audio consumer for that tile; default muted at
   app start and per tile. Multiple tiles may be unmuted simultaneously (§3.3); muting one tile must
-  not affect another.
+  not affect another. Renderer command: `player_set_muted`; core-driven change via
+  `player-directive`.
 - `refresh_capability(handle, token)` — supplies the token for the **next** request (reconnect,
   transport switch, audio (re)open). It cannot modify an already-open request/connection (§3.2). The
-  core mints the token through the `issue_capability` bridge; a tile that cannot obtain a fresh token
+  core mints the token through `player_refresh_capability`; a tile that cannot obtain a fresh token
   surfaces `CapabilityExpired` and fails, it does not retry in a loop.
 - `probe() -> RenderCapabilities` — runtime codec probe (`MediaSource.isTypeSupported` for H.264
   baseline/high and H.265 hvc1/hev1, `RTCRtpReceiver.getCapabilities` for audio), HEVC OS-extension
@@ -775,10 +891,14 @@ engine consumers or WebRTC peers behind (C08 acceptance tests).
 
 - Two modules only for playback: MSE (default) and WebRTC (fallback + audio). No HLS module until a
   separate decision.
-- Renderer→core: only the §5.1 bridge commands (`issue_capability`, `report_player_stats`, optional
-  `window_command`) over the runtime remote Tauri capability; no other Tauri JS API dependency. A
-  denied invoke surfaces `UiIpcDenied` in the UI/diagnostic channel and is treated as a build/config
-  failure (C08 test asserts success under the production capability).
+- Renderer→core: only the §5.1 closed inventory (C07 shell commands `device_list`,
+  `layout_get/set`, `settings_get/set`, `about_info`, `snapshot_dir_pick`, `engine_status`,
+  `shutdown` + C08 player commands `player_open/close/set_muted/refresh_capability/report_stats`)
+  over the runtime remote Tauri capability; no other Tauri JS API dependency. The renderer subscribes
+  only to `engine-status`, `player-directive` and `session-revoked` (§3.8.3) using the granted
+  `core:event:allow-listen`/`allow-unlisten` permissions, and unlistens on teardown. A denied invoke
+  surfaces `UiIpcDenied` in the UI/diagnostic channel and is treated as a build/config failure (C08
+  test asserts success under the production capability).
 - MSE: `fetch` with the `X-CamDeck-Capability` header (the request is cross-origin to the engine and
   non-simple, so the browser will send an `OPTIONS` preflight first — it must succeed with the exact
   app origin and that header allowed), `MediaSource` + `SourceBuffer`, explicit `isTypeSupported`
@@ -815,10 +935,15 @@ engine consumers or WebRTC peers behind (C08 acceptance tests).
 - Media/session registration for SD playback, dual-lens and per-tile streams goes through the Rust
   core's control client (signed requests), not through the WebView.
 - **App shell guarantees (C08, not the engine supervisor):** the desktop shell owns the loopback
-  asset server, its CSP/security headers, the runtime-port navigation lock and the runtime remote
-  Tauri capability of §3.8.3. It must bind the app port before generating the capability and
-  navigating, send the engine origin in the CSP, fail closed on a bind failure (retry on a new port),
-  and never load any other origin in the main window. These are C08 acceptance items in B9.
+  asset server, its CSP/security headers (including the Tauri IPC origin in `connect-src`), the
+  runtime-port navigation lock and the runtime remote Tauri capability of §3.8.3 with the complete
+  §5.1 inventory/event permissions. It must keep `tauri.conf.json` `app.windows` empty (or
+  `create:false`), bind the app port and start the asset server, generate and `add_capability` the
+  capability, and only then create the `main` window programmatically (Tauri's setup creates
+  config-declared windows before the user setup closure, so a config window would be navigated before
+  the capability exists). It must send the exact engine and IPC origins in the CSP, fail closed on a
+  bind failure (retry on a new port), and never load any other origin in the main window. These are
+  C08 acceptance items in B9.
 
 ### 5.4 C10 prerequisites introduced by this ADR
 
@@ -857,7 +982,7 @@ engine consumers or WebRTC peers behind (C08 acceptance tests).
   tokens, URLs with credentials, camera DIDs/UIDs and real media must not appear. Token strings must
   never reach `Display`/`Debug`/logs/telemetry; `expose_token()` is used only at header construction.
   C14 evidence is de-identified.
-- No telemetry/analytics. Stats travel over the §5.1 `report_player_stats` bridge into the Rust core;
+- No telemetry/analytics. Stats travel over the §5.1 `player_report_stats` command into the Rust core;
   C08 must provide a **dev-only** local export (feature-gated, never shipped) that writes
   `PlaybackStats` JSON/JSONL to a chosen local file for C14 — not a new HTTP endpoint and not a new
   IPC command outside the closed §5.1 set.
@@ -902,10 +1027,12 @@ cameras: at least one H.264 model and one H.265 model (ideally 2.5K/4MP with mai
 Additional mandatory recording (not a threshold): HEVC extension presence/version per machine;
 codec profile/level actually emitted by each camera model; audio codec/sample rate per model;
 window/session/OS build; GPU model and driver; WebView2 runtime version; the runtime app port,
-engine port and the generated remote-capability URL pattern used during the run (for the integration
-evidence). B9 (production integration, incl. preflighted capability request, IPC commands under the
-asset-server CSP, navigation pinning) is a **C08 acceptance test**, not a C14 device test; its
-synthetic evidence must be attached to the C14 pack as a precondition.
+engine port, generated capability URL pattern, permission/invoke list, event subscriptions and
+window-creation-order/CSP/IPC-path assertions used during the run. B9 (production integration,
+incl. capability construction/inventory invokes/events, preflighted capability request, IPC path
+without CSP violation, window-after-capability order, navigation pinning) is a **C08 acceptance
+test**, not a C14 device test; its synthetic evidence must be attached to the C14 pack as a
+precondition.
 
 ---
 
@@ -920,10 +1047,12 @@ does **not** approve a release, does not claim feature parity, and does not clai
 macOS capability. The evidence gap is environmental (no camera, no account, no macOS hardware, no
 24 h run), not a reason to stall implementation; it is a reason to keep every claim conditional.
 
-Repair round 1 (C04-R01…R10) makes the record **buildable and testable** (renderer→core channel,
-CORS/preflight contract, fallback/multi-unmute/token-lifecycle evidence items, proxy removal,
-provenance/precision fixes). It does **not** convert any unmeasured item into a measured one: B9 and
-B13–B15 remain BLOCKED until C08/C14 produce their evidence. The outcome line is unchanged.
+Repair round 1 (C04-R01…R10) and repair round 2 (C04-R2-01…R2-04 + the C07 16-up alignment) make
+the record **buildable and testable** (renderer→core channel with the complete command inventory,
+event path, permission names, window creation order and IPC/CSP origin; CORS/preflight contract;
+fallback/multi-unmute/token-lifecycle evidence items; proxy removal; provenance/precision fixes). They
+do **not** convert any unmeasured item into a measured one: B9 and B13–B15 remain BLOCKED until
+C08/C14 produce their evidence. The outcome line is unchanged.
 
 ### 7.2 BLOCKED evidence items and why
 
@@ -937,7 +1066,7 @@ B13–B15 remain BLOCKED until C08/C14 produce their evidence. The outcome line 
 | B6 | macOS runtime (WKWebView matrix, engine run, Keychain, DMG size) | no macOS hardware; engine cross-compiled only | C14 D15 on Apple Silicon: build, run probe page, 1/4/9, DMG size |
 | B7 | SD timeline/seek/speeds through MSE | never exercised in C03 | C14 D12 on a real SD-card camera: timeline + seek + 1x/4x/16x |
 | B8 | Snapshot/recording through the new pipeline | not exercised in C03 | C14 D10/D11: one snapshot + 10 min recording, validate files |
-| B9 | Product integration route: loopback UI + runtime remote Tauri capability/IPC + exact-origin CORS + preflighted capability header + establish-only tokens + asset-server CSP/navigation pinning | C03 used test-only `api.origin: "*"`, sent no capability header, had no remote capability and no production CSP; C10 token/CORS layer does not exist yet | C08 integration test with synthetic media and production config (IPC commands succeed, preflight with `X-CamDeck-Capability` succeeds, navigation to another loopback port blocked); then C14 confirm on device |
+| B9 | Product integration route: loopback UI + runtime remote Tauri capability with the complete §5.1 command inventory/event channel + programmatic window-after-capability order + exact-origin CORS + preflighted capability header + establish-only tokens + asset-server CSP (incl. Tauri IPC origin) and navigation pinning | C03 used test-only `api.origin: "*"`, sent no capability header, had no remote capability/IPC/event path, no production CSP and no window-order constraint; C10 token/CORS layer does not exist yet | C08 integration test with synthetic media and production config: capability built without panic + inventory invokes + event listen/unlisten + no CSP violation + config has no auto-created window + preflight with `X-CamDeck-Capability` + navigation to another loopback port blocked; then C14 confirm on device |
 | B10 | Fully bundled installer/DMG size vs targets | app-only MSI measured; engine sidecar excluded | C10/C11: bundle app + engine, measure Windows MSI/NSIS and macOS DMG, compare to 15/20 MB |
 | B11 | Cloud event / doorbell HLS playback (VID-18/VID-19) | not part of C03; no decision yet | follow-up decision + synthetic HLS fixture; then C14 real doorbell event |
 | B12 | 16-up grid feasibility (DESIGN) | not upstream, not measured; 6-decoder cap suggests risk | C14 exploratory 16-tile run; owner decides scope |
@@ -955,6 +1084,8 @@ B13–B15 remain BLOCKED until C08/C14 produce their evidence. The outcome line 
   one-fallback bound and switch are unmeasured (B13/T18).
 - Multi-unmute is **not** claimed; only single-tile audio was measured (B14/T19).
 - Token expiry across reconnect is **not** claimed tested (B15/T20).
+- The complete renderer IPC inventory, core→renderer event channel, IPC transport/CSP path and
+  window-creation order are **not** claimed verified until C08's B9 evidence exists.
 - macOS is **not** claimed supported in any form.
 - The C03 numbers describe one Windows host with synthetic 640x360 media in an active RDP session;
   they are not a product performance guarantee.
@@ -964,14 +1095,22 @@ B13–B15 remain BLOCKED until C08/C14 produce their evidence. The outcome line 
 ## 8. Consequences and review triggers
 
 - **C07** builds UI against the frozen transport/per-codec policy: per-tile mute default, explicit
-  unsupported/degraded states (no infinite spinner), 1/4/9 layouts, no 16-up claim. It must not use
-  Tauri JS APIs beyond the §5.1 allowlisted commands; multi-unmute UI is gated on T19 (if C14 fails,
-  C07 restricts concurrent unmute and that change is recorded). Window operations it needs go through
-  the closed `window_command` enum.
+  unsupported/degraded states (no infinite spinner), 1/4/9 layouts, no 16-up claim. It implements its
+  required command set exactly as §5.1 (`device_list`, `layout_get/set`, `settings_get/set`,
+  `about_info`, `snapshot_dir_pick` as an app-owned native picker, `engine_status`, `shutdown`) plus
+  the events of §3.8.3; it must not add commands or use Tauri JS APIs outside that closed inventory.
+  Fullscreen is the DOM Fullscreen API + native shell behaviour (there is no generic window command).
+  `snapshot_dir_pick` returns a path that `settings_set` validates; no arbitrary path enters the
+  renderer. Multi-unmute UI is gated on T19 (if C14 fails, C07 restricts concurrent unmute and that
+  change is recorded). The 16-layout code is implemented behind the disabled-by-default
+  `deferred_16_grid` flag and must not be exposed or claimed in 1.0 (§3.6).
 - **C08** implements `PlayerBackend` (§5.1), the renderer modules (§5.2), the loopback UI origin and
-  asset-server CSP, the runtime remote Tauri capability (`build.rs` app manifest + `CapabilityBuilder`
-  + `Manager::add_capability`), and the capability-token hand-off. It must land the C08 tests behind
-  B9: remote-IPC success from the loopback page under the production CSP, `OPTIONS` preflight with
+  asset-server CSP (including the Tauri IPC origin in `connect-src`), the runtime remote Tauri
+  capability with the complete inventory permissions (`build.rs` app manifest + `CapabilityBuilder` +
+  `Manager::add_capability`), the programmatic window-after-capability order, the event channel and
+  the capability-token hand-off. It must land the C08 tests behind B9: capability construction
+  without panic and ACL invoke of the inventory from the loopback page, event listen/unlisten, no CSP
+  violation / no `postMessage` fallback on a real invoke, `OPTIONS` preflight with
   `X-CamDeck-Capability`, navigation pinned to the runtime port, and the token-lifecycle (T20) plus
   fallback fault-injection (T18) suites. Its first acceptance test remains the production integration
   route (B9).
@@ -1009,6 +1148,7 @@ B13–B15 remain BLOCKED until C08/C14 produce their evidence. The outcome line 
 | Security contract | `docs/security/credentials.md`, `docs/adr/0002-secret-store-and-sidecar-ipc.md` |
 | C03 report (in repo) | `docs/poc/tauri-player-report.md` |
 | Tauri buildability facts (C04-R01) | `poc/tauri-player/web/src/config.ts:11-20`, `poc/tauri-player/src-tauri/capabilities/default.json`, `poc/tauri-player/src-tauri/tauri.conf.json`; installed crate sources `tauri 2.13.0` (`src/webview/mod.rs` `is_local_url`/`Origin::Remote`/`!is_local` ACL check; `src/ipc/capability_builder.rs` `CapabilityBuilder`; `Manager::add_capability`) and `tauri-utils 2.11.0` (`acl/capability.rs` `remote`/`local`; `acl/resolved.rs` `ExecutionContext::Remote`); `tauri-build 2.8.0` `Attributes::app_manifest`/`AppManifest::commands` |
+| Tauri repair-round-2 facts (C04-R2-01..04) | permission id generation `tauri-utils 2.11.0 src/acl/build.rs` (`allow-{command.replace('_','-')}`) and `src/acl/identifier.rs` (alphanumeric+hyphen only); window order `tauri 2.13.0 src/app.rs` (`fn setup`: `create:true` config windows built before the user setup closure); IPC transport `tauri 2.13.0 scripts/core.js` (`convertFileSrc` → `http://ipc.localhost/<cmd>` on Windows, `ipc://localhost` elsewhere) and `scripts/ipc-protocol.js` (fetch then `window.ipc.postMessage` fallback); core event permissions `tauri 2.13.0 permissions/event/autogenerated/reference.md` (`core:event:allow-listen`, `core:event:allow-unlisten`); C07 brief `.agent-local/briefs/C07.md` (commands, shutdown line, dialog plugin, 1/4/9/16 layouts) |
 | Engine CORS/preflight facts (C04-R02) | pinned engine source `<EVID>/C02-review/r3/build-pinned/source/internal/api/api.go` (`Origin == "*"` → `middlewareCORS`, ACAH `Authorization, Content-Type`), `internal/mp4/mp4.go` (`api/stream.mp4` handler is method-agnostic), `internal/webrtc/server.go` (`OPTIONS → 204`) |
 | C04 review r1 (repair provenance) | `<EVID>/C04-review/review-verdict.json`; Appendix C below |
 
@@ -1021,7 +1161,7 @@ sampler and its sink/JSON schema. Do **not** reuse its synthetic RTSP camera fix
 real-device run; C14 must drive the production engine config with a real camera/account. The PoC app
 under `poc/` is not the product app and must not be shipped (ADR-0001 §7).
 
-## Appendix C — Repair round 1: C04-R01…R10 disposition
+## Appendix C — Repair rounds 1 and 2: finding disposition
 
 Review r1 head `a678e712…` (verdict FAIL, `c04-high-review-r1`); this revision does not change the
 frozen transport decision, any measurement number, or the PROVISIONAL gate outcome.
@@ -1038,3 +1178,17 @@ frozen transport decision, any measurement number, or the PROVISIONAL gate outco
 | C04-R08 (low) VID-19 omitted | §1.1 and §3.7 add VID-19 (Cloud HLS proxy for libmpv), tied to VID-18/Q7; the "every player-dependent feature" sentence now names VID-01…VID-19. |
 | C04-R09 (low) multi-unmute unmeasured/unconstrained | §3.3/§3.4/§5.1 freeze multi-unmute permitted with one consumer per unmuted tile, §2.10 item 13, T19/D6 multi-unmute measurement, and a C07 restriction fallback if C14 fails; B14; Q6 updated. |
 | C04-R10 (low) token lifecycle undefined | §3.2 freezes establishment-only verification, `refresh_capability` = next request only, fresh token per reconnect, 401/403 contract, one-refresh rule and logout close-semantics; §5.4.1 C10 semantics; T20/D5 short-TTL scenario and C08 tests; B15; §2.10 item 14. |
+
+### Repair round 2: C04-R2-01…R2-04 disposition
+
+Review r2 head `fc758bb…` (verdict FAIL, `c04-high-review-r2`) found four issues introduced by the
+round-1 R01 repair plus one alignment note. This revision does not change any measurement or the gate
+outcome.
+
+| Finding | Fix in this revision |
+|---|---|
+| C04-R2-01 (high) closed renderer command set contradicts C07; reverse path unspecified; dialog decision missing | §5.1 now freezes the **complete** renderer command inventory: C07 `device_list`, `layout_get/set`, `settings_get/set`, `about_info`, `snapshot_dir_pick`, `engine_status`, `shutdown` + C08 `player_open/close/set_muted/refresh_capability/report_stats`; the single runtime capability includes every generated permission plus `core:event:allow-listen/allow-unlisten`; a second capability is explicitly unnecessary (same window/page/trust domain). §3.8.3 freezes the core→renderer event contract (`engine-status`, `player-directive` with Close/SetMuted/RefreshCapability, `session-revoked`). `snapshot_dir_pick` is decided as an app-owned native picker (**no dialog plugin**, no `dialog:*` permission in 1.0); a plugin would need an explicit capability/ADR update. §8 C07/C08 consequences, the AppManifest list and B9 updated to one contract. C07 account switch/logout remains UI/mock state in C07; real account commands are a future recorded inventory extension. |
+| C04-R2-02 (medium) underscore permission ids invalid/panic | §3.8.3 and §5.1 use the generated hyphenated identifiers (`allow-device-list`, `allow-layout-get`, …, `allow-player-open`, `allow-player-report-stats`) and cite the tauri-utils `allow-{command.replace('_','-')}` rule and the ACL identifier charset; the AppManifest list is the single source. B9 adds a C08 smoke test: construct the capability (no panic), `add_capability`, invoke inventory commands from the loopback page (allowed), assert an unlisted command denied. |
+| C04-R2-03 (low) config-window creation precedes capability | §3.8.3/§5.3 freeze the implementation constraint: `tauri.conf.json` `app.windows` empty (or `create:false`); main window created programmatically only after port bind + asset server + `add_capability`; cites Tauri setup order (`create:true` config windows built before the user setup closure). B9 asserts the config constraint and that the first page load can invoke. |
+| C04-R2-04 (low) CSP blocks Tauri IPC first fetch | §3.8.1/§3.8.3/roll-up and §5.3 now include the Tauri IPC origin in `connect-src` (`http://ipc.localhost` Windows default; `https://ipc.localhost` only if the https scheme is enabled; `ipc:` on macOS/WKWebView) while keeping exact app/engine origins and no port wildcard; the `window.ipc.postMessage` fallback is explicitly **not** the contract, and B9 asserts zero CSP violation/no fallback on a real invoke. |
+| C07 16-up alignment (note) | §3.6 freezes that C07 may implement the 16-layout code but behind a disabled-by-default `deferred_16_grid` flag; 1.0 UI must not expose or claim 16-up; enabling needs Q1 + C14 evidence + ADR update; §8 C07 consequences and plan D4 updated. |
