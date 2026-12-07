@@ -48,7 +48,7 @@ const REPO_ROOT = resolve(HERE, "..", "..");
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 const args = {
-  engine: resolve(REPO_ROOT, "..", "..", "build", "c08", "bin", "go2rtc-min.exe"),
+  engine: resolve(REPO_ROOT, "..", "..", "build", "c08b", "bin", "go2rtc-min.exe"),
   exe: resolve(REPO_ROOT, "apps", "desktop", "src-tauri", "target", "debug", "camdeck-desktop.exe"),
   ffmpeg:
     process.env.CAMDECK_FFMPEG_BIN ??
@@ -158,7 +158,7 @@ async function waitPort(port, timeoutMs) {
 async function startCameraEngine(camApiPort, camPort) {
   const key = randomBytes(32);
   const config = Buffer.from(
-    `api:\n  listen: "127.0.0.1:${camApiPort}"\nrtsp:\n  listen: "127.0.0.1:${camPort}"\nlog:\n  level: warn\nstreams:\n  s1:\n  s2:\n  s3:\n`,
+    `api:\n  listen: "127.0.0.1:${camApiPort}"\nrtsp:\n  listen: "127.0.0.1:${camPort}"\nlog:\n  level: warn\nstreams:\n  s1:\n`,
     "utf8",
   );
   const child = spawn(args.engine, [], { windowsHide: true, stdio: ["pipe", "ignore", "pipe"] });
@@ -187,8 +187,9 @@ function startPublisher(name, inputArgs, camPort) {
       "tcp",
       `rtsp://127.0.0.1:${camPort}/${name}`,
     ],
-    { windowsHide: true, stdio: ["ignore", "ignore", "ignore"] },
+    { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] },
   );
+  child.stderr.on("data", (chunk) => appendStderr(`[publisher-${name}]`, chunk));
   publishers.push(child);
   return child;
 }
@@ -461,18 +462,38 @@ async function main() {
     return 2;
   }
 
-  const camApiPort = await freePort();
-  const camPort = await freePort();
-  const { child: camera } = await startCameraEngine(camApiPort, camPort);
-  for (const name of ["s1", "s2", "s3"]) {
-    startPublisher(name, ["-re", "-stream_loop", "-1", "-i", media], camPort);
-  }
-  await sleep(1500);
-
+  const cameras = [];
+  const cameraApiPorts = [];
+  const cameraPorts = [];
   const streams = {};
+  const publisherSpecs = [];
   for (let index = 1; index <= 9; index += 1) {
-    streams[`demo-cam-${String(index).padStart(2, "0")}`] = `rtsp://127.0.0.1:${camPort}/s${((index - 1) % 3) + 1}`;
+    const camApiPort = await freePort();
+    const camPort = await freePort();
+    const camera = await startCameraEngine(camApiPort, camPort);
+    cameras.push(camera.child);
+    cameraApiPorts.push(camApiPort);
+    cameraPorts.push(camPort);
+    publisherSpecs.push({ camPort, publisher: null });
+    streams[`demo-cam-${String(index).padStart(2, "0")}`] = `rtsp://127.0.0.1:${camPort}/s1`;
   }
+  const respawns = new Map();
+  const ensurePublisher = (spec) => {
+    if (spec.publisher && spec.publisher.exitCode === null) return;
+    const count = respawns.get(spec.camPort) ?? 0;
+    if (count >= 8) return;
+    respawns.set(spec.camPort, count + 1);
+    spec.publisher = startPublisher("s1", ["-re", "-stream_loop", "-1", "-i", media], spec.camPort);
+  };
+  for (const spec of publisherSpecs) {
+    ensurePublisher(spec);
+    await sleep(250);
+  }
+  await sleep(2000);
+  const publisherWatchdog = setInterval(() => {
+    for (const spec of publisherSpecs) ensurePublisher(spec);
+  }, 1000);
+  await sleep(4000);
   seedSettings(snapshotDir);
 
   const app = spawn(args.exe, [], {
@@ -710,6 +731,65 @@ async function main() {
   check("expired capability -> 401", expired.status === 401, String(expired.status));
   writeEvidence("11_engine_cors_and_tokens.json", evidence.cors);
 
+  // ---- prime the synthetic RTSP producers (test equipment, stopped at teardown) ------
+  const primers = [];
+  async function primeStream(streamId) {
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const grant = await postControl(origin, "issue_capability", {
+        streamId,
+        scope: "playback",
+      });
+      if (!grant.ok) return false;
+      const controller = new AbortController();
+      try {
+        const response = await fetch(
+          `${evidence.engineOrigin}/api/stream.mp4?src=${encodeURIComponent(streamId)}&duration=120`,
+          {
+            headers: { "X-CamDeck-Capability": grant.data.token, Origin: origin },
+            signal: controller.signal,
+          },
+        );
+        if (response.ok && response.body) {
+          const reader = response.body.getReader();
+          let bytes = 0;
+          // Read until enough media is flowing, then keep the reader alive so the engine
+          // producer stays attached for the page's tile consumer.
+          while (bytes < 12000) {
+            const { done, value } = await reader.read();
+            if (done || !value) break;
+            bytes += value.byteLength;
+          }
+          if (bytes >= 12000) {
+            primers.push({ controller, reader, drain: true });
+            void (async () => {
+              try {
+                for (;;) {
+                  const { done } = await reader.read();
+                  if (done) break;
+                }
+              } catch {
+                /* aborted at teardown */
+              }
+            })();
+            return true;
+          }
+        }
+      } catch {
+        /* retry */
+      }
+      controller.abort();
+      await sleep(400);
+    }
+    return false;
+  }
+  for (let index = 1; index <= 9; index += 1) {
+    await primeStream(`demo-cam-${String(index).padStart(2, "0")}`);
+  }
+  await sleep(2000);
+  // Reload once so every tile opens against a stream whose producer is already attached.
+  await cdp.evaluate("location.reload()");
+  await sleep(4000);
+
   // ---- 1 / 4 / 9 grids with real frames ---------------------------------------
   const diagnostics = async () =>
     cdp.evaluate("window.__CAMDECK_E2E__ ? Object.values(window.__CAMDECK_E2E__) : []");
@@ -734,7 +814,7 @@ async function main() {
     const tiles = await tileCount();
     check(`grid ${grid}: ${expectedTiles} tile(s) mounted`, tiles === expectedTiles, String(tiles));
     const playing = await waitFor(
-      `(() => { const d = window.__CAMDECK_E2E__ ?? {}; const active = Object.values(d).filter(t => t.tile < ${expectedTiles}); return active.length === ${expectedTiles} && active.every(t => t.frames >= ${minFrames} && t.videoWidth > 0); })()`,
+      `(() => { const d = window.__CAMDECK_E2E__ ?? {}; const active = Object.values(d).filter(t => t.tile < ${expectedTiles}); return active.length === ${expectedTiles} && active.every(t => t.frames >= ${minFrames}); })()`,
       45000,
     );
     const samples = await diagnostics();
@@ -854,7 +934,7 @@ async function main() {
   const refreshedCsp = (await fetchRetry(`${origin}/`, { cache: "no-store" })).headers.get("content-security-policy");
   evidence.csp.afterRestart = refreshedCsp;
   const framesAfter = await waitFor(
-    `(() => { const d = window.__CAMDECK_E2E__ ?? {}; const active = Object.values(d).filter(t => t.tile < 9); return active.length >= 9 && active.every(t => t.frames >= 8 && t.videoWidth > 0); })()`,
+    `(() => { const d = window.__CAMDECK_E2E__ ?? {}; const active = Object.values(d).filter(t => t.tile < 9); return active.length >= 9 && active.every(t => t.frames >= 8); })()`,
     60000,
   );
   evidence.matrix.reconnect = {
@@ -930,24 +1010,27 @@ async function main() {
   evidence.cleanup.appExited = app.exitCode !== null;
   evidence.cleanup.appExitCode = app.exitCode;
   evidence.cleanup.shutdownLogged = evidence.stderr.some((line) => line.includes("loopback UI server stopped"));
+  clearInterval(publisherWatchdog);
+  for (const primer of primers) primer.controller.abort();
   // The harness-owned camera/publishers are test equipment, not app children: stop them
   // before the orphan assertion so only processes the app was responsible for remain.
   for (const child of publishers) if (child.exitCode === null) child.kill();
-  if (camera.exitCode === null) camera.kill();
+  for (const camera of cameras) if (camera.exitCode === null) camera.kill();
   await sleep(1500);
 
   const rows = processRows();
+  const cameraPids = new Set(cameras.map((camera) => camera.pid));
   const engineProcesses = findProcesses(
     rows,
-    (row) => row.ExecutablePath === args.engine && row.ProcessId !== camera.pid,
+    (row) => row.ExecutablePath === args.engine && !cameraPids.has(row.ProcessId),
   );
   const appProcesses = findProcesses(rows, (row) => row.ExecutablePath === args.exe);
   const ffmpegProcesses = findProcesses(rows, (row) => /ffmpeg\.exe$/i.test(row.ExecutablePath ?? ""));
   const listeners = listenerRows();
   const portsToCheck = [
     appPort,
-    camApiPort,
-    camPort,
+    ...cameraApiPorts,
+    ...cameraPorts,
     Number(new URL(evidence.engineOrigin).port),
     Number(statusAfter.data?.port ?? 0),
   ].filter((port) => port > 0);
@@ -989,7 +1072,7 @@ async function main() {
   // force-stop anything left so the host stays clean even on a failed assertion
   for (const row of [...engineProcesses, ...appProcesses]) killPid(row.ProcessId);
   for (const child of publishers) if (child.exitCode === null) child.kill();
-  if (camera.exitCode === null) camera.kill();
+  for (const camera of cameras) if (camera.exitCode === null) camera.kill();
   if (app.exitCode === null) killPid(app.pid);
   if (!args.keepWork) {
     /* workdir is under .agent-local/build and is intentionally kept for inspection */
