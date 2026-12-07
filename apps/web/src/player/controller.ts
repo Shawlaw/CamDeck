@@ -99,6 +99,7 @@ export class TileController {
   private segmentEnds = 0;
   private opens = 0;
   private reconnectAttempts = 0;
+  private lastOrigin: string | null = null;
   private capabilityExpiresAtMs: number | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private reportTimer: ReturnType<typeof setInterval> | null = null;
@@ -118,6 +119,11 @@ export class TileController {
 
   private syncDiagnostics(): void {
     diagnosticsRegistry()[this.options.tileIndex] = this.diagnostics();
+  }
+
+  /** Whether the controller was closed (the tile recreates a session after a core close). */
+  isClosed(): boolean {
+    return this.closed;
   }
 
   diagnostics(): TileDiagnostics {
@@ -141,6 +147,13 @@ export class TileController {
 
   /** Opens the tile: capability → stream_open → MSE (or the fault-injected fallback). */
   async open(): Promise<void> {
+    const origin = this.options.engineOrigin();
+    if (origin && this.lastOrigin && origin !== this.lastOrigin) {
+      // Engine restart: the old consumer/budget does not apply to the new port.
+      this.reconnectAttempts = 0;
+      this.fallbackCount = 0;
+    }
+    this.lastOrigin = origin ?? this.lastOrigin;
     trace(`open tile=${this.options.tileIndex} stream=${this.options.streamId}`);
     this.closed = false;
     this.opens += 1;
@@ -154,8 +167,7 @@ export class TileController {
       this.fail(error);
       return;
     }
-    const transport: PlaybackTransport =
-      faultInjection().forceMseFail || !MseSession.supported() ? "webrtc" : "mse";
+    const transport: PlaybackTransport = MseSession.supported() ? "mse" : "webrtc";
     try {
       await this.options.ipc.call("stream_open", {
         streamId: this.options.streamId,
@@ -172,12 +184,6 @@ export class TileController {
     this.transport = transport;
     this.update({ transport, phase: "connecting" });
     if (transport === "webrtc") {
-      // Deliberate one-shot fallback for the E2E fault-injection seam: a forced MSE
-      // failure counts as the single fallback attempt (§3.3), never a silent transport.
-      if (faultInjection().forceMseFail) {
-        this.fallbackCount = 1;
-        this.update({ fallbackCount: 1 });
-      }
       await this.startWebRtc(token);
     } else {
       await this.startMse(token);
@@ -337,6 +343,7 @@ export class TileController {
   }
 
   private async startWebRtc(token: string): Promise<void> {
+    trace(`webrtc_start tile=${this.options.tileIndex}`);
     const rtc = new WebRtcSession({
       onError: (stage, status) => {
         void this.onRtcError(stage, status);
@@ -375,15 +382,24 @@ export class TileController {
       this.mse = null;
       try {
         const token = await this.mint("playback");
+        trace("fallback_mint_ok");
         await this.options.ipc.call("stream_open", {
           streamId: this.options.streamId,
           tile: this.options.tileIndex,
           transport: "webrtc",
           muted: this.muted,
         });
+        trace("fallback_stream_open_ok");
         await this.startWebRtc(token);
       } catch (error) {
-        this.fail(error);
+        const message = error instanceof Error ? error.message : "";
+        if (message.startsWith("webrtc_")) {
+          trace(`webrtc_transient ${message}`);
+          this.lastError = message.split(":")[0] ?? "webrtc";
+          await this.reconnect();
+        } else {
+          this.fail(error);
+        }
       }
       return;
     }
@@ -404,6 +420,7 @@ export class TileController {
   private fail(error: unknown): void {
     const code = error instanceof IpcFailure ? error.code : "internal";
     const detail = error instanceof IpcFailure ? String((error.detail as { reason?: string }).reason ?? "") : "";
+    trace(`fail ${code}:${detail || String(error)}`);
     if (code === "invalid_argument" && detail === "capability_missing") {
       // Ordering issue: the renderer must always mint the token before stream_open.
       this.terminal("capability_missing");

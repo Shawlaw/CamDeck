@@ -59,7 +59,16 @@ function ensurePlayer(): void {
     teardown();
     return block("no_device");
   }
-  if (controller && controller.diagnostics().streamId !== device.id) teardown();
+  if (
+    controller &&
+    (controller.isClosed() ||
+      props.tile.phase === "error" ||
+      controller.diagnostics().streamId !== device.id)
+  ) {
+    // The core may have closed every tile (engine restart / session revoke): drop the
+    // dead controller so this tile can open a fresh session with a new capability.
+    teardown();
+  }
   if (props.tile.phase !== "ready" || controller) return block(`phase_${props.tile.phase}_controller_${Boolean(controller)}`);
   const origin = engineOrigin.value;
   if (!origin) return block("no_engine_origin");

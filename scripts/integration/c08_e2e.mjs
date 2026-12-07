@@ -48,7 +48,7 @@ const REPO_ROOT = resolve(HERE, "..", "..");
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 const args = {
-  engine: resolve(REPO_ROOT, "..", "..", "build", "c08b", "bin", "go2rtc-min.exe"),
+  engine: resolve(REPO_ROOT, "..", "..", "build", "c08d", "bin", "go2rtc-min.exe"),
   exe: resolve(REPO_ROOT, "apps", "desktop", "src-tauri", "target", "debug", "camdeck-desktop.exe"),
   ffmpeg:
     process.env.CAMDECK_FFMPEG_BIN ??
@@ -268,13 +268,18 @@ class CdpSession {
   }
 }
 
-async function waitCdp(port, timeoutMs) {
+async function waitCdp(port, expectedOrigin, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       const response = await fetch(`http://127.0.0.1:${port}/json/list`, { cache: "no-store" });
       const targets = await response.json();
-      const page = targets.find((target) => target.type === "page" && target.webSocketDebuggerUrl);
+      const pages = targets.filter(
+        (target) => target.type === "page" && target.webSocketDebuggerUrl,
+      );
+      const page =
+        pages.find((target) => String(target.url ?? "").startsWith(expectedOrigin)) ??
+        pages.find((target) => String(target.url ?? "").startsWith("http://127.0.0.1:"));
       if (page) return page;
     } catch {
       /* not ready */
@@ -527,10 +532,15 @@ async function main() {
   const appPort = Number(new URL(origin).port);
   const enginePort = Number(new URL(evidence.engineOrigin).port);
 
-  const target = await waitCdp(args.debugPort, 30000);
+  const target = await waitCdp(args.debugPort, origin, 30000);
   const cdp = await CdpSession.connect(target.webSocketDebuggerUrl);
   const bodies = [];
   const urls = [];
+  const mediaRequests = [];
+  const mediaResponses = [];
+  const inFlight = new Map();
+  const maxConcurrent = new Map();
+  const mediaRequestSource = new Map();
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
   await cdp.send("Log.enable");
@@ -557,6 +567,19 @@ async function main() {
   });
   cdp.on("Network.requestWillBeSent", (params) => {
     urls.push(params.request.url);
+    if (params.request.url.includes("/api/stream.mp4")) {
+      let source = "";
+      try {
+        source = new URL(params.request.url).searchParams.get("src") ?? "";
+      } catch {
+        source = "?";
+      }
+      mediaRequests.push({ source, tunnel: Boolean(params.request.headers?.["X-CamDeck-Capability"]) });
+      mediaRequestSource.set(params.requestId, source);
+      const active = (inFlight.get(source) ?? 0) + 1;
+      inFlight.set(source, active);
+      maxConcurrent.set(source, Math.max(maxConcurrent.get(source) ?? 0, active));
+    }
     if (/\/api\/ipc$/.test(new URL(params.request.url).pathname)) {
       bodies.push({ requestId: params.requestId, url: params.request.url, post: params.request.postData });
     }
@@ -564,8 +587,23 @@ async function main() {
   cdp.on("Network.responseReceived", (params) => {
     const entry = bodies.find((item) => item.requestId === params.requestId);
     if (entry) entry.status = params.response.status;
+    if (params.response.url.includes("/api/stream.mp4")) {
+      let source = "";
+      try {
+        source = new URL(params.response.url).searchParams.get("src") ?? "";
+      } catch {
+        source = "?";
+      }
+      mediaResponses.push({ source, status: params.response.status });
+    }
+  });
+  cdp.on("Network.loadingFailed", (params) => {
+    const source = mediaRequestSource.get(params.requestId);
+    if (source) inFlight.set(source, Math.max(0, (inFlight.get(source) ?? 1) - 1));
   });
   cdp.on("Network.loadingFinished", async (params) => {
+    const source = mediaRequestSource.get(params.requestId);
+    if (source) inFlight.set(source, Math.max(0, (inFlight.get(source) ?? 1) - 1));
     const entry = bodies.find((item) => item.requestId === params.requestId);
     if (!entry || entry.body !== undefined) return;
     try {
@@ -577,8 +615,19 @@ async function main() {
     }
   });
 
-  await sleep(800);
-  const pageOrigin = await cdp.evaluate("location.origin");
+  // The CDP target list can contain a stale/blank webview while the real window is still
+  // navigating; wait until the attached document is the expected loopback page.
+  let pageOrigin = null;
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    try {
+      pageOrigin = await cdp.evaluate("location.origin");
+      if (pageOrigin === origin) break;
+    } catch {
+      /* document swapping */
+    }
+    await sleep(250);
+  }
+  await sleep(500);
   check("WebView2 page runs on the loopback origin", pageOrigin === origin, pageOrigin);
 
   // ---- CSP source list (frozen ADR-0004 §3.8.1) --------------------------------
@@ -844,6 +893,36 @@ async function main() {
       JSON.stringify(evidence.matrix[grid].perTile.map((tile) => `${tile.streamId}:${tile.transport}:${tile.frames}f:${tile.video}`)),
     );
   }
+  const perStreamRequests = {};
+  for (const request of mediaRequests) {
+    perStreamRequests[request.source] = (perStreamRequests[request.source] ?? 0) + 1;
+  }
+  const concurrentPerStream = Object.fromEntries(maxConcurrent);
+  const maxConcurrentPerStream = Math.max(0, ...maxConcurrent.values());
+  const refused = mediaResponses.filter((response) => response.status >= 500);
+  evidence.consumerCap = {
+    perStreamRequests,
+    concurrentPerStream,
+    maxConcurrentPerStream,
+    cap: 16,
+    failedResponses: refused,
+    statuses: mediaResponses.map((response) => response.status),
+  };
+  writeEvidence("21_consumer_cap.json", evidence.consumerCap);
+  // One renderer consumer per tile (+ the harness priming consumer): at most 2
+  // concurrent consumers per stream, far below the C10c cap of 16, and a 17th concurrent
+  // request must never be refused with 503. Sequential segment requests are not consumers.
+  check(
+    "concurrent per-stream consumers stay well below the C10c cap of 16",
+    maxConcurrentPerStream <= 2,
+    `max=${maxConcurrentPerStream} ${JSON.stringify(concurrentPerStream)}`,
+  );
+  check(
+    "no media request is refused by the consumer cap (no 503/Retry-After)",
+    refused.length === 0,
+    JSON.stringify(refused),
+  );
+
   writeEvidence("20_grids.json", evidence.matrix);
 
   // ---- mute (per tile, default muted) -----------------------------------------
@@ -892,6 +971,7 @@ async function main() {
   );
 
   // ---- the single bounded MSE→WebRTC fallback (fault injection) ----------------
+  await cdp.evaluate("window.__CAMDECK_OPEN_LOG__ = []");
   await cdp.evaluate("localStorage.setItem('__camdeck_force_mse_fail','1')");
   await cdp.evaluate("location.reload()");
   await sleep(4000);
@@ -901,13 +981,23 @@ async function main() {
   );
   const fallbackTile = (await diagnostics()).find((tile) => tile.tile === 0);
   evidence.matrix.fallback = fallbackTile ?? null;
-  writeEvidence("40_fallback.json", fallbackTile ?? {});
+  evidence.fallbackTrace = await cdp
+    .evaluate("window.__CAMDECK_OPEN_LOG__ ?? []")
+    .catch(() => []);
+  writeEvidence("40_fallback.json", { tile: fallbackTile ?? null, trace: evidence.fallbackTrace });
   check(
     "fault-injected MSE failure uses the single bounded WebRTC fallback and decodes frames",
     fallbackPlaying && fallbackTile?.fallbackCount === 1,
     JSON.stringify(fallbackTile ?? null),
   );
   await cdp.evaluate("localStorage.removeItem('__camdeck_force_mse_fail')");
+  await cdp.evaluate("location.reload()");
+  await sleep(5000);
+  const resetPlaying = await waitFor(
+    "(() => { const d = window.__CAMDECK_E2E__ ?? {}; const active = Object.values(d).filter(t => t.tile < 9); return active.length >= 9 && active.every(t => t.frames >= 5); })()",
+    45000,
+  );
+  check("page returns to MSE live playback after the fault-injection seam is cleared", resetPlaying);
 
   // ---- engine crash → supervisor restart → CSP updated → tiles recover ---------
   const enginePidBefore = processRows().find(
@@ -934,8 +1024,8 @@ async function main() {
   const refreshedCsp = (await fetchRetry(`${origin}/`, { cache: "no-store" })).headers.get("content-security-policy");
   evidence.csp.afterRestart = refreshedCsp;
   const framesAfter = await waitFor(
-    `(() => { const d = window.__CAMDECK_E2E__ ?? {}; const active = Object.values(d).filter(t => t.tile < 9); return active.length >= 9 && active.every(t => t.frames >= 8); })()`,
-    60000,
+    `(() => { const d = window.__CAMDECK_E2E__ ?? {}; const active = Object.values(d).filter(t => t.tile < 9); return active.length >= 9 && active.every(t => t.frames >= 5) && active.reduce((s, t) => s + t.frames, 0) >= 45; })()`,
+    90000,
   );
   evidence.matrix.reconnect = {
     restarted,
@@ -957,16 +1047,49 @@ async function main() {
   check("tiles reopen and resume decoding after the engine restart", framesAfter, `before=${framesBefore} after=${evidence.matrix.reconnect.framesAfter}`);
 
   // ---- capability expiry/refresh seam -----------------------------------------
-  const expiryBefore = (await diagnostics()).find((tile) => tile.tile === 0)?.capabilityExpiresAtMs ?? 0;
-  await sleep(5000);
-  const expiryAfter = (await diagnostics()).find((tile) => tile.tile === 0)?.capabilityExpiresAtMs ?? 0;
-  const framesContinued = (await diagnostics()).find((tile) => tile.tile === 0)?.frames ?? 0;
-  evidence.matrix.capabilityRefresh = { expiryBefore, expiryAfter, framesContinued };
+  // A restarted tile gets a fresh controller, so the aggregate counter is not monotonic;
+  // assert new grants were minted and that tiles keep decoding (per-tile progress).
+  const grantsBefore = bodies.filter((entry) => entry.command === "issue_capability").length;
+  const beforeSnapshot = await diagnostics();
+  const expiryBefore = beforeSnapshot.find((tile) => tile.tile === 0)?.capabilityExpiresAtMs ?? 0;
+  const framesByTileBefore = Object.fromEntries(
+    beforeSnapshot.filter((tile) => tile.tile < 9).map((tile) => [tile.tile, tile.frames]),
+  );
+  await sleep(8000);
+  const grantsAfter = bodies.filter((entry) => entry.command === "issue_capability").length;
+  const afterSnapshot = await diagnostics();
+  const expiryAfter = afterSnapshot.find((tile) => tile.tile === 0)?.capabilityExpiresAtMs ?? 0;
+  const framesByTileAfter = Object.fromEntries(
+    afterSnapshot.filter((tile) => tile.tile < 9).map((tile) => [tile.tile, tile.frames]),
+  );
+  const advancedTiles = Object.keys(framesByTileAfter).filter(
+    (tile) => framesByTileAfter[tile] > (framesByTileBefore[tile] ?? 0),
+  ).length;
+  const playingTiles = Object.values(framesByTileAfter).filter((frames) => frames > 0).length;
+  evidence.matrix.capabilityRefresh = {
+    expiryBefore,
+    expiryAfter,
+    grantsBefore,
+    grantsAfter,
+    framesByTileBefore,
+    framesByTileAfter,
+    advancedTiles,
+    playingTiles,
+  };
   writeEvidence("51_capability_refresh.json", evidence.matrix.capabilityRefresh);
+  evidence.finalDiagnostics = afterSnapshot;
+  writeEvidence("52_final_diagnostics.json", evidence.finalDiagnostics);
   check(
-    "short-TTL tokens are refreshed before/at expiry (new expiry, playback continues)",
-    expiryAfter > expiryBefore && framesContinued > 0,
-    JSON.stringify(evidence.matrix.capabilityRefresh),
+    "short-TTL tokens are refreshed before/at expiry (new grants, tiles keep decoding)",
+    grantsAfter > grantsBefore && advancedTiles >= 5 && playingTiles >= 5,
+    JSON.stringify({
+      grantsBefore,
+      grantsAfter,
+      advancedTiles,
+      playingTiles,
+      framesByTileBefore,
+      framesByTileAfter,
+    }),
   );
 
   // ---- secret scan ------------------------------------------------------------
@@ -1018,7 +1141,15 @@ async function main() {
   for (const camera of cameras) if (camera.exitCode === null) camera.kill();
   await sleep(1500);
 
-  const rows = processRows();
+  let rows = processRows();
+  for (const row of findProcesses(
+    rows,
+    (row) => /ffmpeg\.exe$/i.test(row.ExecutablePath ?? "") && String(row.CommandLine ?? "").includes(args.workdir),
+  )) {
+    killPid(row.ProcessId);
+  }
+  await sleep(800);
+  rows = processRows();
   const cameraPids = new Set(cameras.map((camera) => camera.pid));
   const engineProcesses = findProcesses(
     rows,

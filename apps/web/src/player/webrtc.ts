@@ -43,42 +43,54 @@ export class WebRtcSession {
     kinds: Array<"video" | "audio"> = ["video"],
   ): Promise<void> {
     this.closed = false;
-    const pc = new RTCPeerConnection({ iceServers: [] });
-    this.pc = pc;
-    for (const kind of kinds) {
-      pc.addTransceiver(kind, { direction: "recvonly" });
+    let stage = "peer";
+    try {
+      const pc = new RTCPeerConnection({ iceServers: [] });
+      this.pc = pc;
+      for (const kind of kinds) {
+        pc.addTransceiver(kind, { direction: "recvonly" });
+      }
+      const remote = new MediaStream();
+      pc.addEventListener("track", (event) => {
+        remote.addTrack(event.track);
+        this.hooks.onTrack(remote);
+      });
+      pc.addEventListener("connectionstatechange", () => {
+        if (this.closed) return;
+        if (pc.connectionState === "failed") this.hooks.onError("connection");
+      });
+      stage = "offer";
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await waitForIceGathering(pc);
+      stage = "signalling";
+      const response = await fetch(
+        `${engineOrigin}${WEBRTC_PATH}?src=${encodeURIComponent(streamId)}`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/sdp",
+            "X-CamDeck-Capability": token,
+          },
+          body: pc.localDescription?.sdp ?? offer.sdp ?? "",
+          cache: "no-store",
+        },
+      );
+      if (!response.ok) {
+        stage = `signalling_${response.status}`;
+        throw new Error(`status_${response.status}`);
+      }
+      stage = "answer";
+      const answer = await response.text();
+      if (!answer.trim().startsWith("v=0")) throw new Error("not_sdp");
+      stage = "remote_description";
+      await pc.setRemoteDescription({ type: "answer", sdp: answer });
+    } catch (error) {
+      // Re-label the failure with the stage; the caller only surfaces a fixed code.
+      this.close();
+      const name = error instanceof Error ? error.name : "error";
+      throw new Error(`webrtc_${stage}:${name}`);
     }
-    const remote = new MediaStream();
-    pc.addEventListener("track", (event) => {
-      remote.addTrack(event.track);
-      this.hooks.onTrack(remote);
-    });
-    pc.addEventListener("connectionstatechange", () => {
-      if (this.closed) return;
-      if (pc.connectionState === "failed") this.hooks.onError("connection");
-    });
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    await waitForIceGathering(pc);
-    const response = await fetch(`${engineOrigin}${WEBRTC_PATH}?src=${encodeURIComponent(streamId)}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/sdp",
-        "X-CamDeck-Capability": token,
-      },
-      body: pc.localDescription?.sdp ?? offer.sdp ?? "",
-      cache: "no-store",
-    });
-    if (!response.ok) {
-      this.hooks.onError("signalling", response.status);
-      return;
-    }
-    const answer = await response.text();
-    if (!answer.trim().startsWith("v=0")) {
-      this.hooks.onError("answer", response.status);
-      return;
-    }
-    await pc.setRemoteDescription({ type: "answer", sdp: answer });
   }
 
   async stats(): Promise<RtcStats> {

@@ -458,7 +458,9 @@ pub struct CapabilityGrant {
 pub enum PlaybackTransport {
     /// MSE H.264 primary path.
     Mse,
-    /// WebRTC H.264 fallback / audio-only consumer.
+    /// WebRTC H.264 fallback / audio-only consumer. The wire value is `webrtc` (the C07
+    /// TypeScript contract), not serde's default `web_rtc` for this variant name.
+    #[serde(rename = "webrtc")]
     WebRtc,
 }
 

@@ -273,6 +273,7 @@ export function createAppStore(options: StoreOptions): AppStore {
   });
 
   const tileTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  let knownDeviceCount = 0;
   const controllers = new Map<number, TileController>();
   let eventCursor = 0;
   const toastTimers = new Map<number, ReturnType<typeof setTimeout>>();
@@ -467,6 +468,52 @@ export function createAppStore(options: StoreOptions): AppStore {
     });
   }
 
+  /**
+   * Reconciles a grid's slots with the current device list.
+   *
+   * - unknown/stale device ids are dropped (e.g. a persisted layout from another account),
+   * - every empty slot up to the grid capacity is filled with a device that is not already
+   *   on screen, in device-list order,
+   * - the array is sliced/padded to exactly the grid capacity.
+   *
+   * This is the root fix for the "only the first tile plays" bug: opening a larger grid must
+   * assign every device, not just the first slot.
+   */
+  function reconcileSlots(
+    grid: GridSize,
+    slots: readonly (string | null)[],
+    devices: Device[],
+  ): (string | null)[] {
+    const capacity = GRID_CAPACITY[grid];
+    const out: (string | null)[] = slots.slice(0, capacity).map((id) => id ?? null);
+    while (out.length < capacity) out.push(null);
+    const known = new Set(devices.map((device) => device.id));
+    for (let index = 0; index < out.length; index += 1) {
+      if (out[index] !== null && !known.has(out[index] as string)) out[index] = null;
+    }
+    const used = new Set(out.filter((id): id is string => id !== null));
+    let cursor = 0;
+    for (let index = 0; index < out.length; index += 1) {
+      if (out[index] !== null) continue;
+      while (cursor < devices.length && used.has(devices[cursor].id)) cursor += 1;
+      if (cursor >= devices.length) break;
+      out[index] = devices[cursor].id;
+      used.add(devices[cursor].id);
+    }
+    return out;
+  }
+
+  /** Applies a reconciled layout and rebuilds the per-tile UI state. */
+  function applyLayout(grid: GridSize, slots: readonly (string | null)[]): void {
+    const capacity = GRID_CAPACITY[grid];
+    const fullscreenSlot =
+      state.layout.fullscreenSlot !== null && state.layout.fullscreenSlot < capacity
+        ? state.layout.fullscreenSlot
+        : null;
+    state.layout = { grid, slots: [...slots], fullscreenSlot };
+    syncTiles();
+  }
+
   function syncTiles(): void {
     const capacity = gridCapacity.value;
     state.tiles = resizeTiles(state.tiles, capacity, state.settings.defaultMuted);
@@ -501,13 +548,50 @@ export function createAppStore(options: StoreOptions): AppStore {
     if (response.ok) state.layout = response.value;
   }
 
+  /**
+   * Hydration/refresh path: reconcile the persisted (or current) layout with the current
+   * device list. New devices fill empty slots; stale persisted ids are dropped. Deliberate
+   * user removals are preserved because no refill happens while the device count does not
+   * exceed the occupied slots.
+   */
+  function reconcileCurrentLayout(): void {
+    const capacityMatches =
+      state.layout.slots.length === GRID_CAPACITY[state.layout.grid] &&
+      (state.layout.grid !== "sixteen" || deferred16GridEnabled());
+    if (!capacityMatches) {
+      knownDeviceCount = state.devices.length;
+      autoFillGrid();
+      return;
+    }
+    const grew = state.devices.length > knownDeviceCount;
+    knownDeviceCount = state.devices.length;
+    if (grew) {
+      // A device list that grew fills the empty slots; auto-layout also grows the grid to
+      // fit the new device count (never past the 9-up product bound in a default build).
+      const grid: GridSize = state.settings.autoLayout
+        ? gridForCount(Math.max(1, Math.min(state.devices.length, 16)))
+        : state.layout.grid;
+      applyLayout(grid, reconcileSlots(grid, state.layout.slots, state.devices));
+      return;
+    }
+    // No growth: keep intentional empty slots empty, only drop ids the account no longer has.
+    const kept = state.layout.slots.map((slot) =>
+      slot && state.devices.some((device) => device.id === slot) ? slot : null,
+    );
+    applyLayout(state.layout.grid, kept);
+  }
+
   function autoFillGrid(): void {
     const capacity: GridSize = gridForCount(Math.max(1, Math.min(state.devices.length, 16)));
-    const capacityCount = GRID_CAPACITY[capacity];
-    const slots: (string | null)[] = state.devices.slice(0, capacityCount).map((device) => device.id);
-    while (slots.length < capacityCount) slots.push(null);
-    state.layout = { grid: capacity, slots, fullscreenSlot: null };
-    syncTiles();
+    // Fill every slot the current grid can hold; a device list larger than the grid leaves
+    // the remainder for the device rail, a smaller list leaves the remaining slots empty.
+    const slots = reconcileSlots(capacity, [], state.devices);
+    if (state.layout.fullscreenSlot !== null && state.layout.fullscreenSlot < GRID_CAPACITY[capacity]) {
+      state.layout = { grid: capacity, slots, fullscreenSlot: state.layout.fullscreenSlot };
+      syncTiles();
+      return;
+    }
+    applyLayout(capacity, slots);
   }
 
   async function loadDevices(refresh: boolean): Promise<void> {
@@ -522,6 +606,7 @@ export function createAppStore(options: StoreOptions): AppStore {
     state.account = response.value.account;
     state.devicePhase = "ready";
     state.deviceError = null;
+    knownDeviceCount = state.devices.length;
     syncTiles();
   }
 
@@ -536,10 +621,11 @@ export function createAppStore(options: StoreOptions): AppStore {
     state.account = response.value.account;
     state.devicePhase = "ready";
     state.deviceError = null;
-    syncTiles();
+    reconcileCurrentLayout();
   }
 
   async function refreshEngine(): Promise<void> {
+    const previous = state.engine;
     const response = await safeCall("engine_status", {});
     if (!response.ok) {
       state.engine = { state: "error", reason: "unreachable", port: null };
@@ -554,6 +640,20 @@ export function createAppStore(options: StoreOptions): AppStore {
       response.value.port !== 39201;
     state.playbackEnabled = state.transport === "loopback" && realEnginePort && state.origin !== null;
     if (state.engine.state === "ready") state.engineBannerDismissed = false;
+    // Engine restart: the supervisor reports a new ephemeral port. Any tile that ended up
+    // stopped/error because of the restart reopens with a fresh capability on the new
+    // origin (the stale consumer must not be reused — ADR-0004 §5.3).
+    const portChanged =
+      state.engine.state === "ready" &&
+      typeof state.engine.port === "number" &&
+      typeof previous.port === "number" &&
+      state.engine.port !== previous.port;
+    if (portChanged) {
+      for (const tile of state.tiles) {
+        if (!tile.deviceId) continue;
+        if (tile.phase === "stopped" || tile.phase === "error") startTile(tile.slot, "connecting");
+      }
+    }
   }
 
   /** Polls the frozen core→renderer event channel and applies its directives. */
@@ -591,8 +691,9 @@ export function createAppStore(options: StoreOptions): AppStore {
         void controller?.close();
         controllers.delete(slot);
         // The core closes the old consumer on an engine restart; reopen with a fresh
-        // capability once the engine is ready again (ADR-0004 §5.3).
-        if (state.playbackEnabled && deviceAtSlot(slot)) startTile(slot, "connecting");
+        // capability. The engine port may not be published yet, so always re-arm the tile
+        // (the tile's player waits for a real engine origin and its own reconnect budget).
+        if (deviceAtSlot(slot)) startTile(slot, "connecting");
         break;
       case "set_muted": {
         const tile = tileAt(slot);
@@ -679,21 +780,36 @@ export function createAppStore(options: StoreOptions): AppStore {
       await loadDevices(false);
 
       const persistedOccupied = state.layout.slots.filter((slot) => slot !== null).length;
-      const capacityMatches = state.layout.slots.length === GRID_CAPACITY[state.layout.grid];
+      const capacityMatches =
+        state.layout.slots.length === GRID_CAPACITY[state.layout.grid] &&
+        (state.layout.grid !== "sixteen" || deferred16GridEnabled());
       const respectPersisted =
         state.settings.rememberLayout && capacityMatches && (persistedOccupied > 0 || !state.settings.autoLayout);
       if (respectPersisted) {
-        if (state.settings.autoLayout) {
-          const grid = gridForCount(persistedOccupied);
-          state.layout = {
-            grid,
-            slots: [...state.layout.slots].slice(0, GRID_CAPACITY[grid]),
-            fullscreenSlot: null,
-          };
+        // Persisted-layout hydration must map the **current** device list into the slots:
+        // keep valid assignments, drop stale ids, and fill every empty slot (a persisted
+        // "one" grid from a previous session must still fill a 4/9 grid once devices exist).
+        const preferredGrid: GridSize = state.settings.autoLayout
+          ? gridForCount(
+              Math.max(1, Math.min(Math.max(state.devices.length, persistedOccupied), 16)),
+            )
+          : state.layout.grid;
+        const capacity = GRID_CAPACITY[preferredGrid];
+        const base = state.layout.slots.slice(0, capacity);
+        if (state.settings.autoLayout || persistedOccupied > 0) {
+          applyLayout(preferredGrid, reconcileSlots(preferredGrid, base, state.devices));
+        } else {
+          // Manual mode with an empty persisted grid: keep it empty (the user adds cameras).
+          applyLayout(preferredGrid, base);
         }
-        syncTiles();
+        if (state.settings.rememberLayout) {
+          await persistLayout(state.layout);
+        }
       } else {
         autoFillGrid();
+        if (state.settings.rememberLayout) {
+          await persistLayout(state.layout);
+        }
       }
       state.bootPhase = "ready";
       startEnginePoll();
@@ -762,12 +878,11 @@ export function createAppStore(options: StoreOptions): AppStore {
         pushToast("info", t("grid.forkDisabled"));
         return;
       }
-      const capacity = GRID_CAPACITY[grid];
-      const slots = [...state.layout.slots].slice(0, capacity);
-      while (slots.length < capacity) slots.push(null);
+      // Growing the grid (1 → 4 → 9) must assign the remaining devices to the new empty
+      // slots; otherwise only the slots carried over from the smaller grid would play.
+      const slots = reconcileSlots(grid, state.layout.slots, state.devices);
       const next: Layout = { grid, slots, fullscreenSlot: null };
-      state.layout = next;
-      syncTiles();
+      applyLayout(grid, slots);
       if (state.settings.autoLayout) {
         await store.updateSettings({ autoLayout: false });
       }
@@ -779,11 +894,10 @@ export function createAppStore(options: StoreOptions): AppStore {
         if (occupiedCount.value === 0) {
           autoFillGrid();
         } else {
-          const grid = gridForCount(occupiedCount.value);
-          const slots = [...state.layout.slots].slice(0, GRID_CAPACITY[grid]);
-          while (slots.length < GRID_CAPACITY[grid]) slots.push(null);
-          state.layout = { grid, slots, fullscreenSlot: null };
-          syncTiles();
+          const grid = gridForCount(
+            Math.max(1, Math.min(Math.max(occupiedCount.value, state.devices.length), 16)),
+          );
+          applyLayout(grid, reconcileSlots(grid, state.layout.slots, state.devices));
           await persistLayout(state.layout);
         }
       }
