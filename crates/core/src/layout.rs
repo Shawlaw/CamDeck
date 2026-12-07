@@ -110,10 +110,10 @@ impl Layout {
     pub fn resize(&mut self, grid: GridSize) {
         self.grid = grid;
         self.slots.resize(grid.capacity(), None);
-        if let Some(slot) = self.fullscreen_slot {
-            if slot >= self.slots.len() || self.slots[slot].is_none() {
-                self.fullscreen_slot = None;
-            }
+        if let Some(slot) = self.fullscreen_slot
+            && (slot >= self.slots.len() || self.slots[slot].is_none())
+        {
+            self.fullscreen_slot = None;
         }
     }
 
@@ -205,7 +205,10 @@ mod tests {
         layout.assign(7, cam("other")).expect("assign");
         layout.remove_camera(&cam("dup"));
         assert_eq!(layout.occupied(), 1);
-        assert_eq!(layout.slots[7].as_ref().map(CameraId::as_str), Some("other"));
+        assert_eq!(
+            layout.slots[7].as_ref().map(CameraId::as_str),
+            Some("other")
+        );
     }
 
     #[test]

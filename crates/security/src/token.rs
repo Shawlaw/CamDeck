@@ -466,14 +466,36 @@ mod tests {
         let token = token_for(&key, "stream-1", CapabilityOps::READ, 60, 10);
         let encoded = token.expose_token().unwrap().to_string();
 
-        // Flip one character of the MAC.
+        // Flip a character in the middle of the MAC. Flipping the *last* character is
+        // unsafe as a test: a 32-byte MAC encodes to 43 base64url characters, so the
+        // final character carries non-canonical trailing bits and a flip can be rejected
+        // by the strict decoder as `Malformed` instead of failing the MAC comparison.
+        let mac_start = encoded.rfind('.').expect("mac separator") + 1;
         let mut tampered = encoded.clone().into_bytes();
-        let last = tampered.len() - 1;
-        tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
+        let middle = mac_start + (tampered.len() - mac_start) / 2;
+        tampered[middle] = if tampered[middle] == b'A' { b'B' } else { b'A' };
         let tampered = String::from_utf8(tampered).expect("ascii");
         assert_eq!(
             verify(&key, &tampered, "stream-1", CapabilityOp::Read, 11).unwrap_err(),
             TokenError::InvalidMac
+        );
+
+        // A non-canonical trailing character (only unused low bits changed) must still be
+        // rejected, but through the strict decoder rather than the MAC comparison.
+        let mut non_canonical = encoded.clone().into_bytes();
+        let last = non_canonical.len() - 1;
+        // 'B', 'C' and 'D' all carry non-zero padding bits in the final 6-bit group, so at
+        // least one of them differs from the current character while staying non-canonical.
+        let replacement = [b'B', b'C', b'D']
+            .into_iter()
+            .find(|candidate| *candidate != non_canonical[last])
+            .expect("a non-canonical replacement exists");
+        non_canonical[last] = replacement;
+        let non_canonical = String::from_utf8(non_canonical).expect("ascii");
+        let err = verify(&key, &non_canonical, "stream-1", CapabilityOp::Read, 11).unwrap_err();
+        assert!(
+            matches!(err, TokenError::Malformed | TokenError::InvalidMac),
+            "non-canonical trailing MAC must be rejected, got {err:?}"
         );
 
         // Splice claims from another token: the MAC no longer matches.

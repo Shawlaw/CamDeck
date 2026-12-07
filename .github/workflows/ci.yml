@@ -1,0 +1,383 @@
+name: ci
+
+# Pull-request and main-branch CI for CamDeck Fork.
+#
+# Design rules enforced mechanically by scripts/ci/validate_workflows.py:
+#   * every `uses:` is a full 40-hex commit SHA recorded in tools.lock.toml;
+#   * workflow-level permissions are exactly `contents: read` (no write token, no secrets
+#     context anywhere in this file - a fork PR can neither read nor mint credentials);
+#   * no `pull_request_target`, no self-hosted runners, no `write` permissions;
+#   * every job declares `timeout-minutes` and checks out the PR *head* commit, so the
+#     green/red result is evidence about the exact commit under review (AGENTS.md).
+#
+# Evidence produced here is a real run of the commands documented in docs/ci/README.md;
+# it is not a substitute for the owner-enabled GitHub run (Actions are disabled on the
+# fork until the owner follows docs/ci/README.md "Enable Actions").
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # One shell on all three runner OSes so the commands in docs/ci/README.md are the
+    # commands CI actually runs (Git Bash ships with the Windows runner image).
+    shell: bash
+
+jobs:
+  policy:
+    name: workflow policy (SHA pins, permissions, no secrets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout the commit under review
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact commit under test
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git config --get core.autocrlf || true
+          echo "github.sha=${GITHUB_SHA}"
+      - name: Set up the pinned Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+      - name: Install hash-locked requirements
+        run: |
+          set -euo pipefail
+          python -m pip install --require-hashes --requirement requirements-ci.txt
+          python scripts/ci/check_tool_pins.py --tool python
+      - name: Validate workflow policy
+        run: python scripts/ci/validate_workflows.py
+      - name: Verify the lock covers every `uses:` (offline pin audit)
+        run: python scripts/ci/verify_action_pins.py --workflows-only
+      # The helpers that gate this pipeline are themselves tested here, including the
+      # exact-version pin comparison (a "24"-style pin must fail, C11-R01).
+      - name: Test the CI helper scripts
+        run: python -m unittest discover -s scripts/ci/tests -v
+
+  rust:
+    name: rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout the commit under review
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact commit under test
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          echo "github.sha=${GITHUB_SHA}"
+      # rust-toolchain.toml (channel 1.95.0, clippy + rustfmt) is honoured by the rustup
+      # proxy that ships with the runner image; no third-party toolchain action is used.
+      - name: Install the pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+          cargo fmt --version
+          cargo clippy --version
+          PY="$(command -v python3 || command -v python)"
+          "$PY" scripts/ci/check_tool_pins.py --tool rust
+      - name: cargo fmt --all --check
+        run: cargo fmt --all --check
+      - name: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test --workspace
+        run: cargo test --workspace
+      # The Windows Credential Manager backend (crates/security) is only exercised on a
+      # Windows runner; on Ubuntu that crate builds its non-Windows backend instead.
+      - name: Windows-only secret-store marker
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          cargo test -p camdeck-security -- --nocapture
+        shell: bash
+
+  docs:
+    name: docs citations
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout the commit under review
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact commit under test
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          echo "github.sha=${GITHUB_SHA}"
+      - name: Set up the pinned Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Check upstream documentation citations
+        run: python scripts/analysis/check_upstream_docs.py
+
+  contract:
+    name: vendored issue-task contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout the commit under review
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact commit under test
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          echo "github.sha=${GITHUB_SHA}"
+      - name: Set up the pinned Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+      - name: Install hash-locked requirements
+        run: |
+          set -euo pipefail
+          python -m pip install --require-hashes --requirement requirements-ci.txt
+      - name: Verify vendored manifest (hashes, file set, pinned authority commit)
+        run: python contracts/issue-task/verify_vendored.py
+      - name: Verify the authority's independent implementation
+        run: python contracts/issue-task/v1/verify_contract.py
+
+  upstream-sync:
+    name: upstream-sync tool tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout the commit under review
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact commit under test
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          echo "github.sha=${GITHUB_SHA}"
+      - name: Set up the pinned Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+      - name: Install hash-locked requirements
+        run: |
+          set -euo pipefail
+          python -m pip install --require-hashes --requirement requirements-ci.txt
+      # Offline by construction: the suite builds a local bare repository and an
+      # in-process fake GitHub API, so no token and no network are involved.
+      - name: Run the upstream-sync suite
+        run: python -m unittest discover -s tools/upstream-sync/tests -v
+
+  web:
+    name: web (typecheck, vitest, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - name: Checkout the commit under review
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact commit under test
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          echo "github.sha=${GITHUB_SHA}"
+        working-directory: .
+      - name: Set up the pinned Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # exact x.y.z pin: check_tool_pins.py compares for equality (C11-R01)
+          node-version: "24.23.0"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Check the Node.js pin
+        run: |
+          set -euo pipefail
+          node --version
+          npm --version
+          PY="$(command -v python3 || command -v python)"
+          "$PY" scripts/ci/check_tool_pins.py --tool node
+        working-directory: .
+      # `npm ci` installs exactly package-lock.json; no `npm install`, no floating ranges.
+      - name: npm ci
+        run: npm ci --no-audit --no-fund
+      - name: vue-tsc --noEmit
+        run: npm run typecheck
+      - name: vitest run
+        run: npm test
+      - name: vite build
+        run: npm run build
+
+  go-engine:
+    name: engine build + race tests (linux/amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout the commit under review
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact commit under test
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          echo "github.sha=${GITHUB_SHA}"
+      - name: Set up the pinned Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+          # No module cache: the engine is built in a materialised upstream clone, not
+          # from a go.mod at the repository root, so the default `go.sum` cache key does
+          # not exist here.
+          cache: false
+      - name: Check the Go pin
+        run: |
+          set -euo pipefail
+          go version
+          go env GOVERSION
+          PY="$(command -v python3 || command -v python)"
+          "$PY" scripts/ci/check_tool_pins.py --tool go
+      # Layered build (C10): verify pins -> pristine clone at the pinned go2rtc commit ->
+      # apply engine/patches/01..05 in order -> build with the locked flags.
+      - name: Build the pinned engine (linux/amd64)
+        run: |
+          set -euo pipefail
+          python scripts/engine/build_engine.py \
+            --target linux/amd64 \
+            --work "${RUNNER_TEMP}/engine" \
+            --output "${RUNNER_TEMP}/engine/bin/go2rtc" \
+            --provenance "${RUNNER_TEMP}/engine/provenance.json"
+      # Reproducibility is a property of the locked flags, so check it instead of
+      # asserting it: a second pristine build must be byte-identical.
+      - name: Rebuild and compare (reproducibility)
+        run: |
+          set -euo pipefail
+          python scripts/engine/build_engine.py \
+            --target linux/amd64 \
+            --work "${RUNNER_TEMP}/engine-rebuild" \
+            --output "${RUNNER_TEMP}/engine-rebuild/bin/go2rtc" \
+            --provenance "${RUNNER_TEMP}/engine-rebuild/provenance.json"
+          first=$(sha256sum "${RUNNER_TEMP}/engine/bin/go2rtc" | cut -d' ' -f1)
+          second=$(sha256sum "${RUNNER_TEMP}/engine-rebuild/bin/go2rtc" | cut -d' ' -f1)
+          size_first=$(stat -c '%s' "${RUNNER_TEMP}/engine/bin/go2rtc")
+          size_second=$(stat -c '%s' "${RUNNER_TEMP}/engine-rebuild/bin/go2rtc")
+          echo "first=$first ($size_first bytes) second=$second ($size_second bytes)"
+          test "$first" = "$second"
+          test "$size_first" = "$size_second"
+      - name: go test -race (engine packages)
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/engine/source"
+          CGO_ENABLED=1 GOTOOLCHAIN=local go test -race -count=1 ./internal/... ./pkg/...
+      # Dependency inventory for the SBOM job: `go.sum` from the same materialised tree
+      # that produced the binary. It is offline and hash-bearing, so SBOM generation does
+      # not depend on the module proxy being reachable from CI.
+      - name: Record the engine module inventory
+        run: |
+          set -euo pipefail
+          cp "${RUNNER_TEMP}/engine/source/go.sum" "${RUNNER_TEMP}/engine/go.sum"
+          wc -l "${RUNNER_TEMP}/engine/go.sum"
+      - name: Assemble the artifact and SHA-256 manifest
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/engine-artifact"
+          cp "${RUNNER_TEMP}/engine/bin/go2rtc" "${RUNNER_TEMP}/engine-artifact/go2rtc"
+          cp "${RUNNER_TEMP}/engine/provenance.json" "${RUNNER_TEMP}/engine-artifact/provenance.json"
+          cp "${RUNNER_TEMP}/engine/go.sum" "${RUNNER_TEMP}/engine-artifact/go.sum"
+          {
+            echo "camdeck-fork engine artifact"
+            echo "target: linux/amd64"
+            echo "commit: ${GITHUB_SHA}"
+            echo "UNSIGNED: this binary carries no code signature and no artifact attestation."
+          } > "${RUNNER_TEMP}/engine-artifact/BUILD-INFO.txt"
+          python scripts/ci/build_manifest.py --root "${RUNNER_TEMP}/engine-artifact"
+          python scripts/ci/verify_artifact.py --root "${RUNNER_TEMP}/engine-artifact" --max-files 5
+      - name: Upload the engine artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-linux-amd64
+          path: ${{ runner.temp }}/engine-artifact
+          if-no-files-found: error
+          retention-days: 7
+
+  sbom:
+    name: CycloneDX SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: go-engine
+    steps:
+      - name: Checkout the commit under review
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the exact commit under test
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          echo "github.sha=${GITHUB_SHA}"
+      - name: Set up the pinned Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Download the engine module inventory
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engine-linux-amd64
+          path: ${{ runner.temp }}/engine-artifact
+      # Renders CycloneDX 1.6 JSON from the committed lockfiles (Cargo.lock,
+      # apps/web/package-lock.json, requirements-ci.txt) plus the engine's `go list -m`
+      # inventory, using only the Python standard library: no third-party SBOM action and
+      # no network at generation time. Output is deterministic for a given commit.
+      - name: Generate and self-verify the SBOM
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/sbom"
+          python scripts/ci/generate_sbom.py \
+            --output "${RUNNER_TEMP}/sbom/camdeck-fork.cdx.json" \
+            --commit "${GITHUB_SHA}" \
+            --go-sum "${RUNNER_TEMP}/engine-artifact/go.sum" \
+            --source-date-epoch "$(git log -1 --format=%ct)"
+          python scripts/ci/generate_sbom.py --verify "${RUNNER_TEMP}/sbom/camdeck-fork.cdx.json"
+          python scripts/ci/build_manifest.py --root "${RUNNER_TEMP}/sbom"
+      - name: Upload the SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-cyclonedx
+          path: ${{ runner.temp }}/sbom
+          if-no-files-found: error
+          retention-days: 7

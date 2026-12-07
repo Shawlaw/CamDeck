@@ -1,0 +1,110 @@
+name: verify-artifacts
+
+# Independent artifact verification, deliberately a *different* workflow from the one
+# that produced the artifact: a fresh checkout, a fresh runner and no build state are
+# used, so "the build job says it uploaded something" is never treated as evidence.
+#
+# It downloads an artifact of an earlier run, then:
+#   1. verifies SHA256SUMS covers exactly the files present (no missing file, no extra
+#      file smuggled in beside the manifest);
+#   2. re-hashes every file and compares;
+#   3. for engine binaries, actually starts the engine on loopback and probes it
+#      (control API + fail-closed endpoints) before exiting - a binary that cannot run
+#      is a failed artifact even when its hash matches.
+#
+# The only token this workflow uses is the read-only `github.token`; `actions: read` is
+# required to fetch an artifact from another run. No secrets, no write scopes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact:
+        description: "Artifact name to verify (as uploaded by ci.yml or package.yml)"
+        required: true
+        type: string
+        default: engine-linux-amd64
+      run_id:
+        description: "Run id that produced the artifact (from .../actions/runs/<id>)"
+        required: true
+        type: string
+      kind:
+        description: "Artifact kind: engine-binary runs the engine smoke test, bundle only re-hashes"
+        required: true
+        type: choice
+        options:
+          - engine-binary
+          - bundle
+        default: engine-binary
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: verify-artifacts-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: verify ${{ inputs.artifact }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout the verifier source (never the artifact producer)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record what is being verified
+        run: |
+          set -euo pipefail
+          git rev-parse --short HEAD
+          echo "verifying artifact '${ARTIFACT}' from run ${RUN_ID}"
+          echo "github.sha=${GITHUB_SHA}"
+        env:
+          ARTIFACT: ${{ inputs.artifact }}
+          RUN_ID: ${{ inputs.run_id }}
+      - name: Set up the pinned Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Download the artifact from the producing run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ inputs.artifact }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          download="${RUNNER_TEMP}/artifact"
+          mkdir -p "$download"
+          gh run download "$RUN_ID" --repo "${GITHUB_REPOSITORY}" --name "$ARTIFACT" --dir "$download"
+          echo "--- downloaded files ---"
+          find "$download" -type f -printf '%P  %s bytes\n' | sort
+      - name: Verify the SHA-256 manifest and the exact file set
+        env:
+          ARTIFACT: ${{ inputs.artifact }}
+        run: |
+          set -euo pipefail
+          python scripts/ci/verify_artifact.py \
+            --root "${RUNNER_TEMP}/artifact" \
+            --manifest SHA256SUMS \
+            --max-files 12
+      - name: Smoke test the engine binary on loopback
+        if: inputs.kind == 'engine-binary'
+        run: |
+          set -euo pipefail
+          chmod +x "${RUNNER_TEMP}/artifact/go2rtc"
+          python scripts/ci/engine_smoke.py --binary "${RUNNER_TEMP}/artifact/go2rtc"
+      - name: Record the unsigned/unattested status of the artifact
+        env:
+          KIND: ${{ inputs.kind }}
+        run: |
+          set -euo pipefail
+          if [ "$KIND" = "bundle" ]; then
+            echo "::warning::Bundle artifacts are UNSIGNED and have no provenance attestation."
+            echo "SHA-256 verification proves integrity of the transferred file only."
+          fi
+          cat "${RUNNER_TEMP}/artifact/BUILD-INFO.txt" || true

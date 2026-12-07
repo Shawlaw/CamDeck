@@ -1,0 +1,207 @@
+name: package
+
+# Manual packaging workflow (workflow_dispatch only, never on pull_request).
+#
+# Phase-1 packaging is deliberately **unsigned and unreleased**:
+#   * no code signing certificate, no Apple notarization, no artifact attestation;
+#   * no `contents: write`, no `gh release`, no tag creation - the token this workflow
+#     holds is read-only and cannot publish anything;
+#   * artifacts are built, hashed (SHA256SUMS) and uploaded with 7-day retention so they
+#     can be downloaded and verified by verify-artifacts.yml.
+#
+# Publishing a release is a separate, owner-authorized step documented in
+# docs/ci/README.md ("Publishing a release later").  Until then this workflow must stay
+# read-only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to build (default: the ref this workflow was dispatched on)"
+        required: false
+        type: string
+        default: ""
+      build_windows:
+        description: "Build the Windows NSIS + MSI bundles"
+        required: false
+        type: boolean
+        default: true
+      build_macos:
+        description: "Build the macOS DMG"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows-bundle:
+    name: windows bundle (nsis + msi)
+    if: inputs.build_windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout the requested ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Record the exact commit and unsigned status
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          echo "github.sha=${GITHUB_SHA}"
+          echo "UNSIGNED BUILD: no Authenticode signature, no MSI signing, no attestation."
+      - name: Set up the pinned Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.23.0"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Build the web UI (tauri.conf.json frontendDist = ../../web/dist)
+        working-directory: apps/web
+        run: |
+          set -euo pipefail
+          node --version
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Set up the pinned Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Generate the icon (generated asset, gitignored)
+        run: |
+          set -euo pipefail
+          python scripts/ui/make_icon.py
+          ls -l apps/desktop/src-tauri/icons/icon.ico
+      # rust-toolchain.toml (channel 1.95.0) is installed by the runner's rustup proxy;
+      # the CLI is version-pinned in tools.lock.toml [ci] and compiled with its own
+      # locked dependency graph (`--locked`).
+      - name: Install the pinned Tauri CLI
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version
+          cargo install tauri-cli --version "2.13.0" --locked
+          cargo tauri --version
+      - name: Build the NSIS and MSI bundles
+        working-directory: apps/desktop/src-tauri
+        run: |
+          set -euo pipefail
+          cargo tauri build --verbose
+      - name: Collect bundles, disclose unsigned status, hash them
+        run: |
+          set -euo pipefail
+          artifact="${RUNNER_TEMP}/package-windows"
+          mkdir -p "$artifact"
+          shopt -s nullglob
+          nsis=(apps/desktop/src-tauri/target/release/bundle/nsis/*.exe)
+          msi=(apps/desktop/src-tauri/target/release/bundle/msi/*.msi)
+          test "${#nsis[@]}" -gt 0 || { echo "no NSIS bundle produced"; exit 1; }
+          test "${#msi[@]}" -gt 0 || { echo "no MSI bundle produced"; exit 1; }
+          cp "${nsis[@]}" "${msi[@]}" "$artifact/"
+          {
+            echo "camdeck-fork windows package"
+            echo "commit: ${GITHUB_SHA}"
+            echo "tauri-cli: 2.13.0 (cargo install --locked)"
+            echo "bundles: nsis + msi"
+            echo "UNSIGNED: no Authenticode/EV signing, no MSI signing, no SBOM attestation."
+            echo "Do not redistribute as a release artifact until docs/ci/README.md"
+            echo "'Publishing a release later' has been completed by the owner."
+          } > "$artifact/BUILD-INFO.txt"
+          python scripts/ci/build_manifest.py --root "$artifact"
+          python scripts/ci/verify_artifact.py --root "$artifact" --max-files 8
+      - name: Upload the Windows bundles
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-windows
+          path: ${{ runner.temp }}/package-windows
+          if-no-files-found: error
+          retention-days: 7
+
+  macos-bundle:
+    name: macos dmg
+    if: inputs.build_macos
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout the requested ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Record the exact commit and unsigned status
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          echo "github.sha=${GITHUB_SHA}"
+          echo "UNSIGNED BUILD: no Developer ID signature, no notarization, no attestation."
+      - name: Set up the pinned Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.23.0"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Build the web UI
+        working-directory: apps/web
+        run: |
+          set -euo pipefail
+          node --version
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Set up the pinned Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Generate the icon (generated asset, gitignored)
+        run: |
+          set -euo pipefail
+          python scripts/ui/make_icon.py
+          ls -l apps/desktop/src-tauri/icons/icon.ico
+      - name: Install the pinned Tauri CLI
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version
+          cargo install tauri-cli --version "2.13.0" --locked
+          cargo tauri --version
+      - name: Build the macOS DMG bundle
+        working-directory: apps/desktop/src-tauri
+        run: |
+          set -euo pipefail
+          cargo tauri build --bundles dmg --verbose
+      - name: Collect the DMG, disclose unsigned status, hash it
+        run: |
+          set -euo pipefail
+          artifact="${RUNNER_TEMP}/package-macos"
+          mkdir -p "$artifact"
+          shopt -s nullglob
+          dmg=(apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg)
+          test "${#dmg[@]}" -gt 0 || { echo "no DMG produced"; exit 1; }
+          cp "${dmg[@]}" "$artifact/"
+          {
+            echo "camdeck-fork macOS package"
+            echo "commit: ${GITHUB_SHA}"
+            echo "tauri-cli: 2.13.0 (cargo install --locked)"
+            echo "bundles: dmg"
+            echo "UNSIGNED: no Developer ID signature, no notarization, no SBOM attestation."
+            echo "Gatekeeper will warn; this is not a publishable release artifact."
+          } > "$artifact/BUILD-INFO.txt"
+          python scripts/ci/build_manifest.py --root "$artifact"
+          python scripts/ci/verify_artifact.py --root "$artifact" --max-files 8
+      - name: Upload the macOS DMG
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-macos
+          path: ${{ runner.temp }}/package-macos
+          if-no-files-found: error
+          retention-days: 7
