@@ -106,6 +106,14 @@ class CallerContractTests(unittest.TestCase):
         self.assertIn("uses", job)
         self.assertEqual(set(job), {"uses", "permissions", "with"})
         self.assertEqual(job["permissions"], {"contents": "read", "issues": "write"})
+        self.assertEqual(
+            job["with"],
+            {
+                "config": "tools/upstream-sync/config.toml",
+                "dry-run": True,
+                "target-repository": "Shawlaw/CamDeck",
+            },
+        )
 
     def test_c06b_render_requires_the_locked_tag_comment(self) -> None:
         spec = callers.CALLERS[0]
@@ -121,14 +129,24 @@ class CallerContractTests(unittest.TestCase):
 
     def test_c07b_agentloop_render_works_once_the_path_is_published(self) -> None:
         spec = next(spec for spec in callers.CALLERS if spec.caller_id == "agentloop-issue-task")
-        text = callers.render_caller_yaml(spec, FAKE_SHA, ".github/workflows/task.yml", "v0.1.0")
+        sandbox = "Shawlaw/camdeck-sandbox"
+        text = callers.render_caller_yaml(
+            spec,
+            FAKE_SHA,
+            ".github/workflows/task.yml",
+            "v0.1.0",
+            {"sandbox-repository": sandbox},
+        )
         support.note("ASSERT a published AgentLoop workflow path renders a pinned caller")
         self.assertIn(f"uses: Shawlaw/AgentLoop/.github/workflows/task.yml@{FAKE_SHA}  # v0.1.0", text)
         self.assertIn("issues: write", text)
+        self.assertIn(sandbox, text)
         with self.assertRaises(ValueError):
-            callers.render_caller_yaml(spec, FAKE_SHA, "src/task.yml", "v0.1.0")
+            callers.render_caller_yaml(spec, FAKE_SHA, ".github/workflows/task.yml", "v0.1.0")
         with self.assertRaises(ValueError):
-            callers.render_caller_yaml(spec, FAKE_SHA, ".github/workflows/task.yaml.bak", "v0.1.0")
+            callers.render_caller_yaml(spec, FAKE_SHA, "src/task.yml", "v0.1.0", {"sandbox-repository": sandbox})
+        with self.assertRaises(ValueError):
+            callers.render_caller_yaml(spec, FAKE_SHA, ".github/workflows/task.yaml.bak", "v0.1.0", {"sandbox-repository": sandbox})
 
     def test_c07c_renderer_output_validates_against_the_pinned_lock(self) -> None:
         """R2-06 end-to-end: the rendered caller must pass the real workflow validator."""
@@ -176,6 +194,36 @@ class CallerContractTests(unittest.TestCase):
                 f'"{ref}" = "v1.0.0"\n',
                 encoding="utf-8",
             )
+            authority_lock_file = root / "authority-lock.json"
+            authority_lock_file.write_text(
+                json.dumps(
+                    {
+                        "authorities": {
+                            "upstreamsync": {
+                                "repository": "Shawlaw/UpstreamSync",
+                                "reusable_workflow": {
+                                    "path": spec.planned_authority_workflows[0],
+                                    "sha": sha,
+                                    "tag": "v1.0.0",
+                                    "workflow_call": True,
+                                    "reviewed_at_utc": "2026-12-20T00:00:00Z",
+                                    "reviewed_by": "reviewer",
+                                },
+                            }
+                        },
+                        "install_authorization": [
+                            {
+                                "caller": spec.caller_id,
+                                "authority_repository": "Shawlaw/UpstreamSync",
+                                "reusable_workflow_path": spec.planned_authority_workflows[0],
+                                "owner_authorized": True,
+                                "authorized_at_utc": "2026-12-20T00:00:00Z",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 exit_code = validate_workflows.main(
                     [
@@ -183,6 +231,8 @@ class CallerContractTests(unittest.TestCase):
                         str(workflows),
                         "--lock",
                         str(lock),
+                        "--authority-lock",
+                        str(authority_lock_file),
                         "--allowlist",
                         "upstream-sync.yml,helper.yml",
                         "--no-required-files",

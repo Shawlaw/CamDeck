@@ -329,17 +329,29 @@ def check_version_compatibility(lock: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def load_reusable_workflow_pins(path: Path = TOOLS_LOCK) -> dict[str, str]:
+    import tomllib
+
+    with path.open("rb") as handle:
+        data = tomllib.load(handle)
+    table = data.get("reusable_workflows") or {}
+    return {str(key): str(value) for key, value in table.items()} if isinstance(table, dict) else {}
+
+
 def check_permission_scope(lock: dict[str, Any], workflow_dir: Path | None = None) -> dict[str, Any]:
-    """Independent permission audit: write scopes only on the reviewed reusable-workflow job.
+    """Independent audit: write scopes + caller contract (triggers, inputs, single job).
 
     Derived from parsed YAML, never from comments/`run:` text, so a pinned-looking string
-    cannot grant `issues: write` (review findings C13-R2-01/R2-02/R2-04).
+    cannot grant `issues: write` (review findings C13-R2-01/R2-02/R2-04). The caller
+    contract (exact triggers, reviewed `with:` inputs, exactly one named authorized job) is
+    enforced by the same `callers` function the workflow validator uses (C13-R3).
     """
     if yaml is None:
         raise CheckFailure(
             "PyYAML is required for the permission-scope check: install requirements-ci.txt"
         )
     locked_refs = _locked_workflow_refs(lock)
+    workflow_pins = load_reusable_workflow_pins()
     problems: list[str] = []
     summary: list[dict[str, Any]] = []
     for name, text in _read_workflows(workflow_dir).items():
@@ -388,6 +400,8 @@ def check_permission_scope(lock: dict[str, Any], workflow_dir: Path | None = Non
                     f"{name}: a reviewed caller workflow must consist only of its reusable-workflow "
                     f"job(s); ordinary job(s) present: {', '.join(extra)}"
                 )
+        # Caller contract: exact triggers, reviewed inputs, exactly one named/authorized job.
+        problems.extend(callers.validate_caller_contract(workflow, workflow_pins, lock, name))
         summary.append(
             {
                 "workflow": name,

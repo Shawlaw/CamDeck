@@ -21,7 +21,7 @@ UpstreamSync publishes no tag/release, so nothing is installed and no schedule e
 | `contract_consumer.py` | CLI: offline verification by default; `--authority` pinned-checkout byte-identity; `--cli` authority `contract verify`; `--require-cli` makes a missing published CLI fatal. |
 | `callers.py` | The caller contracts (inputs/outputs, permissions, failure semantics, versioning), readiness evaluation, install plan, and a renderer that refuses anything but a full 40-hex SHA. |
 | `integration_policy.py` | 9 offline policy checks (see the integration doc) with `--json` evidence output. |
-| `tests/` | 52 stdlib `unittest` cases, including the tampered-fixture and unpinned-reference negatives. |
+| `tests/` | 55 stdlib `unittest` cases, including the tampered-fixture and unpinned-reference negatives. |
 
 ## Usage
 
@@ -58,6 +58,13 @@ python tools/cross-repo/callers.py --json .agent-local/evidence/C13/callers.json
   rejected, `schedule` is allowed only in a reviewed caller, and a pinned-looking string in a
   comment or `run:` block grants nothing. `integration_policy.py` runs this as an independent
   `permission-scope` check.
+* A caller is tied to its reviewed `CallerSpec` and the lock's `install_authorization`:
+  exactly one job named after the caller, triggers exactly the spec's (`workflow_dispatch`
+  mandatory, `schedule` only for the watch caller, never `pull_request`/`push`), and `with:`
+  keys/values exactly the reviewed inputs (`dry-run: true` until
+  `live_execution_authorized`, `target-repository: Shawlaw/CamDeck`, owner sandbox match).
+  `scripts/ci/validate_workflows.py` and the `permission-scope` policy check share this
+  enforcement (`callers.caller_contract_problems`).
 * Reusable-workflow pins are anchored to `owner/repo/.github/workflows/<name>.yml@<sha>`; the
   offline pin check validates shape + lock coverage, while the full `verify_action_pins.py`
   run resolves the tag to its commit (API + `git ls-remote`) and proves the workflow exists

@@ -18,6 +18,13 @@ may contain only its reviewed reusable-workflow job, reusable paths are anchored
 and the renderer emits the locked tag comment so its output passes the validator. A second
 independent `permission-scope` policy check runs the same audit in CI.
 
+Repair round 3 (C13-R3-01…03) ties a caller to its reviewed `CallerSpec` and the lock's
+`install_authorization`: exactly one caller job named after the caller id, triggers exactly
+the spec's (`workflow_dispatch` mandatory, `schedule` only for the watch caller, never
+`pull_request`/`push`), and `with:` inputs exactly the reviewed values (`dry-run: true` until
+`live_execution_authorized: true`, `target-repository: Shawlaw/CamDeck`, owner sandbox match).
+The workflow validator and the independent policy check share that enforcement.
+
 This document is the C13 record: what the two authorities actually publish (re-probed
 read-only on 2026-12-08, not copied from the task brief), what this repository now verifies
 offline, what is blocked with the exact unblock condition, and the reviewed install plan for
@@ -38,7 +45,7 @@ counterpart of this document is `tools/cross-repo/authority-lock.json`.
 | `tools/cross-repo/contract_consumer.py` | The `contract`-group consumer: offline by default; `--authority PATH` proves byte-identity with a pinned git checkout; `--cli` runs the authority `contract verify`. A missing CLI is reported as `BLOCKED_DEPENDENCY`, never as a pass. |
 | `tools/cross-repo/callers.py` | The caller contracts we control (inputs/outputs, permissions, failure semantics, versioning) plus readiness evaluation, install plan and a pinned-only YAML renderer. |
 | `tools/cross-repo/integration_policy.py` | Executable policy: 9 checks (below) run offline in the `contract` CI job; a tampered contract or stale pin is reported as a `FAIL` check with JSON evidence, never an unhandled traceback. |
-| `tools/cross-repo/tests/` | 52 stdlib `unittest` cases pinning every policy claim, including the tampered-fixture, wrong-commit, licence-scope and unpinned-reference negatives. |
+| `tools/cross-repo/tests/` | 55 stdlib `unittest` cases pinning every policy claim, including the tampered-fixture, wrong-commit, licence-scope and unpinned-reference negatives. |
 | `docs/integration/cross-repo.md` | This file. |
 
 The `contract` job in `.github/workflows/ci.yml` now runs, in addition to the two existing
@@ -144,7 +151,7 @@ its message (and a JSON report when `--json` is given), never an unhandled trace
 | `observed-state` | The recorded observations are the ones the probes found: the planned-workflow citation comes from the authority `README.md` milestone table, AgentLoop's licence is recorded as MIT **scoped to the vendored contract only** (no repository-level licence), and both observed heads are full 40-hex commits. |
 | `reviewed-revendor` | Five negative cases are rejected: a hand-edited vendored byte, an extra file, an authority-commit bump without new bytes, a contract-version bump, and a `SHA256SUMS` digest bump. Each rejection names the reviewed re-vendor requirement. |
 | `action-pins` | Every `uses:` in `.github/workflows/` is a full 40-hex action SHA recorded in `tools.lock.toml`. A reusable-workflow reference is accepted only when it is the exact reviewed lock entry (none is published today), so installing a caller is a reviewed change, not a pin edit. No reference may name `Shawlaw/UpstreamSync` or `Shawlaw/AgentLoop` today. |
-| `permission-scope` | Parsed-YAML audit independent of the workflow validator: workflow-level permissions are exactly `contents: read`; every job's permissions are read-only; `issues: write` appears **only** on a job whose `uses:` is the exact locked reusable workflow, and such a caller contains no ordinary jobs. A pinned-looking string in a comment or `run:` block can never grant a write scope. |
+| `permission-scope` | Parsed-YAML audit independent of the workflow validator: workflow-level permissions are exactly `contents: read`; every job's permissions are read-only; `issues: write` appears **only** on a job whose `uses:` is the exact locked reusable workflow; the caller contract is enforced too (exactly one named authorized job, exact triggers — `workflow_dispatch` mandatory, no `pull_request`/`push`, `schedule` only for the watch caller — and reviewed `with:` inputs with `dry-run: true` until live execution is authorized). A pinned-looking string in a comment or `run:` block can never grant a write scope. |
 | `version-compatibility` | The contract version is stable (`1.0.0`), the compatibility policy is recorded, `PROTOCOL.md` declares the frozen version and the new-major rule, and `VENDORED.md` states the reviewed re-vendor rule. |
 | `caller-blocked` | Both caller contracts evaluate to `BLOCKED_DEPENDENCY` with the recorded missing artifacts and a specific unblock condition, and no caller workflow file is installed. Once the lock records a reviewed published workflow plus `install_authorization`, the same check requires the installed caller and accepts the READY state instead. |
 | `docs` | This document still names both authorities, the observed heads, the pinned contract commit, the licence scope, `install_authorization`, and the blocked/install/owner/permissions/compatibility facts. |
@@ -227,6 +234,19 @@ validated end-to-end by `scripts/ci/validate_workflows.py` in the test suite.
      a `secrets` key (`secrets: inherit` is rejected); `schedule` only in a reviewed caller;
      and the `uses:` line carries the locked tag comment. Comments or `run:` strings that
      look like a pin never grant anything.
+   - **Caller contract (triggers, inputs, single job):** the same validator maps the caller's
+     pinned `uses:` through `tools/cross-repo/authority-lock.json` to its `CallerSpec`
+     (`--authority-lock`, default `tools/cross-repo/authority-lock.json`) and requires:
+     the workflow contains **exactly one job**, named after the caller id, whose `uses:` is
+     the reviewed lock entry; triggers exactly the spec's (`workflow_dispatch` mandatory,
+     `schedule` only for the UpstreamSync watch caller with the reviewed cron, never
+     `pull_request`/`push`); `with:` keys exactly the reviewed inputs (unknown/missing
+     inputs rejected); `dry-run: true` unless the lock records
+     `install_authorization.live_execution_authorized: true`; `target-repository` exactly
+     `Shawlaw/CamDeck` (an expression is accepted only with
+     `install_authorization.allow_expression_inputs: true`); the AgentLoop sandbox must equal
+     `install_authorization.sandbox_repository` when recorded; and the caller must have a
+     matching `install_authorization` entry (owner_authorized: true).
    - `scripts/ci/verify_action_pins.py`: offline mode (`--workflows-only`) checks shape + lock
      coverage only and says so; the full run resolves the reusable tag to its commit via the
      GitHub API **and** `git ls-remote`, proves the pinned commit exists, and fetches
@@ -255,7 +275,7 @@ concurrency:
   group: upstream-sync-${{ github.repository }}
   cancel-in-progress: false      # overlapping runs must not race the ledger
 jobs:
-  watch:
+  upstreamsync-watch:
     uses: Shawlaw/UpstreamSync/.github/workflows/watch.yml@<FULL_40_HEX_COMMIT_SHA>  # <locked tag>
     permissions:                 # the only reviewed write scope, on this job only
       contents: read
@@ -285,7 +305,7 @@ concurrency:
   group: agentloop-${{ github.repository }}
   cancel-in-progress: false
 jobs:
-  task:
+  agentloop-issue-task:
     uses: Shawlaw/AgentLoop/.github/workflows/<published-workflow>.yml@<FULL_40_HEX_COMMIT_SHA>  # <locked tag>
     permissions:                 # the only reviewed write scope, on this job only
       contents: read
@@ -309,7 +329,8 @@ licence, so the owner must approve a licence/usage decision before its workflow 
 1. Pin the authority SHA in `tools.lock.toml` `[reusable_workflows]` and record the reviewed
    workflow + `install_authorization` in `tools/cross-repo/authority-lock.json`; render the
    caller with `python tools/cross-repo/callers.py --render <caller> --sha <SHA> --tag <tag>
-   --workflow-path <path>` and run `python tools/cross-repo/integration_policy.py`,
+   --workflow-path <path>` (add `--sandbox-repository <owner-authorized repo>` for the
+   AgentLoop caller) and run `python tools/cross-repo/integration_policy.py`,
    `python tools/cross-repo/callers.py`, `python scripts/ci/validate_workflows.py` and a full
    (network) `python scripts/ci/verify_action_pins.py` (all must pass).
 2. Open the install PR; the independent reviewer checks the SHA, permissions, triggers and

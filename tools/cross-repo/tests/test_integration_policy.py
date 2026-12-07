@@ -345,6 +345,51 @@ class InstallPlanTests(unittest.TestCase):
         statuses = {item["caller_id"]: item["status"] for item in callers_result["detail"]["callers"]}
         self.assertEqual(statuses["upstreamsync-watch"], "READY_FOR_OWNER_AUTHORIZATION")
 
+    # ------------------------------------ R3: policy-level caller contract enforcement
+    def _policy_with_caller(self, caller_text: str) -> dict[str, dict]:
+        lock = self._published_lock()
+        spec = next(spec for spec in integration_policy.callers.CALLERS if spec.caller_id == "upstreamsync-watch")
+        with tempfile.TemporaryDirectory() as scratch:
+            workflows = Path(scratch)
+            (workflows / spec.install_workflow_path.rsplit("/", 1)[-1]).write_text(caller_text, encoding="utf-8")
+            results = integration_policy.run_all(lock, workflow_dir=workflows)
+        return {item["name"]: item for item in results}
+
+    def _rendered_caller(self) -> str:
+        spec = next(spec for spec in integration_policy.callers.CALLERS if spec.caller_id == "upstreamsync-watch")
+        return integration_policy.callers.render_caller_yaml(
+            spec, self.WORKFLOW_SHA, self.WORKFLOW_PATH, "v1.0.0"
+        )
+
+    def test_c62_policy_rejects_pull_request_trigger_on_a_caller(self) -> None:
+        rendered = self._rendered_caller().replace(
+            "on:\n  workflow_dispatch: {}\n", "on:\n  workflow_dispatch: {}\n  pull_request:\n"
+        )
+        results = self._policy_with_caller(rendered)
+        support.note("ASSERT permission-scope independently rejects a pull_request caller trigger")
+        self.assertEqual(results["permission-scope"]["status"], "FAIL")
+        self.assertIn("pull_request", results["permission-scope"]["detail"])
+
+    def test_c63_policy_rejects_dry_run_false(self) -> None:
+        rendered = self._rendered_caller().replace("dry-run: true", "dry-run: false")
+        results = self._policy_with_caller(rendered)
+        support.note("ASSERT permission-scope independently rejects dry-run: false while blocked")
+        self.assertEqual(results["permission-scope"]["status"], "FAIL")
+        self.assertIn("dry-run", results["permission-scope"]["detail"])
+
+    def test_c64_policy_rejects_a_second_reviewed_job(self) -> None:
+        rendered = self._rendered_caller()
+        rendered += (
+            "  upstreamsync-watch-2:\n"
+            f"    uses: Shawlaw/UpstreamSync/{self.WORKFLOW_PATH}@{self.WORKFLOW_SHA}  # v1.0.0\n"
+            "    permissions:\n"
+            "      contents: read\n"
+        )
+        results = self._policy_with_caller(rendered)
+        support.note("ASSERT permission-scope independently rejects a second reviewed caller job")
+        self.assertEqual(results["permission-scope"]["status"], "FAIL")
+        self.assertIn("exactly one", results["permission-scope"]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

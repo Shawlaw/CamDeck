@@ -160,6 +160,8 @@ def load_lock(path: Path = DEFAULT_LOCK) -> dict[str, Any]:
             _require(isinstance(reusable, dict), f"authorities.{key}.reusable_workflow must be an object")
             for field_name in ("path", "sha", "reviewed_at_utc", "reviewed_by"):
                 _expect_str(reusable, field_name, f"authorities.{key}.reusable_workflow")
+            if "tag" in reusable:
+                _expect_str(reusable, "tag", f"authorities.{key}.reusable_workflow")
             _require(
                 HEX40.match(reusable["sha"]) is not None,
                 f"authorities.{key}.reusable_workflow.sha must be a full 40-hex commit SHA",
@@ -197,6 +199,14 @@ def load_lock(path: Path = DEFAULT_LOCK) -> dict[str, Any]:
             item.get("owner_authorized") is True,
             "install_authorization entries must record owner_authorized=true",
         )
+        for field_name in ("live_execution_authorized", "allow_expression_inputs"):
+            if field_name in item:
+                _require(
+                    isinstance(item[field_name], bool),
+                    f"install_authorization.{field_name} must be a boolean",
+                )
+        if "sandbox_repository" in item:
+            _expect_str(item, "sandbox_repository", "install_authorization")
     if "agentloop" in authorities:
         agentloop = authorities["agentloop"]
         _require(

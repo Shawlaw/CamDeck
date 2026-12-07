@@ -62,6 +62,14 @@ except ModuleNotFoundError:  # pragma: no cover - dependency is hash-locked in C
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LOCK_FILE = REPO_ROOT / "tools.lock.toml"
 DEFAULT_WORKFLOW_DIR = REPO_ROOT / ".github" / "workflows"
+# The caller contract (triggers/inputs/single-job rules) lives in the C13 cross-repo module
+# so the validator and the independent integration-policy check share one definition.
+CALLER_TOOL_DIR = REPO_ROOT / "tools" / "cross-repo"
+if str(CALLER_TOOL_DIR) not in sys.path:
+    sys.path.insert(0, str(CALLER_TOOL_DIR))
+import callers as caller_contract  # noqa: E402
+
+DEFAULT_AUTHORITY_LOCK = CALLER_TOOL_DIR / "authority-lock.json"
 
 WORKFLOW_ALLOWLIST = {"ci.yml", "package.yml", "verify-artifacts.yml"}
 ALLOWED_TRIGGERS = {"pull_request", "push", "workflow_dispatch"}
@@ -181,6 +189,17 @@ def load_workflow_pins(path: Path = LOCK_FILE) -> dict[str, str]:
             )
         pins[str(key)] = str(tag)
     return pins
+
+
+def load_authority_lock(path: Path = DEFAULT_AUTHORITY_LOCK) -> dict[str, Any]:
+    """Load the C13 authority lock (caller contract + owner install authorizations)."""
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"{path}: authority lock is unreadable: {exc}") from exc
+    return data if isinstance(data, dict) else {}
 
 
 def as_mapping(value: Any, where: str, problems: list[str]) -> dict[str, Any]:
@@ -310,6 +329,7 @@ def check_workflow(
     pins: dict[str, str],
     workflow_pins: dict[str, str],
     problems: list[str],
+    authority_lock: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     where = name
     if SECRETS_RE.search(text):
@@ -499,6 +519,13 @@ def check_workflow(
             "timeout_minutes": timeout,
             "steps": len(steps),
         }
+    # C13-R3: a caller workflow is only valid if it matches the reviewed CallerSpec and the
+    # owner install_authorization exactly (triggers, `with:` inputs, single named job).
+    problems.extend(
+        caller_contract.validate_caller_contract(
+            workflow, workflow_pins, authority_lock or {}, where
+        )
+    )
     return summary
 
 
@@ -522,10 +549,12 @@ def validate(
     allowlist: set[str] | None = None,
     *,
     require_all: bool = True,
+    authority_lock: Path = DEFAULT_AUTHORITY_LOCK,
 ) -> tuple[list[str], dict[str, Any]]:
     """Run the whole policy over ``workflows`` and return (problems, summary)."""
     pins = load_lock_pins(lock)
     workflow_pins = load_workflow_pins(lock)
+    caller_lock = load_authority_lock(authority_lock)
     if not workflows.is_dir():
         raise SystemExit(f"FAIL no workflow directory at {workflows}")
     problems: list[str] = []
@@ -558,7 +587,9 @@ def validate(
             continue
         if not workflow.get("name"):
             problems.append(f"{path.name}: missing workflow name")
-        summary[path.name] = check_workflow(path.name, text, workflow, pins, workflow_pins, problems)
+        summary[path.name] = check_workflow(
+            path.name, text, workflow, pins, workflow_pins, problems, caller_lock
+        )
 
     check_actions(uses_entries, pins, workflow_pins, problems)
     return problems, {
@@ -584,6 +615,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="do not require the shipped workflow files to exist (install-PR validation of an extra file)",
     )
+    parser.add_argument(
+        "--authority-lock",
+        type=Path,
+        default=DEFAULT_AUTHORITY_LOCK,
+        help="C13 authority lock holding the published caller workflow + owner install authorization",
+    )
     parser.add_argument("--json", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -594,6 +631,7 @@ def main(argv: list[str] | None = None) -> int:
             args.lock,
             allowlist=allowlist,
             require_all=not args.no_required_files,
+            authority_lock=args.authority_lock,
         )
     except (OSError, SystemExit) as exc:
         print(f"FAIL {exc}", file=sys.stderr)

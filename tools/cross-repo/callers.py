@@ -58,6 +58,12 @@ class CallerSpec:
     failure_semantics: tuple[str, ...]
     blocked_dependency_ids: tuple[str, ...]
     owner_authorization: tuple[str, ...]
+    # Reviewed, machine-checkable `with:` contract for the installed caller:
+    #   {"kind": "exact", "value": ...}          exact reviewed value
+    #   {"kind": "boolean", "reviewed_value": True, "live_requires_authorization": True}
+    #   {"kind": "expression", "pattern": ..., "value": ...}
+    #   {"kind": "owner_sandbox"}                owner-authorized sandbox repository
+    contract_inputs: dict[str, dict[str, Any]] = field(default_factory=dict)
     extra_preconditions: tuple[str, ...] = ()
     forbidden_permissions: tuple[str, ...] = ("contents: write", "pull-requests: write", "actions: write")
 
@@ -80,6 +86,11 @@ CALLERS: tuple[CallerSpec, ...] = (
             "config": "tools/upstream-sync/config.toml",
             "dry-run": "true (until the owner authorizes a live run)",
             "target-repository": "Shawlaw/CamDeck",
+        },
+        contract_inputs={
+            "config": {"kind": "exact", "value": "tools/upstream-sync/config.toml"},
+            "dry-run": {"kind": "boolean", "reviewed_value": True, "live_requires_authorization": True},
+            "target-repository": {"kind": "exact", "value": "Shawlaw/CamDeck"},
         },
         observable_outputs=(
             "one contract-checked issue per new upstream commit range/release/advisory",
@@ -122,6 +133,15 @@ CALLERS: tuple[CallerSpec, ...] = (
             "sandbox-repository": "owner-authorized private sandbox repo (E11)",
             "dry-run": "true until the owner authorizes live execution",
         },
+        contract_inputs={
+            "issue-number": {
+                "kind": "expression",
+                "pattern": r"^\$\{\{\s*inputs\.issue_number\s*\}\}$",
+                "value": "${{ inputs.issue_number }}",
+            },
+            "sandbox-repository": {"kind": "owner_sandbox"},
+            "dry-run": {"kind": "boolean", "reviewed_value": True, "live_requires_authorization": True},
+        },
         observable_outputs=(
             "head-bound review verdict (base/head SHAs) stored in the issue/ledger",
             "task state transition recorded through the issue-task envelope",
@@ -160,6 +180,214 @@ def available_caller_workflows(lock: dict[str, Any], spec: CallerSpec) -> list[s
     """Authority workflow paths at the observed head that declare ``workflow_call``."""
     authority = lock["authorities"][spec.authority_key]
     return [entry["path"] for entry in authority["workflows"] if entry.get("workflow_call") is True]
+
+
+EXPRESSION_RE = re.compile(r"^\$\{\{\s*(?:inputs|github)\.[A-Za-z0-9_.-]+\s*\}\}$")
+AUTHORITY_REPOSITORIES = {
+    "upstreamsync": "Shawlaw/UpstreamSync",
+    "agentloop": "Shawlaw/AgentLoop",
+}
+
+
+def _trigger_names(workflow: dict[str, Any]) -> list[str]:
+    value = workflow.get("on", workflow.get(True))
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [str(item) for item in value]
+    if isinstance(value, dict):
+        return [str(key) for key in value]
+    return []
+
+
+def _schedule_crons(workflow: dict[str, Any]) -> list[str]:
+    value = workflow.get("on", workflow.get(True))
+    if not isinstance(value, dict) or "schedule" not in value:
+        return []
+    entries = value.get("schedule") or []
+    crons: list[str] = []
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, dict) and isinstance(entry.get("cron"), str):
+            crons.append(entry["cron"])
+    return crons
+
+
+def expected_triggers(spec: CallerSpec) -> tuple[set[str], str | None]:
+    """The exact trigger set a caller contract allows, plus its reviewed cron if any."""
+    names = {"workflow_dispatch"}  # mandatory for dry runs / manual re-runs
+    cron = None
+    for trigger in spec.triggers:
+        name, _, value = trigger.partition(":")
+        names.add(name)
+        if name == "schedule":
+            cron = value
+    return names, cron
+
+
+def caller_workflow_reference(lock: dict[str, Any], spec: CallerSpec) -> str | None:
+    authority = (lock.get("authorities") or {}).get(spec.authority_key) or {}
+    reusable = authority.get("reusable_workflow")
+    if not reusable:
+        return None
+    return f"{authority.get('repository', AUTHORITY_REPOSITORIES[spec.authority_key])}/{reusable['path']}@{reusable['sha']}"
+
+
+def _spec_for_reference(lock: dict[str, Any], ref: str) -> CallerSpec | None:
+    for spec in CALLERS:
+        if caller_workflow_reference(lock, spec) == ref:
+            return spec
+    return None
+
+
+def _authorization_for(lock: dict[str, Any], caller_id: str) -> dict[str, Any] | None:
+    for entry in lock.get("install_authorization") or []:
+        if isinstance(entry, dict) and entry.get("caller") == caller_id and entry.get("owner_authorized") is True:
+            return entry
+    return None
+
+
+def _input_problems(
+    spec: CallerSpec, with_values: dict[str, Any], authorization: dict[str, Any] | None
+) -> list[str]:
+    problems: list[str] = []
+    expected = set(spec.contract_inputs)
+    actual = set(with_values)
+    for key in sorted(actual - expected):
+        problems.append(f"with.{key}: is not a reviewed input for {spec.caller_id}")
+    for key in sorted(expected - actual):
+        problems.append(f"with.{key}: required reviewed input is missing")
+    live_authorized = bool(authorization and authorization.get("live_execution_authorized") is True)
+    expression_authorized = bool(authorization and authorization.get("allow_expression_inputs") is True)
+    for key in sorted(expected & actual):
+        rule = spec.contract_inputs[key]
+        value = with_values[key]
+        kind = rule.get("kind")
+        if kind == "exact":
+            if value == rule.get("value"):
+                continue
+            if expression_authorized and isinstance(value, str) and EXPRESSION_RE.match(value):
+                continue
+            problems.append(f"with.{key}: {value!r} != the reviewed value {rule.get('value')!r}")
+        elif kind == "boolean":
+            if not isinstance(value, bool):
+                problems.append(f"with.{key}: must be a boolean, found {value!r}")
+            elif value is not True and not live_authorized:
+                problems.append(
+                    f"with.{key}: must be true until live execution is authorized "
+                    "(install_authorization.live_execution_authorized is not set)"
+                )
+        elif kind == "expression":
+            if not (isinstance(value, str) and re.fullmatch(str(rule.get("pattern")), value)):
+                problems.append(f"with.{key}: {value!r} is not the reviewed expression")
+        elif kind == "owner_sandbox":
+            sandbox = (authorization or {}).get("sandbox_repository")
+            if sandbox is not None:
+                if value != sandbox:
+                    problems.append(f"with.{key}: {value!r} != the owner-authorized sandbox {sandbox!r}")
+            elif not (isinstance(value, str) and value.strip()):
+                problems.append(f"with.{key}: a non-empty sandbox repository is required")
+            elif isinstance(value, str) and value.startswith("${{") and not expression_authorized:
+                problems.append(
+                    f"with.{key}: an expression requires install_authorization.allow_expression_inputs"
+                )
+        else:
+            problems.append(f"with.{key}: unknown contract rule {kind!r}")
+    return problems
+
+
+def caller_contract_problems(
+    workflow: dict[str, Any], workflow_pins: dict[str, str], lock: dict[str, Any]
+) -> list[str]:
+    """Enforce the CallerSpec on a parsed caller workflow (triggers, inputs, single job).
+
+    Returns an empty list when the workflow calls no reviewed reusable workflow.  The same
+    function backs both ``scripts/ci/validate_workflows.py`` and the independent
+    ``permission-scope`` integration-policy check.
+    """
+    jobs = workflow.get("jobs") or {}
+    if not isinstance(jobs, dict):
+        return ["jobs: expected a mapping"]
+
+    def is_caller_ref(ref: str) -> bool:
+        return ref in workflow_pins or _spec_for_reference(lock, ref) is not None
+
+    caller_jobs = {
+        str(job_id): job
+        for job_id, job in jobs.items()
+        if isinstance(job, dict) and isinstance(job.get("uses"), str) and is_caller_ref(job["uses"])
+    }
+    if not caller_jobs:
+        return []
+    problems: list[str] = []
+    if len(caller_jobs) != 1:
+        problems.append(
+            "a caller workflow must contain exactly one reviewed reusable-workflow job; found "
+            + ", ".join(sorted(caller_jobs))
+        )
+    if len(jobs) != 1:
+        problems.append(
+            "a caller workflow must contain exactly one job (the reviewed caller job); found "
+            + ", ".join(sorted(str(job_id) for job_id in jobs))
+        )
+    if len(caller_jobs) != 1:
+        return problems
+    job_id, job = next(iter(caller_jobs.items()))
+    ref = job["uses"]
+    spec = _spec_for_reference(lock, ref)
+    if spec is None:
+        problems.append(
+            f"uses {ref!r} has no reviewed caller contract in tools/cross-repo/callers.py + "
+            "tools/cross-repo/authority-lock.json"
+        )
+        return problems
+    authorization = _authorization_for(lock, spec.caller_id)
+    if authorization is None:
+        problems.append(
+            f"caller {spec.caller_id!r} has no owner authorization "
+            "(tools/cross-repo/authority-lock.json install_authorization)"
+        )
+    if job_id != spec.caller_id:
+        problems.append(
+            f"caller job must be named {spec.caller_id!r} to match the reviewed contract; found {job_id!r}"
+        )
+    job_permissions = job.get("permissions") or {}
+    if job_permissions != spec.permissions:
+        problems.append(
+            f"caller job permissions must be {spec.permissions!r}, found {job_permissions!r}"
+        )
+
+    expected_names, expected_cron = expected_triggers(spec)
+    actual_names = set(_trigger_names(workflow))
+    unexpected = sorted(actual_names - expected_names)
+    missing = sorted(expected_names - actual_names)
+    if unexpected:
+        problems.append(
+            "trigger(s) not allowed by the caller contract: " + ", ".join(unexpected)
+        )
+    if missing:
+        problems.append("required caller trigger(s) missing: " + ", ".join(missing))
+    if "schedule" in expected_names:
+        crons = _schedule_crons(workflow)
+        if crons != [expected_cron]:
+            problems.append(
+                f"schedule cron must be {expected_cron!r} exactly, found {crons!r}"
+            )
+    elif "schedule" in actual_names:
+        problems.append("schedule is not part of this caller contract")
+
+    with_values = job.get("with") or {}
+    if not isinstance(with_values, dict):
+        problems.append("caller job with: must be a mapping")
+    else:
+        problems.extend(_input_problems(spec, with_values, authorization))
+    return problems
+
+
+def validate_caller_contract(
+    workflow: dict[str, Any], workflow_pins: dict[str, str], lock: dict[str, Any], where: str = "caller"
+) -> list[str]:
+    """Convenience wrapper that prefixes contract problems with the workflow name."""
+    return [f"{where}: {problem}" for problem in caller_contract_problems(workflow, workflow_pins, lock)]
 
 
 def evaluate(spec: CallerSpec, lock: dict[str, Any]) -> dict[str, Any]:
@@ -239,6 +467,12 @@ def install_plan(spec: CallerSpec, lock: dict[str, Any]) -> dict[str, Any]:
             "recorded_in": "tools.lock.toml ([reusable_workflows], added by the install PR)",
         },
         "triggers": list(spec.triggers),
+        "trigger_contract": {
+            "expected": sorted(expected_triggers(spec)[0]),
+            "cron": expected_triggers(spec)[1],
+            "forbidden": ["pull_request", "push", "workflow_run", "pull_request_target"],
+        },
+        "input_contract": {key: dict(rule) for key, rule in spec.contract_inputs.items()},
         "permissions": dict(spec.permissions),
         "forbidden_permissions": list(spec.forbidden_permissions),
         "concurrency": f"{spec.caller_id}-${{{{ github.repository }}}} with cancel-in-progress: false",
@@ -290,6 +524,7 @@ def render_caller_yaml(
     sha: str,
     authority_workflow_path: str | None = None,
     workflow_tag: str | None = None,
+    input_values: dict[str, Any] | None = None,
 ) -> str:
     """Render the reviewed caller workflow for a *pinned* authority commit.
 
@@ -298,7 +533,9 @@ def render_caller_yaml(
     The locked tag is emitted as the trailing comment the workflow validator requires
     (``comment '' does not match the locked workflow tag`` otherwise).
     ``authority_workflow_path`` is required for an authority (AgentLoop) whose reusable
-    workflow path is only known after publication.
+    workflow path is only known after publication.  ``with:`` values are rendered from the
+    reviewed contract (``exact``/``boolean``/``expression``); an ``owner_sandbox`` value
+    must be supplied explicitly.
     """
     if HEX40.match(sha) is None:
         raise ValueError(
@@ -322,6 +559,28 @@ def render_caller_yaml(
             f"{workflow_path!r} is not a .github/workflows/*.yml path; only a reusable workflow "
             "under .github/workflows may be called"
         )
+    values = dict(input_values or {})
+    unknown = sorted(set(values) - set(spec.contract_inputs))
+    if unknown:
+        raise ValueError(f"{spec.caller_id}: unreviewed input(s): {', '.join(unknown)}")
+    rendered_inputs: list[str] = []
+    for key, rule in spec.contract_inputs.items():
+        if key in values:
+            value = values[key]
+        elif rule["kind"] == "exact":
+            value = rule["value"]
+        elif rule["kind"] == "boolean":
+            value = rule.get("reviewed_value", True)
+        elif rule["kind"] == "expression":
+            value = rule["value"]
+        elif rule["kind"] == "owner_sandbox":
+            raise ValueError(
+                f"{spec.caller_id}: with.{key} needs the owner-authorized sandbox repository "
+                "value (callers.py --sandbox-repository)"
+            )
+        else:  # pragma: no cover - dataclass rules are static
+            raise ValueError(f"{spec.caller_id}: unknown contract rule for {key}")
+        rendered_inputs.append(f"      {key}: {json.dumps(value)}")
     authority_repo = {
         "upstreamsync": "Shawlaw/UpstreamSync",
         "agentloop": "Shawlaw/AgentLoop",
@@ -329,7 +588,6 @@ def render_caller_yaml(
     # Workflow-level permissions are exactly read-only; the reviewed write scope lives only
     # on the reusable-workflow job (validate_workflows.py rejects anything else).
     permissions = "\n".join(f"  {key}: {value}" for key, value in spec.permissions.items())
-    inputs = "\n".join(f"      {key}: {value!r}" for key, value in spec.inputs.items())
     triggers = []
     for trigger in spec.triggers:
         if trigger.startswith("schedule:"):
@@ -348,7 +606,7 @@ def render_caller_yaml(
         f"    uses: {authority_repo}/{workflow_path}@{sha}  # {workflow_tag}\n"
         "    permissions:\n"
         + "\n".join(f"      {key}: {value}" for key, value in spec.permissions.items())
-        + ("\n    with:\n" + inputs if spec.inputs else "")
+        + ("\n    with:\n" + "\n".join(rendered_inputs) if rendered_inputs else "")
         + "\n"
     )
 
@@ -369,6 +627,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="locked workflow tag for --render (emitted as the pin comment; required)",
     )
+    parser.add_argument(
+        "--sandbox-repository",
+        default=None,
+        help="owner-authorized sandbox repository for the AgentLoop caller --render",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -386,8 +649,13 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
+        input_values = {}
+        if args.sandbox_repository:
+            input_values["sandbox-repository"] = args.sandbox_repository
         try:
-            sys.stdout.write(render_caller_yaml(spec, args.sha, args.workflow_path, args.tag))
+            sys.stdout.write(
+                render_caller_yaml(spec, args.sha, args.workflow_path, args.tag, input_values or None)
+            )
         except ValueError as exc:
             print(f"FAIL {exc}", file=sys.stderr)
             return 1
