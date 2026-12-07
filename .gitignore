@@ -39,3 +39,15 @@ __pycache__/
 *.pyc
 .DS_Store
 Thumbs.db
+
+# Agent-local working state (progress, handoffs, archived task material, toolcache)
+/.agent-local/
+
+# Desktop rewrite build artifacts (Rust workspace + Vue frontend)
+/target/
+/node_modules/
+/apps/web/dist/
+/apps/web/node_modules/
+/apps/desktop/target/
+/apps/desktop/src-tauri/target/
+**/*.tsbuildinfo

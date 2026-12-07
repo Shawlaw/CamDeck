@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/micloud",
+    "crates/engine",
+    "crates/security",
+    "crates/storage",
+    "crates/player",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+authors = ["CamDeck Fork contributors"]
+publish = false
+repository = "https://github.com/Shawlaw/CamDeck"
+
+[workspace.dependencies]
+# Shared async runtime and serialization baseline. Individual crates opt in.
+tokio = { version = "1.48", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+async-trait = "0.1"
+url = "2.5"
+zeroize = { version = "1.8", features = ["derive"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+bytes = "1.10"
+tempfile = "3.16"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = "s"
+strip = "symbols"
+panic = "abort"

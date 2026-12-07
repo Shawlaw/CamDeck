@@ -1,0 +1,11 @@
+[package]
+name = "camdeck-engine"
+description = "go2rtc engine supervision, upstream lock and patch layering"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+camdeck-core = { path = "../core" }
