@@ -49,11 +49,16 @@ export class MseSession {
   private decoded = 0;
   private dropped = 0;
   private objectUrl: string | null = null;
+  private mediaSource: MediaSource | null = null;
+  private frameGeneration = 0;
+  private video: HTMLVideoElement;
 
   constructor(
-    private readonly video: HTMLVideoElement,
+    video: HTMLVideoElement,
     private readonly hooks: MseHooks,
-  ) {}
+  ) {
+    this.video = video;
+  }
 
   static supported(): boolean {
     return typeof MediaSource !== "undefined" && MediaSource.isTypeSupported(MSE_MIME);
@@ -77,6 +82,7 @@ export class MseSession {
     this.closed = false;
     this.abort = new AbortController();
     const mediaSource = new MediaSource();
+    this.mediaSource = mediaSource;
     const objectUrl = URL.createObjectURL(mediaSource);
     this.objectUrl = objectUrl;
     this.video.src = objectUrl;
@@ -110,31 +116,7 @@ export class MseSession {
     });
     sourceBuffer.addEventListener("error", () => this.hooks.onError("append", undefined));
 
-    if (typeof this.video.requestVideoFrameCallback === "function") {
-      const tick = (_now: number, metadata: { presentedFrames: number }): void => {
-        if (this.closed) return;
-        this.presented += 1;
-        if (this.firstFrameMs === null) {
-          this.firstFrameMs = Math.round(performance.now() - this.startedAt);
-          this.hooks.onFirstFrame(this.firstFrameMs);
-        }
-        this.decoded = metadata.presentedFrames;
-        this.video.requestVideoFrameCallback(tick);
-      };
-      this.video.requestVideoFrameCallback(tick);
-    } else {
-      this.video.addEventListener(
-        "timeupdate",
-        () => {
-          if (this.firstFrameMs === null && this.video.videoWidth > 0) {
-            this.firstFrameMs = Math.round(performance.now() - this.startedAt);
-            this.hooks.onFirstFrame(this.firstFrameMs);
-          }
-          this.presented += 1;
-        },
-        { passive: true },
-      );
-    }
+    this.attachFrameCallbacks();
 
     let response: Response;
     try {
@@ -186,6 +168,58 @@ export class MseSession {
       // The engine sent the bounded segment; the controller refreshes the token and opens
       // the next segment (continuous playback without a second stream object).
       this.hooks.onSegmentEnd();
+    }
+  }
+
+  /**
+   * Element-driven attachment (C08-R10): the controller may be handed a new `<video>` when
+   * Vue re-creates the node. Keep the MediaSource/session and re-attach the existing source
+   * to the current element instead of tearing the session down.
+   */
+  rebind(video: HTMLVideoElement): void {
+    if (this.closed || this.video === video) return;
+    const previous = this.video;
+    this.frameGeneration += 1;
+    previous.pause();
+    previous.removeAttribute("src");
+    previous.load();
+    this.video = video;
+    if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
+    if (this.mediaSource) {
+      this.objectUrl = URL.createObjectURL(this.mediaSource);
+      video.src = this.objectUrl;
+    }
+    this.attachFrameCallbacks();
+    void video.play().catch(() => undefined);
+  }
+
+  private attachFrameCallbacks(): void {
+    const generation = ++this.frameGeneration;
+    if (typeof this.video.requestVideoFrameCallback === "function") {
+      const tick = (_now: number, metadata: { presentedFrames: number }): void => {
+        if (this.closed || generation !== this.frameGeneration) return;
+        this.presented += 1;
+        if (this.firstFrameMs === null) {
+          this.firstFrameMs = Math.round(performance.now() - this.startedAt);
+          this.hooks.onFirstFrame(this.firstFrameMs);
+        }
+        this.decoded = metadata.presentedFrames;
+        this.video.requestVideoFrameCallback(tick);
+      };
+      this.video.requestVideoFrameCallback(tick);
+    } else {
+      this.video.addEventListener(
+        "timeupdate",
+        () => {
+          if (generation !== this.frameGeneration) return;
+          if (this.firstFrameMs === null && this.video.videoWidth > 0) {
+            this.firstFrameMs = Math.round(performance.now() - this.startedAt);
+            this.hooks.onFirstFrame(this.firstFrameMs);
+          }
+          this.presented += 1;
+        },
+        { passive: true },
+      );
     }
   }
 

@@ -1046,7 +1046,22 @@ async function main() {
       maxVideoWidth: tile.maxVideoWidth,
       maxVideoHeight: tile.maxVideoHeight,
       transport: tile.transport,
+      videoConnected: tile.videoConnected,
+      videoDomIndex: tile.videoDomIndex,
     })),
+    videoDom: await cdp
+      .evaluate(`(() => {
+        const videos = [...document.querySelectorAll('video')];
+        return videos.map((video, index) => ({
+          index,
+          connected: video.isConnected,
+          paused: video.paused,
+          readyState: video.readyState,
+          parent: video.closest('[data-testid]')?.getAttribute('data-testid') ?? null,
+        }));
+      })()`)
+      .catch(() => []),
+    blockers: await cdp.evaluate("window.__CAMDECK_E2E_BLOCKERS__ ?? null").catch(() => null),
   };
   writeEvidence("22_simultaneous_liveness.json", evidence.simultaneousLiveness);
   check(

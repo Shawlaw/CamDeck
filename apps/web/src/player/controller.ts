@@ -51,6 +51,8 @@ export type TileDiagnostics = {
   /** MSE session launches and MSE-class failures (fallback proof: attempted then failed). */
   mseAttempts: number;
   mseFailures: number;
+  videoConnected: boolean;
+  videoDomIndex: number;
   capabilityExpiresAtMs: number | null;
 };
 
@@ -112,6 +114,8 @@ export class TileController {
   private mseAttempts = 0;
   private mseFailures = 0;
   private firstFrameTimer: ReturnType<typeof setTimeout> | null = null;
+  private video!: HTMLVideoElement;
+  private rtcStream: MediaStream | null = null;
   private reconnectAttempts = 0;
   private lastOrigin: string | null = null;
   private capabilityExpiresAtMs: number | null = null;
@@ -121,6 +125,7 @@ export class TileController {
   private audioState: "muted" | "playing" | "unavailable" = "muted";
 
   constructor(private readonly options: ControllerOptions) {
+    this.video = options.video;
     this.muted = options.muted;
     this.syncDiagnostics();
   }
@@ -153,12 +158,14 @@ export class TileController {
       lastError: this.lastError,
       segmentEnds: this.segmentEnds,
       opens: this.opens,
-      videoWidth: this.options.video.videoWidth,
-      videoHeight: this.options.video.videoHeight,
+      videoWidth: this.video.videoWidth,
+      videoHeight: this.video.videoHeight,
       maxVideoWidth: this.maxVideoWidth,
       maxVideoHeight: this.maxVideoHeight,
       mseAttempts: this.mseAttempts,
       mseFailures: this.mseFailures,
+      videoConnected: this.video.isConnected,
+      videoDomIndex: Array.from(document.querySelectorAll("video")).indexOf(this.video),
       capabilityExpiresAtMs: this.capabilityExpiresAtMs,
     };
   }
@@ -180,6 +187,23 @@ export class TileController {
       clearTimeout(this.firstFrameTimer);
       this.firstFrameTimer = null;
     }
+  }
+
+  /** Re-attaches the live session to a replacement `<video>` node (C08-R10). */
+  rebindVideo(video: HTMLVideoElement): void {
+    if (this.closed || this.video === video) return;
+    const previous = this.video;
+    if (previous.srcObject) previous.srcObject = null;
+    previous.pause();
+    previous.removeAttribute("src");
+    previous.load();
+    this.video = video;
+    if (this.rtcStream) {
+      video.srcObject = this.rtcStream;
+      void video.play().catch(() => undefined);
+    }
+    this.mse?.rebind(video);
+    trace("rebind_video");
   }
 
   async open(): Promise<void> {
@@ -337,7 +361,7 @@ export class TileController {
   private async startMse(token: string): Promise<void> {
     this.mseAttempts += 1;
     this.armFirstFrameWatchdog();
-    const session = new MseSession(this.options.video, {
+    const session = new MseSession(this.video, {
       onFirstFrame: (elapsed) => {
         this.firstFrameMs = elapsed;
         this.update({ phase: "ready", playing: true, firstFrameMs: elapsed });
@@ -366,7 +390,7 @@ export class TileController {
       this.mse = null;
       this.mseAttempts += 1;
       this.armFirstFrameWatchdog();
-      const session = new MseSession(this.options.video, {
+      const session = new MseSession(this.video, {
         onFirstFrame: (elapsed) => {
           this.clearFirstFrameWatchdog();
           if (this.firstFrameMs === null) this.firstFrameMs = elapsed;
@@ -395,8 +419,9 @@ export class TileController {
         void this.onRtcError(stage, status);
       },
       onTrack: (stream) => {
-        this.options.video.srcObject = stream;
-        void this.options.video.play().catch(() => undefined);
+        this.rtcStream = stream;
+        this.video.srcObject = stream;
+        void this.video.play().catch(() => undefined);
         this.update({ phase: "ready", playing: true });
       },
     });
@@ -498,8 +523,8 @@ export class TileController {
         this.maxVideoWidth = Math.max(this.maxVideoWidth, mseStats.width);
         this.maxVideoHeight = Math.max(this.maxVideoHeight, mseStats.height);
       }
-      this.maxVideoWidth = Math.max(this.maxVideoWidth, this.options.video.videoWidth);
-      this.maxVideoHeight = Math.max(this.maxVideoHeight, this.options.video.videoHeight);
+      this.maxVideoWidth = Math.max(this.maxVideoWidth, this.video.videoWidth);
+      this.maxVideoHeight = Math.max(this.maxVideoHeight, this.video.videoHeight);
       this.update({
         frames: this.frames,
         transport: this.transport,
@@ -528,13 +553,13 @@ export class TileController {
       this.maxVideoWidth,
       rtcStats?.videoWidth ?? 0,
       mseStats?.width ?? 0,
-      this.options.video.videoWidth,
+      this.video.videoWidth,
     );
     this.maxVideoHeight = Math.max(
       this.maxVideoHeight,
       rtcStats?.videoHeight ?? 0,
       mseStats?.height ?? 0,
-      this.options.video.videoHeight,
+      this.video.videoHeight,
     );
     const stats: PlayerStats = {
       transport: this.transport,
@@ -542,8 +567,8 @@ export class TileController {
       presentedFrames: this.frames,
       decodedFrames: Math.max(rtcStats?.framesDecoded ?? 0, mseStats?.decodedFrames ?? 0),
       droppedFrames: mseStats?.droppedFrames ?? 0,
-      width: rtcStats?.videoWidth || mseStats?.width || this.options.video.videoWidth || 0,
-      height: rtcStats?.videoHeight || mseStats?.height || this.options.video.videoHeight || 0,
+      width: rtcStats?.videoWidth || mseStats?.width || this.video.videoWidth || 0,
+      height: rtcStats?.videoHeight || mseStats?.height || this.video.videoHeight || 0,
       audioState: this.muted ? "muted" : this.audioState,
       audioEnergy: rtcStats?.audioEnergy ?? 0,
       capabilityExpiresAtMs: this.capabilityExpiresAtMs,

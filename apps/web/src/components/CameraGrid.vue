@@ -43,7 +43,7 @@ const focusedDevice = computed(() =>
     <div v-else class="grid" :class="gridClass" data-testid="camera-grid">
       <CameraTile
         v-for="(tile, index) in store.state.tiles"
-        :key="`${index}-${tile.deviceId ?? 'empty'}`"
+        :key="tile.slot"
         :device="store.slots.value[index] ?? null"
         :tile="tile"
         :index="index"

@@ -66,12 +66,18 @@ function ensurePlayer(): void {
     controller &&
     (controller.isClosed() ||
       props.tile.phase === "error" ||
-      (controllerVideo !== videoEl.value && !controllerVideo?.isConnected) ||
       controller.diagnostics().streamId !== (props.tile.activeStreamId ?? device.id))
   ) {
     // The core may have closed every tile (engine restart / session revoke): drop the
     // dead controller so this tile can open a fresh session with a new capability.
     teardown();
+  }
+  if (controller && controllerVideo !== videoEl.value) {
+    // Same session, new DOM element: re-attach instead of tearing down (C08-R10).
+    if (videoEl.value) {
+      controller.rebindVideo(videoEl.value);
+      controllerVideo = videoEl.value;
+    }
   }
   if (props.tile.phase !== "ready" || controller) return block(`phase_${props.tile.phase}_controller_${Boolean(controller)}`);
   const origin = engineOrigin.value;
@@ -115,6 +121,8 @@ watch(() => props.tile.activeStreamId, ensurePlayer);
 // The DOM element can be replaced by a layout re-render; a controller bound to a detached
 // <video> would never show frames, so rebind it to the live element.
 watch(videoEl, () => {
+  // Only re-attach when the bound node really left the document; a live node must not be
+  // paused/cleared by a spurious rebind.
   if (controllerVideo && !controllerVideo.isConnected) ensurePlayer();
 });
 watch(() => props.device?.id, ensurePlayer);

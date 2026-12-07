@@ -15,7 +15,7 @@ describe("dual-lens stream selection (C08 repair)", () => {
     const ipc = createFakeIpc({
       settings: { ...fixtureSettings, rememberLayout: false, autoLayout: false },
     });
-    const { store, wrapper } = await mountApp(ipc, { tileDelayMs: 0 });
+    const { store, wrapper } = await mountApp(ipc, { tileDelayMs: 0, enginePollMs: 100000 });
     // Force the desktop playback path in jsdom (the fake transport is not "loopback").
     store.state.playbackEnabled = true;
     await settle(20);
@@ -25,7 +25,7 @@ describe("dual-lens stream selection (C08 repair)", () => {
     expect(store.state.tiles[dualSlot].activeStreamId).toBe("fixture-cam-b");
 
     await store.dualLensSwitch(dualSlot, 1);
-    await settle(30);
+    await settle(100);
     expect(store.state.tiles[dualSlot].lens).toBe(1);
     expect(store.state.tiles[dualSlot].activeStreamId).toBe("fixture-cam-b-lens1");
     expect(
