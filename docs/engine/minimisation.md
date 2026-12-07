@@ -9,7 +9,9 @@
   preflight now runs **after** the loopback Host/Origin/Sec-Fetch-Site checks
   (ADR-0004 §5.4.2), and the `rtsps:`/`rtspx:` sources are removed together with the
   insecure TLS dial branch, so the rtsps/rtspx path can no longer disable TLS
-  verification. Every hash/size below is the post-C10b value.
+  verification. Repair round 1 also closes the reachable `#transport=` → WebSocket →
+  upstream `httpx:`/https-IP insecure-client path and removes that insecure client.
+  Every hash/size below is the post-C10b value.
 - Date: 2026-12-07
 - Engine base: `AlexxIT/go2rtc` `e220416fd477324be6d4e85491b1b2903a8bf4ee` (v1.10.0)
 - **DAG deviation (recorded):** C10 was started before C08 by lead decision because its
@@ -40,7 +42,7 @@ the pinned base commit, in this order. Each patch is verified against
 |---|---|---|---:|---|
 | 1 | `01-camdeck.patch` | `c78a8152da678a93654fa2180afbb6cd04c2776024a271faa80f32c2c2d12329` | 156,136 | Xiaomi local/cloud protocol core (MISS/CS2 producer, cloud client, events, timeline, PTZ), split **by file** out of the frozen upstream patch. No content is rewritten. |
 | 2 | `02-compat.patch` | `f8d986377c42016f6b965dae569fcbaaa93b78ee3a7a794c5c793cf20a582563` | 21,507 | Remaining upstream-patch hunks: H.265 RTP, RTSP consumer, node/config/loopback compatibility, C02 tests. Together with 01 this reproduces the C02 binary byte-for-byte. |
-| 3 | `03-security.patch` | `2f0e79a6bdb6a26363f7e58740ce535c18f3fbe5ba9cf99609345b35aeda1987` | 186,661 | New: `internal/camdeck` (HMAC, capability tokens, control API, exact-origin CORS, loopback config validator), endpoint enforcement, removal of config-write/CRUD/exec/URL/RTSP-default/verbose-diagnostics surfaces, pion mDNS wildcard fix, C10b: loopback checks run before the CORS preflight 204, `rtsps:`/`rtspx:` sources and the insecure TLS dial branch removed. |
+| 3 | `03-security.patch` | `c7dae8bc73ed96c8f5a1bd5d80ce2f4220d46a8037d007b4258d546cb4bdd3d3` | 194,437 | New: `internal/camdeck` (HMAC, capability tokens, control API, exact-origin CORS, loopback config validator), endpoint enforcement, removal of config-write/CRUD/exec/URL/RTSP-default/verbose-diagnostics surfaces, pion mDNS wildcard fix, C10b: loopback checks run before the CORS preflight 204, `rtsps:`/`rtspx:` sources and the insecure TLS dial branch removed; repair r1: non-tcp/udp RTSP `#transport=` fragments and the upstream `httpx:`/https-IP insecure HTTP client removed. |
 | 4 | `04-minimal.patch` | `6a4bd0ef28d1e9a5371db5f45789a3a0d9e8ceb3a0f6cef20ebc38329c212275` | 99,413 | Build only the product modules (app/api/streams/rtsp/webrtc/mp4/mjpeg/xiaomi/ffmpeg); drop HLS, WebSocket API, hardware/device capture, third-party camera modules, tunnels; trim ffmpeg to a snapshot helper and MJPEG to `/api/frame.jpeg`. |
 | 5 | `05-integration.patch` | `489a9e6f5b524200fc95db3014a80a3ff4414f79e1ae96038bbd8e3783a6d03c` | 19,438 | `CAMDECK-PIPE/1` stdin bootstrap: session key + in-memory YAML, EOF-required, digest-checked; no config file, path or flag; handshake tests. |
 
@@ -51,14 +53,14 @@ and only falls back to the C02 reference patch with `--reference-patch`.
 Evidence that the patch set is complete and reproducible:
 
 - `10_layer_apply.txt`: all five `git apply --check`/`git apply` exits are 0 on a pristine
-  `e220416` tree; the resulting tree (579 tracked files) is byte-identical (600 files
-  compared, 0 differences) to the development tree;
-- `11_build_a.json` / `12_build_b.json` (re-run by C10b): two independent clean source
-  trees built by the builder produce the **same** binary,
-  `windows/amd64` 13,964,288 B,
-  SHA-256 `2ea4ca87ae69553dabb50b9744dd979ff0e5902dbcf07141d5b8a8c696a4f3f0`
+  `e220416` tree; the resulting tree (579 tracked files + 24 patch-added files = 603 files
+  compared, 0 differences) is byte-identical to the development tree;
+- `11_build_a.json` / `12_build_b.json` (re-run by C10b repair r1): two independent clean
+  source trees built by the builder produce the **same** binary,
+  `windows/amd64` 13,947,904 B,
+  SHA-256 `6542d25ba70350e53ab2e6a8954da056c43b93862f19fe22c051552434bf650e`
   (C10's pre-C10b build was 13,965,312 B / `1e9bc42f…`; the hash changes because the
-  insecure TLS dial branch was removed);
+  insecure TLS dial branch and the HTTP/WebSocket insecure client were removed);
 - with only layers 01+02 applied the build still reproduces the C02 reference binary
   21,406,720 B / SHA-256 `9baef1a3…` exactly.
 
@@ -76,6 +78,7 @@ Evidence that the patch set is complete and reproducible:
 | Stream CRUD `PUT/PATCH/POST/DELETE /api/streams`, `GET /api/streams`, `GET /api/streams.dot`, `GET/PUT /api/preload`, `GET /api/schemes` | 03 | `removed.…` → 404; dynamic stream registration removed (`streams.GetOrPatch` only resolves registered ids) |
 | `POST /api/stream` (unauthenticated publish), `http:`/`https:`/`httpx:`/`tcp:` URL sources | 03 | `removed.POST./api/stream` → 404; startup config with `http://`/`tcp://` source exits 2 (`pipe-refused.http-source`, `pipe-refused.tcp-source`) |
 | `rtsps:`, `rtspx:` sources (TLS-wrapping RTSP) and the upstream `tcp.Dial` `InsecureSkipVerify` branch | 03 (C10b) | startup config with either scheme exits 2 (`pipe-refused.rtsps-source`, `pipe-refused.rtspx-source`); the handlers are not registered and `pkg/tcp` only dials plain `rtsp`/`rtmp`; Go tests `TestValidateEngineConfigRejectsDangerousSurfaces` / `TestDialRejectsTLSWrappingSchemes` |
+| RTSP `#transport=` values other than empty/`tcp`/`udp`, and the upstream `httpx:`/https-IP insecure HTTP client | 03 (C10b repair r1) | config with `#transport=wss://…` or `#transport=httpx://…` exits 2 with no listener and no dial (`transport-refused.wss`, `transport-refused.httpx`); the WebSocket transport is not compiled and `pkg/tcp/request.go` has no insecure TLS config (`httpx:` refused explicitly); Go tests `TestValidateEngineConfigRejectsDangerousSurfaces` (`transport-*` cases), `TestDialRejectsNonPlainTransport`, `TestDoRefusesInsecureHTTPX` |
 | `exec:`, `echo:`, `expr:`, `ffmpeg:` sources, the `ffmpeg` API/device/hardware probing, self re-exec daemon mode | 03 (registration) + 04 (build) | `pipe-refused.exec-source` → exit 2; `go list -deps` no longer contains `internal/exec`, `internal/echo`, `internal/expr`, `internal/ffmpeg/{device,hardware}`; snapshot helper runs only an absolute `ffmpeg.bin` |
 | `/api/xiaomi` credential CRUD (login with password/pass-token over HTTP, token delete) and `/api/xiaomi/events*` cloud-clip endpoints | 03 | endpoint inventory; `removed.GET./api/xiaomi`, `removed.GET./api/xiaomi/events` → 404 |
 | HLS (`/api/stream.m3u8`, `/api/hls/*`), MJPEG/ASCII/Y4M streams, RTMP/FLV, ONVIF (`/onvif/*`), homekit, hass, WebTorrent, wyoming, ngrok/pinggy tunnels, hardware capture, WebSocket API (`/api/ws` and the `mse`/`mp4`/`mjpeg`/`hls`/`webrtc` WS handlers) | 04 | `removed.…` → 404 for every route; `go list -deps` no longer contains `internal/hls`, `internal/api/ws`, `gorilla/websocket`, `internal/onvif`, `internal/rtmp`, … |
@@ -85,6 +88,14 @@ Evidence that the patch set is complete and reproducible:
 The config file is never written: `app.PatchConfig` is fail-closed, the CRUD routes are
 gone, and the engine's working directory stays empty in the negative matrix
 (`config.not-written`). Xiaomi pass tokens exist in the in-memory YAML only.
+
+Accepted TLS residual (recorded, not over-claimed): the Xiaomi local protocol's
+PSK-only DTLS handshake (`pkg/tutk/dtls`, compiled through the product `xiaomi:` path)
+sets `InsecureSkipVerify`/`InsecureSkipVerifyHello` because there is no X.509
+certificate to verify; the peer is authenticated by the configured pass-token PSK. It
+is not reachable from request data or source text and is unchanged by C10b. All
+certificate-based TLS paths (`pkg/tcp.Dial`, `pkg/tcp.Do`, the removed WebSocket
+transport) no longer contain any `InsecureSkipVerify` option.
 
 ### 2.2 Kept (each with a positive test)
 
@@ -212,8 +223,8 @@ signalling, candidate and socket state, as C02 did. Browser decode remains C03/C
 
 | Metric | C02 reference (single patch) | C10 minimal (layers 01–05) | Delta |
 |---|---:|---:|---:|
-| `go list -deps .` packages | **494** | **370** | **−124** |
-| Windows/amd64 binary | 21,406,720 B | **13,964,288 B** | **−7,442,432 B (−34.77 %)** |
+| `go list -deps .` packages | **494** | **369** | **−125** |
+| Windows/amd64 binary | 21,406,720 B | **13,947,904 B** | **−7,458,816 B (−34.84 %)** |
 | HTTP endpoints registered (source inventory) | **51** (upstream) | **8** | **47 upstream routes removed**; the final 8 = 4 upstream media routes kept (`/api/stream.mp4`, `/api/frame.mp4`, `/api/frame.jpeg`, `/api/webrtc`) + 3 new Xiaomi control routes + `/control/health` |
 | Default listeners | API `:1984`, RTSP `:8554`, WebRTC `:8555`, wildcard mDNS UDP | API: configured loopback only; RTSP: **disabled by default**; WebRTC: loopback ephemeral mux; no wildcard UDP | no unauthenticated network listener |
 | Flags | build-identical (2 clean builds) | build-identical (2 clean builds) | reproducible |
@@ -237,7 +248,7 @@ the hardening build):
 CGO_ENABLED=0 GOTOOLCHAIN=local go test -count=1 ./internal/camdeck/... ./internal/api/... \
   ./internal/streams/... ./internal/mp4/... ./internal/mjpeg/... ./internal/webrtc/... \
   ./internal/ffmpeg/... ./internal/rtsp/... ./internal/xiaomi/... ./internal/app/... \
-  ./pkg/webrtc/... ./pkg/tcp/...
+  ./pkg/webrtc/... ./pkg/tcp/... ./pkg/rtsp/...
 exit 0
 ```
 
@@ -250,22 +261,26 @@ on this host; CI must run it on Linux.
 
 ### 7.2 Negative matrix (`engine/tests/negative_matrix.py`)
 
-**104 checks, 0 failed, exit code 0** on the layered build
+**106 checks, 0 failed, exit code 0** on the layered build
 (`20_negative/20_negative_matrix.json`). It covers: 18 bootstrap/pipe/config refusals
 (exit 2, no listener, no file, no key in stderr; incl. `rtsps`/`rtspx`/`tcp` sources and
-a truncated body); 44 removed endpoints → 404; 7 unauthenticated media/signalling
-endpoints → 401; 4 invalid token classes → 401; 5 scope violations → 403; 4 kept
-endpoints pass the gate with a valid token; 3 URL-shaped unregistered stream ids → 404
-(no dynamic registration); method gating → 405; 5 control API checks (signed 200 + proof,
-unsigned/stale/wrong Host 401, POST 405); 5 Host/Origin/Sec-Fetch-Site refusals → 403;
-5 CORS/preflight checks: valid preflight 204 with exact ACAO + `Vary: Origin` + ACAM +
-ACAH + max-age, foreign-Host preflight **403**, cross-site preflight **403**,
-foreign-origin preflight 403, exact-origin GET keeps ACAO + Vary
-(`20_negative/12_cors_matrix.json`); config-not-written; idle socket inventory (loopback
-only, no `:8554`). Regression control: the same matrix run against the pre-C10b binary
-(`1e9bc42f…`) fails exactly the four new checks (both preflights return 204 with the
-exact ACAO; `rtsps`/`rtspx` configs are accepted and the engine starts) —
-`22_negative_old_binary/20_negative_matrix.json`, 4 failed.
+a truncated body); 2 RTSP `#transport=` refusals (config with `#transport=wss://…` or
+`#transport=httpx://…` → exit 2, no listener, **no TCP dial to the transport target**;
+`20_negative/13_transport_refusals.json`); 44 removed endpoints → 404; 7 unauthenticated
+media/signalling endpoints → 401; 4 invalid token classes → 401; 5 scope violations →
+403; 4 kept endpoints pass the gate with a valid token; 3 URL-shaped unregistered stream
+ids → 404 (no dynamic registration); method gating → 405; 5 control API checks (signed
+200 + proof, unsigned/stale/wrong Host 401, POST 405); 5 Host/Origin/Sec-Fetch-Site
+refusals → 403; 5 CORS/preflight checks: valid preflight 204 with exact ACAO +
+`Vary: Origin` + ACAM + ACAH + max-age, foreign-Host preflight **403**, cross-site
+preflight **403**, foreign-origin preflight 403, exact-origin GET keeps ACAO + Vary
+(`20_negative/12_cors_matrix.json`); config-not-written (the main config also carries a
+valid `#transport=tcp` stream, so the transport restriction does not over-block); idle
+socket inventory (loopback only, no `:8554`). Regression control: the same matrix run
+against the pre-C10b binary (`1e9bc42f…`) fails exactly the six C10b checks (both
+preflights return 204 with the exact ACAO; `rtsps`/`rtspx` configs and
+`#transport=wss`/`#transport=httpx` configs are accepted and the old engine starts) —
+`22_negative_old_binary/20_negative_matrix.json`, 6 failed.
 
 ### 7.3 Synthetic media matrix (`engine/tests/media_matrix.py`)
 
@@ -344,8 +359,8 @@ the lifecycle tests encode the same contract (`crates/security`, `crates/engine`
    equivalent); the engine accepts both but rejects two different tokens;
 6. **rebuild against the C10b engine hash** (C10b was built in parallel with C08):
    `engine/patches/03-security.patch` and `engine/upstream.lock.toml` changed, the
-   windows/amd64 binary is now 13,964,288 B /
-   `2ea4ca87ae69553dabb50b9744dd979ff0e5902dbcf07141d5b8a8c696a4f3f0`, and a stale C10
+   windows/amd64 binary is now 13,947,904 B /
+   `6542d25ba70350e53ab2e6a8954da056c43b93862f19fe22c051552434bf650e`, and a stale C10
    binary (13,965,312 B / `1e9bc42f…`) must not be used as evidence. The preflight
    order change is behaviour-visible only for invalid preflights (now 403 instead of
    204); a valid pinned-origin preflight still returns 204 with the same headers.

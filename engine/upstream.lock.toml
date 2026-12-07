@@ -228,9 +228,9 @@ concern = "pinned-base compatibility hunks of the frozen upstream patch (h265 RT
 
 [engine.patch.layers.files."03-security"]
 path = "engine/patches/03-security.patch"
-sha256 = "2f0e79a6bdb6a26363f7e58740ce535c18f3fbe5ba9cf99609345b35aeda1987"
-bytes = 186661
-concern = "C05 token/HMAC/PIPE-side crypto, C04 exact-origin CORS+preflight with the loopback Host/Origin/Sec-Fetch-Site checks running before the 204 short-circuit, removal of config-write/CRUD, exec/URL sources, rtsps/rtspx TLS-wrapping sources (TLS verification is never disabled), RTSP default, verbose diagnostics; pion mDNS wildcard fix"
+sha256 = "c7dae8bc73ed96c8f5a1bd5d80ce2f4220d46a8037d007b4258d546cb4bdd3d3"
+bytes = 194437
+concern = "C05 token/HMAC/PIPE-side crypto, C04 exact-origin CORS+preflight with the loopback Host/Origin/Sec-Fetch-Site checks running before the 204 short-circuit, removal of config-write/CRUD, exec/URL sources, rtsps/rtspx TLS-wrapping sources, non-tcp/udp RTSP #transport= fragments and the upstream httpx/https-IP insecure-TLS HTTP client (TLS verification is never disabled), RTSP default, verbose diagnostics; pion mDNS wildcard fix"
 
 [engine.patch.layers.files."04-minimal"]
 path = "engine/patches/04-minimal.patch"
@@ -256,7 +256,7 @@ reproducible_identical = true
 reference_build_size_bytes = 21406720
 reference_build_sha256 = "9baef1a3cd4754f0d09c54c5a0fa0cb552802a22d2c0121b5834f17bb1b0ecc0"
 module_dependencies_before = 494
-module_dependencies_after = 370
+module_dependencies_after = 369
 http_endpoints_before = 51
 http_endpoints_after = 8
 c10_evidence = ".agent-local/evidence/C10/ (gitignored; summary.json + 99_evidence_manifest.json)"
@@ -265,15 +265,15 @@ c10b_evidence = ".agent-local/evidence/C10b/ (gitignored; build/negative/media/v
 [build.minimal.targets."windows/amd64"]
 goos = "windows"
 goarch = "amd64"
-size_bytes = 13964288
-sha256 = "2ea4ca87ae69553dabb50b9744dd979ff0e5902dbcf07141d5b8a8c696a4f3f0"
-size_delta_bytes = -7442432
-size_delta_percent = -34.77
+size_bytes = 13947904
+sha256 = "6542d25ba70350e53ab2e6a8954da056c43b93862f19fe22c051552434bf650e"
+size_delta_bytes = -7458816
+size_delta_percent = -34.84
 runtime_verified = true
-runtime_note = "C10b re-ran the negative matrix (incl. preflight negatives and rtsps/rtspx refusals) and the synthetic media matrix on this build (loopback only)"
+runtime_note = "C10b re-ran the negative matrix (preflight negatives, rtsps/rtspx and non-tcp/udp #transport= refusals) and the synthetic media matrix on this build (loopback only)"
 
 [test.minimal]
-test_command = "CGO_ENABLED=0 GOTOOLCHAIN=local go test -count=1 ./internal/camdeck/... ./internal/api/... ./internal/streams/... ./internal/mp4/... ./internal/mjpeg/... ./internal/webrtc/... ./internal/ffmpeg/... ./internal/rtsp/... ./internal/xiaomi/... ./internal/app/... ./pkg/webrtc/... ./pkg/tcp/..."
+test_command = "CGO_ENABLED=0 GOTOOLCHAIN=local go test -count=1 ./internal/camdeck/... ./internal/api/... ./internal/streams/... ./internal/mp4/... ./internal/mjpeg/... ./internal/webrtc/... ./internal/ffmpeg/... ./internal/rtsp/... ./internal/xiaomi/... ./internal/app/... ./pkg/webrtc/... ./pkg/tcp/... ./pkg/rtsp/..."
 test_exit_code = 0
 vet_command = "go vet ./..."
 vet_exit_code = 1
@@ -283,7 +283,7 @@ race_exit_code = 2
 race_result = "BLOCKED: -race requires cgo, CGO_ENABLED=0 on this host; CI must run -race on Linux"
 
 [c10.observations]
-negative_matrix = "C10b re-run: 104 checks, 0 failed, exit 0 (engine/tests/negative_matrix.py)"
+negative_matrix = "C10b repair r1 re-run: 106 checks, 0 failed, exit 0 (engine/tests/negative_matrix.py)"
 media_matrix = "9 checks, 0 failed, exit 0 (engine/tests/media_matrix.py): h264/h265 MSE PASS, h264/h265/g711 WebRTC PASS, g711 MSE UNSUPPORTED (unchanged), JPEG snapshot PASS"
 sockets = "no wildcard UDP/TCP endpoint while idle or during MSE/WebRTC; 1 loopback host ICE candidate per WebRTC answer"
 pipe_control_token_contract = "CAMDECK-PIPE/1 stdin bootstrap, HMAC-signed /control/health with server proof, c1 capability tokens (401 invalid/expired, 403 scope) implemented and exercised end-to-end"
@@ -291,14 +291,16 @@ cors_contract = "exact-origin ACAO (never *), Vary: Origin, loopback Host/Origin
 c08_revalidation = "C08 must run its E2E against this engine, render api.origin and (if snapshot is required) an absolute ffmpeg.bin, and re-check ports/capability (C10-before-C08 DAG deviation)"
 
 [c10b.hardening]
-task = "C10b follow-up to the C10 high-tier review (branch task/c10b-engine-hardening)"
-recorded_at = "2026-12-07T13:34:48Z"
+task = "C10b follow-up to the C10 high-tier review + repair round 1 (branch task/c10b-engine-hardening)"
+recorded_at = "2026-12-07T14:45:00Z"
 fixes = [
   "middleware order: internal/api/api.go newAPIHandler -> middlewareLoopbackHost(MiddlewareCORS(origin, mux)); an OPTIONS preflight with a foreign Host or Sec-Fetch-Site: cross-site is 403 and never 204 (ADR-0004 5.4.2); valid preflight still 204 with the full exact-origin header set",
   "rtsps:/rtspx: removed from allowedSourceSchemes, their handlers are not registered in internal/rtsp, and pkg/tcp.Dial no longer contains the TLS/InsecureSkipVerify branch: TLS verification is never disabled",
+  "repair r1: validateStreamSource refuses any RTSP #transport= value outside {empty,tcp,udp} (internal/camdeck/config.go); pkg/rtsp/client.go no longer compiles the websocket transport (unsupported transport -> error), so pkg/tcp/websocket is not in the shipped dep graph; pkg/tcp/request.go no longer contains the insecureConfig/InsecureSkipVerify/secureKey paths and refuses httpx: explicitly (all https uses the trust store + ServerName)",
 ]
-tests = "Go: internal/api/cors_order_test.go, internal/camdeck/config_test.go (rtsps/rtspx refused), pkg/tcp/dial_test.go (TLS-wrapping schemes refused); process: negative_matrix.py pipe-refused.{rtsps,rtspx,tcp}-source, pipe-refused.truncated-body, cors.preflight-{foreign-host,cross-site}"
-regression_control = "the same negative matrix against the pre-C10b binary (1e9bc42f...) fails exactly the four new checks: cors.preflight-foreign-host and -cross-site return 204 + ACAO, and rtsps/rtspx configs are accepted (the old engine starts instead of refusing with exit 2)"
+tests = "Go: internal/api/cors_order_test.go, internal/camdeck/config_test.go (rtsps/rtspx + #transport= refusals), pkg/tcp/dial_test.go (TLS-wrapping schemes), pkg/tcp/request_test.go (httpx refused), pkg/rtsp/transport_test.go (non-plain transport refused); process: negative_matrix.py pipe-refused.{rtsps,rtspx,tcp}-source, pipe-refused.truncated-body, transport-refused.{wss,httpx} (exit 2, no listener, no dial), cors.preflight-{foreign-host,cross-site}"
+regression_control = "the same negative matrix against the pre-C10b binary (1e9bc42f...) fails exactly the six C10b checks: cors.preflight-foreign-host and -cross-site return 204 + ACAO, rtsps/rtspx configs and RTSP #transport=wss/httpx configs are accepted (the old engine starts instead of refusing with exit 2)"
+accepted_residual = "pkg/tutk/dtls (Xiaomi MISS local protocol, compiled via the product Xiaomi path) sets InsecureSkipVerify/InsecureSkipVerifyHello for a PSK-only DTLS handshake; there is no X.509 certificate to verify and the peer is authenticated by the configured pass-token PSK. It is not reachable from request or source data and is unchanged by C10b; recorded so the TLS invariant is not over-claimed."
 reference_patch_still_reproduces = "21406720 B / 9baef1a3cd4754f0d09c54c5a0fa0cb552802a22d2c0121b5834f17bb1b0ecc0 (C02 baseline.exe)"
 
 

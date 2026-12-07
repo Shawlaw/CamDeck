@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -111,6 +112,65 @@ def spawn_engine_expect_refusal(matrix: Matrix, binary: Path, workdir: Path,
         ok)
 
 
+def spawn_engine_expect_transport_refusal(matrix: Matrix, binary: Path, workdir: Path,
+                                          case: str, frame: bytes, port: int,
+                                          key: bytes, listener) -> None:
+    """An RTSP `#transport=` that selects the WebSocket/insecure-TLS client must be
+    refused at config validation: exit 2, no API listener, and no TCP dial to the
+    transport target (the listener must never accept)."""
+    case_dir = workdir / f"transport-{case}"
+    case_dir.mkdir(parents=True, exist_ok=True)
+    process = subprocess.Popen(
+        [str(binary)], cwd=str(case_dir), stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        try:
+            process.stdin.write(frame)
+            process.stdin.flush()
+        except BrokenPipeError:
+            pass
+        process.stdin.close()
+        try:
+            _, stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            _, stderr = process.communicate(timeout=5)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+
+    stderr_text = (stderr or b"").decode(errors="replace")
+    client_dial = False
+    try:
+        listener.settimeout(0.3)
+        conn, _ = listener.accept()
+        client_dial = True
+        conn.close()
+    except OSError:
+        client_dial = False
+    listening = False
+    try:
+        with socket.create_connection(("127.0.0.1", port), 0.2):
+            listening = True
+    except OSError:
+        listening = False
+
+    key_b64 = H.base64.urlsafe_b64encode(key).rstrip(b"=").decode()
+    leaks_secret = key_b64 in stderr_text
+    cwd_files = [path.name for path in case_dir.iterdir()]
+    ok = (process.returncode == 2 and not listening and not client_dial
+          and not leaks_secret and cwd_files == [])
+    matrix.check(
+        f"transport-refused.{case}",
+        "RTSP #transport= cannot reach the WebSocket/insecure-TLS client",
+        "exit==2, no listener, no dial to the transport target, no key in stderr",
+        {"exit_code": process.returncode, "listening": listening,
+         "client_dial": client_dial, "stderr": stderr_text.strip()[:300],
+         "cwd_files": cwd_files, "key_in_stderr": leaks_secret},
+        ok)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", type=Path, required=True,
@@ -141,6 +201,7 @@ log:
   level: warn
 streams:
   front_door: "rtsp://127.0.0.1:1/offline#backchannel=0"
+  tcp_pull: "rtsp://127.0.0.1:1/offline#transport=tcp"
   sd_card: "xiaomi://12345:cn@192.168.1.50?did=999&model=chuangmi.camera.1"
 xiaomi:
   "12345": "synthetic-placeholder-token"
@@ -201,6 +262,37 @@ xiaomi:
                           [check for check in matrix.checks
                            if check["id"].startswith("pipe-refused.")],
                           "CAMDECK-PIPE/1 and config bootstrap refusals")
+
+    # ---- 1b. RTSP #transport= must not reach the WebSocket/insecure-TLS client -----
+    # A stream source is supervisor-trusted text, but it is still validated fail-closed:
+    # `#transport=wss://...`/`#transport=httpx://...` used to be passed to the upstream
+    # websocket client and its generic HTTP client, which could disable TLS verification
+    # (C10b repair). The engine must refuse the config before any dial.
+    dial_port = H.free_port()
+    transport_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    transport_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    transport_listener.bind(("127.0.0.1", dial_port))
+    transport_listener.listen(4)
+    try:
+        for case, target in [
+            ("wss", f"wss://127.0.0.1:{dial_port}/ws"),
+            ("httpx", f"httpx://127.0.0.1:{dial_port}"),
+        ]:
+            transport_config = (
+                "api:\n  listen: \"127.0.0.1:4711\"\nstreams:\n"
+                f"  pwn: \"rtsp://127.0.0.1:1/x#transport={target}\"\n"
+            ).encode()
+            spawn_engine_expect_transport_refusal(
+                matrix, args.engine, workdir, case,
+                H.encode_handshake(key, transport_config), refusal_port, key,
+                transport_listener)
+        matrix.evidence.write(
+            "13_transport_refusals.json",
+            [check for check in matrix.checks
+             if check["id"].startswith("transport-refused.")],
+            "RTSP #transport= WebSocket/httpx refusals (no dial)")
+    finally:
+        transport_listener.close()
 
     # ---- 2. start the engine ---------------------------------------------------
     engine = H.Engine(args.engine, key, config, engine_dir)

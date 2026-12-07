@@ -2,10 +2,11 @@
 
 - Task: C10, branch `task/c10-engine-min`, engine base `e220416` (go2rtc v1.10.0);
   C10b hardening follow-up on branch `task/c10b-engine-hardening` (preflight order,
-  `rtsps:`/`rtspx:` removal)
+  `rtsps:`/`rtspx:` removal, RTSP `#transport=` restriction and removal of the
+  upstream insecure-TLS HTTP client)
 - Input list: `docs/upstream/protocol-endpoints.md` §3 (C01 danger list D1–D15)
 - Evidence: `<repo>/.agent-local/evidence/C10/` and `.../C10b/` (gitignored); every
-  removal is backed by a check in `engine/tests/negative_matrix.py` (104 checks, exit 0)
+  removal is backed by a check in `engine/tests/negative_matrix.py` (106 checks, exit 0)
   and every kept surface by `engine/tests/media_matrix.py` (9 checks, exit 0) or a Go
   test in `engine/patches/03-security.patch` / `05-integration.patch`.
 - Scope statement: C10 minimises the **Go engine**. Several D-items are Python/desktop
@@ -42,6 +43,29 @@ branch at all. Process-level refusals: `pipe-refused.rtsps-source`,
 `pipe-refused.rtspx-source` (exit 2); Go tests:
 `TestValidateEngineConfigRejectsDangerousSurfaces`, `TestDialRejectsTLSWrappingSchemes`.
 
+Repair round 1 closes the second reachable path found by the review: an allowed `rtsp:`
+source could carry a `#transport=wss://…`/`#transport=httpx://…` fragment, which reached
+the upstream WebSocket client and the generic HTTP client whose `httpx:`/https-IP
+branches used `InsecureSkipVerify`. Now:
+
+- `validateStreamSource` refuses any RTSP `#transport=` value outside
+  `{empty, tcp, udp}` (`internal/camdeck/config.go`), and the WebSocket transport branch
+  is removed from `pkg/rtsp/client.go`, so `pkg/tcp/websocket` disappears from the shipped
+  dep graph (369 packages);
+- `pkg/tcp/request.go` no longer contains `insecureConfig`/`InsecureSkipVerify`/the
+  `secureKey` context: `httpx:` is refused explicitly and every https request uses the
+  system trust store with a `ServerName` check;
+- process-level refusals `transport-refused.wss` and `transport-refused.httpx` prove
+  exit 2, no listener and **no dial**; Go tests `TestDialRejectsNonPlainTransport` and
+  `TestDoRefusesInsecureHTTPX`.
+
+Accepted residual (recorded, not over-claimed): the Xiaomi local protocol's PSK-only
+DTLS (`pkg/tutk/dtls`, reached only through the product `xiaomi:` path) sets
+`InsecureSkipVerify`/`InsecureSkipVerifyHello`; there is no X.509 certificate to verify
+and the peer is authenticated by the configured pass-token PSK. It is not reachable from
+request data or source text and is unchanged by C10b. No certificate-based TLS path in
+the shipped engine retains an `InsecureSkipVerify` option.
+
 ## Removed engines surface (negative-test index)
 
 Every row below fails if reintroduced; the check id is in
@@ -56,6 +80,7 @@ Every row below fails if reintroduced; the check id is in
 | ONVIF/homekit/hass/tuya/wyze/dvrip/v4l2/alsa/ngrok/pinggy | `removed.…` |
 | `/api/xiaomi` (login/token CRUD) and `/api/xiaomi/events*` | `removed.…` |
 | `exec:`/`http:`/`tcp:`/`rtsps:`/`rtspx:` sources, non-loopback listeners, wildcard CORS, STUN/TURN, verbose log, relative ffmpeg, oversize/truncated/trailing handshake | `pipe-refused.{exec,http,tcp,rtsps,rtspx}-source`, `pipe-refused.{wildcard-api,wildcard-origin,external-stun,verbose-log,relative-ffmpeg,oversize-config}`, `pipe-refused.{empty-stdin,wrong-version,bad-digest,trailing-data,truncated-body}` → exit 2 |
+| RTSP `#transport=` selecting WebSocket/httpx (insecure-TLS client) | `transport-refused.{wss,httpx}` → exit 2, no listener, no dial |
 | Unauthenticated media/signalling | `unauth.*` → 401 |
 | Invalid/expired/foreign token | `token.*` → 401 |
 | Wrong stream/op | `scope.*` → 403 |

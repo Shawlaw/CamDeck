@@ -1222,10 +1222,10 @@ index 00000000..f6d730a3
 +}
 diff --git a/internal/camdeck/config.go b/internal/camdeck/config.go
 new file mode 100644
-index 00000000..7be961e5
+index 00000000..f59bd389
 --- /dev/null
 +++ b/internal/camdeck/config.go
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,424 @@
 +package camdeck
 +
 +import (
@@ -1376,6 +1376,37 @@ index 00000000..7be961e5
 +	if strings.Contains(source, "{input}") {
 +		// `{input}` templates are the upstream hass/hass-style dynamic substitution.
 +		return fmt.Errorf("camdeck: streams.%s must not use source templates", stream)
++	}
++	if scheme == "rtsp" {
++		if err := validateTransportFragment(stream, source); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// validateTransportFragment refuses any RTSP `#transport=` value outside the plain RTSP
++// transports. The upstream `#transport=` fragment selects the RTSP client transport
++// (`internal/rtsp` passes it to `pkg/rtsp.Conn`); values such as `wss://...` used to
++// reach the generic HTTP/WebSocket client, whose upstream insecure-TLS options could be
++// selected by `httpx:` or by an https URL with an IP-literal host. That contradicted the
++// SECURITY invariant "TLS verification is never disabled", so only the empty value,
++// `tcp` and `udp` are accepted (C10b repair).
++func validateTransportFragment(stream, source string) error {
++	_, fragment, found := strings.Cut(source, "#")
++	if !found {
++		return nil
++	}
++	values, err := url.ParseQuery(fragment)
++	if err != nil {
++		return fmt.Errorf("camdeck: streams.%s has a malformed source fragment", stream)
++	}
++	for _, transport := range values["transport"] {
++		switch transport {
++		case "", "tcp", "udp":
++		default:
++			return fmt.Errorf("camdeck: streams.%s uses a forbidden transport %q", stream, transport)
++		}
 +	}
 +	return nil
 +}
@@ -1621,10 +1652,10 @@ index 00000000..7be961e5
 +}
 diff --git a/internal/camdeck/config_test.go b/internal/camdeck/config_test.go
 new file mode 100644
-index 00000000..24826dfa
+index 00000000..cdf84e6d
 --- /dev/null
 +++ b/internal/camdeck/config_test.go
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,145 @@
 +package camdeck
 +
 +import (
@@ -1665,6 +1696,14 @@ index 00000000..24826dfa
 +	if err := ValidateEngineConfig([]byte(
 +		"api:\n  listen: \"127.0.0.1:4711\"\nstreams:\n  h264:\n  h265:\n")); err != nil {
 +		t.Fatalf("publish-only stream rejected: %v", err)
++	}
++	// C10b: the plain RTSP transports and the usual fragment keys stay allowed.
++	if err := ValidateEngineConfig([]byte(
++		"api:\n  listen: \"127.0.0.1:4711\"\nstreams:\n" +
++			"  tcp_pull: \"rtsp://127.0.0.1:1/x#transport=tcp\"\n" +
++			"  udp_pull: \"rtsp://127.0.0.1:1/x#transport=udp\"\n" +
++			"  default: \"rtsp://127.0.0.1:1/x#backchannel=0&media=video\"\n")); err != nil {
++		t.Fatalf("plain RTSP transport fragments rejected: %v", err)
 +	}
 +}
 +
@@ -1730,6 +1769,13 @@ index 00000000..24826dfa
 +		"ffmpeg-extra":    base + "ffmpeg:\n  bin: \"C:\\\\tools\\\\ffmpeg.exe\"\n  timeout: 5\n",
 +		"bad-stream-id":   base + "streams:\n  \"bad id\": \"rtsp://127.0.0.1/x\"\n",
 +		"templated":       base + "streams:\n  x: \"rtsp://127.0.0.1/{input}\"\n",
++		// C10b: the RTSP #transport= fragment may only select the plain RTSP transports;
++		// websocket/httpx values used to reach the insecure-TLS HTTP client.
++		"transport-wss":     base + "streams:\n  x: \"rtsp://127.0.0.1:1/x#transport=wss://127.0.0.1:8443/ws\"\n",
++		"transport-ws":      base + "streams:\n  x: \"rtsp://127.0.0.1:1/x#transport=ws://127.0.0.1:8443/ws\"\n",
++		"transport-httpx":   base + "streams:\n  x: \"rtsp://127.0.0.1:1/x#transport=httpx://127.0.0.1\"\n",
++		"transport-encoded": base + "streams:\n  x: \"rtsp://127.0.0.1:1/x#transport=wss%3A%2F%2F127.0.0.1%3A8443%2Fws\"\n",
++		"transport-unknown": base + "streams:\n  x: \"rtsp://127.0.0.1:1/x#transport=rtsp\"\n",
 +	}
 +	for name, config := range cases {
 +		if err := ValidateEngineConfig([]byte(config)); err == nil {
@@ -5717,6 +5763,63 @@ index 8e915ae1..fa34842c 100644
  	}
  
  	for _, m := range modules {
+diff --git a/pkg/rtsp/client.go b/pkg/rtsp/client.go
+index 92adaaa6..aaa9583b 100644
+--- a/pkg/rtsp/client.go
++++ b/pkg/rtsp/client.go
+@@ -12,8 +12,6 @@ import (
+ 	"sync"
+ 	"time"
+ 
+-	"github.com/AlexxIT/go2rtc/pkg/tcp/websocket"
+-
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+ 	"github.com/AlexxIT/go2rtc/pkg/tcp"
+ )
+@@ -55,8 +53,11 @@ func (c *Conn) Dial() (err error) {
+ 			c.Protocol = "rtsp+udp"
+ 		}
+ 	default:
+-		conn, err = websocket.Dial(c.Transport)
+-		c.Protocol = "ws"
++		// RTSP over WebSocket (an upstream transport for a few cameras) is not part of the
++		// minimal engine: it was the only path that reached the generic insecure-TLS HTTP
++		// client, and the config validator only allows tcp/udp transport fragments. Fail
++		// closed here as well so the websocket client is not even compiled in (C10b).
++		err = fmt.Errorf("rtsp: unsupported transport %q", c.Transport)
+ 	}
+ 	if err != nil {
+ 		return
+diff --git a/pkg/rtsp/transport_test.go b/pkg/rtsp/transport_test.go
+new file mode 100644
+index 00000000..7db87e46
+--- /dev/null
++++ b/pkg/rtsp/transport_test.go
+@@ -0,0 +1,24 @@
++package rtsp
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++// C10b: the RTSP client no longer compiles the WebSocket transport (the only path that
++// reached the upstream insecure-TLS HTTP client). The config validator refuses such
++// transport fragments before start; this pins the defence-in-depth branch.
++func TestDialRejectsNonPlainTransport(t *testing.T) {
++	for _, transport := range []string{
++		"wss://127.0.0.1:8443/ws",
++		"ws://127.0.0.1:8443/ws",
++		"httpx://127.0.0.1",
++	} {
++		conn := NewClient("rtsp://127.0.0.1:1/x")
++		conn.Transport = transport
++
++		err := conn.Dial()
++		require.ErrorContains(t, err, "unsupported transport", transport)
++	}
++}
 diff --git a/pkg/tcp/dial.go b/pkg/tcp/dial.go
 index f73744ab..888c9856 100644
 --- a/pkg/tcp/dial.go
@@ -5967,6 +6070,108 @@ index 19c6a6b6..a4760d53 100644
 +		t.Fatal("plain rtsp dial did not reach the listener")
 +	}
  }
+diff --git a/pkg/tcp/request.go b/pkg/tcp/request.go
+index f9d8189a..29f05705 100644
+--- a/pkg/tcp/request.go
++++ b/pkg/tcp/request.go
+@@ -12,23 +12,15 @@ import (
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+ )
+ 
+-// Do - http.Client with support Digest Authorization
++// Do - http.Client with support Digest Authorization.
++//
++// TLS verification is never disabled (CamDeck SECURITY invariant). Upstream's `httpx:`
++// scheme ("https to an IP without verification") and its https-to-IP-literal insecure
++// client are removed (C10b): `httpx:` is refused explicitly, and every https request
++// uses the system trust store with a ServerName check.
+ func Do(req *http.Request) (*http.Response, error) {
+-	var secure *tls.Config
+-
+-	switch req.URL.Scheme {
+-	case "httpx":
+-		secure = insecureConfig
+-		req.URL.Scheme = "https"
+-	case "https":
+-		if hostname := req.URL.Hostname(); IsIP(hostname) {
+-			secure = insecureConfig
+-		}
+-	}
+-
+-	if secure != nil {
+-		ctx := context.WithValue(req.Context(), secureKey, secure)
+-		req = req.WithContext(ctx)
++	if req.URL.Scheme == "httpx" {
++		return nil, errors.New("tcp: httpx is not supported (TLS verification is never disabled)")
+ 	}
+ 
+ 	if client == nil {
+@@ -49,9 +41,7 @@ func Do(req *http.Request) (*http.Response, error) {
+ 			}
+ 
+ 			var conf *tls.Config
+-			if v, ok := ctx.Value(secureKey).(*tls.Config); ok {
+-				conf = v
+-			} else if host, _, err := net.SplitHostPort(addr); err != nil {
++			if host, _, err := net.SplitHostPort(addr); err != nil {
+ 				conf = &tls.Config{ServerName: addr}
+ 			} else {
+ 				conf = &tls.Config{ServerName: host}
+@@ -138,28 +128,6 @@ var client *http.Client
+ type key string
+ 
+ var connKey = key("conn")
+-var secureKey = key("secure")
+-
+-var insecureConfig = &tls.Config{
+-	InsecureSkipVerify: true,
+-	CipherSuites: []uint16{
+-		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+-		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+-		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305, tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+-		tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+-		tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA, tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+-
+-		// this cipher suites disabled starting from https://tip.golang.org/doc/go1.22
+-		// but cameras can't work without them https://github.com/AlexxIT/go2rtc/issues/1172
+-		tls.TLS_RSA_WITH_AES_128_GCM_SHA256, // insecure
+-		tls.TLS_RSA_WITH_AES_256_GCM_SHA384, // insecure
+-
+-		// older Axis firmware (e.g. M5054 on 6.53.4) supports neither ECDHE
+-		// nor the GCM suites above, only RSA-key-exchange or DHE CBC suites
+-		tls.TLS_RSA_WITH_AES_128_CBC_SHA, // insecure
+-		tls.TLS_RSA_WITH_AES_256_CBC_SHA, // insecure
+-	},
+-}
+ 
+ func WithConn() (context.Context, *net.Conn) {
+ 	pconn := new(net.Conn)
+diff --git a/pkg/tcp/request_test.go b/pkg/tcp/request_test.go
+new file mode 100644
+index 00000000..30ae4968
+--- /dev/null
++++ b/pkg/tcp/request_test.go
+@@ -0,0 +1,20 @@
++package tcp
++
++import (
++	"net/http"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++// C10b: the generic HTTP client must never disable TLS verification. Upstream's
++// `httpx:` scheme ("https to an IP literal without verification") is refused explicitly
++// instead of being downgraded, and the insecure tls.Config is gone.
++func TestDoRefusesInsecureHTTPX(t *testing.T) {
++	request, err := http.NewRequest(http.MethodGet, "httpx://127.0.0.1:1/probe", nil)
++	require.NoError(t, err)
++
++	response, err := Do(request)
++	require.Nil(t, response)
++	require.ErrorContains(t, err, "httpx")
++}
 diff --git a/pkg/webrtc/api.go b/pkg/webrtc/api.go
 index 53b4419f..6e6a39fd 100644
 --- a/pkg/webrtc/api.go
