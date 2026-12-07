@@ -172,6 +172,20 @@ xiaomi:
         "http-source": H.encode_handshake(
             key, b"api:\n  listen: \"127.0.0.1:4711\"\nstreams:\n"
                  b"  pwn: \"http://example.com/stream\"\n"),
+        "tcp-source": H.encode_handshake(
+            key, b"api:\n  listen: \"127.0.0.1:4711\"\nstreams:\n"
+                 b"  pwn: \"tcp://127.0.0.1:1234/stream\"\n"),
+        # TLS-wrapping RTSP schemes are refused: upstream tcp.Dial disabled certificate
+        # verification for rtspx (and rtsps with an IP-literal host), which violates the
+        # CamDeck "TLS verification is never disabled" invariant (C10b).
+        "rtsps-source": H.encode_handshake(
+            key, b"api:\n  listen: \"127.0.0.1:4711\"\nstreams:\n"
+                 b"  pwn: \"rtsps://192.168.1.10:322/stream\"\n"),
+        "rtspx-source": H.encode_handshake(
+            key, b"api:\n  listen: \"127.0.0.1:4711\"\nstreams:\n"
+                 b"  pwn: \"rtspx://192.168.1.10:322/stream\"\n"),
+        # The handshake line announces the full length but the body is truncated.
+        "truncated-body": H.encode_handshake(key, config.encode())[:-5],
         "verbose-log": H.encode_handshake(
             key, b"api:\n  listen: \"127.0.0.1:4711\"\nlog:\n  level: trace\n"),
         "relative-ffmpeg": H.encode_handshake(
@@ -368,28 +382,86 @@ xiaomi:
             matrix.check(f"transport.{name}", "non-loopback/cross-site request blocked",
                          str(expected), status, status == expected)
 
+        # Exact-origin CORS matrix. The loopback Host/Origin/Sec-Fetch-Site middleware
+        # is the outer layer (ADR-0004 5.4.2): it must still run for OPTIONS preflights,
+        # so a foreign Host or a cross-site context is 403 and only a valid preflight is
+        # answered 204 with the full exact-origin header set (C10b fix).
+        cors_cases: dict[str, dict] = {}
+
         status, headers, _ = engine.http(
             "/api/stream.mp4?src=front_door", method="OPTIONS",
             headers={"Origin": app_origin, "Access-Control-Request-Method": "GET",
                      "Access-Control-Request-Headers": "x-camdeck-capability"})
         allowed_headers = headers.get("access-control-allow-headers", "")
+        allow_methods = headers.get("access-control-allow-methods", "")
         preflight_ok = (
             status == 204
             and headers.get("access-control-allow-origin") == app_origin
             and headers.get("vary") == "Origin"
             and "content-type" in allowed_headers.lower()
             and "x-camdeck-capability" in allowed_headers.lower()
+            and "GET" in allow_methods and "POST" in allow_methods
+            and "OPTIONS" in allow_methods
+            and headers.get("access-control-max-age") == "600"
             and headers.get("access-control-allow-origin") != "*")
-        matrix.check("cors.preflight", "preflight answered before handlers", "204 + ACAO exact + Vary + ACAH",
+        cors_cases["valid-preflight"] = {"status": status, "headers": headers}
+        matrix.check("cors.preflight", "preflight answered before handlers", "204 + ACAO exact + Vary + ACAM + ACAH + max-age",
                      {"status": status, "acao": headers.get("access-control-allow-origin"),
-                      "vary": headers.get("vary"), "acah": allowed_headers},
+                      "vary": headers.get("vary"), "acam": allow_methods,
+                      "acah": allowed_headers,
+                      "max_age": headers.get("access-control-max-age")},
                      preflight_ok)
 
-        status, _, _ = engine.http(
+        # A preflight with a foreign Host must be refused by the loopback middleware
+        # before the CORS 204 short-circuit (this was the C10 residual defect).
+        status, headers, _ = engine.http(
+            "/api/stream.mp4?src=front_door", method="OPTIONS",
+            headers={"Origin": app_origin, "Access-Control-Request-Method": "GET",
+                     "Access-Control-Request-Headers": "x-camdeck-capability"},
+            host="evil.example:4711")
+        cors_cases["foreign-host-preflight"] = {"status": status, "headers": headers}
+        matrix.check("cors.preflight-foreign-host",
+                     "foreign-Host preflight refused before the CORS 204 handler",
+                     "403, no CORS grant",
+                     {"status": status, "acao": headers.get("access-control-allow-origin")},
+                     status == 403 and not headers.get("access-control-allow-origin"))
+
+        # A cross-site preflight must be refused for the same reason.
+        status, headers, _ = engine.http(
+            "/api/stream.mp4?src=front_door", method="OPTIONS",
+            headers={"Origin": app_origin, "Access-Control-Request-Method": "GET",
+                     "Access-Control-Request-Headers": "x-camdeck-capability",
+                     "Sec-Fetch-Site": "cross-site"})
+        cors_cases["cross-site-preflight"] = {"status": status, "headers": headers}
+        matrix.check("cors.preflight-cross-site",
+                     "cross-site preflight refused before the CORS 204 handler",
+                     "403, no CORS grant",
+                     {"status": status, "acao": headers.get("access-control-allow-origin")},
+                     status == 403 and not headers.get("access-control-allow-origin"))
+
+        status, headers, _ = engine.http(
             "/api/stream.mp4?src=front_door", method="OPTIONS",
             headers={"Origin": "http://127.0.0.1:9999"})
+        cors_cases["foreign-origin-preflight"] = {"status": status, "headers": headers}
         matrix.check("cors.preflight-foreign-origin", "foreign-origin preflight blocked",
                      "403", status, status == 403)
+
+        # A plain GET from the pinned origin keeps the exact grant on the response.
+        status, headers, _ = engine.http(
+            "/api/stream.mp4?src=front_door",
+            headers={"Origin": app_origin,
+                     "X-CamDeck-Capability": read_token})
+        cors_cases["pinned-origin-get"] = {"status": status, "headers": headers}
+        matrix.check("cors.get-exact-origin",
+                     "GET from the pinned origin carries the exact ACAO + Vary",
+                     "not 403 and ACAO exact + Vary: Origin",
+                     {"status": status, "acao": headers.get("access-control-allow-origin"),
+                      "vary": headers.get("vary")},
+                     status != 403
+                     and headers.get("access-control-allow-origin") == app_origin
+                     and headers.get("vary") == "Origin")
+        matrix.evidence.write("12_cors_matrix.json", cors_cases,
+                              "CORS / preflight matrix incl. the C10b preflight negatives")
 
         # ---- 7. no config file, immutable stream registry, loopback sockets ---
         after_files = H.tree_hash(engine_dir)

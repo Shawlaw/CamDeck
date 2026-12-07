@@ -439,9 +439,11 @@ config-write/CRUD surface). **C10 supersedes that build for shipping purposes:**
   `05-integration`), applied and hash-verified in order by
   `scripts/engine/build_engine.py` (default mode); the frozen upstream patch in
   `engine_patch/` is untouched and still reproducible with `--reference-patch`;
-- minimal build: **13,965,312 B** windows/amd64, SHA-256
-  `1e9bc42f3269786652c13146074038a3d34d79fe7a0c80431e5287eaa40fb83f`, two independent
-  clean builds identical (C02 reference: 21,406,720 B / `9baef1a3…`);
+- minimal build: **13,964,288 B** windows/amd64, SHA-256
+  `2ea4ca87ae69553dabb50b9744dd979ff0e5902dbcf07141d5b8a8c696a4f3f0`, two independent
+  clean builds identical (C02 reference: 21,406,720 B / `9baef1a3…`). The C10 pre-C10b
+  build was 13,965,312 B / `1e9bc42f…`; C10b removed the insecure TLS dial branch, so
+  the hardened hash is the current one;
 - module dep graph 494 → 370 packages; 47 upstream HTTP routes removed; config-write/CRUD,
   `exec:`/URL sources, HLS/WebSocket/ONVIF/homekit/hass/RTMP/hardware/tunnel modules are
   not compiled; `/api/config`, `/api/log`, `/api/restart`, `/api/exit` answer 404;
@@ -449,7 +451,11 @@ config-write/CRUD surface). **C10 supersedes that build for shipping purposes:**
   in-memory YAML); media/signalling require per-stream capability tokens
   (`X-CamDeck-Capability`, 401/403 semantics) and the control API is HMAC-signed
   (`GET /control/health` with a server proof);
-- exact-origin CORS/preflight implements ADR-0004 on the Go side (never `*`);
+- exact-origin CORS/preflight implements ADR-0004 on the Go side (never `*`); C10b runs
+  the loopback Host/Origin/Sec-Fetch-Site checks before the 204 preflight answer, so a
+  foreign-Host or cross-site preflight is 403 (ADR-0004 §5.4.2);
+- C10b also removed the `rtsps:`/`rtspx:` sources and the `pkg/tcp.Dial`
+  `InsecureSkipVerify` branch (TLS verification is never disabled);
 - pion mDNS is disabled and WebRTC binds a loopback UDP mux: **no wildcard UDP sockets,
   loopback-only ICE candidates** (`40_sockets_idle.json`, `41_sockets_media.json`);
 - synthetic matrix re-run on the minimal engine: H.264/H.265 MSE + H.264/H.265/G.711

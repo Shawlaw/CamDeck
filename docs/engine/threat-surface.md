@@ -1,11 +1,13 @@
 # C10 — engine threat surface vs C01 D1–D15 (kept / removed)
 
-- Task: C10, branch `task/c10-engine-min`, engine base `e220416` (go2rtc v1.10.0)
+- Task: C10, branch `task/c10-engine-min`, engine base `e220416` (go2rtc v1.10.0);
+  C10b hardening follow-up on branch `task/c10b-engine-hardening` (preflight order,
+  `rtsps:`/`rtspx:` removal)
 - Input list: `docs/upstream/protocol-endpoints.md` §3 (C01 danger list D1–D15)
-- Evidence: `<repo>/.agent-local/evidence/C10/` (gitignored); every removal is backed by a
-  check in `engine/tests/negative_matrix.py` (97 checks, exit 0) and every kept surface by
-  `engine/tests/media_matrix.py` (9 checks, exit 0) or a Go test in
-  `engine/patches/03-security.patch` / `05-integration.patch`.
+- Evidence: `<repo>/.agent-local/evidence/C10/` and `.../C10b/` (gitignored); every
+  removal is backed by a check in `engine/tests/negative_matrix.py` (104 checks, exit 0)
+  and every kept surface by `engine/tests/media_matrix.py` (9 checks, exit 0) or a Go
+  test in `engine/patches/03-security.patch` / `05-integration.patch`.
 - Scope statement: C10 minimises the **Go engine**. Several D-items are Python/desktop
   server-scope (`server.py`, `docker-compose.yml`) and are **not** claimed as fixed here;
   they stay open for the tasks that port or retire that surface. They are marked
@@ -29,6 +31,17 @@
 | D14 | FFmpeg transcoder stream `ffmpeg:<id>#video=h264` pulls in the ffmpeg module | **FIXED** — the `ffmpeg:` source and `/api/ffmpeg` route are removed, device/hardware probing is not called, and the snapshot helper only runs an absolute `ffmpeg.bin` pinned by the supervisor (no PATH lookup; fails closed when unset). | `pipe-refused.relative-ffmpeg` → exit 2; Go test `TestTranscodeFailsClosedWithoutPinnedBinary`; `go list -deps` has no `internal/ffmpeg/device|hardware` |
 | D15 | `/go2rtc/*` proxy is a general tunnel | not engine (Python `server.py`); the engine's own WebSocket API (`/api/ws` and its `mse`/`mp4`/`mjpeg`/`hls`/`webrtc` handlers) is removed, so there is no general engine tunnel left to forward to. Not claimed as a Python fix. | `removed.GET./api/ws` → 404; `go list -deps` has no `internal/api/ws`/`gorilla/websocket` |
 
+## TLS verification invariant (C10b)
+
+Upstream `pkg/tcp/dial.go` dialled `rtspx://` — and `rtsps://` when the host was an IP
+literal — with `InsecureSkipVerify: true`, and `internal/rtsp` registered producers for
+both schemes. That contradicted the SECURITY invariant "TLS verification is never
+disabled". C10b (patch **03**) removes both schemes from `allowedSourceSchemes`, does not
+register their producers, and reduces `pkg/tcp.Dial` to plain `rtsp`/`rtmp` with no TLS
+branch at all. Process-level refusals: `pipe-refused.rtsps-source`,
+`pipe-refused.rtspx-source` (exit 2); Go tests:
+`TestValidateEngineConfigRejectsDangerousSurfaces`, `TestDialRejectsTLSWrappingSchemes`.
+
 ## Removed engines surface (negative-test index)
 
 Every row below fails if reintroduced; the check id is in
@@ -42,13 +55,13 @@ Every row below fails if reintroduced; the check id is in
 | `/api/stream` publish, HLS/MJPEG/ASCII/Y4M/TS/AAC/FLV, `/api/ws` | `removed.…` |
 | ONVIF/homekit/hass/tuya/wyze/dvrip/v4l2/alsa/ngrok/pinggy | `removed.…` |
 | `/api/xiaomi` (login/token CRUD) and `/api/xiaomi/events*` | `removed.…` |
-| `exec:`/`http:`/`tcp:` sources, non-loopback listeners, wildcard CORS, STUN/TURN, verbose log, relative ffmpeg, oversize/truncated/trailing handshake | `pipe-refused.*` → exit 2 |
+| `exec:`/`http:`/`tcp:`/`rtsps:`/`rtspx:` sources, non-loopback listeners, wildcard CORS, STUN/TURN, verbose log, relative ffmpeg, oversize/truncated/trailing handshake | `pipe-refused.{exec,http,tcp,rtsps,rtspx}-source`, `pipe-refused.{wildcard-api,wildcard-origin,external-stun,verbose-log,relative-ffmpeg,oversize-config}`, `pipe-refused.{empty-stdin,wrong-version,bad-digest,trailing-data,truncated-body}` → exit 2 |
 | Unauthenticated media/signalling | `unauth.*` → 401 |
 | Invalid/expired/foreign token | `token.*` → 401 |
 | Wrong stream/op | `scope.*` → 403 |
 | Dynamic stream registration from a URL | `dynamic.*` → 404 |
 | Non-loopback Host/Origin/cross-site | `transport.*` → 403 |
-| Wildcard CORS/preflight | `cors.*` |
+| Wildcard CORS/preflight; foreign-Host or cross-site preflight | `cors.*` (valid preflight 204; `cors.preflight-foreign-host`, `cors.preflight-cross-site`, `cors.preflight-foreign-origin` → 403) |
 | Config written to disk | `config.not-written` |
 | Wildcard sockets / RTSP default | `sockets.idle-loopback`, `sockets.no-wildcard` |
 

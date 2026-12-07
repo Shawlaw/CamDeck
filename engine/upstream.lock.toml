@@ -206,6 +206,8 @@ linux_race_tests = "BLOCKED (no Linux runtime; Docker Hub unreachable from this 
 # Evidence (gitignored): .agent-local/evidence/C10/ - 10_layer_apply.txt,
 # 11_build_a.json, 12_build_b.json, 20_negative_matrix.json, 21_media_matrix.json,
 # 30_deps_before.txt, 31_deps_after.txt, 40_sockets.json.
+# C10b hardening re-run: .agent-local/evidence/C10b/ - 11_build_a.json, 12_build_b.json,
+# 20_negative/, 21_media/, 30_go_test.txt, 31_go_vet.txt, 13_build_reference.json.
 
 [engine.patch.layers]
 schema_version = 1
@@ -226,9 +228,9 @@ concern = "pinned-base compatibility hunks of the frozen upstream patch (h265 RT
 
 [engine.patch.layers.files."03-security"]
 path = "engine/patches/03-security.patch"
-sha256 = "babb7446cde9a602d0fc970322f0f80eeb62120602de37eeca7a996d238082b9"
-bytes = 172429
-concern = "C05 token/HMAC/PIPE-side crypto, C04 exact-origin CORS+preflight, removal of config-write/CRUD, exec/URL sources, RTSP default, verbose diagnostics; pion mDNS wildcard fix"
+sha256 = "2f0e79a6bdb6a26363f7e58740ce535c18f3fbe5ba9cf99609345b35aeda1987"
+bytes = 186661
+concern = "C05 token/HMAC/PIPE-side crypto, C04 exact-origin CORS+preflight with the loopback Host/Origin/Sec-Fetch-Site checks running before the 204 short-circuit, removal of config-write/CRUD, exec/URL sources, rtsps/rtspx TLS-wrapping sources (TLS verification is never disabled), RTSP default, verbose diagnostics; pion mDNS wildcard fix"
 
 [engine.patch.layers.files."04-minimal"]
 path = "engine/patches/04-minimal.patch"
@@ -247,7 +249,8 @@ builder = "scripts/engine/build_engine.py (layered mode, default)"
 toolchain = "go1.27.4"
 env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
 flags = "go build -trimpath -buildvcs=false -ldflags=-s -w"
-# Filled by the C10 run: two independent clean source trees, same layered input.
+# Filled by the C10 run and re-measured by C10b after the hardening fixes (the C10b
+# binary hash differs from C10 by design: the insecure TLS-dial branch was removed).
 reproducible_builds = 2
 reproducible_identical = true
 reference_build_size_bytes = 21406720
@@ -257,34 +260,46 @@ module_dependencies_after = 370
 http_endpoints_before = 51
 http_endpoints_after = 8
 c10_evidence = ".agent-local/evidence/C10/ (gitignored; summary.json + 99_evidence_manifest.json)"
+c10b_evidence = ".agent-local/evidence/C10b/ (gitignored; build/negative/media/vet provenance for the hardening fixes)"
 
 [build.minimal.targets."windows/amd64"]
 goos = "windows"
 goarch = "amd64"
-size_bytes = 13965312
-sha256 = "1e9bc42f3269786652c13146074038a3d34d79fe7a0c80431e5287eaa40fb83f"
-size_delta_bytes = -7441408
-size_delta_percent = -34.76
+size_bytes = 13964288
+sha256 = "2ea4ca87ae69553dabb50b9744dd979ff0e5902dbcf07141d5b8a8c696a4f3f0"
+size_delta_bytes = -7442432
+size_delta_percent = -34.77
 runtime_verified = true
-runtime_note = "C10 negative matrix + synthetic media matrix on the layered build (loopback only)"
+runtime_note = "C10b re-ran the negative matrix (incl. preflight negatives and rtsps/rtspx refusals) and the synthetic media matrix on this build (loopback only)"
 
 [test.minimal]
-test_command = "CGO_ENABLED=0 GOTOOLCHAIN=local go test -count=1 ./internal/camdeck/... ./internal/api/... ./internal/streams/... ./internal/mp4/... ./internal/mjpeg/... ./internal/webrtc/... ./internal/ffmpeg/... ./internal/rtsp/... ./internal/xiaomi/... ./internal/app/... ./pkg/webrtc/..."
+test_command = "CGO_ENABLED=0 GOTOOLCHAIN=local go test -count=1 ./internal/camdeck/... ./internal/api/... ./internal/streams/... ./internal/mp4/... ./internal/mjpeg/... ./internal/webrtc/... ./internal/ffmpeg/... ./internal/rtsp/... ./internal/xiaomi/... ./internal/app/... ./pkg/webrtc/... ./pkg/tcp/..."
 test_exit_code = 0
 vet_command = "go vet ./..."
 vet_exit_code = 1
-vet_result = "same 8 pre-existing upstream findings as C02 (pkg/bits, pkg/mqtt, pkg/webrtc); no new finding introduced by the layers"
+vet_result = "same 8 pre-existing upstream findings as C02 (pkg/bits, pkg/mqtt, pkg/webrtc); no new finding introduced by the layers or by C10b"
 race_command = "go test -race -count=1 ./internal/camdeck/..."
 race_exit_code = 2
 race_result = "BLOCKED: -race requires cgo, CGO_ENABLED=0 on this host; CI must run -race on Linux"
 
 [c10.observations]
-negative_matrix = "97 checks, 0 failed, exit 0 (engine/tests/negative_matrix.py)"
+negative_matrix = "C10b re-run: 104 checks, 0 failed, exit 0 (engine/tests/negative_matrix.py)"
 media_matrix = "9 checks, 0 failed, exit 0 (engine/tests/media_matrix.py): h264/h265 MSE PASS, h264/h265/g711 WebRTC PASS, g711 MSE UNSUPPORTED (unchanged), JPEG snapshot PASS"
 sockets = "no wildcard UDP/TCP endpoint while idle or during MSE/WebRTC; 1 loopback host ICE candidate per WebRTC answer"
 pipe_control_token_contract = "CAMDECK-PIPE/1 stdin bootstrap, HMAC-signed /control/health with server proof, c1 capability tokens (401 invalid/expired, 403 scope) implemented and exercised end-to-end"
-cors_contract = "exact-origin ACAO (never *), Vary: Origin, OPTIONS->204 before handlers, ACAH Content-Type + X-CamDeck-Capability"
+cors_contract = "exact-origin ACAO (never *), Vary: Origin, loopback Host/Origin/Sec-Fetch-Site checks run BEFORE the OPTIONS->204 preflight short-circuit (foreign Host/cross-site preflight 403), ACAH Content-Type + X-CamDeck-Capability, ACA-Methods GET, POST, OPTIONS, max-age 600"
 c08_revalidation = "C08 must run its E2E against this engine, render api.origin and (if snapshot is required) an absolute ffmpeg.bin, and re-check ports/capability (C10-before-C08 DAG deviation)"
+
+[c10b.hardening]
+task = "C10b follow-up to the C10 high-tier review (branch task/c10b-engine-hardening)"
+recorded_at = "2026-12-07T13:34:48Z"
+fixes = [
+  "middleware order: internal/api/api.go newAPIHandler -> middlewareLoopbackHost(MiddlewareCORS(origin, mux)); an OPTIONS preflight with a foreign Host or Sec-Fetch-Site: cross-site is 403 and never 204 (ADR-0004 5.4.2); valid preflight still 204 with the full exact-origin header set",
+  "rtsps:/rtspx: removed from allowedSourceSchemes, their handlers are not registered in internal/rtsp, and pkg/tcp.Dial no longer contains the TLS/InsecureSkipVerify branch: TLS verification is never disabled",
+]
+tests = "Go: internal/api/cors_order_test.go, internal/camdeck/config_test.go (rtsps/rtspx refused), pkg/tcp/dial_test.go (TLS-wrapping schemes refused); process: negative_matrix.py pipe-refused.{rtsps,rtspx,tcp}-source, pipe-refused.truncated-body, cors.preflight-{foreign-host,cross-site}"
+regression_control = "the same negative matrix against the pre-C10b binary (1e9bc42f...) fails exactly the four new checks: cors.preflight-foreign-host and -cross-site return 204 + ACAO, and rtsps/rtspx configs are accepted (the old engine starts instead of refusing with exit 2)"
+reference_patch_still_reproduces = "21406720 B / 9baef1a3cd4754f0d09c54c5a0fa0cb552802a22d2c0121b5834f17bb1b0ecc0 (C02 baseline.exe)"
 
 
 
