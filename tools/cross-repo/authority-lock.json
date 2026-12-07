@@ -1,0 +1,191 @@
+{
+  "authorities": {
+    "agentloop": {
+      "contract_vendored": {
+        "byte_identical_to_camdeck_vendored": true,
+        "claimed_authority_commit": "6eee93f0e9ffd39a9a78abc711b7e490c4a3c164",
+        "claimed_authority_commit_equals_camdeck_pin": false,
+        "note": "AgentLoop's README cites a different UpstreamSync commit for the same frozen bytes; byte-identity was re-probed file by file, so the two consumers are compatible, but CamDeck keeps its own reviewed pin",
+        "protocol": "issue-task",
+        "sha256sums_sha256": "bdaff671c15819434da84adce211ec20ffad945ab4de9ec4d433c95e3ec61240",
+        "version": "1.0.0"
+      },
+      "default_branch": "main",
+      "license_file_present": true,
+      "license_files": [
+        {
+          "byte_identical_to_upstreamsync_license_at_pin": true,
+          "path": "contracts/issue-task/LICENSE",
+          "repository_level": false,
+          "scope": "vendored-contract-only",
+          "sha256": "d33ae3fcc8017c88b83e43a043eb4bb75808dcd9b3d9a7e6cfeb2ccc217a7a96",
+          "spdx": "MIT"
+        }
+      ],
+      "license_note": "the vendored contract carries an MIT LICENSE (byte-identical to UpstreamSync's LICENSE); AgentLoop's own source and workflows have no repository-level licence, so consuming its workflow needs an owner licensing decision",
+      "license_probed_at_utc": "2026-12-07T17:23:07Z",
+      "license_scope": "vendored-contract-only",
+      "license_spdx": "MIT",
+      "live_execution_default": "disabled",
+      "observed_at_utc": "2026-12-07T16:21:01Z",
+      "observed_head": "f574b1fab681680708dd660de7021f5b2791a876",
+      "observed_head_date_utc": "2026-12-07T10:46:27Z",
+      "observed_head_subject": "Fail closed when test selection is empty or unresolvable (#3)",
+      "releases": [],
+      "repo_api_license": null,
+      "repository": "Shawlaw/AgentLoop",
+      "repository_level_license_file_present": false,
+      "repository_level_license_spdx": null,
+      "reusable_workflow": null,
+      "tags": [],
+      "visibility": "public",
+      "workflows": [
+        {
+          "path": ".github/workflows/contract.yml",
+          "sha256": "b2c7c5a788728c0df7fd03cae7e5cd87085f8674d9f9d4c5606068d470460331",
+          "triggers": [
+            "push",
+            "workflow_dispatch"
+          ],
+          "workflow_call": false
+        },
+        {
+          "path": ".github/workflows/tests.yml",
+          "sha256": "0f94c67f27e065d716ce0b60ea1caa1474e158e27ec6fb3685061ec1fffdc02a",
+          "triggers": [
+            "pull_request",
+            "push",
+            "workflow_dispatch"
+          ],
+          "workflow_call": false
+        }
+      ]
+    },
+    "upstreamsync": {
+      "contract_at_head_byte_identical": true,
+      "contract_at_pin_byte_identical": true,
+      "contract_unchanged_since_pin": true,
+      "default_branch": "main",
+      "installation": {
+        "contract_verify_exit": 0,
+        "contract_version": "1.0.0",
+        "note": "built from the pinned commit in an isolated venv (source install, no published release artifact); the published-artifact dependency stays BLOCKED_DEPENDENCY",
+        "pinned_source_install": true,
+        "version": "0.1.0"
+      },
+      "license_spdx": "MIT",
+      "observed_at_utc": "2026-12-07T16:21:01Z",
+      "observed_head": "ab6ea4adaf01f96483bcb79ffc9cfae384bdbc6c",
+      "observed_head_date_utc": "2026-12-07T09:06:11Z",
+      "observed_head_equals": false,
+      "observed_head_subject": "feat(taskgen): deterministic contract tasks and strict envelope parsing (U04) (#7)",
+      "planned_reusable_workflow": {
+        "milestone": "v1.0.0",
+        "paths": [
+          ".github/workflows/watch.yml",
+          ".github/workflows/scheduler-example.yml"
+        ],
+        "source": "README.md 'Status' milestone table (v1.0.0 = 'reusable workflow plus joint acceptance'); docs/architecture.md only has the U07 file-ownership row"
+      },
+      "published_cli": null,
+      "releases": [],
+      "repository": "Shawlaw/UpstreamSync",
+      "reusable_workflow": null,
+      "tags": [],
+      "visibility": "public",
+      "workflows": [
+        {
+          "path": ".github/workflows/ci.yml",
+          "sha256": "2f672f79f6ddd75b0279b48612b0dfdebcb0e7232bd03a9ceec251df3c0ab1fb",
+          "triggers": [
+            "push",
+            "pull_request",
+            "workflow_dispatch"
+          ],
+          "workflow_call": false
+        }
+      ]
+    }
+  },
+  "blocked_dependencies": [
+    {
+      "id": "BD-UPSTREAMSYNC-REUSABLE-WORKFLOW",
+      "issue": "no workflow_call in .github/workflows/ci.yml at the observed head; milestone v1.0.0",
+      "repository": "Shawlaw/UpstreamSync",
+      "required_artifact": "workflow_call reusable caller workflow (planned .github/workflows/watch.yml)",
+      "unblock_condition": "UpstreamSync publishes a workflow_call reusable workflow on main at a full 40-hex commit SHA, with docs/workflow.md describing its inputs/outputs and permissions; then resolve the commit, record it in tools.lock.toml [reusable_workflows], and install the caller from that SHA"
+    },
+    {
+      "id": "BD-UPSTREAMSYNC-PUBLISHED-CLI",
+      "issue": "no tags and no releases exist; only a source install at the contract commit is possible",
+      "repository": "Shawlaw/UpstreamSync",
+      "required_artifact": "published CLI release (v0.2.0+) plus a tag/release",
+      "unblock_condition": "a tag/release exists whose resolved commit implements scan --apply / ledger / issue writer; resolve the tag to a full SHA, re-vendor if contract bytes changed, and record the tag+commit+artifact hash in the lock and tools.lock.toml"
+    },
+    {
+      "id": "BD-OWNER-ENABLES-ACTIONS",
+      "issue": "Actions is disabled at repository level, so no scheduled/manual caller can run",
+      "repository": "Shawlaw/CamDeck",
+      "required_artifact": "GitHub Actions enabled by the owner, default token read-only",
+      "unblock_condition": "owner follows docs/ci/README.md 'Enable Actions' and opens the enablement PR; no caller workflow may run before that"
+    },
+    {
+      "id": "BD-AGENTLOOP-REUSABLE-WORKFLOW",
+      "issue": "tests.yml/contract.yml are AgentLoop's own CI (no workflow_call); contracts/issue-task/LICENSE is MIT but no repository-level licence covers AgentLoop's source/workflow (repo API license=null)",
+      "repository": "Shawlaw/AgentLoop",
+      "required_artifact": "workflow_call reusable caller workflow plus a repository-level licence decision",
+      "unblock_condition": "AgentLoop publishes a workflow_call reusable workflow at a full 40-hex SHA with a documented input/output contract, and the owner explicitly approves a licence/usage decision for AgentLoop's own source and workflow (only its vendored contract carries MIT today); then pin the SHA and install the caller"
+    },
+    {
+      "id": "BD-REAL-SANDBOX-LOOP-EVIDENCE",
+      "issue": "no owner-authorized sandbox access and live execution is disabled by default",
+      "repository": "Shawlaw/AgentLoop",
+      "required_artifact": "owner-authorized private sandbox repository + real issue-task loop run",
+      "unblock_condition": "owner provides an isolated private sandbox repo and authorizes Actions + a live execution_owner; a dry-run then a controlled real task is dispatched and its run/issue/task-id evidence is recorded; until then E04-E11 stay BLOCKED"
+    }
+  ],
+  "consumer_repository": "Shawlaw/CamDeck",
+  "contract": {
+    "authority_commit": "f9a36ced026acfc596de4193cd2715e1fb7c3f85",
+    "authority_commit_date_utc": "2026-12-07T06:29:48Z",
+    "authority_commit_subject": "feat(github): pinned REST transport and typed paginated client (U02) (#4)",
+    "authority_path": "contracts/issue-task/v1",
+    "authority_repository": "Shawlaw/UpstreamSync",
+    "authority_tree_sha": "ad6252f515da0b1a1d8d717a0d251de217485010",
+    "compatibility": {
+      "min_supported": "1.0.0",
+      "policy": "issue-task-v1-strict",
+      "rationale": "v1 schemas use additionalProperties=false (PROTOCOL.md), so even an additive field needs a negotiated, reviewed re-vendor; breaking changes need a new major directory and a new consumer contract",
+      "revendor_required_on_any_contract_byte_change": true,
+      "version": "1.0.0"
+    },
+    "file_count": 13,
+    "files": {
+      "INTEGRATION.md": "62baddef4535b64a57c0be926125e346a0b567ad2b4105e088543468b185fb75",
+      "PROTOCOL.md": "0f6a0f816dd2713c62c51234141f5817fcb6c216fc60b553ab36f310868e61ea",
+      "REFERENCES.md": "e4149d0a09200c690154586ee78b58d3c806a829a84941b30f4ee04c4e055ecc",
+      "fixtures/state.valid.json": "5a016c8b173001e3a452f20afdcc43bc012710157114bb47de8f399943350b5f",
+      "fixtures/task.invalid.json": "760ff321af994ef9c10391eb4c2ba1dcd39f07dcdb4dc192af9f8d1c6907e3ce",
+      "fixtures/task.valid.json": "832729f709068c3ee52d2fe3df783803dee477ae30153c8c5f01bcbcf0a21fcd",
+      "fixtures/verdict.invalid.json": "3b14b5baab8fbabea5fe817242a9b51f3f4bfe002ac2d3985cd3c5812d24959d",
+      "fixtures/verdict.valid.json": "938caf2ee545fcbb808c762d4b6742f99ff228d4014de5d22bd58b45062c2ea5",
+      "state.schema.json": "3ac7aa90a6f021f3a1cb1c0e573029b12be456c9d11e60985d8083443e601e59",
+      "task.schema.json": "eba55e36140f98013735642577cf50a7d9cb7dbb9c8f1e32a8a6aefbd3b50e5e",
+      "verdict.schema.json": "4e343679d11b36fc64c37cca19c604fc0d3dca7a69738643a296cc5a7da632d4",
+      "verify_contract.py": "eacd06372a324db75f0389f323dc3d60f61329f979c99abbabc551a47c630f31"
+    },
+    "license": {
+      "path": "LICENSE",
+      "sha256": "d33ae3fcc8017c88b83e43a043eb4bb75808dcd9b3d9a7e6cfeb2ccc217a7a96",
+      "spdx": "MIT"
+    },
+    "protocol": "issue-task",
+    "sha256sums_sha256": "bdaff671c15819434da84adce211ec20ffad945ab4de9ec4d433c95e3ec61240",
+    "version": "1.0.0"
+  },
+  "install_authorization": [],
+  "lock_version": 1,
+  "recorded_at_utc": "2026-12-07T16:21:01Z",
+  "recorded_by": "C13 (task/c13-crossrepo)",
+  "schema": "camdeck.cross-repo.authority-lock/v1"
+}

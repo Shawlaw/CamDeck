@@ -3,6 +3,13 @@
 Status: **contract vendored and verified; consumer proven locally in dry-run; real caller
 wiring is `BLOCKED_DEPENDENCY`.**
 
+C13 added the caller-side half of this wiring: the offline authority-lock consumer, the
+caller contracts and the cross-repo policy tests live in
+[`tools/cross-repo/`](../../tools/cross-repo/README.md) and are documented in
+[`docs/integration/cross-repo.md`](../integration/cross-repo.md). The authority state below
+was re-probed read-only on 2026-12-08; UpstreamSync's `main` head moved to `ab6ea4a…` while
+`contracts/issue-task/v1` stayed byte-identical to the reviewed pin `f9a36ced026acfc596de4193cd2715e1fb7c3f85`.
+
 This document is the wiring contract for tasks C11/C13. It records exactly what exists,
 what is missing, how to re-check availability, and the dry-run → owner-authorization →
 enable sequence. Nothing in this file authorizes a merge, a release or a schedule.

@@ -166,6 +166,16 @@ jobs:
         run: python contracts/issue-task/verify_vendored.py
       - name: Verify the authority's independent implementation
         run: python contracts/issue-task/v1/verify_contract.py
+      # C13: the consumer half of the cross-repo wiring. Offline by construction - the
+      # authority state is the committed tools/cross-repo/authority-lock.json fixture and
+      # the vendored bytes are the ones C12 hash-pinned. A missing published authority CLI
+      # is reported as BLOCKED_DEPENDENCY (see docs/integration/cross-repo.md), never as a pass.
+      - name: Cross-repo consumer (offline authority lock)
+        run: python tools/cross-repo/contract_consumer.py --json "${RUNNER_TEMP}/cross-repo/contract-consumer.json"
+      - name: Cross-repo integration policy (no unpinned refs, reviewed re-vendor, blocked callers)
+        run: python tools/cross-repo/integration_policy.py --json "${RUNNER_TEMP}/cross-repo/integration-policy.json"
+      - name: Cross-repo policy tests (tampered fixture, pinned authority commit, caller contracts)
+        run: python -m unittest discover -s tools/cross-repo/tests -v
 
   upstream-sync:
     name: upstream-sync tool tests

@@ -53,6 +53,12 @@ API_ROOT = "https://api.github.com"
 
 # owner/repo@<hex>  (the value is the tag, parsed separately)
 PIN_KEY_RE = re.compile(r"^(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@(?P<sha>[0-9a-f]{40})$")
+# owner/repo/.github/workflows/<name>.yml@<hex>: a reusable workflow, pinned the same way.
+# The path is anchored to .github/workflows so a `src/watch.yml` masquerade is rejected.
+REUSABLE_KEY_RE = re.compile(
+    r"^(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/\.github/workflows/"
+    r"(?P<path>[^@\s]+\.ya?ml)@(?P<sha>[0-9a-f]{40})$"
+)
 USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*[\"']?(?P<uses>[^\s\"'#]+)[\"']?\s*(?:#.*)?$", re.M)
 
 
@@ -94,15 +100,51 @@ def collect_uses(workflow_dir: Path = WORKFLOW_DIR) -> list[dict[str, str]]:
     return found
 
 
-def check_uses(pins: dict[str, str], uses_entries: list[dict[str, str]]) -> list[str]:
+def load_workflow_pins(path: Path = LOCK_FILE) -> dict[str, str]:
+    """Reusable workflows the repository is allowed to call (empty until one is published)."""
+    import tomllib
+
+    with path.open("rb") as handle:
+        data = tomllib.load(handle)
+    table = data.get("reusable_workflows") or {}
+    if not isinstance(table, dict):
+        raise VerifyError(f"{path}: [reusable_workflows] must be a table")
+    pins: dict[str, str] = {}
+    for key, tag in table.items():
+        if not isinstance(tag, str):
+            raise VerifyError(f"{path}: {key!r} tag must be a string")
+        if REUSABLE_KEY_RE.match(key) is None:
+            raise VerifyError(
+                f"{path}: {key!r} is not 'owner/repo/.github/workflows/name.yml@<40-hex sha>'"
+            )
+        pins[key] = tag
+    return pins
+
+
+def check_uses(
+    pins: dict[str, str],
+    workflow_pins: dict[str, str],
+    uses_entries: list[dict[str, str]],
+) -> list[str]:
     problems: list[str] = []
+    used_actions: set[str] = set()
+    used_workflows: set[str] = set()
     for entry in uses_entries:
         ref = entry["uses"]
         where = f"{entry['file']}:{entry['line']}"
         if ref.startswith("./") or ref.startswith("docker://"):
             # Local composite actions are reviewed as source; container actions are not
-            # used by this repository at all.
+            # used by this repository at all (and a reusable workflow is not a container).
             problems.append(f"{where}: unsupported uses reference {ref!r}")
+            continue
+        if REUSABLE_KEY_RE.match(ref):
+            if ref not in workflow_pins:
+                problems.append(
+                    f"{where}: reusable workflow {ref!r} is not recorded in "
+                    "tools.lock.toml [reusable_workflows]"
+                )
+                continue
+            used_workflows.add(ref)
             continue
         name, _, rev = ref.partition("@")
         key = f"{name}@{rev}"
@@ -114,10 +156,19 @@ def check_uses(pins: dict[str, str], uses_entries: list[dict[str, str]]) -> list
             continue
         if key not in pins:
             problems.append(f"{where}: {ref!r} is not recorded in tools.lock.toml")
-    used = {entry["uses"] for entry in uses_entries if "@" in entry["uses"]}
-    unused = sorted(set(pins) - used)
-    if unused:
-        problems.append("tools.lock.toml pins actions not used by any workflow: " + ", ".join(unused))
+            continue
+        used_actions.add(ref)
+    unused_actions = sorted(set(pins) - used_actions)
+    if unused_actions:
+        problems.append(
+            "tools.lock.toml pins actions not used by any workflow: " + ", ".join(unused_actions)
+        )
+    unused_workflows = sorted(set(workflow_pins) - used_workflows)
+    if unused_workflows:
+        problems.append(
+            "tools.lock.toml reusable-workflow pins not used by any workflow: "
+            + ", ".join(unused_workflows)
+        )
     return problems
 
 
@@ -220,6 +271,43 @@ def verify_entry(key: str, tag: str, token: str | None) -> dict[str, object]:
     return record
 
 
+def verify_reusable_entry(key: str, tag: str, token: str | None) -> dict[str, object]:
+    """Resolve a reusable-workflow pin over the network: tag, commit and workflow file.
+
+    The offline ``--workflows-only`` mode can only check shape + lock coverage; a fabricated
+    SHA or a path that does not exist at the pinned commit is caught here.
+    """
+    match = REUSABLE_KEY_RE.match(key)
+    if match is None:
+        raise VerifyError(f"{key!r} is not a reusable-workflow pin")
+    slug, filename, sha = match.group("slug"), match.group("path"), match.group("sha")
+    path = f".github/workflows/{filename}"
+    record: dict[str, object] = {"repository": slug, "path": path, "tag": tag, "sha": sha}
+    commit, ref_kind = api_commit_for_tag(slug, tag, token)
+    record["api_ref_type"] = ref_kind
+    record["api_commit"] = commit
+    record["api_match"] = commit == sha
+    ls_remote = git_ls_remote_commit(slug, tag)
+    record["ls_remote_commit"] = ls_remote
+    record["ls_remote_match"] = ls_remote == sha
+    record["commit_exists"] = _request(f"{API_ROOT}/repos/{slug}/commits/{sha}", token).get("sha") == sha
+    workflow = _request(f"{API_ROOT}/repos/{slug}/contents/{path}?ref={sha}", token)
+    record["workflow_exists"] = (
+        isinstance(workflow, dict) and workflow.get("type") == "file" and workflow.get("path") == path
+    )
+    if not (
+        record["api_match"]
+        and record["ls_remote_match"]
+        and record["commit_exists"]
+        and record["workflow_exists"]
+    ):
+        raise VerifyError(
+            f"{key}: reusable workflow pin could not be proven (tag {tag} -> api {commit}, "
+            f"ls-remote {ls_remote}, workflow_exists={record['workflow_exists']})"
+        )
+    return record
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--lock", type=Path, default=LOCK_FILE)
@@ -239,13 +327,15 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         pins = load_lock(args.lock)
+        workflow_pins = load_workflow_pins(args.lock)
         uses_entries = collect_uses(args.workflows)
     except VerifyError as exc:
         print(f"FAIL {exc}", file=sys.stderr)
         return 2
 
-    problems = check_uses(pins, uses_entries)
+    problems = check_uses(pins, workflow_pins, uses_entries)
     records: list[dict[str, object]] = []
+    workflow_records: list[dict[str, object]] = []
     if problems:
         for problem in problems:
             print(f"FAIL {problem}", file=sys.stderr)
@@ -269,15 +359,31 @@ def main(argv: list[str] | None = None) -> int:
                 f"OK   {record['action']} {tag} = {record['sha']} "
                 f"(api {record['api_commit']}, ls-remote {record['ls_remote_commit']})"
             )
+        for key, tag in sorted(workflow_pins.items()):
+            try:
+                record = verify_reusable_entry(key, tag, token)
+            except VerifyError as exc:
+                problems.append(str(exc))
+                print(f"FAIL {exc}", file=sys.stderr)
+                continue
+            workflow_records.append(record)
+            print(
+                f"OK   reusable {record['repository']}/{record['path']} {tag} = {record['sha']} "
+                f"(api {record['api_commit']}, ls-remote {record['ls_remote_commit']}, "
+                f"workflow_exists={record['workflow_exists']})"
+            )
 
     evidence = {
         "schema": "camdeck.ci.action-pins/v1",
         "lock_file": str(args.lock.relative_to(REPO_ROOT)) if args.lock.is_relative_to(REPO_ROOT) else str(args.lock),
         "workflow_uses": uses_entries,
         "pins": records,
+        "reusable_workflow_pins": workflow_pins,
+        "reusable_workflow_records": workflow_records,
         "problems": problems,
         "verified": not problems,
-        "checked_remotely": bool(records),
+        "checked_remotely": bool(records or workflow_records),
+        "offline_only": args.workflows_only,
     }
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
@@ -287,9 +393,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\nRESULT FAIL: {len(problems)} problem(s)", file=sys.stderr)
         return 1
     if args.workflows_only:
-        print(f"\nRESULT PASS (offline): {len(pins)} pins, {len(uses_entries)} uses references consistent")
+        print(
+            f"\nRESULT PASS (offline): {len(pins)} action pins, {len(workflow_pins)} reusable "
+            f"workflow pins, {len(uses_entries)} uses references consistent. Offline mode checks "
+            "shape + lock coverage only; a full run resolves each tag to its commit and proves "
+            "the workflow exists at the pinned SHA."
+        )
     else:
-        print(f"\nRESULT PASS: {len(records)} action pins independently verified against their tags")
+        print(
+            f"\nRESULT PASS: {len(records)} action pins and {len(workflow_records)} reusable "
+            "workflow pins independently verified against their tags"
+        )
     return 0
 
 
