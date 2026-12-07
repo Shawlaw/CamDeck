@@ -31,7 +31,7 @@ replace. This document is analysis, not a plan.
 | `mpv_player.py` | 30902 | 809 | ctypes wrapper for libmpv (API 2.x): HWND embedding (Win), OpenGL FBO (macOS) | `MpvPlayer` `mpv_player.py:436`, `load_libmpv()` `mpv_player.py:150` |
 | `qt_compat.py` | 11617 | 425 | PySide6 (Qt6) / PySide2 (Qt5) compatibility shim, enum-group proxy, DPI helpers | import-level; API selection at `qt_compat.py:103` |
 | `device_profiles.json` | 10894 | 565 | 35 camera model profiles: `video_encoding.codec`, `audio_encoding`, `ptz_direction`, `miss_version`, `full_encrypt` | parsed by `server.py:156` |
-| `static/index.html` | 106277 | 2268 | Single-file Web UI for the NAS/Docker edition (MSE/WebRTC/HLS, timeline, media library) | served by `server.py:2014` |
+| `static/index.html` | 106277 | 2432 | Single-file Web UI for the NAS/Docker edition (MSE/WebRTC/HLS, timeline, media library) | served by `server.py:2014` |
 | `THIRD_PARTY_NOTICES.txt` | 3451 | 67 | Third-party licence notices (7 components) | — (see [licensing.md](licensing.md)) |
 | `LICENSE` | 1098 | 21 | MIT | — |
 | `README.md` | 13151 | 168 | Product/feature/bench documentation (Chinese) | — |
@@ -417,7 +417,7 @@ command is a built-in.
 |---|---|---:|---|
 | 1 | `git rev-parse HEAD`, `git rev-list -n1 v0.4.4` | 0 | `9d73ac0…`, `8c5312809f805c6e5caa08323ac07c88eaab0b14` |
 | 2 | `Get-FileHash … -Algorithm SHA256` over the 13 assets pinned in `tools.lock.toml` | 0 | all 13 match `[engine_patch_assets]` / `[licenses]` byte-for-byte |
-| 3 | `(Get-Content -LiteralPath <file>).Count` for every top-level file | 0 | size/line table §1 (byte sizes are the CRLF working tree; the LF git blobs are smaller, e.g. `micloud.py` 26 892 B blob vs 27 542 B worktree) |
+| 3 | `py -3 -c "from pathlib import Path; print(len(Path(f).read_bytes().splitlines()))"` for every top-level file | 0 | size/line table §1; line counts are `splitlines()` (blank lines included): `static/index.html` = 2432, `desktop_app.py` = 9954, `server.py` = 2880, `micloud.py` = 650. Byte sizes are the CRLF working tree; LF git blobs are smaller (e.g. `THIRD_PARTY_NOTICES.txt` 3 384 B blob vs 3 451 B worktree) |
 | 4 | `Select-String -Path engine_patch/go2rtc_camdeck.patch -Pattern '^diff --git'` | 0 | 17 patched files; hunk/± counts §6.1 |
 | 5 | `py -3 scripts/analysis/check_upstream_docs.py` | 0 | `RESULT PASS — 505 check(s) passed`; 452 `file:line` citations resolve, TSV 7 columns × 45 rows |
 | 6 | `gh api repos/lovemelong1/CamDeck/releases --jq …` | 0 | 10 releases; `v0.4.6` newest at observation time (baseline stays `v0.4.4`); assets/hashes in [release-artifacts.md](release-artifacts.md) |

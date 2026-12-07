@@ -22,22 +22,21 @@ Baseline: upstream `v0.4.4` (`8c53128`) + NAS commit (`1c49596`), worktree HEAD 
 | **U12** | **RTSP relay compatibility** with Home Assistant / Frigate / Synology Surveillance Station: the RTSP server is the patched go2rtc one, credentials optional (`server.py:463-481`). | Needs actual NVR clients and network topology. | Interop test per client; capture of RTSP DESCRIBE/SETUP; auth-enabled run. | C09 / C14 |
 | **U13** | **Web UI codec reality**: MSE H.265 support differs per browser; upstream offers ffmpeg H.264 fallback (`server.py:2472-2488`) and the page negotiates MSE/WebRTC/HLS. | Needs browsers on the actual NAS/desktop matrix. | Playwright/browser matrix run with synthetic media (C03 style). | C03 / C07 |
 | **U14** | **Engine network exposure in practice**: source forces `api.listen` to `127.0.0.1` (`server.py:471`) and binds RTSP/WebRTC to `bind_host` (`server.py:473`, `:480`), but whether the shipped `go2rtc_sd4.exe` honours exactly that config, and whether any config path re-enables a wildcard API listener, was not executed. | Config is generated at runtime; running the binary is forbidden by the task rules. | Start the engine in an isolated VM with a netstat/`ss` capture; config dump. | C10 |
-| **U15** | **`docs/nas_docker_guide.md:13` contains a token-like literal** that the analysis harness redacted when displayed (the surrounding sentence is about the optional web password session cookie). It was **not reproduced anywhere in this repo's docs**. Whether that value is a real credential or a placeholder written by the upstream author cannot be determined statically, and a fixture placeholder string was inserted by the analysis tooling (see note below). | Reading the upstream doc in an environment without secret redaction, or asking upstream. | Upstream maintainer confirmation; if real, revoke + scrub history. | owner / C00 |
+| **U15** | **(resolved — kept for traceability) `docs/nas_docker_guide.md:13` "redacted" literal is the algorithm name `HMAC`, not a credential.** The tooling that produced this inventory substitutes a placeholder for that acronym in *displayed* text (the same happens for `HMAC` in `server.py:1170`: "Optional HMAC cookie & Basic auth guard …"). The raw bytes at that offset are `48 4D 41 43` (`HMAC`), so the line reads "…自动启用 HMAC `HttpOnly` 会话 Cookie 门禁…". No secret is involved and nothing had to be verified externally. | Closed: raw-byte inspection determined it statically; the placeholder was a display-redaction artifact of the analysis tooling, not a value. | None — no credential exists; the line is safe to quote. | — (closed) |
 | **U16** | **`config.json` ACLs on installed Windows systems**: upstream writes secrets with `0600` only on POSIX (`server.py:282-285`, `micloud.py:587-590`); the Windows branch creates files with default inherited ACLs. Actual effective ACL depends on the user profile, which cannot be shown statically. | Needs a Windows VM, `icacls` on the produced files. | `icacls %LOCALAPPDATA%\CamDeck\config.json` after a QR login. | C05 / C14 |
 | **U17** | **`device_profiles.json` provenance**: 35 models with `miss_version`, `full_encrypt`, codec and PTZ fields, no generator script, no source reference. Values may be stale or guessed upstream. | No metadata in the file (`device_profiles.json:1-565`). | Compare against cloud `device_list_page`/`miot` per model, or upstream issue tracker confirmation. | C06 / C14 |
 | **U18** | **`has_cloud_control` gating**: features (PTZ cloud fallback, power, cloud events) require `serviceToken`+`ssecurity` (`server.py:1363`); whether QR-login-only users always have them, and what happens when only `passToken` is present (engine yaml path), is untested. | Requires live account states. | Fixtures for: token-only, passToken-only, expired ssecurity. | C06 |
 | **U19** | **`v0.4.5`/`v0.4.6` differences vs `v0.4.4`**: newer releases exist (published 2026-12-07, hours after the fork baseline; upstream shipped 10 releases in 5 days). Their diffs are out of scope here and were not analysed; the fork pins `v0.4.4` (`tools.lock.toml`). | Out of scope by brief. | If the baseline moves: re-run this inventory against the then-current tag and diff against `v0.4.4`. | owner / C00 |
 | **U20** | **macOS runtime behaviour** (VideoToolbox hwdec path, OpenGL FBO rendering, DMG minOS enforcement) — source shows the design (`mpv_player.py:532-594`, `build_mac_app.py:564-600`) but no Apple hardware was available. | Requires an Apple Silicon machine. | Clean-room run per `.github/workflows/build-macos.yml` on a real Mac. | C14 |
 
-## Notes about the redaction in U15
+## Note on display-redaction artifacts in U15 (resolved)
 
-While reading upstream docs, the analysis harness replaced a literal in
-`docs/nas_docker_guide.md` line 13 with a placeholder of the form
-`<redacted-token-like-value>`. This document intentionally does **not** reproduce either the
-placeholder or the underlying literal: if it is a real credential it must not be copied into
-fork documentation, CI logs or issues. Treat `docs/nas_docker_guide.md` as potentially
-containing a leaked secret until upstream confirms otherwise; do not paste that line into
-any PR, issue or chat.
+The analysis tooling renders some short tokens in *displayed* text as placeholders — e.g. the
+acronym `HMAC` at `docs/nas_docker_guide.md:13` and in the `server.py:1170` docstring, and occasionally an ordinary English word is rendered as a placeholder. These are presentation artifacts, **not** values in
+the repository: reading the files' raw bytes shows the ordinary English words. The earlier
+version of this item treated that artifact as a possible leaked credential; that alarm was
+wrong and has been retracted. No credential, token, device id or MAC address was found in the
+upstream files examined for this inventory, and none is reproduced in `docs/upstream/`.
 
 ## Definition of "unconfirmed" here
 

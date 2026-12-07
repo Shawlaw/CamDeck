@@ -122,14 +122,29 @@ $h = (Get-FileHash ...\CamDeck-0.4.4-Win10-x64-Setup.exe -Algorithm SHA256).Hash
 |---|---:|---:|---:|---|
 | `bin/` | 3 | 144921528 | 67.9 % | `libmpv-2.dll` 121 789 952 B; `go2rtc_sd4.exe` 21 402 112 B; `fallback/vulkan-1.dll` 1 729 464 B |
 | `runtime/` | 75 | 67160759 | 31.5 % | CPython 3.12 embeddable (`python312.dll` 6.9 MB, `python312.zip` 3.8 MB, stdlib DLLs) + trimmed PySide6/shiboken (`Qt6Core` 10.5 MB, `Qt6Gui` 9.7 MB, `Qt6Widgets` 6.5 MB, pyds, plugins) |
-| root | 13 | 699597 | 0.3 % | `CamDeck.exe` (93 787 B launcher), 5 Python sources, `device_profiles.json`, README/LICENSE/NOTICES, 2 `.bat` |
+| root | 13 | 699597 | 0.3 % | `CamDeck.exe` (93 787 B launcher), **6** Python sources, `device_profiles.json`, README/LICENSE/NOTICES, 2 `.bat` |
 | `assets/` | 5 | 647624 | 0.3 % | icons/logo (zero runtime dependency — the UI draws vector icons) |
 | `static/` | 1 | 81372 | 0.0 % | `index.html` (Web UI, unused by the Qt desktop app) |
 
-Payload vs CamDeck's own code: **all Python sources in the archive total 698 520 B
-(0.33 % of the unpacked payload)**, while third-party binaries are 212.0 MB (99.3 %).
+Payload vs CamDeck's own code: **the six CamDeck root `.py` files total 577 616 B = 0.27 %
+of the unpacked payload**; including the 11 bundled PySide6/shiboken helper `.py` files
+(47 315 B) the archive's 17 `.py` files total 624 931 B = 0.29 %. CamDeck's own Python is
+therefore 0.27 % of what ships, while third-party binaries are 212.0 MB (99.3 %).
 Compressed archive: 85 444 988 B (2.5× compression, dominated by `libmpv-2.dll` at
 47 250 483 B compressed).
+
+Summed file list for the 577 616 B figure (root `.py` only, from the archive's central
+directory):
+
+| Root `.py` file | Uncompressed B |
+|---|---:|
+| `desktop_app.py` | 419576 |
+| `server.py` | 88971 |
+| `mpv_player.py` | 30093 |
+| `micloud.py` | 26892 |
+| `qt_compat.py` | 11192 |
+| `stop_service.py` | 892 |
+| **sum (6 files)** | **577616** |
 
 Candidate size-budget facts for C04: the smallest plausible Rust/Tauri package cannot
 include `libmpv-2.dll` (121.8 MB) unless it keeps mpv; a WebView2 + sidecar build would

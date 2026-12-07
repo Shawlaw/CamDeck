@@ -37,8 +37,14 @@ MIT is compatible with the fork's own licensing choice as long as the notice is 
 
 Pinned hash: `THIRD_PARTY_NOTICES.txt` =
 `41087e93c6ea65301f28760501d16009bb5220eb951791eb5516bf982279a8d3` (`tools.lock.toml`) —
-**verified locally, match**. Note the released archive ships a *different* (earlier) copy
-(3 384 B) than the repo's `v0.4.4` blob; the repo copy is what the fork must keep.
+**verified locally, match**. The released archive ships the **same content** as the `v0.4.4`
+git blob: `8c53128:THIRD_PARTY_NOTICES.txt` is 3 384 B with git-blob SHA-1
+`0da8234dd44b9f40981d55a0f119e421ec19f3ca`, and the copy inside
+`CamDeck-0.4.4-Win10-x64-Portable.zip` hashes to the same blob SHA-1 (see
+[release-artifacts.md](release-artifacts.md) §4). The 3 451 B size seen in this worktree is
+only the **CRLF checkout** of the same 67 lines; the `41087…` SHA-256 in `tools.lock.toml` is
+the hash of that CRLF byte sequence (recomputed locally over the worktree file), not of the
+LF blob. Nothing is "different" or "earlier" — the repo content is the shipped content.
 
 ## 3. What the archive actually ships — licence evidence audit
 
@@ -78,15 +84,27 @@ texts (and GPL requires a source offer) to accompany the binary.
 - `assets/`: `app_icon.png` (328 790 B), `app.ico` (54 686 B), `app_icon_ios.png`
   (167 550 B), `logo.png` (94 028 B), `logo.svg` (2 617 B) — all CamDeck-generated artwork
   (vector gradients, no third-party photo or icon-font dependency).
-- `static/index.html` (2 268 lines): **no CDN, no external JS/CSS, no web fonts** — the only
-  absolute URL in the file is `http://127.0.0.1:1984` (`static/index.html:2266` context) and
-  the UI uses system font stacks (`static/index.html:26`, `:507`, `:746`). So the web UI
-  adds no third-party licence surface.
+- `static/index.html` (2 432 lines): **no CDN, no external JS/CSS, no web fonts** — the only
+  absolute URL in the file is `http://127.0.0.1:1984` (`static/index.html:559`, `:792`,
+  `:927`) and the UI uses system font stacks (`static/index.html:26`, `:507`, `:746`). So the
+  web UI adds no third-party licence surface.
 - `desktop_app.py` draws its own icons from vector path data (`desktop_app.py:340-600`);
   fonts are platform system fonts (`_platform_font_stack`, `desktop_app.py:780`). No
   bundled fonts.
-- `docs/screenshots/*.png` (3.0 MB + 2.6 MB) are screenshots of the app; they contain
-  **no camera imagery** (empty/staged grid), so no privacy or model-release issue.
+- `docs/screenshots/*.png` — **these are upstream's demo screenshots, inherited from the
+  fork baseline commit `8c53128` (v0.4.4); this project did not author them.** They are
+  *not* empty placeholders: `camdeck_dark_grid.png` and `camdeck_light_playback.png` show
+  three populated camera tiles with residential interiors — a staged-looking living room, a
+  home office with a cat asleep in a basket, and a balcony with a city skyline — plus a
+  standby tile, on-screen device labels (`055a02` on the primary tile, `hlc8`, `v5`,
+  `ipc022`), "2.5K" stream badges and, in the playback shot, a `SD 卡` timeline for `12/03`
+  (`1 天 · 512 分钟`, 1×/4×/16×, axis 11:00–12:30 with event markers). Whether those labels
+  are intentional demo data or real device short-ids is not recorded anywhere in the repo. No
+  people are visible, but the scenes, the labels and the recording timeline are **demo data
+  whose provenance and consent/licence basis are unknown**. Treat this as an
+  unresolved privacy/asset issue: replace them with staged or synthetic captures (or remove
+  them) before any public fork release or public CI artifact, and record the provenance of
+  whatever replaces them. Do not assume a privacy/model-release review can be skipped.
 - `ios_native/Vendor/libgo2rtc.h` is cgo-generated from the MIT engine
   (`ios_native/Vendor/libgo2rtc.h:1-3`) — no extra licence.
 - `Packages/CamDeckCore`, `ios_native/`, `macos_native/` are original CamDeck Swift code (MIT).
@@ -124,6 +142,14 @@ texts (and GPL requires a source offer) to accompany the binary.
 6. **CI action pinning**: the upstream workflows use major-version tags; copying them would
    violate the fork's pinning invariant (no licence impact, but a supply-chain risk that
    belongs in the same review).
+7. **Inherited demo screenshots with unknown provenance** (privacy/asset risk, not a licence
+   issue): `docs/screenshots/camdeck_dark_grid.png` and `camdeck_light_playback.png` come
+   from upstream `8c53128` and depict furnished residential interiors, a pet, device labels
+   and an SD-card playback timeline. Nothing in the repo records where those frames came
+   from or that the depicted parties consented to publication. Before any public fork
+   release, replace them with staged/synthetic captures (or remove them), record the
+   provenance of the new files, and have the privacy review confirm the result. Do not treat
+   the screenshots as imagery-free, and do not skip that review on that basis.
 
 ## 7. Minimum deliverable for a fork release (checklist)
 
@@ -135,12 +161,15 @@ texts (and GPL requires a source offer) to accompany the binary.
 - [ ] Engine SBOM (Go modules) + Rust SBOM (`cargo metadata`/`cargo-about`).
 - [ ] No Qt/PySide/CPython in the fork artifact (removes LGPL/PSF obligations).
 - [ ] Own icon/branding; upstream attribution kept.
+- [ ] `docs/screenshots/*.png` replaced with staged/synthetic captures or removed; provenance
+      recorded and privacy review signed off (upstream inheritance is not consent).
 
 Verification commands used for this document (all exit 0):
 
 ```powershell
-Get-FileHash LICENSE,THIRD_PARTY_NOTICES.txt -Algorithm SHA256   # == tools.lock.toml
-Get-Content .agent-local\evidence\C01\portable-x64-v0.4.4-files.tsv | Select-String 'LICENSE|NOTICE'
-Select-String -Path static\index.html -Pattern 'https?://' -AllMatches    # only 127.0.0.1:1984
+Get-FileHash LICENSE,THIRD_PARTY_NOTICES.txt -Algorithm SHA256   # == tools.lock.toml (CRLF bytes)
+Select-String -Path .agent-local\evidence\C01\portable-x64-v0.4.4-files.tsv -Pattern 'LICENSE|NOTICE'
+Select-String -Path static\index.html -Pattern 'https?://' -AllMatches   # only 127.0.0.1:1984 (lines 559/792/927)
 Select-String -Path .github\workflows\*.yml -Pattern 'uses:'             # tag refs, not SHAs
+git cat-file -s 8c53128:THIRD_PARTY_NOTICES.txt                          # 3384 (LF blob); worktree 3451 (CRLF)
 ```

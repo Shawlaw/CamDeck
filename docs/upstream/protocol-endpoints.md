@@ -64,8 +64,14 @@ Same RC4 signature scheme but method `GET` and params in the query string
 | C17 | `pkg/xiaomi/cloud.go` `SmartCameraSignedURL` / `SmartCameraGET` | generic RC4-signed GET helpers | `engine_patch/go2rtc_camdeck.patch` (hunks `@@ -448,6 +465,93 @@ func (c *Cloud) UserToken()`) |
 
 **Not present:** no Mi Home "family/shared user" API, no device-sharing endpoint, no
-`/home/device_list` v1, no telemetry/reporting endpoint, no OTA/update endpoint
-(`grep -i 'share|共享|家人'` over `micloud.py server.py desktop_app.py` = 0 hits).
+`/home/device_list` v1, no telemetry/reporting endpoint, no OTA/update endpoint.
+Evidence: the loose grep `grep -inE 'share|共享|家人' micloud.py server.py desktop_app.py`
+returns exactly **one** incidental hit — `server.py:79`, the Linux XDG data path
+`Path.home()/".local"/"share"/"camdeck"` — which is a filesystem path segment, not sharing
+logic. A sharing-semantics pattern
+(`grep -inE 'shared|sharing|share_|family account|共享账号|家人共享|device_share'`) returns
+0 hits, and `shareToken|sharedDevice|sharingList|familyList` also returns 0. The substantive
+conclusion — there is no shared/family-account implementation — stands.
 
 ---
 
