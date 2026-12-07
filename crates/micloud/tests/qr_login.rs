@@ -104,6 +104,45 @@ async fn a_single_poll_step_reports_waiting_then_success() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_poll_survives_http_error_statuses() {
+    // C06-R06: a real HTTP-status long-poll failure (5xx, 429) must keep the session
+    // polling, matching upstream's `except URLError: sleep; continue`
+    // (`micloud.py:218-227`). This runs over the real transport + loopback mock.
+    let mut config = MockConfig::default();
+    config.long_poll = vec![
+        LongPollOutcome::HttpStatus(503),
+        LongPollOutcome::HttpStatus(429),
+        LongPollOutcome::Success,
+    ]
+    .into();
+    let mock = MockCloud::start(config).await;
+    let mut session = QrLoginSession::new(sso_context(&mock)).expect("session");
+    session.start().await.expect("qr start");
+
+    assert_eq!(
+        session.poll_once().await.expect("503 is transient"),
+        QrPollOutcome::Waiting
+    );
+    assert_eq!(session.status(), QrStatus::Waiting);
+    assert_eq!(
+        session.poll_once().await.expect("429 is transient"),
+        QrPollOutcome::Waiting
+    );
+    assert_eq!(
+        session.poll_once().await.expect("then success"),
+        QrPollOutcome::Success
+    );
+    let credentials = session.take_credentials().expect("credentials");
+    assert_eq!(credentials.user_id(), SYNTHETIC_USER_ID);
+    assert_eq!(
+        mock.count_requests("/sso/lp/"),
+        3,
+        "three long-polls: two HTTP errors and the success"
+    );
+    mock.assert_no_violations();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_qr_session_is_reported_as_expired() {
     let mock = MockCloud::start(MockConfig::default()).await;
     let mut session = QrLoginSession::new(sso_context(&mock)).expect("session");

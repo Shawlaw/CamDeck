@@ -221,9 +221,13 @@ Init ──start()──► Waiting ──poll_once()──► Waiting (transien
 - Transport failures **and every HTTP error status** (4xx/5xx/429) keep polling, matching
   upstream: the long-poll loop catches `urllib.error.URLError`, and `HTTPError` is a
   subclass of it (`micloud.py:218-227`). Only a payload that cannot be decoded is terminal
-  (`except Exception: status=error`); helper `qr::is_transient_qr_poll_error`, unit test
-  `long_poll_keeps_waiting_on_http_error_statuses`, integration test
-  `tests/qr_login.rs`.
+  (`except Exception: status=error`); helper `qr::is_transient_qr_poll_error`. Proven by a
+  unit test over a scripted response sequence
+  (`long_poll_keeps_waiting_on_http_error_statuses`) and by an integration scenario that
+  drives real HTTP 503/429 long-polls through the loopback mock
+  (`tests/qr_login.rs::long_poll_survives_http_error_statuses`); `tests/qr_login.rs` is the
+  general QR-flow suite (transient JSON codes, timeout description, success, expiry,
+  cancel).
 - Success reads `userId`, `passToken`, `ssecurity` and follows `location` to collect the
   `serviceToken` cookie (`micloud.py:181-205`); a failure on the location hop is tolerated
   exactly like upstream's `except HTTPError: pass` (`micloud.py:195-196`).
@@ -427,7 +431,7 @@ Python (packaging must exclude `tests/`).
 | `tests/mock_scenarios.rs` | 15 tests: success, paging, dual-lens slots, refresh, 429, 5xx, hang/timeout, malformed body, wrong region, PTZ fallback, signed GET, tampering |
 | `tests/refresh_concurrency.rs` | 8 concurrent calls ⇒ 1 refresh; no redundant refresh |
 | `tests/signout_race.rs` | delayed refresh + sign-out in flight ⇒ store stays empty, no credential installed, no cloud traffic after sign-out; re-login clears the signed-out flag |
-| `tests/qr_login.rs` | transient codes, timeout description, success, expired, cancel, single poll |
+| `tests/qr_login.rs` | transient JSON codes, HTTP 5xx/429 long-polls (real HTTP through the mock), timeout description, success, expired, cancel, single poll |
 | `tests/login_flow.rs` | credential success, captcha, two-factor, wrong credential; credential never sent |
 | `tests/persistence.rs` | SecretStore round-trip, sign-out, fail-closed store, redacted Debug (credentials, requests, responses, SSO JSON), no filesystem writes |
 

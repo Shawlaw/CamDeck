@@ -103,6 +103,8 @@ pub enum LongPollOutcome {
     Pending(i64),
     /// Non-zero code whose description contains "timeout".
     TimeoutDescription,
+    /// Answer with a bare HTTP error status (no JSON), as a flaky SSO edge would.
+    HttpStatus(u16),
     /// Login completed.
     Success,
     /// Session expired upstream (unknown code).
@@ -457,6 +459,9 @@ fn long_poll(inner: &mut Inner) -> MockResponse {
         }
         LongPollOutcome::Expired(code) => {
             MockResponse::sso_json(&json!({"code": code, "desc": "qr expired"}))
+        }
+        LongPollOutcome::HttpStatus(status) => {
+            MockResponse::json(status, &json!({"code": status, "desc": "transient edge"}))
         }
         LongPollOutcome::Success => {
             let base = format!("http://{}", host_of(inner, &request));

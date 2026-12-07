@@ -1768,4 +1768,25 @@ mod tests {
         );
         assert!(response_debug.contains("<redacted>"), "{response_debug}");
     }
+
+    #[tokio::test]
+    async fn rpc_debug_handles_a_multibyte_device_id() {
+        // C06-R05 public-API repro: `CameraId` accepts non-ASCII ids up to 256 bytes and the
+        // RPC path embeds the id in the URL, so formatting the recorded request used to
+        // panic on a `String::truncate` inside a character.
+        use serde_json::Value;
+
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let transport = ScriptedTransport::new(vec![ok_json(r#"{"code":0,"result":{}}"#)]);
+        let client = client_with_credentials(transport.clone(), clock);
+        let did = "你".repeat(60);
+        client
+            .rpc(&did, "set_power", vec![Value::from("on")])
+            .await
+            .expect("rpc");
+        let requests = transport.requests();
+        let debug = format!("{:?}", requests[0]);
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.len() < 1024, "bounded debug output expected: {debug}");
+    }
 }

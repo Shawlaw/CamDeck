@@ -146,22 +146,40 @@ pub(crate) fn redacted_headers(headers: &[(String, String)]) -> Vec<(String, Str
 
 /// URL with the query string and fragment removed (they can carry the account id, as in
 /// the SSO `location`/`serviceLogin` hops) and the path bounded.
+///
+/// The bound is applied on a **UTF-8 character boundary**: device ids and models can be
+/// non-ASCII (a `CameraId` allows up to 256 bytes), and `Debug` must never panic
+/// (workspace release profile is `panic = "abort"`) — see C06-R05.
 pub(crate) fn redacted_url(url: &str) -> String {
     let without_fragment = url.split('#').next().unwrap_or(url);
-    let mut base = without_fragment
+    let path = without_fragment
         .split('?')
         .next()
-        .unwrap_or(without_fragment)
-        .to_string();
+        .unwrap_or(without_fragment);
     const MAX: usize = 160;
-    if base.len() > MAX {
-        base.truncate(MAX);
+    let mut base = truncate_on_char_boundary(path, MAX).to_string();
+    if path.len() > MAX {
         base.push('…');
     }
     if without_fragment.contains('?') {
         base.push_str("?<redacted>");
     }
     base
+}
+
+/// Truncates `text` to at most `max` bytes without splitting a UTF-8 character.
+///
+/// Equivalent to `str::floor_char_boundary` (stabilized after this workspace's pinned
+/// MSRV), written out so the behaviour does not depend on the toolchain.
+pub(crate) fn truncate_on_char_boundary(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 impl HttpResponse {
@@ -366,7 +384,10 @@ pub fn sanitize_transport_detail(detail: &str) -> String {
     if cleaned.is_empty() {
         cleaned.push_str("transport error");
     }
-    cleaned.truncate(200);
+    // Bound on a character boundary as well: a transport message can contain a non-ASCII
+    // path, and panicking inside a log sanitizer would abort the process (C06-R05 class).
+    let end = truncate_on_char_boundary(&cleaned, 200).len();
+    cleaned.truncate(end);
     cleaned
 }
 
@@ -937,6 +958,14 @@ mod tests {
         assert_eq!(sanitize_transport_detail(""), "transport error");
         let long = "x".repeat(500);
         assert!(sanitize_transport_detail(&long).len() <= 200);
+
+        // C06-R05 class: a multi-byte transport message must be bounded without panicking.
+        let unicode = "你".repeat(500);
+        let cleaned = sanitize_transport_detail(&unicode);
+        assert!(cleaned.len() <= 200, "{}", cleaned.len());
+        assert!(cleaned.chars().all(|character| character == '你'));
+        let mixed = sanitize_transport_detail(&format!("错误 {}", "你".repeat(300)));
+        assert!(mixed.len() <= 200, "{}", mixed.len());
     }
 
     #[test]
@@ -974,5 +1003,51 @@ mod tests {
                 .iter()
                 .any(|(name, value)| name == "b" && value == "2")
         );
+    }
+
+    #[test]
+    fn truncate_on_char_boundary_never_splits_a_character() {
+        // 3-byte characters: 160 is not a boundary (53 * 3 = 159, 54 * 3 = 162).
+        let text = "你".repeat(60);
+        let truncated = truncate_on_char_boundary(&text, 160);
+        assert_eq!(truncated.len(), 159, "walks back to the previous boundary");
+        assert_eq!(truncated, "你".repeat(53));
+        assert!(truncate_on_char_boundary(&text, usize::MAX) == text);
+        assert_eq!(truncate_on_char_boundary("abc", 3), "abc");
+        assert_eq!(truncate_on_char_boundary("abc", 0), "");
+    }
+
+    #[test]
+    fn request_debug_handles_multibyte_urls_without_panicking() {
+        // C06-R05: `String::truncate` used to panic on a >160-byte multi-byte URL.
+        let request = HttpRequest::new(
+            HttpMethod::Get,
+            format!(
+                "https://api.io.mi.com/app/home/rpc/{}?data=secret-token",
+                "你".repeat(200)
+            ),
+        )
+        .with_header("cookie", "serviceToken=secret-token");
+        let debug = format!("{request:?}");
+        assert!(debug.contains('…'), "the cut must be marked: {debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains("secret-token"), "{debug}");
+        assert!(
+            !debug.contains("data=secret-token"),
+            "query values are dropped: {debug}"
+        );
+        assert!(
+            debug.contains("?<redacted>"),
+            "the query is marked: {debug}"
+        );
+        // The cut is on a character boundary, so the debug string is valid UTF-8 and short.
+        assert!(debug.len() < 400, "debug output must stay bounded: {debug}");
+
+        // At the boundary with a multi-byte character queued next.
+        let exact = format!("https://x/{}你", "a".repeat(159));
+        let _ = format!("{:?}", HttpRequest::new(HttpMethod::Get, exact));
+        // A short multi-byte URL is not truncated at all.
+        let short = HttpRequest::new(HttpMethod::Get, "https://api.io.mi.com/app/摄像头");
+        assert!(format!("{short:?}").contains("摄像头"));
     }
 }
