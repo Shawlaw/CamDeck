@@ -1,38 +1,50 @@
 #!/usr/bin/env python3
-"""Reproducible build of the CamDeck engine (go2rtc + CamDeck patch).
+"""Reproducible build of the CamDeck minimal engine (go2rtc + layered CamDeck patches).
 
 This is the CamDeck Fork replacement for the upstream ``engine_patch/build_engine.py``
-reference script.  Differences from the upstream script (deliberate, see
-``docs/engine/poc-report.md``):
+reference script.
+
+Two patch modes exist:
+
+* **layered (default, C10)** - the five reviewable patches in ``engine/patches/`` are
+  applied in order (``01-camdeck``, ``02-compat``, ``03-security``, ``04-minimal``,
+  ``05-integration``). Each patch's SHA-256, order and the base commit are checked
+  against ``engine/upstream.lock.toml`` first; ``git apply --check`` runs before every
+  ``git apply`` and both exit codes are recorded. This is how the shipped engine is
+  built.
+* **reference (legacy, C02)** - the frozen upstream ``engine_patch/go2rtc_camdeck.patch``
+  plus ``engine_patch/new_files/``. Kept only to re-prove the C02 reference build; pass
+  ``--reference-patch`` to select it.
+
+Common properties:
 
 * pins are verified before anything is built: the go2rtc base commit (from
-  ``engine_patch/BASE_COMMIT``), the SHA-256 of ``engine_patch/go2rtc_camdeck.patch``
-  and of every ``engine_patch/new_files/**`` asset, cross-checked against
-  ``tools.lock.toml`` when that file is present;
-* ``git apply --check`` is executed *and recorded* before ``git apply``;
+  ``engine_patch/BASE_COMMIT``) and every patch SHA-256;
 * the build is offline-friendly: no ``-race``, no re-clone on every run - a supplied
   clone is used to materialise a pristine source tree, so two independent builds can
   be produced from the same immutable input;
 * the pinned flags are ``CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath
   -buildvcs=false -ldflags=-s -w`` (the upstream script omits ``-buildvcs=false``);
-* every invocation emits a JSON provenance record (go version, base commit, patch
-  hash, applied file list, flags, output path/size/SHA-256).
+* every invocation emits a JSON provenance record (go version, base commit, per-patch
+  hashes and results, applied file list, flags, output path/size/SHA-256).
 
 Only the Python standard library is used.
 
 Usage examples::
 
+    # layered (C10) build of the minimal engine
     python scripts/engine/build_engine.py --target windows/amd64 \
+        --clone .agent-local/build/c02/src/upstream-clone \
+        --work .agent-local/build/c10/build-a \
+        --output .agent-local/build/c10/bin/go2rtc-min.exe \
+        --provenance .agent-local/build/c10/provenance-a.json
+
+    # C02 reference build of the frozen upstream patch
+    python scripts/engine/build_engine.py --reference-patch \
         --clone .agent-local/build/c02/src/upstream-clone \
         --work .agent-local/build/c02/build-a \
         --output .agent-local/build/c02/bin/go2rtc-a.exe \
         --provenance .agent-local/build/c02/provenance-a.json
-
-    python scripts/engine/build_engine.py --target darwin/arm64 \
-        --clone .agent-local/build/c02/src/upstream-clone \
-        --work .agent-local/build/c02/build-mac \
-        --output .agent-local/build/c02/bin/go2rtc-darwin-arm64 \
-        --provenance .agent-local/build/c02/provenance-mac.json
 
 Exit codes: 0 = build produced and provenance verified, 2 = pin/lock mismatch
 (refuses to build), 1 = any other failure.
@@ -85,6 +97,13 @@ TARGETS = {
 }
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+#: Layered patch order (C10). Each file is ``engine/patches/<name>.patch`` and every
+#: one is applied to the output of the previous one; they are not interchangeable.
+LAYER_ORDER = ("01-camdeck", "02-compat", "03-security", "04-minimal", "05-integration")
+DEFAULT_PATCH_ROOT = REPO_ROOT / "engine" / "patches"
+DEFAULT_ENGINE_LOCK = REPO_ROOT / "engine" / "upstream.lock.toml"
+DEFAULT_REFERENCE_PATCH_ROOT = REPO_ROOT / "engine_patch"
 
 
 # ------------------------------------------------------------------------ helpers
@@ -205,6 +224,114 @@ def verify_pins(patch_dir: Path, tools_lock: Path) -> dict:
         "new_files_sha256": new_file_hashes,
         "tools_lock_checked": bool(lock),
     }
+
+
+def parse_toml(path: Path) -> dict:
+    """Read a TOML file with tomllib (Python >= 3.11)."""
+    if not path.is_file():
+        raise PinError(f"missing lock file: {path}")
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except Exception as exc:  # pragma: no cover - Python < 3.11
+        raise PinError(f"tomllib unavailable, cannot verify pins: {exc}") from exc
+    with path.open("rb") as fh:
+        return tomllib.load(fh)
+
+
+def verify_layered_pins(patch_root: Path, engine_lock_path: Path,
+                        tools_lock_path: Path) -> dict:
+    """Verify the C10 layered patch pins before anything is applied.
+
+    The engine lock records the base commit, the base-commit file hash, the exact
+    application order and one SHA-256 per patch. A mismatch (edited patch, reordered
+    list, wrong base) refuses the build with exit code 2.
+    """
+    base_file = DEFAULT_REFERENCE_PATCH_ROOT / "BASE_COMMIT"
+    if not base_file.is_file():
+        raise PinError(f"missing pin file: {base_file}")
+    base_file_hash = sha256_file(base_file)
+    base_commit = base_file.read_text(encoding="utf-8").strip()
+    if base_file_hash != PINNED_BASE_COMMIT_FILE_SHA256:
+        raise PinError(
+            "engine_patch/BASE_COMMIT sha256 mismatch: "
+            f"{base_file_hash} != {PINNED_BASE_COMMIT_FILE_SHA256}"
+        )
+    if base_commit != PINNED_BASE_COMMIT:
+        raise PinError(f"engine base commit mismatch: {base_commit} != {PINNED_BASE_COMMIT}")
+
+    lock = parse_toml(engine_lock_path)
+    engine = lock.get("engine") or {}
+    if engine.get("base_commit") != base_commit:
+        raise PinError(
+            "engine/upstream.lock.toml base_commit does not match engine_patch/BASE_COMMIT"
+        )
+    layered = ((lock.get("engine") or {}).get("patch") or {}).get("layers") or {}
+    order = list(layered.get("applied_in_order") or [])
+    if order != list(LAYER_ORDER):
+        raise PinError(
+            f"lock patch order {order} does not match the builder order {list(LAYER_ORDER)}"
+        )
+    files = layered.get("files") or {}
+    patches = []
+    for name in order:
+        entry = files.get(name) or {}
+        rel = entry.get("path") or f"engine/patches/{name}.patch"
+        expected = entry.get("sha256")
+        path = REPO_ROOT / rel
+        if not path.is_file():
+            raise PinError(f"locked patch missing: {rel}")
+        actual = sha256_file(path)
+        if not expected or actual != expected:
+            raise PinError(
+                f"patch sha256 mismatch for {rel}: {actual} != {expected}"
+            )
+        patches.append({"name": name, "path": str(path), "sha256": actual,
+                        "bytes": path.stat().st_size})
+
+    tools_lock = load_tools_lock(tools_lock_path)
+    upstream_base = (tools_lock.get("upstreams") or {}).get("engine_base_commit")
+    if upstream_base and upstream_base != base_commit:
+        raise PinError(f"tools.lock.toml engine_base_commit mismatch: {upstream_base}")
+
+    return {
+        "mode": "layered",
+        "base_commit": base_commit,
+        "base_commit_file_sha256": base_file_hash,
+        "patch_root": str(patch_root),
+        "engine_lock": str(engine_lock_path),
+        "patches": patches,
+        "tools_lock_checked": bool(tools_lock),
+    }
+
+
+def apply_layers(source: Path, patches: list[dict]) -> dict:
+    """Apply every layer with ``git apply --check`` first; record both exit codes."""
+    applied: list[dict] = []
+    for patch in patches:
+        check = git(source, "apply", "--check", "--whitespace=nowarn", patch["path"],
+                    check=False)
+        if check.returncode != 0:
+            raise SystemExit(
+                f"git apply --check failed for {patch['name']}:\n"
+                f"stdout: {check.stdout}\nstderr: {check.stderr}"
+            )
+        result = git(source, "apply", "--whitespace=nowarn", patch["path"], check=False)
+        if result.returncode != 0:
+            raise SystemExit(
+                f"git apply failed for {patch['name']}:\n"
+                f"stdout: {result.stdout}\nstderr: {result.stderr}"
+            )
+        applied.append({
+            "name": patch["name"],
+            "path": patch["path"],
+            "sha256": patch["sha256"],
+            "check_exit_code": check.returncode,
+            "apply_exit_code": result.returncode,
+        })
+
+    status = (git(source, "status", "--porcelain").stdout or "").splitlines()
+    changed = [line.rstrip() for line in status if line.strip()]
+    return {"applied_in_order": applied, "git_status_after_patches": changed}
 
 
 def go_version(go: str) -> str:
@@ -393,8 +520,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="scratch directory for the pristine source tree")
     parser.add_argument("--output", type=Path, required=True,
                         help="engine binary output path")
-    parser.add_argument("--patch-dir", type=Path, default=REPO_ROOT / "engine_patch",
-                        help="directory with BASE_COMMIT/go2rtc_camdeck.patch/new_files")
+    parser.add_argument("--patch-root", type=Path, default=DEFAULT_PATCH_ROOT,
+                        help="directory with the layered C10 patches (default engine/patches)")
+    parser.add_argument("--engine-lock", type=Path, default=DEFAULT_ENGINE_LOCK,
+                        help="engine/upstream.lock.toml with order/base/patch SHA-256")
+    parser.add_argument("--reference-patch", action="store_true",
+                        help="C02 mode: apply engine_patch/go2rtc_camdeck.patch instead of "
+                             "the layered patches (reference reproduction only)")
+    parser.add_argument("--patch-dir", type=Path, default=DEFAULT_REFERENCE_PATCH_ROOT,
+                        help="C02 reference directory with "
+                             "BASE_COMMIT/go2rtc_camdeck.patch/new_files")
     parser.add_argument("--tools-lock", type=Path, default=REPO_ROOT / "tools.lock.toml",
                         help="tools.lock.toml used to cross-check the pins")
     parser.add_argument("--go", default=os.environ.get("GO_BIN", "go"),
@@ -409,7 +544,13 @@ def main(argv: list[str] | None = None) -> int:
 
     started = time.time()
     try:
-        pins = verify_pins(args.patch_dir.resolve(), args.tools_lock.resolve())
+        if args.reference_patch:
+            pins = verify_pins(args.patch_dir.resolve(), args.tools_lock.resolve())
+            pins["mode"] = "reference"
+        else:
+            pins = verify_layered_pins(
+                args.patch_root.resolve(), args.engine_lock.resolve(),
+                args.tools_lock.resolve())
     except PinError as exc:
         print(f"PIN MISMATCH: {exc}", file=sys.stderr)
         return 2
@@ -425,8 +566,28 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     source, source_info = prepare_source(args.clone, args.remote, args.work, args.fresh)
-    patch_info = apply_patch(source, args.patch_dir.resolve())
+    if args.reference_patch:
+        patch_info = apply_patch(source, args.patch_dir.resolve())
+    else:
+        patch_info = apply_layers(source, pins["patches"])
     build_info = build(source, args.target, args.output, go)
+
+    engine_info = {
+        "repository": ENGINE_REPOSITORY,
+        "base_commit": pins["base_commit"],
+        "base_tag": "v1.10.0",
+        "patch_mode": pins["mode"],
+        "patch_base_commit_file_sha256": pins["base_commit_file_sha256"],
+    }
+    if args.reference_patch:
+        engine_info["patch_sha256"] = pins["patch_sha256"]
+        engine_info["patch_assets_sha256"] = pins["new_files_sha256"]
+    else:
+        engine_info["patch_layers"] = [
+            {"name": patch["name"], "path": patch["path"], "sha256": patch["sha256"],
+             "bytes": patch["bytes"]}
+            for patch in pins["patches"]
+        ]
 
     provenance = {
         "schema": "camdeck.engine.build/v1",
@@ -436,18 +597,11 @@ def main(argv: list[str] | None = None) -> int:
             "machine": platform.machine(),
             "python": platform.python_version(),
         },
-        "engine": {
-            "repository": ENGINE_REPOSITORY,
-            "base_commit": pins["base_commit"],
-            "base_tag": "v1.10.0",
-            "patch_sha256": pins["patch_sha256"],
-            "patch_base_commit_file_sha256": pins["base_commit_file_sha256"],
-            "patch_assets_sha256": pins["new_files_sha256"],
-        },
+        "engine": engine_info,
         "pin_verification": {
             "ok": True,
+            "mode": pins["mode"],
             "expected_base_commit": PINNED_BASE_COMMIT,
-            "expected_patch_sha256": PINNED_PATCH_SHA256,
             "expected_base_commit_file_sha256": PINNED_BASE_COMMIT_FILE_SHA256,
             "tools_lock_checked": pins["tools_lock_checked"],
         },
@@ -468,6 +622,10 @@ def main(argv: list[str] | None = None) -> int:
         args.provenance.parent.mkdir(parents=True, exist_ok=True)
         args.provenance.write_text(text + "\n", encoding="utf-8")
     return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 
 if __name__ == "__main__":

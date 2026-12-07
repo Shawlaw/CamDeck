@@ -1,0 +1,68 @@
+# C10 — engine threat surface vs C01 D1–D15 (kept / removed)
+
+- Task: C10, branch `task/c10-engine-min`, engine base `e220416` (go2rtc v1.10.0)
+- Input list: `docs/upstream/protocol-endpoints.md` §3 (C01 danger list D1–D15)
+- Evidence: `<repo>/.agent-local/evidence/C10/` (gitignored); every removal is backed by a
+  check in `engine/tests/negative_matrix.py` (97 checks, exit 0) and every kept surface by
+  `engine/tests/media_matrix.py` (9 checks, exit 0) or a Go test in
+  `engine/patches/03-security.patch` / `05-integration.patch`.
+- Scope statement: C10 minimises the **Go engine**. Several D-items are Python/desktop
+  server-scope (`server.py`, `docker-compose.yml`) and are **not** claimed as fixed here;
+  they stay open for the tasks that port or retire that surface. They are marked
+  "not engine" instead of being counted as done.
+
+| ID | C01 finding | C10 engine status | Evidence |
+|---|---|---|---|
+| D1 | Engine HTTP API has no auth and includes config-write and stream CRUD | **FIXED (engine part)** — `/api/config` (GET/POST/PATCH), `/api/log`, `/api/restart`, `/api/exit`, `GET/PUT/PATCH/DELETE /api/streams`, `/api/streams.dot`, `/api/preload`, `/api/schemes` are not registered (404); the stream registry is immutable at runtime; the only control surface is HMAC-signed `GET /control/health`; media needs capability tokens. The Python proxy part remains outside the engine. | negative `removed.*` (44 routes → 404), `control.*`, `dynamic.*`; `33_endpoint_inventory.json` |
+| D2 | `/api/stream/info?src=` unvalidated passthrough | **FIXED (engine equivalent)** — no stream info route; `streams.GetOrPatch` only resolves already-registered ids and never creates a stream from request data; URL-shaped ids are refused with 404. | `dynamic.mp4`, `dynamic.frame`, `dynamic.webrtc` → 404 |
+| D3 | `/api/stream/quality` trusts a client-supplied `base_url` | **FIXED (engine equivalent)** — Xiaomi timeline/playback/PTZ resolve the camera from the registered stream id; a client-supplied `did` must match the configured stream; no URL from the renderer reaches the engine. | `kept-gate.timeline`, `scope.wrong-stream`; code `resolveCamera` in `03-security.patch` |
+| D4 | `/api/settings/media` creates an arbitrary directory | not engine (Python `server.py`); no engine file-write surface exists. Not claimed fixed. | — |
+| D5 | Shell-outs (explorer/open/xdg-open/Stop-Process/taskkill, spawned browsers) | **FIXED (engine part)** — `exec:`/`echo:`/`expr:` sources, the `ffmpeg:` source, the daemon self re-exec and the exec-based device probing are not compiled or registered; the engine itself spawns only a pinned absolute `ffmpeg.bin` for the snapshot helper. Python shell-outs are not engine scope. | `pipe-refused.exec-source` → exit 2; `go list -deps` has no `internal/exec`/`internal/echo`/`internal/expr`; `ffmpeg` helper compiles `os/exec` for one fixed command |
+| D6 | Unauthenticated engine binary download | not engine (Python `server.py`); the engine never downloads anything. Not claimed fixed. | — |
+| D7 | Arbitrary file write via record/upload/snapshot paths | not engine (Python `server.py`); the engine writes no file (config is memory-only, no recorder). Not claimed fixed. | `config.not-written` (cwd stays empty) |
+| D8 | File delete without confirmation | not engine (Python `server.py`). Not claimed fixed. | — |
+| D9 | Verbose diagnostics leak (UIDs, paths, engine URL, arch) | **FIXED (engine part)** — `GET /api` (app.Info incl. config path), `/api/stack`, `/api/ffmpeg` are removed; `log.level` is restricted to info/warn/error by the config validator (trace/debug rejected, so paths/UIDs are not logged); errors/status bodies are generic and never echo tokens. | `removed.GET./api`, `removed.GET./api/stack`, `removed.GET./api/ffmpeg`, `pipe-refused.verbose-log` |
+| D10 | Auth opt-in, off by default; Docker binds 0.0.0.0 | **FIXED (engine part)** — the engine has no unauthenticated mode: it refuses to start without a `CAMDECK-PIPE/1` session key; every listener must be a loopback IP literal (wildcard/hostname/LAN → exit 2); WebRTC falls back to a loopback UDP mux. Docker/compose binding is not engine scope. | `pipe-refused.empty-stdin`, `*.wildcard-api`, `sockets.idle-loopback`, `41_sockets_media.json` |
+| D11 | Plaintext credential stores (`config.json`, `go2rtc.yaml`) | **FIXED (engine part)** — the engine never reads or writes a config file: YAML arrives in memory over the pipe, `app.PatchConfig` is fail-closed, the `/api/config` and `/api/xiaomi` credential-write routes are gone, and `internal/app/storage.go` keeps credential placeholders in memory only. Durable storage is the Rust supervisor's OS secret store (C05). | `config.not-written`; `removed./api/config`, `removed./api/xiaomi`; pipe/config code |
+| D12 | Remote power-off and PTZ reachable with a session cookie, no confirmation | **PARTIAL (engine part)** — the engine PTZ endpoint requires a `ptz` capability token bound to the stream; the unauthenticated `/api/xiaomi` login/token-delete surface is removed. Confirmation UX/audit log is app scope (C07/C08). | `scope.read-token-for-ptz` → 403; `removed./api/xiaomi` → 404 |
+| D13 | RTSP relay without auth by default (`8554`) | **FIXED** — no default RTSP listener; a listener must be an explicit loopback address, credentials (when configured) apply to every peer, and the product config renders `rtsp.listen: ""`. | `sockets.idle-loopback` (no `:8554`); `pipe-refused.*` for non-loopback; media matrix uses the loopback RTSP camera explicitly |
+| D14 | FFmpeg transcoder stream `ffmpeg:<id>#video=h264` pulls in the ffmpeg module | **FIXED** — the `ffmpeg:` source and `/api/ffmpeg` route are removed, device/hardware probing is not called, and the snapshot helper only runs an absolute `ffmpeg.bin` pinned by the supervisor (no PATH lookup; fails closed when unset). | `pipe-refused.relative-ffmpeg` → exit 2; Go test `TestTranscodeFailsClosedWithoutPinnedBinary`; `go list -deps` has no `internal/ffmpeg/device|hardware` |
+| D15 | `/go2rtc/*` proxy is a general tunnel | not engine (Python `server.py`); the engine's own WebSocket API (`/api/ws` and its `mse`/`mp4`/`mjpeg`/`hls`/`webrtc` handlers) is removed, so there is no general engine tunnel left to forward to. Not claimed as a Python fix. | `removed.GET./api/ws` → 404; `go list -deps` has no `internal/api/ws`/`gorilla/websocket` |
+
+## Removed engines surface (negative-test index)
+
+Every row below fails if reintroduced; the check id is in
+`20_negative/20_negative_matrix.json`.
+
+| Surface | Check |
+|---|---|
+| `/api/config` (all methods) | `removed.GET/POST/PATCH./api/config` |
+| `/api/log`, `/api/restart`, `/api/exit`, `/api`, `/api/stack`, `/api/ffmpeg` | `removed.…` |
+| `/api/streams*`, `/api/preload`, `/api/schemes` | `removed.…` |
+| `/api/stream` publish, HLS/MJPEG/ASCII/Y4M/TS/AAC/FLV, `/api/ws` | `removed.…` |
+| ONVIF/homekit/hass/tuya/wyze/dvrip/v4l2/alsa/ngrok/pinggy | `removed.…` |
+| `/api/xiaomi` (login/token CRUD) and `/api/xiaomi/events*` | `removed.…` |
+| `exec:`/`http:`/`tcp:` sources, non-loopback listeners, wildcard CORS, STUN/TURN, verbose log, relative ffmpeg, oversize/truncated/trailing handshake | `pipe-refused.*` → exit 2 |
+| Unauthenticated media/signalling | `unauth.*` → 401 |
+| Invalid/expired/foreign token | `token.*` → 401 |
+| Wrong stream/op | `scope.*` → 403 |
+| Dynamic stream registration from a URL | `dynamic.*` → 404 |
+| Non-loopback Host/Origin/cross-site | `transport.*` → 403 |
+| Wildcard CORS/preflight | `cors.*` |
+| Config written to disk | `config.not-written` |
+| Wildcard sockets / RTSP default | `sockets.idle-loopback`, `sockets.no-wildcard` |
+
+## Kept surface (positive-test index)
+
+| Surface | Check |
+|---|---|
+| H.264 / H.265 fMP4 (MSE) | `mse.h264`, `mse.h265` |
+| H.264 / H.265 WebRTC signalling, loopback ICE | `webrtc.h264`, `webrtc.h265` |
+| G.711 WebRTC (PCMA) | `webrtc.g711` |
+| G.711 over MSE unsupported (documented) | `mse.g711` |
+| JPEG snapshot | `snapshot.h264` |
+| Control API signed health + server proof | `control.health`, `control.signed` |
+| Xiaomi timeline/playback/PTZ capability gates | `kept-gate.timeline`, `scope.*` |
+| Exact-origin CORS + preflight | `cors.preflight`, media matrix `preflight 204` |
+| CAMDECK-PIPE/1 bootstrap | Go `pipe_test.go` / `app_test.go`, `control.health` in media matrix |
+

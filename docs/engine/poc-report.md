@@ -426,3 +426,35 @@ py -3 scripts/engine/poc_stream_check.py --engine <scratch>/bin/go2rtc-a.exe `
 (`-buildvcs=false` means the revision string is empty by design).
 
 
+
+---
+
+## C10 supersedes (added by task C10, 2026-12-07 — C02 text above is unchanged)
+
+C02 shipped the engine as `pinned base + engine_patch/go2rtc_camdeck.patch` and recorded
+two findings to be fixed later (wildcard pion mDNS sockets; RTSP/`:8554` and the
+config-write/CRUD surface). **C10 supersedes that build for shipping purposes:**
+
+- the engine is now built from five layered patches (`engine/patches/01-camdeck` …
+  `05-integration`), applied and hash-verified in order by
+  `scripts/engine/build_engine.py` (default mode); the frozen upstream patch in
+  `engine_patch/` is untouched and still reproducible with `--reference-patch`;
+- minimal build: **13,965,312 B** windows/amd64, SHA-256
+  `1e9bc42f3269786652c13146074038a3d34d79fe7a0c80431e5287eaa40fb83f`, two independent
+  clean builds identical (C02 reference: 21,406,720 B / `9baef1a3…`);
+- module dep graph 494 → 370 packages; 47 upstream HTTP routes removed; config-write/CRUD,
+  `exec:`/URL sources, HLS/WebSocket/ONVIF/homekit/hass/RTMP/hardware/tunnel modules are
+  not compiled; `/api/config`, `/api/log`, `/api/restart`, `/api/exit` answer 404;
+- the engine now starts only from a `CAMDECK-PIPE/1` stdin handshake (session key +
+  in-memory YAML); media/signalling require per-stream capability tokens
+  (`X-CamDeck-Capability`, 401/403 semantics) and the control API is HMAC-signed
+  (`GET /control/health` with a server proof);
+- exact-origin CORS/preflight implements ADR-0004 on the Go side (never `*`);
+- pion mDNS is disabled and WebRTC binds a loopback UDP mux: **no wildcard UDP sockets,
+  loopback-only ICE candidates** (`40_sockets_idle.json`, `41_sockets_media.json`);
+- synthetic matrix re-run on the minimal engine: H.264/H.265 MSE + H.264/H.265/G.711
+  WebRTC PASS, G.711 MSE still UNSUPPORTED (unchanged), JPEG snapshot PASS. Evidence:
+  `<repo>/.agent-local/evidence/C10/` (`summary.json`, `20_negative/`, `21_media/`).
+
+Details, the D1–D15 kept/removed map and the C08 re-validation list are in
+`docs/engine/minimisation.md` and `docs/engine/threat-surface.md`.

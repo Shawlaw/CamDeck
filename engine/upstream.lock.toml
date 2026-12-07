@@ -185,3 +185,111 @@ g711_mse = "UNSUPPORTED"
 # read-only bit on Windows (go doc os.Chmod); CI must run this on Linux.
 windows_ntfs_permission_test = "FAIL (environmental)"
 linux_race_tests = "BLOCKED (no Linux runtime; Docker Hub unreachable from this host)"
+
+# =============================================================================
+# C10 — layered minimal engine (SUPERSEDES the C02 single-patch build above)
+# =============================================================================
+#
+# The shipped engine is the layered build, not the C02 reference build:
+#
+#   base e220416 (go2rtc v1.10.0)
+#     + engine/patches/01-camdeck.patch      Xiaomi local/cloud protocol core
+#     + engine/patches/02-compat.patch       compatibility fixes for the pinned base
+#     + engine/patches/03-security.patch     token/HMAC/CORS, removed dangerous surface
+#     + engine/patches/04-minimal.patch      only the product modules are compiled
+#     + engine/patches/05-integration.patch  CAMDECK-PIPE/1 stdin bootstrap
+#
+# `scripts/engine/build_engine.py` (layered mode, the default) verifies the order,
+# base commit and SHA-256 of every layer against this file, runs `git apply --check`
+# before each `git apply`, and refuses to build on any mismatch.
+#
+# Evidence (gitignored): .agent-local/evidence/C10/ - 10_layer_apply.txt,
+# 11_build_a.json, 12_build_b.json, 20_negative_matrix.json, 21_media_matrix.json,
+# 30_deps_before.txt, 31_deps_after.txt, 40_sockets.json.
+
+[engine.patch.layers]
+schema_version = 1
+applied_in_order = ["01-camdeck", "02-compat", "03-security", "04-minimal", "05-integration"]
+reference_patch_untouched = "engine_patch/go2rtc_camdeck.patch"
+
+[engine.patch.layers.files."01-camdeck"]
+path = "engine/patches/01-camdeck.patch"
+sha256 = "c78a8152da678a93654fa2180afbb6cd04c2776024a271faa80f32c2c2d12329"
+bytes = 156136
+concern = "Xiaomi local/cloud protocol (MISS/CS2 producer, events, timeline, PTZ), split from the frozen upstream patch by file; no fuzzy apply"
+
+[engine.patch.layers.files."02-compat"]
+path = "engine/patches/02-compat.patch"
+sha256 = "f8d986377c42016f6b965dae569fcbaaa93b78ee3a7a794c5c793cf20a582563"
+bytes = 21507
+concern = "pinned-base compatibility hunks of the frozen upstream patch (h265 RTP, RTSP consumer, node/config/loopback), split by file"
+
+[engine.patch.layers.files."03-security"]
+path = "engine/patches/03-security.patch"
+sha256 = "babb7446cde9a602d0fc970322f0f80eeb62120602de37eeca7a996d238082b9"
+bytes = 172429
+concern = "C05 token/HMAC/PIPE-side crypto, C04 exact-origin CORS+preflight, removal of config-write/CRUD, exec/URL sources, RTSP default, verbose diagnostics; pion mDNS wildcard fix"
+
+[engine.patch.layers.files."04-minimal"]
+path = "engine/patches/04-minimal.patch"
+sha256 = "6a4bd0ef28d1e9a5371db5f45789a3a0d9e8ceb3a0f6cef20ebc38329c212275"
+bytes = 99413
+concern = "build only app/api/streams/rtsp/webrtc/mp4/mjpeg/xiaomi/ffmpeg; drop HLS, WebSocket API, hardware/device sources, third-party camera modules, tunnels; trim ffmpeg helper and MJPEG surface"
+
+[engine.patch.layers.files."05-integration"]
+path = "engine/patches/05-integration.patch"
+sha256 = "489a9e6f5b524200fc95db3014a80a3ff4414f79e1ae96038bbd8e3783a6d03c"
+bytes = 19438
+concern = "CAMDECK-PIPE/1 stdin bootstrap (session key + in-memory YAML, EOF-required, digest-checked); no config file/path/flag; handshake tests"
+
+[build.minimal]
+builder = "scripts/engine/build_engine.py (layered mode, default)"
+toolchain = "go1.27.4"
+env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
+flags = "go build -trimpath -buildvcs=false -ldflags=-s -w"
+# Filled by the C10 run: two independent clean source trees, same layered input.
+reproducible_builds = 2
+reproducible_identical = true
+reference_build_size_bytes = 21406720
+reference_build_sha256 = "9baef1a3cd4754f0d09c54c5a0fa0cb552802a22d2c0121b5834f17bb1b0ecc0"
+module_dependencies_before = 494
+module_dependencies_after = 370
+http_endpoints_before = 51
+http_endpoints_after = 8
+c10_evidence = ".agent-local/evidence/C10/ (gitignored; summary.json + 99_evidence_manifest.json)"
+
+[build.minimal.targets."windows/amd64"]
+goos = "windows"
+goarch = "amd64"
+size_bytes = 13965312
+sha256 = "1e9bc42f3269786652c13146074038a3d34d79fe7a0c80431e5287eaa40fb83f"
+size_delta_bytes = -7441408
+size_delta_percent = -34.76
+runtime_verified = true
+runtime_note = "C10 negative matrix + synthetic media matrix on the layered build (loopback only)"
+
+[test.minimal]
+test_command = "CGO_ENABLED=0 GOTOOLCHAIN=local go test -count=1 ./internal/camdeck/... ./internal/api/... ./internal/streams/... ./internal/mp4/... ./internal/mjpeg/... ./internal/webrtc/... ./internal/ffmpeg/... ./internal/rtsp/... ./internal/xiaomi/... ./internal/app/... ./pkg/webrtc/..."
+test_exit_code = 0
+vet_command = "go vet ./..."
+vet_exit_code = 1
+vet_result = "same 8 pre-existing upstream findings as C02 (pkg/bits, pkg/mqtt, pkg/webrtc); no new finding introduced by the layers"
+race_command = "go test -race -count=1 ./internal/camdeck/..."
+race_exit_code = 2
+race_result = "BLOCKED: -race requires cgo, CGO_ENABLED=0 on this host; CI must run -race on Linux"
+
+[c10.observations]
+negative_matrix = "97 checks, 0 failed, exit 0 (engine/tests/negative_matrix.py)"
+media_matrix = "9 checks, 0 failed, exit 0 (engine/tests/media_matrix.py): h264/h265 MSE PASS, h264/h265/g711 WebRTC PASS, g711 MSE UNSUPPORTED (unchanged), JPEG snapshot PASS"
+sockets = "no wildcard UDP/TCP endpoint while idle or during MSE/WebRTC; 1 loopback host ICE candidate per WebRTC answer"
+pipe_control_token_contract = "CAMDECK-PIPE/1 stdin bootstrap, HMAC-signed /control/health with server proof, c1 capability tokens (401 invalid/expired, 403 scope) implemented and exercised end-to-end"
+cors_contract = "exact-origin ACAO (never *), Vary: Origin, OPTIONS->204 before handlers, ACAH Content-Type + X-CamDeck-Capability"
+c08_revalidation = "C08 must run its E2E against this engine, render api.origin and (if snapshot is required) an absolute ffmpeg.bin, and re-check ports/capability (C10-before-C08 DAG deviation)"
+
+
+
+
+
+
+
+

@@ -1,0 +1,769 @@
+diff --git a/internal/api/api.go b/internal/api/api.go
+index 0ad1d19..73fbbb3 100644
+--- a/internal/api/api.go
++++ b/internal/api/api.go
+@@ -9,6 +9,7 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"net/http"
++	"net/url"
+ 	"os"
+ 	"slices"
+ 	"strconv"
+@@ -64,6 +65,10 @@ func Init() {
+ 
+ 	Handler = http.DefaultServeMux // 4th
+ 
++	if isLoopbackListen(cfg.Mod.Listen) {
++		Handler = middlewareLoopbackHost(Handler) // block DNS Rebinding when bound to loopback
++	}
++
+ 	if cfg.Mod.Origin == "*" {
+ 		Handler = middlewareCORS(Handler) // 3rd
+ 	}
+@@ -79,6 +84,9 @@ func Init() {
+ 	if cfg.Mod.Listen != "" {
+ 		_, port, _ := net.SplitHostPort(cfg.Mod.Listen)
+ 		Port, _ = strconv.Atoi(port)
++		apiListenMu.Lock()
++		apiListenAddr = cfg.Mod.Listen
++		apiListenMu.Unlock()
+ 		go listen("tcp", cfg.Mod.Listen)
+ 	}
+ 
+@@ -93,6 +101,98 @@ func Init() {
+ 	}
+ }
+ 
++var (
++	apiListenMu   sync.Mutex
++	apiListenAddr string
++	apiActiveLn   net.Listener
++)
++
++func isLoopbackListen(addr string) bool {
++	if addr == "" {
++		return false
++	}
++	host, _, err := net.SplitHostPort(addr)
++	if err != nil {
++		return false
++	}
++	h := strings.ToLower(strings.TrimSpace(host))
++	return h == "127.0.0.1" || h == "localhost" || h == "::1"
++}
++
++func isLoopbackHostname(host string) bool {
++	h := strings.TrimSpace(host)
++	if h == "" {
++		return false
++	}
++	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
++		h = parsedHost
++	}
++	h = strings.ToLower(strings.Trim(h, "[]"))
++	return h == "127.0.0.1" || h == "localhost" || h == "::1"
++}
++
++func middlewareLoopbackHost(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if host := strings.TrimSpace(r.Host); host != "" && !isLoopbackHostname(host) {
++			http.Error(w, "forbidden host", http.StatusForbidden)
++			return
++		}
++		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
++			http.Error(w, "forbidden cross-site request", http.StatusForbidden)
++			return
++		}
++		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
++			u, err := url.Parse(origin)
++			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !isLoopbackHostname(u.Hostname()) {
++				http.Error(w, "forbidden origin", http.StatusForbidden)
++				return
++			}
++		}
++		next.ServeHTTP(w, r)
++	})
++}
++
++// EnsureListener verifies the TCP HTTP API listener is still accepting connections
++// (e.g. after iOS background suspension reclaims listening sockets) and rebinds it if needed.
++func EnsureListener() error {
++	apiListenMu.Lock()
++	addr := apiListenAddr
++	oldLn := apiActiveLn
++	apiListenMu.Unlock()
++
++	if addr == "" {
++		return nil
++	}
++	if conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
++		_ = conn.Close()
++		return nil
++	}
++
++	if oldLn != nil {
++		_ = oldLn.Close()
++	}
++	ln, err := net.Listen("tcp", addr)
++	if err != nil {
++		log.Error().Err(err).Str("addr", addr).Msg("[api] rebind failed")
++		return err
++	}
++	apiListenMu.Lock()
++	apiActiveLn = ln
++	apiListenMu.Unlock()
++
++	log.Info().Str("addr", addr).Msg("[api] rebound listener")
++	go func() {
++		server := http.Server{
++			Handler:           Handler,
++			ReadHeaderTimeout: 5 * time.Second,
++		}
++		if err := server.Serve(ln); err != nil && !strings.Contains(err.Error(), "use of closed network connection") {
++			log.Error().Err(err).Msg("[api] serve")
++		}
++	}()
++	return nil
++}
++
+ func listen(network, address string) {
+ 	ln, err := net.Listen(network, address)
+ 	if err != nil {
+@@ -100,14 +200,20 @@ func listen(network, address string) {
+ 		return
+ 	}
+ 
++	if network == "tcp" {
++		apiListenMu.Lock()
++		apiActiveLn = ln
++		apiListenMu.Unlock()
++	}
++
+ 	log.Info().Str("addr", address).Msg("[api] listen")
+ 
+ 	server := http.Server{
+ 		Handler:           Handler,
+ 		ReadHeaderTimeout: 5 * time.Second, // Example: Set to 5 seconds
+ 	}
+-	if err = server.Serve(ln); err != nil {
+-		log.Fatal().Err(err).Msg("[api] serve")
++	if err = server.Serve(ln); err != nil && !strings.Contains(err.Error(), "use of closed network connection") {
++		log.Error().Err(err).Msg("[api] serve")
+ 	}
+ }
+ 
+diff --git a/internal/api/api_loopback_test.go b/internal/api/api_loopback_test.go
+new file mode 100644
+index 0000000..4bdd53a
+--- /dev/null
++++ b/internal/api/api_loopback_test.go
+@@ -0,0 +1,86 @@
++package api
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++func TestMiddlewareLoopbackBlocksCrossSiteOriginAndFetchSite(t *testing.T) {
++	called := 0
++	h := middlewareLoopbackHost(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		called++
++		w.WriteHeader(http.StatusOK)
++	}))
++
++	// 1. Cross-site simple POST (text/plain, no CORS preflight) to /api/config must be blocked
++	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:1984/api/config", strings.NewReader("streams:\n  pwn: exec:id\n"))
++	req.Host = "127.0.0.1:1984"
++	req.Header.Set("Content-Type", "text/plain")
++	req.Header.Set("Origin", "https://evil.example")
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, req)
++	if rec.Code != http.StatusForbidden {
++		t.Fatalf("cross-site POST /api/config status=%d, want 403", rec.Code)
++	}
++
++	// 2. Cross-site WebSocket upgrade with evil Origin must be blocked
++	wsReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:1984/api/ws", nil)
++	wsReq.Host = "127.0.0.1:1984"
++	wsReq.Header.Set("Upgrade", "websocket")
++	wsReq.Header.Set("Origin", "https://evil.example")
++	wsRec := httptest.NewRecorder()
++	h.ServeHTTP(wsRec, wsReq)
++	if wsRec.Code != http.StatusForbidden {
++		t.Fatalf("cross-site WS status=%d, want 403", wsRec.Code)
++	}
++
++	// 3. Sec-Fetch-Site: cross-site without Origin must also be blocked
++	sfsReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:1984/api/restart", nil)
++	sfsReq.Host = "127.0.0.1:1984"
++	sfsReq.Header.Set("Sec-Fetch-Site", "cross-site")
++	sfsRec := httptest.NewRecorder()
++	h.ServeHTTP(sfsRec, sfsReq)
++	if sfsRec.Code != http.StatusForbidden {
++		t.Fatalf("Sec-Fetch-Site=cross-site status=%d, want 403", sfsRec.Code)
++	}
++
++	// 4. DNS rebinding Host must be blocked
++	rebReq := httptest.NewRequest(http.MethodGet, "http://rebind.example:1984/api/config", nil)
++	rebReq.Host = "rebind.example:1984"
++	rebRec := httptest.NewRecorder()
++	h.ServeHTTP(rebRec, rebReq)
++	if rebRec.Code != http.StatusForbidden {
++		t.Fatalf("rebind Host status=%d, want 403", rebRec.Code)
++	}
++
++	if called != 0 {
++		t.Fatalf("blocked requests invoked handler %d times", called)
++	}
++
++	// 5. Native client without Origin and loopback web UI origin must be allowed
++	for _, tc := range []struct {
++		name   string
++		origin string
++		sfs    string
++	}{
++		{"native_no_origin", "", ""},
++		{"loopback_webui", "http://127.0.0.1:8787", "same-site"},
++		{"localhost_webui", "http://localhost:8787", "same-site"},
++	} {
++		okReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:1984/api/streams", nil)
++		okReq.Host = "127.0.0.1:1984"
++		if tc.origin != "" {
++			okReq.Header.Set("Origin", tc.origin)
++		}
++		if tc.sfs != "" {
++			okReq.Header.Set("Sec-Fetch-Site", tc.sfs)
++		}
++		okRec := httptest.NewRecorder()
++		h.ServeHTTP(okRec, okReq)
++		if okRec.Code != http.StatusOK {
++			t.Fatalf("%s status=%d, want 200", tc.name, okRec.Code)
++		}
++	}
++}
+diff --git a/internal/api/config.go b/internal/api/config.go
+index 6c340ca..f03cec5 100644
+--- a/internal/api/config.go
++++ b/internal/api/config.go
+@@ -22,6 +22,20 @@ func configHandler(w http.ResponseWriter, r *http.Request) {
+ 			http.Error(w, "", http.StatusNotFound)
+ 			return
+ 		}
++		// Never expose account pass tokens through the HTTP config route.
++		var parsed map[string]any
++		if err := yaml.Unmarshal(data, &parsed); err == nil && parsed != nil {
++			if xm, ok := parsed["xiaomi"].(map[string]any); ok {
++				redacted := make(map[string]any, len(xm))
++				for k := range xm {
++					redacted[k] = "***REDACTED***"
++				}
++				parsed["xiaomi"] = redacted
++				if out, mErr := yaml.Marshal(&parsed); mErr == nil {
++					data = out
++				}
++			}
++		}
+ 		// https://www.ietf.org/archive/id/draft-ietf-httpapi-yaml-mediatypes-00.html
+ 		Response(w, data, "application/yaml")
+ 
+@@ -47,13 +61,64 @@ func configHandler(w http.ResponseWriter, r *http.Request) {
+ 			}
+ 		}
+ 
+-		if err = os.WriteFile(app.ConfigPath, data, 0644); err != nil {
++		data = restoreRedactedXiaomiTokens(app.ConfigPath, data)
++
++		if err = app.WriteConfigFile0600(app.ConfigPath, data); err != nil {
+ 			http.Error(w, err.Error(), http.StatusInternalServerError)
+ 			return
+ 		}
+ 	}
+ }
+ 
++func restoreRedactedXiaomiTokens(existingPath string, incoming []byte) []byte {
++	var newCfg map[string]any
++	if err := yaml.Unmarshal(incoming, &newCfg); err != nil || newCfg == nil {
++		return incoming
++	}
++	newXm, ok := newCfg["xiaomi"].(map[string]any)
++	if !ok || len(newXm) == 0 {
++		return incoming
++	}
++	needsRestore := false
++	for _, v := range newXm {
++		if s, ok := v.(string); ok && s == "***REDACTED***" {
++			needsRestore = true
++			break
++		}
++	}
++	if !needsRestore {
++		return incoming
++	}
++	oldRaw, err := os.ReadFile(existingPath)
++	if err != nil {
++		return incoming
++	}
++	var oldCfg map[string]any
++	if err := yaml.Unmarshal(oldRaw, &oldCfg); err != nil || oldCfg == nil {
++		return incoming
++	}
++	oldXm, ok := oldCfg["xiaomi"].(map[string]any)
++	if !ok {
++		return incoming
++	}
++	changed := false
++	for k, v := range newXm {
++		if s, ok := v.(string); ok && s == "***REDACTED***" {
++			if orig, exists := oldXm[k]; exists {
++				newXm[k] = orig
++				changed = true
++			}
++		}
++	}
++	if !changed {
++		return incoming
++	}
++	if out, err := yaml.Marshal(&newCfg); err == nil {
++		return out
++	}
++	return incoming
++}
++
+ func mergeYAML(file1 string, yaml2 []byte) ([]byte, error) {
+ 	// Read the contents of the first YAML file
+ 	data1, err := os.ReadFile(file1)
+diff --git a/internal/app/config.go b/internal/app/config.go
+index 0f95894..a71e389 100644
+--- a/internal/app/config.go
++++ b/internal/app/config.go
+@@ -37,7 +37,32 @@ func PatchConfig(path []string, value any) error {
+ 		return err
+ 	}
+ 
+-	return os.WriteFile(ConfigPath, b, 0644)
++	return WriteConfigFile0600(ConfigPath, b)
++}
++
++// WriteConfigFile0600 atomically persists config bytes with mode 0600, also tightening
++// permissions if an older 0644 config file already existed on disk.
++func WriteConfigFile0600(path string, data []byte) error {
++	dir := filepath.Dir(path)
++	tmp, err := os.CreateTemp(dir, ".go2rtc-cfg-*.tmp")
++	if err == nil {
++		tmpName := tmp.Name()
++		_ = tmp.Chmod(0600)
++		_, wErr := tmp.Write(data)
++		cErr := tmp.Close()
++		if wErr == nil && cErr == nil {
++			if rErr := os.Rename(tmpName, path); rErr == nil {
++				_ = os.Chmod(path, 0600)
++				return nil
++			}
++		}
++		_ = os.Remove(tmpName)
++	}
++	if err := os.WriteFile(path, data, 0600); err != nil {
++		return err
++	}
++	_ = os.Chmod(path, 0600)
++	return nil
+ }
+ 
+ type flagConfig []string
+diff --git a/internal/rtsp/rtsp.go b/internal/rtsp/rtsp.go
+index 1f2c06c..c77cb23 100644
+--- a/internal/rtsp/rtsp.go
++++ b/internal/rtsp/rtsp.go
+@@ -6,6 +6,8 @@ import (
+ 	"net"
+ 	"net/url"
+ 	"strings"
++	"sync"
++	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/internal/app"
+ 	"github.com/AlexxIT/go2rtc/internal/streams"
+@@ -46,12 +48,23 @@ func Init() {
+ 		return
+ 	}
+ 
++	rtspListenMu.Lock()
++	rtspListenAddr = address
++	rtspPacketSize = conf.Mod.PacketSize
++	rtspUsername = conf.Mod.Username
++	rtspPassword = conf.Mod.Password
++	rtspListenMu.Unlock()
++
+ 	ln, err := net.Listen("tcp", address)
+ 	if err != nil {
+ 		log.Error().Err(err).Msg("[rtsp] listen")
+ 		return
+ 	}
+ 
++	rtspListenMu.Lock()
++	rtspActiveLn = ln
++	rtspListenMu.Unlock()
++
+ 	_, Port, _ = net.SplitHostPort(address)
+ 
+ 	log.Info().Str("addr", address).Msg("[rtsp] listen")
+@@ -60,22 +73,66 @@ func Init() {
+ 		defaultMedias = ParseQuery(query)
+ 	}
+ 
+-	go func() {
+-		for {
+-			conn, err := ln.Accept()
+-			if err != nil {
+-				return
+-			}
++	go serveRTSP(ln)
++}
+ 
+-			c := rtsp.NewServer(conn)
+-			c.PacketSize = conf.Mod.PacketSize
+-			// skip check auth for localhost
+-			if conf.Mod.Username != "" && !conn.RemoteAddr().(*net.TCPAddr).IP.IsLoopback() {
+-				c.Auth(conf.Mod.Username, conf.Mod.Password)
+-			}
+-			go tcpHandler(c)
++var (
++	rtspListenMu   sync.Mutex
++	rtspListenAddr string
++	rtspActiveLn   net.Listener
++	rtspPacketSize uint16
++	rtspUsername   string
++	rtspPassword   string
++)
++
++func serveRTSP(ln net.Listener) {
++	for {
++		conn, err := ln.Accept()
++		if err != nil {
++			return
+ 		}
+-	}()
++
++		c := rtsp.NewServer(conn)
++		c.PacketSize = rtspPacketSize
++		// skip check auth for localhost
++		if rtspUsername != "" && !conn.RemoteAddr().(*net.TCPAddr).IP.IsLoopback() {
++			c.Auth(rtspUsername, rtspPassword)
++		}
++		go tcpHandler(c)
++	}
++}
++
++// EnsureListener checks if the RTSP TCP listener is still alive (e.g. after iOS suspend)
++// and rebinds it on the same address if the OS reclaimed the socket.
++func EnsureListener() error {
++	rtspListenMu.Lock()
++	addr := rtspListenAddr
++	oldLn := rtspActiveLn
++	rtspListenMu.Unlock()
++
++	if addr == "" {
++		return nil
++	}
++	if conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
++		_ = conn.Close()
++		return nil
++	}
++
++	if oldLn != nil {
++		_ = oldLn.Close()
++	}
++	ln, err := net.Listen("tcp", addr)
++	if err != nil {
++		log.Error().Err(err).Str("addr", addr).Msg("[rtsp] rebind failed")
++		return err
++	}
++	rtspListenMu.Lock()
++	rtspActiveLn = ln
++	rtspListenMu.Unlock()
++
++	log.Info().Str("addr", addr).Msg("[rtsp] rebound listener")
++	go serveRTSP(ln)
++	return nil
+ }
+ 
+ type Handler func(conn *rtsp.Conn) bool
+diff --git a/internal/streams/api.go b/internal/streams/api.go
+index d6142eb..fb621b3 100644
+--- a/internal/streams/api.go
++++ b/internal/streams/api.go
+@@ -18,7 +18,7 @@ func apiStreams(w http.ResponseWriter, r *http.Request) {
+ 
+ 	// without source - return all streams list
+ 	if src == "" && r.Method != "POST" {
+-		api.ResponseJSON(w, streams)
++		api.ResponseJSON(w, Snapshot())
+ 		return
+ 	}
+ 
+@@ -43,7 +43,7 @@ func apiStreams(w http.ResponseWriter, r *http.Request) {
+ 
+ 			stream.RemoveConsumer(cons)
+ 		} else {
+-			api.ResponsePrettyJSON(w, streams[src])
++			api.ResponsePrettyJSON(w, stream)
+ 		}
+ 
+ 	case "PUT":
+@@ -98,7 +98,7 @@ func apiStreams(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 
+ 	case "DELETE":
+-		delete(streams, src)
++		Delete(src)
+ 
+ 		if err := app.PatchConfig([]string{"streams", src}, nil); err != nil {
+ 			http.Error(w, err.Error(), http.StatusBadRequest)
+@@ -113,12 +113,12 @@ func apiStreamsDOT(w http.ResponseWriter, r *http.Request) {
+ 	dot = append(dot, "digraph {\n"...)
+ 	if query.Has("src") {
+ 		for _, name := range query["src"] {
+-			if stream := streams[name]; stream != nil {
++			if stream := Get(name); stream != nil {
+ 				dot = AppendDOT(dot, stream)
+ 			}
+ 		}
+ 	} else {
+-		for _, stream := range streams {
++		for _, stream := range Snapshot() {
+ 			dot = AppendDOT(dot, stream)
+ 		}
+ 	}
+diff --git a/internal/streams/api_race_test.go b/internal/streams/api_race_test.go
+new file mode 100644
+index 0000000..0ff8340
+--- /dev/null
++++ b/internal/streams/api_race_test.go
+@@ -0,0 +1,90 @@
++package streams
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"sync"
++	"testing"
++
++	"github.com/AlexxIT/go2rtc/internal/app"
++	"github.com/AlexxIT/go2rtc/pkg/core"
++)
++
++func TestAPIStreamsConcurrentMutationsNoRace(t *testing.T) {
++	HandleFunc("mockrace", func(url string) (core.Producer, error) {
++		return nil, nil
++	})
++	var wg sync.WaitGroup
++	for g := 0; g < 8; g++ {
++		wg.Add(1)
++		go func(id int) {
++			defer wg.Done()
++			for i := 0; i < 40; i++ {
++				name := fmt.Sprintf("cam_%d_%d", id, i%5)
++				reqPatch := httptest.NewRequest("PATCH", "/api/streams?name="+name+"&src=mockrace://host", nil)
++				apiStreams(httptest.NewRecorder(), reqPatch)
++
++				reqList := httptest.NewRequest("GET", "/api/streams", nil)
++				apiStreams(httptest.NewRecorder(), reqList)
++
++				reqGet := httptest.NewRequest("GET", "/api/streams?src="+name, nil)
++				apiStreams(httptest.NewRecorder(), reqGet)
++
++				reqDel := httptest.NewRequest("DELETE", "/api/streams?src="+name, nil)
++				apiStreams(httptest.NewRecorder(), reqDel)
++			}
++		}(g)
++	}
++	wg.Wait()
++}
++
++type mockConnectedProducer struct {
++	core.Connection
++}
++
++func (*mockConnectedProducer) Start() error { return nil }
++
++func TestProducerMarshalJSONPreservesURLWhileConnected(t *testing.T) {
++	p := &Producer{
++		url:  "xiaomi://12345:cn@192.168.1.50?did=999&subtype=4",
++		conn: &mockConnectedProducer{Connection: core.Connection{ID: 7, FormatName: "xiaomi/miss"}},
++	}
++	raw, err := json.Marshal(p)
++	if err != nil {
++		t.Fatalf("marshal failed: %v", err)
++	}
++	var out map[string]any
++	if err := json.Unmarshal(raw, &out); err != nil {
++		t.Fatalf("unmarshal failed: %v", err)
++	}
++	if got := out["url"]; got != p.url {
++		t.Fatalf("connected producer url=%v, want %q", got, p.url)
++	}
++	if got := out["format_name"]; got != "xiaomi/miss" {
++		t.Fatalf("connected producer format_name=%v, want xiaomi/miss", got)
++	}
++}
++
++func TestWriteConfigFile0600TightensExisting0644(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "go2rtc.yaml")
++	if err := os.WriteFile(path, []byte("old: 1\n"), 0644); err != nil {
++		t.Fatalf("seed write failed: %v", err)
++	}
++	if err := os.Chmod(path, 0644); err != nil {
++		t.Fatalf("chmod failed: %v", err)
++	}
++	if err := app.WriteConfigFile0600(path, []byte("xiaomi:\n  '1': 'secret'\n")); err != nil {
++		t.Fatalf("WriteConfigFile0600 failed: %v", err)
++	}
++	st, err := os.Stat(path)
++	if err != nil {
++		t.Fatalf("stat failed: %v", err)
++	}
++	if perm := st.Mode().Perm(); perm != 0600 {
++		t.Fatalf("file mode = %04o, want 0600", perm)
++	}
++}
+diff --git a/internal/streams/producer.go b/internal/streams/producer.go
+index b574fd5..c8c458d 100644
+--- a/internal/streams/producer.go
++++ b/internal/streams/producer.go
+@@ -138,11 +138,28 @@ func (p *Producer) AddTrack(media *core.Media, codec *core.Codec, track *core.Re
+ }
+ 
+ func (p *Producer) MarshalJSON() ([]byte, error) {
+-	if conn := p.conn; conn != nil {
+-		return json.Marshal(conn)
++	p.mu.Lock()
++	conn := p.conn
++	rawURL := p.url
++	p.mu.Unlock()
++
++	if conn == nil {
++		return json.Marshal(map[string]string{"url": rawURL})
++	}
++	data, err := json.Marshal(conn)
++	if err != nil {
++		return nil, err
++	}
++	var obj map[string]any
++	if err := json.Unmarshal(data, &obj); err == nil && obj != nil {
++		if u, ok := obj["url"].(string); !ok || u == "" {
++			obj["url"] = rawURL
++			if merged, mErr := json.Marshal(obj); mErr == nil {
++				return merged, nil
++			}
++		}
+ 	}
+-	info := map[string]string{"url": p.url}
+-	return json.Marshal(info)
++	return data, nil
+ }
+ 
+ // internals
+diff --git a/internal/streams/streams.go b/internal/streams/streams.go
+index f3b8df0..654234b 100644
+--- a/internal/streams/streams.go
++++ b/internal/streams/streams.go
+@@ -155,6 +155,16 @@ func Delete(name string) {
+ 	delete(streams, name)
+ }
+ 
++func Snapshot() map[string]*Stream {
++	streamsMu.Lock()
++	defer streamsMu.Unlock()
++	out := make(map[string]*Stream, len(streams))
++	for k, v := range streams {
++		out[k] = v
++	}
++	return out
++}
++
+ func GetAllNames() []string {
+ 	streamsMu.Lock()
+ 	names := make([]string, 0, len(streams))
+diff --git a/pkg/core/node.go b/pkg/core/node.go
+index 052f5e1..a6d9544 100644
+--- a/pkg/core/node.go
++++ b/pkg/core/node.go
+@@ -26,6 +26,8 @@ type Node struct {
+ 	Codec  *Codec
+ 	Input  HandlerFunc
+ 	Output HandlerFunc
++	// Ready optionally reports when this transport can accept its first packets.
++	Ready func() bool `json:"-"`
+ 
+ 	id       uint32
+ 	childs   []*Node
+@@ -35,6 +37,27 @@ type Node struct {
+ 	mu sync.Mutex
+ }
+ 
++// HasReadyConsumer checks attached transport nodes without relying on Receiver.Senders,
++// which is a deprecated presence-only shim and does not return the actual senders.
++func (n *Node) HasReadyConsumer() bool {
++	n.mu.Lock()
++	children := append([]*Node(nil), n.childs...)
++	n.mu.Unlock()
++	for _, child := range children {
++		child.mu.Lock()
++		ready, leaf := child.Ready, len(child.childs) == 0
++		child.mu.Unlock()
++		if ready != nil {
++			if ready() {
++				return true
++			}
++		} else if leaf || child.HasReadyConsumer() {
++			return true
++		}
++	}
++	return false
++}
++
+ func (n *Node) WithParent(parent *Node) *Node {
+ 	parent.AppendChild(n)
+ 	return n
+diff --git a/pkg/h265/rtp.go b/pkg/h265/rtp.go
+index cf522b0..46cb45d 100644
+--- a/pkg/h265/rtp.go
++++ b/pkg/h265/rtp.go
+@@ -186,12 +186,16 @@ func hasVCL(avcc []byte) bool {
+ 	return false
+ }
+ 
++// DefaultSkipAggregation disables RFC 7798 AP (type 48) packetization when true,
++// emitting single-NALU RTP packets for maximum compatibility (e.g. Android Media3 RtpH265Reader).
++var DefaultSkipAggregation bool
++
+ func RTPPay(mtu uint16, handler core.HandlerFunc) core.HandlerFunc {
+ 	if mtu == 0 {
+ 		mtu = 1472
+ 	}
+ 
+-	payloader := &Payloader{}
++	payloader := &Payloader{SkipAggregation: DefaultSkipAggregation}
+ 	sequencer := rtp.NewRandomSequencer()
+ 	mtu -= 12 // rtp.Header size
+ 
+diff --git a/pkg/rtsp/consumer.go b/pkg/rtsp/consumer.go
+index 06468e1..091f51b 100644
+--- a/pkg/rtsp/consumer.go
++++ b/pkg/rtsp/consumer.go
+@@ -55,6 +55,7 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
+ 
+ 	// save original codec to sender (can have Codec.Name = ANY)
+ 	sender := core.NewSender(media, codec)
++	sender.Ready = func() bool { return c.playOK.Load() }
+ 	// important to send original codec for valid IsRTP check
+ 	sender.Handler = c.packetWriter(track.Codec, channel, codec.PayloadType)
+ 

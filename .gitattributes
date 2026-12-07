@@ -1,3 +1,10 @@
 # The vendored public protocol is hash-pinned: its bytes must survive checkout on every
 # platform.  A CRLF conversion would change SHA256SUMS and break contract verification.
 contracts/issue-task/v1/** -text
+
+# Engine layer patches are SHA-256 pinned in engine/upstream.lock.toml: a checkout must
+# not rewrite their bytes (CRLF conversion would change the hash and refuse the build).
+engine/patches/** -text
+# Engine test harnesses are plain Python; keep one line ending on every platform.
+engine/tests/** text eol=lf
+
