@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
 if str(SCRIPT_DIR) not in sys.path:
@@ -107,20 +108,21 @@ class ArtifactVerifierTests(unittest.TestCase):
 
 
 class ReusableWorkflowPolicyTests(unittest.TestCase):
-    """C13: the validator/verifier must accept a *reviewed, pinned* reusable-workflow caller.
+    """C13: the validator/verifier accept a *reviewed, pinned* reusable-workflow caller only.
 
     The authority repositories publish no `workflow_call` workflow today, so the real tree
     contains no caller. These tests simulate the post-publication state (documented in
-    docs/integration/cross-repo.md §5) and prove the policy accepts exactly that state and
-    nothing looser.
+    docs/integration/cross-repo.md §5) and attack the permission gate four ways the round-2
+    review broke it: a pinned-looking string in a comment, in a `run:` block, job-level
+    write scopes on ordinary jobs, `secrets: inherit`, and extra ordinary jobs in a caller.
     """
 
     ACTION_SHA = "0123456789abcdef0123456789abcdef01234567"
     WORKFLOW_SHA = "89abcdef0123456789abcdef0123456789abcdef"
     ACTION_REF = f"actions/checkout@{ACTION_SHA}"
-    REUSABLE_REF = (
-        f"Shawlaw/UpstreamSync/.github/workflows/watch.yml@{WORKFLOW_SHA}"
-    )
+    WORKFLOW_TAG = "v1.0.0"
+    REUSABLE_PATH = ".github/workflows/watch.yml"
+    REUSABLE_REF = f"Shawlaw/UpstreamSync/{REUSABLE_PATH}@{WORKFLOW_SHA}"
 
     CALLER_WORKFLOW = (
         "name: upstream-sync-watch\n"
@@ -130,23 +132,34 @@ class ReusableWorkflowPolicyTests(unittest.TestCase):
         '    - cron: "17 */6 * * *"\n'
         "permissions:\n"
         "  contents: read\n"
-        "  issues: write\n"
         "concurrency:\n"
         "  group: upstream-sync-${{ github.repository }}\n"
         "  cancel-in-progress: false\n"
         "jobs:\n"
         "  watch:\n"
-        f"    uses: {REUSABLE_REF}\n"
+        f"    uses: {REUSABLE_REF}  # {WORKFLOW_TAG}\n"
         "    permissions:\n"
         "      contents: read\n"
         "      issues: write\n"
         "    with:\n"
         "      config: tools/upstream-sync/config.toml\n"
-        "  checkout:\n"
+    )
+
+    HELPER_WORKFLOW = (
+        "name: helper\n"
+        "on:\n"
+        "  workflow_dispatch: {}\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "concurrency:\n"
+        "  group: helper-${{ github.repository }}\n"
+        "  cancel-in-progress: false\n"
+        "jobs:\n"
+        "  check:\n"
         "    runs-on: ubuntu-latest\n"
         "    timeout-minutes: 10\n"
         "    steps:\n"
-        f"      - uses: {ACTION_REF}\n"
+        f"      - uses: {ACTION_REF}  # v7.0.1\n"
         "        with:\n"
         "          persist-credentials: false\n"
     )
@@ -155,13 +168,13 @@ class ReusableWorkflowPolicyTests(unittest.TestCase):
         lock = root / "tools.lock.toml"
         text = f'[github_actions]\n"{self.ACTION_REF}" = "v7.0.1"\n'
         if with_reusable:
-            text += f'\n[reusable_workflows]\n"{self.REUSABLE_REF}" = "v1.0.0"\n'
+            text += f'\n[reusable_workflows]\n"{self.REUSABLE_REF}" = "{self.WORKFLOW_TAG}"\n'
         else:
             text += "\n[reusable_workflows]\n"
         lock.write_text(text, encoding="utf-8")
         return lock
 
-    def _validate(self, root: Path, text: str, *, with_reusable: bool = True) -> list[str]:
+    def _validate(self, root: Path, text: str, *, with_reusable: bool = True, name: str = "caller.yml") -> list[str]:
         import yaml
 
         lock = self._write_lock(root, with_reusable=with_reusable)
@@ -169,22 +182,33 @@ class ReusableWorkflowPolicyTests(unittest.TestCase):
         workflow_pins = validate_workflows.load_workflow_pins(lock)
         problems: list[str] = []
         validate_workflows.check_workflow(
-            "caller.yml", text, yaml.safe_load(text), pins, workflow_pins, problems
+            name, text, yaml.safe_load(text), pins, workflow_pins, problems
         )
         return problems
 
+    # ---------------------------------------------------------------- accepted state
     def test_published_lock_and_caller_pass_after_the_documented_changes(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             problems = self._validate(root, self.CALLER_WORKFLOW)
         self.assertEqual(problems, [])
-        # The same pinned state passes verify_action_pins' offline lock check.
+        # Full fast-contract validation of a caller + one ordinary job in the same tree.
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             lock = self._write_lock(root)
             workflows = root / "workflows"
             workflows.mkdir()
             (workflows / "caller.yml").write_text(self.CALLER_WORKFLOW, encoding="utf-8")
+            (workflows / "helper.yml").write_text(self.HELPER_WORKFLOW, encoding="utf-8")
+            problems, payload = validate_workflows.validate(
+                workflows,
+                lock,
+                allowlist={"caller.yml", "helper.yml"},
+                require_all=False,
+            )
+            self.assertEqual(problems, [])
+            self.assertEqual(payload["reusable_workflow_pins"], {self.REUSABLE_REF: self.WORKFLOW_TAG})
+            # The same pinned state passes verify_action_pins' offline lock check.
             self.assertEqual(
                 verify_action_pins.main(
                     ["--lock", str(lock), "--workflows", str(workflows), "--workflows-only"]
@@ -192,16 +216,18 @@ class ReusableWorkflowPolicyTests(unittest.TestCase):
                 0,
             )
 
-    def test_issues_write_is_rejected_without_a_pinned_reusable_workflow(self) -> None:
+    # ------------------------------------------------- R2-01: text cannot grant a write
+    def test_pinned_looking_comment_cannot_grant_issues_write(self) -> None:
         text = (
-            "name: bad\n"
+            "name: attacker\n"
+            f"# uses: {self.REUSABLE_REF}\n"
             "on:\n"
             "  workflow_dispatch: {}\n"
             "permissions:\n"
             "  contents: read\n"
             "  issues: write\n"
             "concurrency:\n"
-            "  group: bad-${{ github.repository }}\n"
+            "  group: attacker-${{ github.repository }}\n"
             "  cancel-in-progress: false\n"
             "jobs:\n"
             "  job:\n"
@@ -214,27 +240,125 @@ class ReusableWorkflowPolicyTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as scratch:
             problems = self._validate(Path(scratch), text)
-        self.assertTrue(problems)
-        self.assertTrue(any("permission issues" in problem for problem in problems), problems)
+        self.assertTrue(any("workflow-level permissions" in problem for problem in problems), problems)
 
-    def test_unlocked_reusable_reference_is_rejected(self) -> None:
-        with tempfile.TemporaryDirectory() as scratch:
-            problems = self._validate(Path(scratch), self.CALLER_WORKFLOW, with_reusable=False)
-        self.assertTrue(any("[reusable_workflows]" in problem for problem in problems), problems)
-
-    def test_reusable_job_may_not_set_runs_on_steps_or_timeout(self) -> None:
-        text = self.CALLER_WORKFLOW.replace(
-            f"    uses: {self.REUSABLE_REF}\n",
-            f"    uses: {self.REUSABLE_REF}\n    runs-on: ubuntu-latest\n    timeout-minutes: 20\n",
-        ).replace(
-            "    with:\n      config: tools/upstream-sync/config.toml\n",
-            "    with:\n      config: tools/upstream-sync/config.toml\n    steps:\n      - run: echo no\n",
+    def test_pinned_looking_run_block_cannot_grant_issues_write(self) -> None:
+        text = (
+            "name: attacker\n"
+            "on:\n"
+            "  workflow_dispatch: {}\n"
+            "  schedule:\n"
+            '    - cron: "17 */6 * * *"\n'
+            "permissions:\n"
+            "  contents: read\n"
+            "concurrency:\n"
+            "  group: attacker-${{ github.repository }}\n"
+            "  cancel-in-progress: false\n"
+            "jobs:\n"
+            "  job:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    timeout-minutes: 10\n"
+            "    permissions:\n"
+            "      issues: write\n"
+            "    steps:\n"
+            f"      - uses: {self.ACTION_REF}\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "      - run: 'echo \"uses: " + self.REUSABLE_REF + "\"'\n"
         )
         with tempfile.TemporaryDirectory() as scratch:
             problems = self._validate(Path(scratch), text)
-        self.assertTrue(any("may not set" in problem for problem in problems), problems)
+        self.assertTrue(any("jobs.job: permission issues" in problem for problem in problems), problems)
+        self.assertTrue(any("schedule" in problem for problem in problems), problems)
 
-    def test_unpinned_or_unknown_reusable_workflow_is_rejected(self) -> None:
+    # ------------------------------------- R2-02: every job's permissions are validated
+    def test_job_level_write_permissions_are_rejected_in_ci_yml(self) -> None:
+        import yaml
+
+        real = (validate_workflows.DEFAULT_WORKFLOW_DIR / "ci.yml").read_text(encoding="utf-8")
+        pins = validate_workflows.load_lock_pins()
+        workflow_pins = validate_workflows.load_workflow_pins()
+        for injection in ("      issues: write\n", "      contents: write\n"):
+            document = yaml.safe_load(real)
+            document["jobs"]["policy"]["permissions"] = {}
+            if injection.strip().startswith("issues"):
+                document["jobs"]["policy"]["permissions"]["issues"] = "write"
+            else:
+                document["jobs"]["policy"]["permissions"]["contents"] = "write"
+            text = yaml.safe_dump(document)
+            problems: list[str] = []
+            validate_workflows.check_workflow("ci.yml", text, document, pins, workflow_pins, problems)
+            self.assertTrue(
+                any("jobs.policy: permission" in problem for problem in problems), problems
+            )
+
+    # ------------------------------------------------ R2-03: no secrets, not even inherit
+    def test_secrets_inherit_is_rejected_on_a_reusable_job(self) -> None:
+        for block in ("    secrets: inherit\n", "    secrets:\n      token: x\n"):
+            text = self.CALLER_WORKFLOW.replace(
+                "    with:\n      config: tools/upstream-sync/config.toml\n",
+                "    with:\n      config: tools/upstream-sync/config.toml\n" + block,
+            )
+            with tempfile.TemporaryDirectory() as scratch:
+                problems = self._validate(Path(scratch), text)
+            self.assertTrue(any("secrets" in problem for problem in problems), problems)
+
+    # ------------------------------- R2-04: caller consists only of reviewed caller jobs
+    def test_caller_with_an_extra_ordinary_job_is_rejected(self) -> None:
+        text = self.CALLER_WORKFLOW + (
+            "  sneak:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    timeout-minutes: 10\n"
+            "    steps:\n"
+            "      - run: gh issue create --title pwn\n"
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            problems = self._validate(Path(scratch), text)
+        self.assertTrue(any("consist only" in problem for problem in problems), problems)
+
+    # ------------------------------------- R2-05: path anchoring + network verification
+    def test_non_github_workflows_path_is_rejected(self) -> None:
+        bad_ref = f"Shawlaw/UpstreamSync/src/watch.yml@{self.WORKFLOW_SHA}"
+        problems = verify_action_pins.check_uses(
+            {}, {}, [{"file": "w.yml", "line": "1", "uses": bad_ref}]
+        )
+        self.assertTrue(problems)
+        with tempfile.TemporaryDirectory() as scratch:
+            text = self.CALLER_WORKFLOW.replace(self.REUSABLE_REF, bad_ref)
+            problems = self._validate(Path(scratch), text)
+        self.assertTrue(any("reusable workflow" in problem for problem in problems), problems)
+
+    def test_fabricated_reusable_sha_is_rejected_by_the_network_resolver(self) -> None:
+        key = self.REUSABLE_REF
+        sha = self.WORKFLOW_SHA
+        other = "f" * 40
+        with mock.patch.object(verify_action_pins, "api_commit_for_tag", return_value=(other, "commit")):
+            with mock.patch.object(verify_action_pins, "git_ls_remote_commit", return_value=other):
+                with self.assertRaises(verify_action_pins.VerifyError):
+                    verify_action_pins.verify_reusable_entry(key, self.WORKFLOW_TAG, None)
+        with mock.patch.object(verify_action_pins, "api_commit_for_tag", return_value=(sha, "commit")):
+            with mock.patch.object(verify_action_pins, "git_ls_remote_commit", return_value=sha):
+                with mock.patch.object(
+                    verify_action_pins,
+                    "_request",
+                    side_effect=lambda url, token: {"sha": sha} if "/commits/" in url else {"type": "unknown"},
+                ):
+                    with self.assertRaises(verify_action_pins.VerifyError):
+                        verify_action_pins.verify_reusable_entry(key, self.WORKFLOW_TAG, None)
+                with mock.patch.object(
+                    verify_action_pins,
+                    "_request",
+                    side_effect=lambda url, token: (
+                        {"sha": sha}
+                        if "/commits/" in url
+                        else {"type": "file", "path": self.REUSABLE_PATH}
+                    ),
+                ):
+                    record = verify_action_pins.verify_reusable_entry(key, self.WORKFLOW_TAG, None)
+        self.assertTrue(record["workflow_exists"])
+        self.assertTrue(record["api_match"] and record["ls_remote_match"])
+
+    def test_unlocked_or_mutable_reusable_reference_is_rejected(self) -> None:
         problems = verify_action_pins.check_uses(
             {},
             {},

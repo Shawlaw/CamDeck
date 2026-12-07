@@ -9,11 +9,17 @@ drift becomes a red job instead of a review miss:
 ``pin-consistency``       the pin recorded in ``verify_vendored.py``, ``VENDORED.md``,
                           ``tools.lock.toml`` and ``tools/upstream-sync/tests`` agrees with
                           the lock — one authority commit, one manifest digest;
+``observed-state``        the recorded observations (licence scope, planned-workflow source)
+                          are the ones the probes found;
 ``reviewed-revendor``     a bumped authority commit / changed contract byte / added file /
                           changed version is *rejected* and demands a reviewed re-vendor;
 ``action-pins``           no workflow references an unpinned action; no workflow references
                           an authority reusable workflow (none is published yet — that is
                           exactly ``BLOCKED_DEPENDENCY``);
+``permission-scope``      parsed-YAML audit: workflow-level permissions exactly
+                          ``contents: read``, every job read-only, ``issues: write`` only on
+                          the reviewed reusable-workflow job (comments/``run:`` text cannot
+                          grant a write scope);
 ``version-compatibility`` the frozen contract version is stable and the compatibility policy
                           is recorded (v1 is strict: any byte change needs a re-vendor);
 ``caller-blocked``        both caller contracts are honestly ``BLOCKED_DEPENDENCY`` with
@@ -48,6 +54,11 @@ if str(TOOL_DIR) not in sys.path:
 import authority_lock  # noqa: E402
 import callers  # noqa: E402
 
+try:  # PyYAML is hash-locked in requirements-ci.txt and installed in the contract job
+    import yaml
+except ModuleNotFoundError:  # pragma: no cover - CI installs it
+    yaml = None  # type: ignore[assignment]
+
 SCHEMA = "camdeck.cross-repo.integration-policy/v1"
 WORKFLOW_DIR = REPO_ROOT / ".github" / "workflows"
 TOOLS_LOCK = REPO_ROOT / "tools.lock.toml"
@@ -58,8 +69,10 @@ USES_RE = re.compile(
     r"^\s*(?:-\s*)?uses:\s*[\"']?(?P<uses>[^\s\"'#]+)[\"']?\s*(?:#.*)?$", re.M
 )
 ACTION_REF_RE = re.compile(r"^(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@(?P<sha>[0-9a-f]{40})$")
+# Anchored to .github/workflows: a `src/watch.yml` path must not pass as a reusable workflow.
 WORKFLOW_REF_RE = re.compile(
-    r"^(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?P<path>[^@]+)@(?P<sha>[0-9a-f]{40})$"
+    r"^(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/\.github/workflows/"
+    r"(?P<path>[^@\s]+\.ya?ml)@(?P<sha>[0-9a-f]{40})$"
 )
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 AUTHORITY_SLUGS = {"Shawlaw/UpstreamSync", "Shawlaw/AgentLoop"}
@@ -316,6 +329,77 @@ def check_version_compatibility(lock: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def check_permission_scope(lock: dict[str, Any], workflow_dir: Path | None = None) -> dict[str, Any]:
+    """Independent permission audit: write scopes only on the reviewed reusable-workflow job.
+
+    Derived from parsed YAML, never from comments/`run:` text, so a pinned-looking string
+    cannot grant `issues: write` (review findings C13-R2-01/R2-02/R2-04).
+    """
+    if yaml is None:
+        raise CheckFailure(
+            "PyYAML is required for the permission-scope check: install requirements-ci.txt"
+        )
+    locked_refs = _locked_workflow_refs(lock)
+    problems: list[str] = []
+    summary: list[dict[str, Any]] = []
+    for name, text in _read_workflows(workflow_dir).items():
+        try:
+            workflow = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            problems.append(f"{name}: YAML does not parse: {exc}")
+            continue
+        if not isinstance(workflow, dict):
+            problems.append(f"{name}: workflow root is not a mapping")
+            continue
+        jobs = workflow.get("jobs") or {}
+        reviewed = {
+            str(job_id)
+            for job_id, job in jobs.items()
+            if isinstance(job, dict) and isinstance(job.get("uses"), str) and job["uses"] in locked_refs
+        }
+        workflow_permissions = workflow.get("permissions")
+        if workflow_permissions != {"contents": "read"}:
+            problems.append(
+                f"{name}: workflow-level permissions must be exactly {{'contents': 'read'}} "
+                f"(found {workflow_permissions!r}); a write scope is never inherited"
+            )
+        for job_id, job in jobs.items():
+            job_id = str(job_id)
+            job = job if isinstance(job, dict) else {}
+            job_permissions = job.get("permissions") or {}
+            if not isinstance(job_permissions, dict):
+                problems.append(f"{name}: jobs.{job_id}.permissions is not a mapping")
+                continue
+            for scope, value in job_permissions.items():
+                if scope == "contents" and value in ("read", "none"):
+                    continue
+                if job_id in reviewed and scope == "issues" and value == "write":
+                    continue
+                if value in ("read", "none"):
+                    continue
+                problems.append(
+                    f"{name}: jobs.{job_id}: permission {scope}: {value!r} is not read-only "
+                    "(only the reviewed reusable-workflow job may request issues: write)"
+                )
+        if reviewed:
+            extra = sorted(str(job_id) for job_id in jobs if str(job_id) not in reviewed)
+            if extra:
+                problems.append(
+                    f"{name}: a reviewed caller workflow must consist only of its reusable-workflow "
+                    f"job(s); ordinary job(s) present: {', '.join(extra)}"
+                )
+        summary.append(
+            {
+                "workflow": name,
+                "reviewed_caller_jobs": sorted(reviewed),
+                "workflow_permissions": workflow_permissions,
+            }
+        )
+    if problems:
+        raise CheckFailure("; ".join(problems))
+    return {"status": "PASS", "detail": {"workflows": summary}}
+
+
 def check_caller_blocked(lock: dict[str, Any], workflow_dir: Path | None = None) -> dict[str, Any]:
     workflows = _read_workflows(workflow_dir)
     blocked_ids = {item["id"] for item in lock["blocked_dependencies"]}
@@ -400,6 +484,7 @@ CHECKS = (
     ("observed-state", check_observed_state),
     ("reviewed-revendor", check_reviewed_revendor),
     ("action-pins", check_action_pins),
+    ("permission-scope", check_permission_scope),
     ("version-compatibility", check_version_compatibility),
     ("caller-blocked", check_caller_blocked),
     ("docs", check_docs),
@@ -420,7 +505,7 @@ def run_all(
         try:
             if name == "vendored-contract":
                 detail = check(lock, contract_dir)  # type: ignore[call-arg]
-            elif name == "action-pins" or name == "caller-blocked":
+            elif name in {"action-pins", "permission-scope", "caller-blocked"}:
                 detail = check(lock, workflow_dir)  # type: ignore[call-arg]
             else:
                 detail = check(lock)

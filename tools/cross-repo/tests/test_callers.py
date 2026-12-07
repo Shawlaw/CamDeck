@@ -86,12 +86,11 @@ class CallerContractTests(unittest.TestCase):
 
     def test_c06_render_of_a_pinned_caller_is_valid_and_minimal(self) -> None:
         spec = callers.CALLERS[0]
-        text = callers.render_caller_yaml(spec, FAKE_SHA)
-        support.note("ASSERT rendered caller uses the authority workflow at the pinned SHA")
-        self.assertIn(f"uses: Shawlaw/UpstreamSync/.github/workflows/watch.yml@{FAKE_SHA}", text)
+        text = callers.render_caller_yaml(spec, FAKE_SHA, workflow_tag="v9.9.9")
+        support.note("ASSERT rendered caller uses the authority workflow at the pinned SHA + tag comment")
+        self.assertIn(f"uses: Shawlaw/UpstreamSync/.github/workflows/watch.yml@{FAKE_SHA}  # v9.9.9", text)
         self.assertNotIn("@main", text)
         self.assertNotIn("secrets.", text)
-        self.assertIn("contents: read", text)
         self.assertIn("issues: write", text)
         self.assertIn("cancel-in-progress: false", text)
         self.assertNotIn("runs-on", text, "a reusable-workflow job may not override the runner")
@@ -100,10 +99,19 @@ class CallerContractTests(unittest.TestCase):
         except ModuleNotFoundError:  # pragma: no cover - PyYAML is hash-locked in CI
             self.skipTest("PyYAML not installed; structural assertions above still ran")
         workflow = yaml.safe_load(text)
+        # Workflow-level permissions are exactly read-only; the write scope is job-scoped.
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertIn("jobs", workflow)
         job = workflow["jobs"][spec.caller_id]
         self.assertIn("uses", job)
         self.assertEqual(set(job), {"uses", "permissions", "with"})
+        self.assertEqual(job["permissions"], {"contents": "read", "issues": "write"})
+
+    def test_c06b_render_requires_the_locked_tag_comment(self) -> None:
+        spec = callers.CALLERS[0]
+        support.note("ASSERT the renderer refuses to omit the locked tag comment")
+        with self.assertRaises(ValueError):
+            callers.render_caller_yaml(spec, FAKE_SHA)
 
     def test_c07_agentloop_render_waits_for_a_published_path(self) -> None:
         spec = next(spec for spec in callers.CALLERS if spec.caller_id == "agentloop-issue-task")
@@ -113,12 +121,75 @@ class CallerContractTests(unittest.TestCase):
 
     def test_c07b_agentloop_render_works_once_the_path_is_published(self) -> None:
         spec = next(spec for spec in callers.CALLERS if spec.caller_id == "agentloop-issue-task")
-        text = callers.render_caller_yaml(spec, FAKE_SHA, ".github/workflows/task.yml")
+        text = callers.render_caller_yaml(spec, FAKE_SHA, ".github/workflows/task.yml", "v0.1.0")
         support.note("ASSERT a published AgentLoop workflow path renders a pinned caller")
-        self.assertIn(f"uses: Shawlaw/AgentLoop/.github/workflows/task.yml@{FAKE_SHA}", text)
+        self.assertIn(f"uses: Shawlaw/AgentLoop/.github/workflows/task.yml@{FAKE_SHA}  # v0.1.0", text)
         self.assertIn("issues: write", text)
         with self.assertRaises(ValueError):
-            callers.render_caller_yaml(spec, FAKE_SHA, ".github/workflows/task.yaml.bak")
+            callers.render_caller_yaml(spec, FAKE_SHA, "src/task.yml", "v0.1.0")
+        with self.assertRaises(ValueError):
+            callers.render_caller_yaml(spec, FAKE_SHA, ".github/workflows/task.yaml.bak", "v0.1.0")
+
+    def test_c07c_renderer_output_validates_against_the_pinned_lock(self) -> None:
+        """R2-06 end-to-end: the rendered caller must pass the real workflow validator."""
+        import sys
+        import tempfile
+
+        ci_dir = support.REPO_ROOT / "scripts" / "ci"
+        if str(ci_dir) not in sys.path:
+            sys.path.insert(0, str(ci_dir))
+        import validate_workflows  # noqa: PLC0415
+
+        spec = callers.CALLERS[0]
+        sha = "89abcdef0123456789abcdef0123456789abcdef"
+        ref = f"Shawlaw/UpstreamSync/{spec.planned_authority_workflows[0]}@{sha}"
+        rendered = callers.render_caller_yaml(spec, sha, workflow_tag="v1.0.0")
+        helper = (
+            "name: helper\n"
+            "on:\n"
+            "  workflow_dispatch: {}\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "concurrency:\n"
+            "  group: helper-${{ github.repository }}\n"
+            "  cancel-in-progress: false\n"
+            "jobs:\n"
+            "  check:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    timeout-minutes: 10\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567  # v7.0.1\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            workflows = root / "workflows"
+            workflows.mkdir()
+            (workflows / "upstream-sync.yml").write_text(rendered, encoding="utf-8")
+            (workflows / "helper.yml").write_text(helper, encoding="utf-8")
+            lock = root / "tools.lock.toml"
+            lock.write_text(
+                "[github_actions]\n"
+                '"actions/checkout@0123456789abcdef0123456789abcdef01234567" = "v7.0.1"\n'
+                "\n[reusable_workflows]\n"
+                f'"{ref}" = "v1.0.0"\n',
+                encoding="utf-8",
+            )
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                exit_code = validate_workflows.main(
+                    [
+                        "--workflows",
+                        str(workflows),
+                        "--lock",
+                        str(lock),
+                        "--allowlist",
+                        "upstream-sync.yml,helper.yml",
+                        "--no-required-files",
+                    ]
+                )
+        support.note(f"ASSERT renderer output passes validate_workflows.py (exit {exit_code})")
+        self.assertEqual(exit_code, 0)
 
     def test_c08_ready_path_is_not_hard_coded(self) -> None:
         lock = json.loads(json.dumps(support.load_lock()))

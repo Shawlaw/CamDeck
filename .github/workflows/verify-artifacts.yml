@@ -38,7 +38,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: verify-artifacts-${{ github.workflow }}-${{ github.ref }}
@@ -53,6 +52,11 @@ jobs:
     name: verify ${{ inputs.artifact }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # `actions: read` is needed only to download an artifact from another run; it is
+    # scoped to this job so the workflow-level permissions stay exactly `contents: read`.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Checkout the verifier source (never the artifact producer)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

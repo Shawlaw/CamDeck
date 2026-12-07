@@ -8,16 +8,23 @@ repository's own workflows.  It fails on:
 
 * any workflow file not in the reviewed allowlist (so a mutable-tag workflow cannot be
   reintroduced by accident, including the two inherited ``build-*.yml`` files);
-* any ``uses:`` that is not ``owner/repo@<40-hex commit sha>`` or that disagrees with the
-  ``[github_actions]`` pin in ``tools.lock.toml`` (including the ``# vX.Y.Z`` comment);
+* any ``uses:`` that is not a ``owner/repo@<40-hex commit sha>`` action or a
+  ``owner/repo/.github/workflows/<name>.yml@<40-hex commit sha>`` reusable workflow, each
+  recorded in ``tools.lock.toml`` (``[github_actions]`` / ``[reusable_workflows]``);
 * any pin in ``tools.lock.toml`` that no workflow references (stale pin);
-* ``pull_request_target``, ``workflow_run``, ``schedule`` or other unreviewed triggers,
-  and non-read permissions (any ``write`` scope anywhere);
-* the ``secrets`` context anywhere in a workflow that runs on ``pull_request``;
-* missing workflow-level ``permissions: contents: read``, missing ``concurrency`` with
-  ``cancel-in-progress: true``, missing per-job ``timeout-minutes``;
-* self-hosted runners, ``continue-on-error: true``, and a checkout step that leaves the
-  token in ``.git/config`` (``persist-credentials`` must be ``false``);
+* ``pull_request_target``, ``workflow_run`` or another unreviewed trigger, and a
+  ``schedule`` trigger in anything other than a reviewed reusable-workflow caller;
+* **workflow-level permissions other than exactly ``contents: read``**, and any
+  non-read job permission.  The single reviewed exception is ``issues: write`` on a
+  reusable-workflow job whose ``uses:`` is the exact pinned workflow from
+  ``[reusable_workflows]``; ordinary jobs may never request a write scope.  The gate is
+  derived from **parsed YAML**, never from text/comments/``run:`` blocks;
+* the ``secrets`` context anywhere, and the ``secrets`` key (including
+  ``secrets: inherit``) on a reusable-workflow job;
+* missing ``concurrency`` with explicit ``cancel-in-progress``, missing per-job
+  ``timeout-minutes`` (ordinary jobs), self-hosted runners, ``continue-on-error: true``, a
+  checkout step that leaves the token in ``.git/config``, or a caller workflow that mixes
+  reviewed reusable-workflow jobs with ordinary jobs;
 * missing required jobs or required commands (docs checker, contract verification,
   upstream-sync tests, web typecheck/test/build, engine build + ``go test -race``, SBOM);
 * artifact uploads without ``retention-days`` <= 7 or without ``if-no-files-found: error``.
@@ -26,6 +33,9 @@ Usage::
 
     python scripts/ci/validate_workflows.py
     python scripts/ci/validate_workflows.py --workflows .github/workflows --json out.json
+    # install-PR override (reviewed change): validate an additional reviewed workflow file
+    python scripts/ci/validate_workflows.py --workflows /tmp/pr \
+        --allowlist ci.yml,package.yml,verify-artifacts.yml,upstream-sync.yml --no-required-files
 
 Exit codes: 0 = policy holds, 1 = policy violation, 2 = unreadable input/config.
 """
@@ -61,31 +71,21 @@ USES_LINE_RE = re.compile(
 )
 PINNED_REF_RE = re.compile(r"^(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@(?P<sha>[0-9a-f]{40})$")
 # Reusable-workflow reference: owner/repo/.github/workflows/<name>.yml@<40-hex commit>.
-# C13 teaches the validator this form (and the reviewed `issues: write` allowance plus the
-# reusable-job shape) so the install PR can add a caller without weakening the action rules.
+# The path is anchored to .github/workflows so a `src/watch.yml` path cannot masquerade.
 REUSABLE_REF_RE = re.compile(
-    r"^(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?P<path>[^@\s]+\.ya?ml)@(?P<sha>[0-9a-f]{40})$"
+    r"^(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/\.github/workflows/"
+    r"(?P<path>[^@\s]+\.ya?ml)@(?P<sha>[0-9a-f]{40})$"
 )
-REUSABLE_JOB_KEYS = {
-    "name",
-    "uses",
-    "with",
-    "secrets",
-    "permissions",
-    "needs",
-    "if",
-    "concurrency",
-    "strategy",
-}
-REUSABLE_JOB_FORBIDDEN = {"runs-on", "steps", "timeout-minutes"}
-# Unanchored detection of a reusable-workflow reference anywhere in the workflow text.
 REUSABLE_REF_SEARCH = re.compile(
-    r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[^@\s]+\.ya?ml@[0-9a-f]{40}"
+    r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[^@\s]+\.ya?ml@[0-9a-f]{40}"
 )
+REUSABLE_JOB_KEYS = {"name", "uses", "with", "permissions", "needs", "if", "concurrency", "strategy"}
+REUSABLE_JOB_FORBIDDEN = {"runs-on", "steps", "timeout-minutes", "secrets"}
 # The only non-read permission a reviewed caller may need: creating/updating issues with the
-# issue-task protocol. It is allowed solely in a workflow that calls a pinned reusable one.
+# issue-task protocol. It is valid only on a reusable-workflow job pinned to a locked workflow.
 ALLOWED_WRITE_PERMISSION = {"issues": "write"}
 SECRETS_RE = re.compile(r"\$\{\{\s*secrets\.")
+SECRETS_INHERIT_RE = re.compile(r"^\s*secrets:\s*inherit\s*$", re.M)
 FORBIDDEN_TRIGGERS = {
     "pull_request_target",
     "workflow_run",
@@ -147,7 +147,6 @@ REQUIRED_TRIGGERS = {
     "package.yml": {"workflow_dispatch"},
     "verify-artifacts.yml": {"workflow_dispatch"},
 }
-# Actions that may appear in a job without changing that job's least-privilege story.
 CHECKOUT_ACTION = "actions/checkout"
 
 
@@ -222,6 +221,31 @@ def steps_text(job: dict[str, Any]) -> str:
     return "\n".join(chunks)
 
 
+def check_job_permissions(
+    job_id: str,
+    job: dict[str, Any],
+    *,
+    where: str,
+    allows_issues_write: bool,
+    problems: list[str],
+) -> None:
+    """Every job's `permissions:` block must be read-only (one reviewed exception)."""
+    raw = job.get("permissions")
+    if raw is None:
+        return
+    permissions = as_mapping(raw, f"{where}: jobs.{job_id}.permissions", problems)
+    for scope, value in permissions.items():
+        if scope == "contents" and value in ("read", "none"):
+            continue
+        if allows_issues_write and ALLOWED_WRITE_PERMISSION.get(scope) == value:
+            continue
+        if value in ("read", "none"):
+            continue
+        problems.append(
+            f"{where}: jobs.{job_id}: permission {scope}: {value!r} is not read-only"
+        )
+
+
 def check_actions(
     uses_entries: list[dict[str, str]],
     pins: dict[str, str],
@@ -288,21 +312,31 @@ def check_workflow(
     problems: list[str],
 ) -> dict[str, Any]:
     where = name
-    if problem_any_secrets := SECRETS_RE.search(text):
-        del problem_any_secrets
+    if SECRETS_RE.search(text):
         problems.append(f"{where}: references the `secrets` context (PR jobs must be secret-free)")
+    if SECRETS_INHERIT_RE.search(text):
+        problems.append(f"{where}: `secrets: inherit` is not allowed (no secrets in any workflow)")
 
-    # A caller workflow is a thin `uses:` of a pinned reusable workflow; only such a workflow
-    # may request the reviewed `issues: write` scope (it creates contract issue tasks).
-    has_reusable = bool(REUSABLE_REF_SEARCH.search(text))
+    jobs = as_mapping(workflow.get("jobs"), f"{where}: jobs", problems)
+    # The permission/schedule gate is derived from PARSED jobs whose `uses:` is the exact
+    # reviewed lock entry. Comments or `run:` strings can never grant a write scope.
+    reviewed_caller_jobs: dict[str, dict[str, Any]] = {}
+    for job_id, job in jobs.items():
+        if isinstance(job, dict) and isinstance(job.get("uses"), str):
+            if job["uses"] in workflow_pins:
+                reviewed_caller_jobs[str(job_id)] = job
+    has_reviewed_caller = bool(reviewed_caller_jobs)
 
     triggers = trigger_map(workflow)
     if not triggers:
         problems.append(f"{where}: no trigger defined")
     for trigger in triggers:
-        if trigger == "schedule" and has_reusable:
-            # A scheduled caller is allowed only as a thin wrapper around a pinned reusable
-            # workflow (the schedule itself is still reviewed as part of the install PR).
+        if trigger == "schedule":
+            if not has_reviewed_caller:
+                problems.append(
+                    f"{where}: `schedule` is allowed only in a workflow whose job calls a "
+                    "reviewed reusable workflow from tools.lock.toml [reusable_workflows]"
+                )
             continue
         if trigger in FORBIDDEN_TRIGGERS:
             problems.append(f"{where}: forbidden trigger {trigger!r}")
@@ -319,18 +353,22 @@ def check_workflow(
         if not branches or "main" not in branches:
             problems.append(f"{where}: push trigger must restrict to the main branch")
 
+    # Workflow-level permissions are exactly read-only. A write scope is never inherited:
+    # the single reviewed exception lives on the reusable-workflow job itself.
     permissions = as_mapping(workflow.get("permissions"), f"{where}: permissions", problems)
-    if permissions.get("contents") != "read":
-        problems.append(f"{where}: permissions.contents must be 'read'")
-    for scope, value in permissions.items():
-        if scope == "contents":
-            continue
-        if has_reusable and ALLOWED_WRITE_PERMISSION.get(scope) == value:
-            continue
-        if value not in ("read", "none"):
-            problems.append(f"{where}: permission {scope}: {value!r} is not read-only")
-    if not permissions:
-        problems.append(f"{where}: missing workflow-level permissions block")
+    if permissions != {"contents": "read"}:
+        problems.append(
+            f"{where}: workflow-level permissions must be exactly {{'contents': 'read'}}, "
+            f"found {permissions!r} (no workflow-level write scope, even for a caller)"
+        )
+
+    if has_reviewed_caller:
+        mixed = sorted(set(jobs) - set(reviewed_caller_jobs))
+        if mixed:
+            problems.append(
+                f"{where}: a caller workflow must consist only of reviewed reusable-workflow "
+                f"jobs; ordinary job(s) present: {', '.join(mixed)}"
+            )
 
     concurrency = as_mapping(workflow.get("concurrency"), f"{where}: concurrency", problems)
     if not concurrency.get("group"):
@@ -343,7 +381,6 @@ def check_workflow(
         # on the same commit. The dispatch-only workflows deliberately keep their runs.
         problems.append(f"{where}: concurrency.cancel-in-progress must be true")
 
-    jobs = as_mapping(workflow.get("jobs"), f"{where}: jobs", problems)
     required = REQUIRED_JOBS.get(name, {})
     missing_jobs = sorted(set(required) - set(jobs))
     if missing_jobs:
@@ -352,20 +389,21 @@ def check_workflow(
     if unknown_jobs:
         problems.append(f"{where}: unreviewed jobs present: {', '.join(unknown_jobs)}")
 
-    if "continue-on-error" in text and re.search(r"continue-on-error:\s*true", text):
+    if re.search(r"continue-on-error:\s*true", text):
         problems.append(f"{where}: continue-on-error: true hides failures")
 
     summary: dict[str, Any] = {"jobs": {}, "actions": []}
     for job_id, job in jobs.items():
+        job_id = str(job_id)
         job = as_mapping(job, f"{where}: jobs.{job_id}", problems)
         reusable_uses = job.get("uses")
         if reusable_uses:
-            # Reusable-workflow calling job: GitHub forbids runs-on/steps/timeout-minutes here
-            # and the authority workflow owns the runner. Everything else stays read-only.
             ref = str(reusable_uses)
-            if REUSABLE_REF_RE.match(ref) is None:
+            match = REUSABLE_REF_RE.match(ref)
+            if match is None:
                 problems.append(
-                    f"{where}: jobs.{job_id}: uses {ref!r} is not a full 40-hex reusable-workflow pin"
+                    f"{where}: jobs.{job_id}: uses {ref!r} is not a "
+                    "'owner/repo/.github/workflows/name.yml@<40-hex sha>' reusable workflow"
                 )
             elif ref not in workflow_pins:
                 problems.append(
@@ -384,24 +422,20 @@ def check_workflow(
                     f"{where}: jobs.{job_id}: unreviewed key(s) on a reusable-workflow job: "
                     + ", ".join(unknown_keys)
                 )
-            job_permissions = as_mapping(
-                job.get("permissions") or {}, f"{where}: jobs.{job_id}.permissions", problems
+            check_job_permissions(
+                job_id,
+                job,
+                where=where,
+                allows_issues_write=True,
+                problems=problems,
             )
-            for scope, value in job_permissions.items():
-                if scope == "contents" and value == "read":
-                    continue
-                if ALLOWED_WRITE_PERMISSION.get(scope) == value:
-                    continue
-                if value not in ("read", "none"):
-                    problems.append(
-                        f"{where}: jobs.{job_id}: permission {scope}: {value!r} is not allowed"
-                    )
             summary["jobs"][job_id] = {
                 "runs_on": "reusable-workflow",
                 "timeout_minutes": None,
                 "steps": 0,
             }
             continue
+
         runs_on = job.get("runs-on")
         if not runs_on:
             problems.append(f"{where}: jobs.{job_id}: missing runs-on")
@@ -411,6 +445,8 @@ def check_workflow(
         timeout = job.get("timeout-minutes")
         if not isinstance(timeout, int) or not 1 <= timeout <= 60:
             problems.append(f"{where}: jobs.{job_id}: timeout-minutes missing or outside 1..60")
+        # Ordinary jobs may never request a write scope; the caller exception does not leak.
+        check_job_permissions(job_id, job, where=where, allows_issues_write=False, problems=problems)
         steps = job.get("steps")
         if not isinstance(steps, list) or not steps:
             problems.append(f"{where}: jobs.{job_id}: no steps")
@@ -480,38 +516,35 @@ def collect_uses(name: str, text: str) -> list[dict[str, str]]:
     return entries
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--workflows", type=Path, default=DEFAULT_WORKFLOW_DIR)
-    parser.add_argument("--lock", type=Path, default=LOCK_FILE)
-    parser.add_argument("--json", type=Path, default=None)
-    args = parser.parse_args(argv)
-
-    try:
-        pins = load_lock_pins(args.lock)
-        workflow_pins = load_workflow_pins(args.lock)
-    except (OSError, SystemExit) as exc:
-        print(f"FAIL {exc}", file=sys.stderr)
-        return 2
-    if not args.workflows.is_dir():
-        print(f"FAIL no workflow directory at {args.workflows}", file=sys.stderr)
-        return 2
-
+def validate(
+    workflows: Path,
+    lock: Path = LOCK_FILE,
+    allowlist: set[str] | None = None,
+    *,
+    require_all: bool = True,
+) -> tuple[list[str], dict[str, Any]]:
+    """Run the whole policy over ``workflows`` and return (problems, summary)."""
+    pins = load_lock_pins(lock)
+    workflow_pins = load_workflow_pins(lock)
+    if not workflows.is_dir():
+        raise SystemExit(f"FAIL no workflow directory at {workflows}")
     problems: list[str] = []
     summary: dict[str, Any] = {}
-    files = sorted(args.workflows.glob("*.yml")) + sorted(args.workflows.glob("*.yaml"))
+    files = sorted(workflows.glob("*.yml")) + sorted(workflows.glob("*.yaml"))
     names = {path.name for path in files}
-    for extra in sorted(names - WORKFLOW_ALLOWLIST):
-        problems.append(
-            f"{extra}: not in the reviewed workflow allowlist "
-            f"({', '.join(sorted(WORKFLOW_ALLOWLIST))}) - remove it or review it here"
-        )
-    for missing in sorted(WORKFLOW_ALLOWLIST - names):
-        problems.append(f"{missing}: required workflow file is missing")
+    reviewed = set(WORKFLOW_ALLOWLIST) if allowlist is None else set(allowlist)
+    if require_all:
+        for extra in sorted(names - reviewed):
+            problems.append(
+                f"{extra}: not in the reviewed workflow allowlist "
+                f"({', '.join(sorted(reviewed))}) - remove it or review it here"
+            )
+        for missing in sorted(reviewed - names):
+            problems.append(f"{missing}: required workflow file is missing")
 
     uses_entries: list[dict[str, str]] = []
     for path in files:
-        if path.name not in WORKFLOW_ALLOWLIST:
+        if path.name not in reviewed:
             continue
         text = path.read_text(encoding="utf-8")
         uses_entries.extend(collect_uses(path.name, text))
@@ -528,6 +561,43 @@ def main(argv: list[str] | None = None) -> int:
         summary[path.name] = check_workflow(path.name, text, workflow, pins, workflow_pins, problems)
 
     check_actions(uses_entries, pins, workflow_pins, problems)
+    return problems, {
+        "workflows": summary,
+        "pins": pins,
+        "reusable_workflow_pins": workflow_pins,
+        "uses": uses_entries,
+        "allowlist": sorted(reviewed),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--workflows", type=Path, default=DEFAULT_WORKFLOW_DIR)
+    parser.add_argument("--lock", type=Path, default=LOCK_FILE)
+    parser.add_argument(
+        "--allowlist",
+        default=None,
+        help="comma-separated reviewed workflow file names (install-PR override; default: shipped allowlist)",
+    )
+    parser.add_argument(
+        "--no-required-files",
+        action="store_true",
+        help="do not require the shipped workflow files to exist (install-PR validation of an extra file)",
+    )
+    parser.add_argument("--json", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    allowlist = {item.strip() for item in args.allowlist.split(",") if item.strip()} if args.allowlist else None
+    try:
+        problems, payload = validate(
+            args.workflows,
+            args.lock,
+            allowlist=allowlist,
+            require_all=not args.no_required_files,
+        )
+    except (OSError, SystemExit) as exc:
+        print(f"FAIL {exc}", file=sys.stderr)
+        return 2
 
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
@@ -535,10 +605,7 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(
                 {
                     "schema": "camdeck.ci.workflow-policy/v1",
-                    "workflows": summary,
-                    "pins": pins,
-                    "reusable_workflow_pins": workflow_pins,
-                    "uses": uses_entries,
+                    **payload,
                     "problems": problems,
                     "ok": not problems,
                 },
@@ -554,11 +621,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FAIL {problem}", file=sys.stderr)
         print(f"\nRESULT FAIL: {len(problems)} workflow policy problem(s)", file=sys.stderr)
         return 1
+    summary = payload["workflows"]
+    workflow_pins = payload["reusable_workflow_pins"]
+    pins = payload["pins"]
     total_steps = sum(job["steps"] or 0 for wf in summary.values() for job in wf["jobs"].values())
     print(
         f"RESULT PASS: {len(summary)} workflows, "
         f"{sum(len(wf['jobs']) for wf in summary.values())} jobs, "
-        f"{total_steps} steps, {len(uses_entries)} pinned action references, "
+        f"{total_steps} steps, {len(payload['uses'])} pinned action references, "
         f"{len(pins)} pins in tools.lock.toml, {len(workflow_pins)} reusable-workflow pins"
     )
     return 0

@@ -327,7 +327,9 @@ class InstallPlanTests(unittest.TestCase):
     def test_c61_published_lock_and_installed_caller_pass_policy(self) -> None:
         lock = self._published_lock()
         spec = next(spec for spec in integration_policy.callers.CALLERS if spec.caller_id == "upstreamsync-watch")
-        rendered = integration_policy.callers.render_caller_yaml(spec, self.WORKFLOW_SHA, self.WORKFLOW_PATH)
+        rendered = integration_policy.callers.render_caller_yaml(
+            spec, self.WORKFLOW_SHA, self.WORKFLOW_PATH, "v1.0.0"
+        )
         self.assertIn(self.WORKFLOW_SHA, rendered)
         with tempfile.TemporaryDirectory() as scratch:
             workflows = Path(scratch)

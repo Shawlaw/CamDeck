@@ -34,6 +34,7 @@ if str(TOOL_DIR) not in sys.path:
 import authority_lock  # noqa: E402
 
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
+AUTHORITY_WORKFLOW_PATH_RE = re.compile(r"^\.github/workflows/[^@\s]+\.ya?ml$")
 CONTRACT_VERSION_REQUIRED = "1.0.0"
 
 
@@ -255,13 +256,18 @@ def install_plan(spec: CallerSpec, lock: dict[str, Any]) -> dict[str, Any]:
             "without that owner authorization",
             "scripts/ci/validate_workflows.py is extended for this workflow in the same PR: the "
             "file is added to the reviewed allowlist, a reusable `uses:` job is accepted (no "
-            "runs-on/steps/checkout/timeout-minutes; keys limited to "
-            "name/uses/with/secrets/permissions/needs/if/concurrency/strategy), the job id is "
-            "added to REQUIRED_JOBS where applicable, and the reviewed `issues: write` allowance "
-            "is limited to workflows containing a pinned reusable-workflow reference",
-            "scripts/ci/verify_action_pins.py is extended for the same PR: it must accept "
+            "runs-on/steps/checkout/timeout-minutes/secrets; keys limited to "
+            "name/uses/with/permissions/needs/if/concurrency/strategy), the job id is added to "
+            "REQUIRED_JOBS where applicable, workflow-level permissions stay exactly "
+            "`contents: read`, `issues: write` is allowed only on the reviewed reusable-workflow "
+            "job, the caller workflow contains no ordinary jobs, and `schedule` is allowed only "
+            "in such a reviewed caller; a pinned-looking string in a comment or `run:` block "
+            "never grants anything (the gate is parsed YAML)",
+            "scripts/ci/verify_action_pins.py is extended for the same PR: it accepts "
             "`owner/repo/.github/workflows/x.yml@<sha>` references recorded in "
-            "tools.lock.toml [reusable_workflows] (not only `owner/repo@<sha>` actions)",
+            "tools.lock.toml [reusable_workflows]; offline mode checks shape+lock only and the "
+            "full run resolves tag -> commit (API + git ls-remote) and proves the workflow file "
+            "exists at the pinned SHA",
             "tools/cross-repo/integration_policy.py accepts the READY caller only when the lock "
             "records the published workflow and the installed caller workflow references that "
             "exact repo/path/SHA",
@@ -279,17 +285,29 @@ def install_plan(spec: CallerSpec, lock: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def render_caller_yaml(spec: CallerSpec, sha: str, authority_workflow_path: str | None = None) -> str:
+def render_caller_yaml(
+    spec: CallerSpec,
+    sha: str,
+    authority_workflow_path: str | None = None,
+    workflow_tag: str | None = None,
+) -> str:
     """Render the reviewed caller workflow for a *pinned* authority commit.
 
     Refuses anything that is not a full 40-hex commit: an unpinned caller is the exact
     failure mode this task is meant to prevent, and it is deliberately not renderable.
+    The locked tag is emitted as the trailing comment the workflow validator requires
+    (``comment '' does not match the locked workflow tag`` otherwise).
     ``authority_workflow_path`` is required for an authority (AgentLoop) whose reusable
     workflow path is only known after publication.
     """
     if HEX40.match(sha) is None:
         raise ValueError(
             f"{sha!r} is not a full 40-hex commit SHA; the caller must be pinned to an immutable commit"
+        )
+    if not workflow_tag:
+        raise ValueError(
+            f"{spec.caller_id}: the locked workflow tag is required as the pin comment "
+            "(tools.lock.toml [reusable_workflows] records it)"
         )
     workflow_path = authority_workflow_path or (
         spec.planned_authority_workflows[0] if spec.planned_authority_workflows else None
@@ -299,12 +317,17 @@ def render_caller_yaml(spec: CallerSpec, sha: str, authority_workflow_path: str 
             f"{spec.caller_id}: the authority has not published a reusable workflow path yet; "
             "there is nothing to pin"
         )
-    if not workflow_path.endswith(".yml") and not workflow_path.endswith(".yaml"):
-        raise ValueError(f"{workflow_path!r} is not a workflow file")
+    if not AUTHORITY_WORKFLOW_PATH_RE.match(workflow_path):
+        raise ValueError(
+            f"{workflow_path!r} is not a .github/workflows/*.yml path; only a reusable workflow "
+            "under .github/workflows may be called"
+        )
     authority_repo = {
         "upstreamsync": "Shawlaw/UpstreamSync",
         "agentloop": "Shawlaw/AgentLoop",
     }[spec.authority_key]
+    # Workflow-level permissions are exactly read-only; the reviewed write scope lives only
+    # on the reusable-workflow job (validate_workflows.py rejects anything else).
     permissions = "\n".join(f"  {key}: {value}" for key, value in spec.permissions.items())
     inputs = "\n".join(f"      {key}: {value!r}" for key, value in spec.inputs.items())
     triggers = []
@@ -318,12 +341,11 @@ def render_caller_yaml(spec: CallerSpec, sha: str, authority_workflow_path: str 
         f"name: {spec.caller_id}\n"
         "on:\n"
         + "\n".join(triggers)
-        + "\n\npermissions:\n"
-        + permissions
+        + "\n\npermissions:\n  contents: read\n"
         + f"\n\nconcurrency:\n  group: {spec.caller_id}-${{{{ github.repository }}}}\n  cancel-in-progress: false\n\n"
         "jobs:\n"
         f"  {spec.caller_id}:\n"
-        f"    uses: {authority_repo}/{workflow_path}@{sha}\n"
+        f"    uses: {authority_repo}/{workflow_path}@{sha}  # {workflow_tag}\n"
         "    permissions:\n"
         + "\n".join(f"      {key}: {value}" for key, value in spec.permissions.items())
         + ("\n    with:\n" + inputs if spec.inputs else "")
@@ -341,6 +363,11 @@ def main(argv: list[str] | None = None) -> int:
         "--workflow-path",
         default=None,
         help="authority reusable-workflow path for --render (required when it is only known after publication)",
+    )
+    parser.add_argument(
+        "--tag",
+        default=None,
+        help="locked workflow tag for --render (emitted as the pin comment; required)",
     )
     args = parser.parse_args(argv)
 
@@ -360,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
         try:
-            sys.stdout.write(render_caller_yaml(spec, args.sha, args.workflow_path))
+            sys.stdout.write(render_caller_yaml(spec, args.sha, args.workflow_path, args.tag))
         except ValueError as exc:
             print(f"FAIL {exc}", file=sys.stderr)
             return 1

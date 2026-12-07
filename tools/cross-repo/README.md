@@ -20,8 +20,8 @@ UpstreamSync publishes no tag/release, so nothing is installed and no schedule e
 | `authority_lock.py` | Loader + independent verifier: vendored file set/hashes, `SHA256SUMS` digest, declared version, and agreement with `verify_vendored.py`, `VENDORED.md`, `tools.lock.toml`. |
 | `contract_consumer.py` | CLI: offline verification by default; `--authority` pinned-checkout byte-identity; `--cli` authority `contract verify`; `--require-cli` makes a missing published CLI fatal. |
 | `callers.py` | The caller contracts (inputs/outputs, permissions, failure semantics, versioning), readiness evaluation, install plan, and a renderer that refuses anything but a full 40-hex SHA. |
-| `integration_policy.py` | 8 offline policy checks (see the integration doc) with `--json` evidence output. |
-| `tests/` | 50 stdlib `unittest` cases, including the tampered-fixture and unpinned-reference negatives. |
+| `integration_policy.py` | 9 offline policy checks (see the integration doc) with `--json` evidence output. |
+| `tests/` | 52 stdlib `unittest` cases, including the tampered-fixture and unpinned-reference negatives. |
 
 ## Usage
 
@@ -52,6 +52,16 @@ python tools/cross-repo/callers.py --json .agent-local/evidence/C13/callers.json
   referenced before the authority publishes one at a full commit SHA (a reviewed install, not
   a pin edit). The lock only accepts a published reusable workflow together with a recorded
   owner `install_authorization`.
+* The reusable-workflow permission gate is derived from **parsed YAML**: workflow-level
+  permissions are exactly `contents: read`, `issues: write` is allowed only on the reviewed
+  reusable-workflow job, a caller contains no ordinary jobs, `secrets`/`secrets: inherit` is
+  rejected, `schedule` is allowed only in a reviewed caller, and a pinned-looking string in a
+  comment or `run:` block grants nothing. `integration_policy.py` runs this as an independent
+  `permission-scope` check.
+* Reusable-workflow pins are anchored to `owner/repo/.github/workflows/<name>.yml@<sha>`; the
+  offline pin check validates shape + lock coverage, while the full `verify_action_pins.py`
+  run resolves the tag to its commit (API + `git ls-remote`) and proves the workflow exists
+  at the pinned SHA.
 * Licences are recorded as observed: AgentLoop ships an MIT `contracts/issue-task/LICENSE` for
   the vendored contract (byte-identical to UpstreamSync's) but has **no repository-level
   licence** for its own source/workflow — the blocker says so instead of claiming "no licence".
