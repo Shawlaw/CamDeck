@@ -7,5 +7,36 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Exposes in-memory/test backends for integration tests of dependent crates.
+# Never enable this in a release build: it ships a plaintext in-memory store.
+test-support = []
+
 [dependencies]
 camdeck-core = { path = "../core" }
+async-trait = "0.1"
+thiserror = "2.0"
+zeroize = { version = "1.8", features = ["derive"] }
+getrandom = "0.3"
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2.6"
+base64 = "0.22"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+# Win32 Credential Manager (CRED_TYPE_GENERIC) generic credentials.
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+
+[dev-dependencies]
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tempfile = "3.16"
