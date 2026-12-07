@@ -409,7 +409,7 @@ Facts, stated plainly:
 
 ## 9. Verification performed for this document
 
-All commands run in `D:\LocalAgentWorkspace\CamDeck\.agent-local\worktrees\c01`
+All commands run in a dedicated git worktree of this repository. The checker count below is re-measured at the current main head: the earlier figure of 512 predates `docs/upstream/tracker.md`, which added an eighth per-file hygiene check (459 citations + 54 checks = 513).
 (PowerShell 7 / git 2.53 / gh 2.96). Exit codes are PowerShell `$LASTEXITCODE` unless the
 command is a built-in.
 
@@ -419,7 +419,7 @@ command is a built-in.
 | 2 | `Get-FileHash … -Algorithm SHA256` over the 13 assets pinned in `tools.lock.toml` | 0 | all 13 match `[engine_patch_assets]` / `[licenses]` byte-for-byte |
 | 3 | `py -3 -c "from pathlib import Path; print(len(Path(f).read_bytes().splitlines()))"` for every top-level file | 0 | size/line table §1; line counts are `splitlines()` (blank lines included): `static/index.html` = 2432, `desktop_app.py` = 9954, `server.py` = 2880, `micloud.py` = 650. Byte sizes are the CRLF working tree; LF git blobs are smaller (e.g. `THIRD_PARTY_NOTICES.txt` 3 384 B blob vs 3 451 B worktree) |
 | 4 | `Select-String -Path engine_patch/go2rtc_camdeck.patch -Pattern '^diff --git'` | 0 | 17 patched files; hunk/± counts §6.1 |
-| 5 | `py -3 scripts/analysis/check_upstream_docs.py` | 0 | `RESULT PASS — 512 check(s) passed`; **459** `file:line` citations resolve (75 credential-flow, 98 feature-matrix, 152 inventory, 8 licensing, 97 protocol-endpoints, 4 release-artifacts, 25 unconfirmed), TSV 7 columns × 45 rows |
+| 5 | `py -3 scripts/analysis/check_upstream_docs.py` | 0 | `RESULT PASS — 513 check(s) passed`; **459** `file:line` citations resolve (75 credential-flow, 98 feature-matrix, 152 inventory, 8 licensing, 97 protocol-endpoints, 4 release-artifacts, 25 unconfirmed), TSV 7 columns × 45 rows |
 | 6 | `gh api repos/lovemelong1/CamDeck/releases --jq …` | 0 | 10 releases; `v0.4.6` newest at observation time (baseline stays `v0.4.4`); assets/hashes in [release-artifacts.md](release-artifacts.md) |
 | 7 | Local SHA-256 of `CamDeck-0.4.4-Win10-x64-Portable.zip` and `…-Setup.exe` | 0 | both equal the GitHub API `digest` **and** `SHA256SUMS.txt` |
 | 8 | `Get-AuthenticodeSignature` on `Setup.exe`, `CamDeck.exe`, `go2rtc_sd4.exe` | 0 | all three `NotSigned` |
@@ -440,18 +440,19 @@ Exit code `0` = all citations resolve, TSV valid. Current output at this commit
 (`py -3 scripts/analysis/check_upstream_docs.py`):
 
 ```
-INFO  checking 7 files in docs/upstream/
+INFO  checking 8 files in docs/upstream/
 INFO  credential-flow.md: 75 file:line citations
 INFO  feature-matrix.tsv: 98 file:line citations
 INFO  inventory.md: 152 file:line citations
 INFO  licensing.md: 8 file:line citations
 INFO  protocol-endpoints.md: 97 file:line citations
 INFO  release-artifacts.md: 4 file:line citations
+INFO  tracker.md: 0 file:line citations
 INFO  unconfirmed.md: 25 file:line citations
 INFO  feature matrix rows: 45
 
-RESULT PASS — 512 check(s) passed
+RESULT PASS — 513 check(s) passed
 ```
 
-i.e. 459 `file:line` citations across 7 files plus 53 schema/hygiene checks; exit code `0`.
+i.e. 459 `file:line` citations across 8 files plus 54 schema/hygiene checks (46 matrix + 8 per-file hygiene); exit code `0`.
 This is the mechanical guard against stale `file:line` evidence.
