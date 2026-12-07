@@ -12,10 +12,13 @@
   corresponding release claim, not the architecture.
 - Repair round 1 (C04-R01…R10) added D0 integration-precondition evidence, D2b fallback fault
   injection, D5 token-TTL reconnect, D6 multi-unmute and the corresponding T18/T19/T20 items; repair
-  round 2 (C04-R2-01…R2-04) expanded the same-origin control-API contract; repair round 3 aligns with
-  the implemented C07 shell (`task/c07-ui`, head `d80d3c5`) — control API `/api/ipc`, empty Tauri
-  capabilities, programmatic window order, CSP without a Tauri IPC origin, and the C07 16-grid
-  experimental presentation. The measurement/authorization rules are unchanged.
+  round 2 (C04-R2-01…R2-04) expanded the same-origin control-API contract; repair round 3 aligned
+  with the implemented C07 shell (`task/c07-ui`, head `d80d3c5`) — control API `/api/ipc`, empty Tauri
+  capabilities, programmatic window order, and the C07 16-grid experimental presentation; lead-approved
+  repair round 4 (C04-R4-01/R4-02/R4-04) adds the **exact final CSP source-list + cross-port CSP-block
+  assertion**, the **C07↔C08 contract-fixture drift test**, and the **`events_poll`
+  backlog/overflow + sequence-continuity** assertions to B9/D0.6. The measurement/authorization rules
+  are unchanged.
 
 ---
 
@@ -81,7 +84,7 @@ Non-negotiable:
 | App installer/exe | C11 build on the exact commit under test; record commit SHA + CI run | file size + SHA-256 |
 | Engine sidecar | C10/C02 builder output for the same commit, or the pinned C02 build | size + SHA-256 |
 | Synthetic pre-check | C03 harness (`scripts/poc/c03_measure.mjs` + `poc/tauri-player/`) | summary JSON exit code |
-| **C08 integration evidence (B9 precondition)** | C08 production-config integration test: loopback UI + same-origin control API (`POST /api/ipc`, typed envelopes, exact Host/Origin/cross-site checks, POST/JSON/64 KiB/allowlist, no CORS) with empty Tauri capabilities + C08 supervisor/player inventory extension + polled directive channel (`engine_status`/`events_poll`) + programmatic window-after-server order + exact-origin engine CORS + `OPTIONS` preflight with `X-CamDeck-Capability` + asset-server CSP without a Tauri IPC origin + runtime-port navigation lock | report path + exit code + runtime app/engine ports and control-API inventory used; must show `/api/ipc` works while Tauri `invoke` is denied, foreign Origin/cross-site 403, exact Host, typed errors/limits, no CSP violation, window created after the server, engine media preflight succeeds, and navigation pinning |
+| **C08 integration evidence (B9 precondition)** | C08 production-config integration test: loopback UI + same-origin control API (`POST /api/ipc`, typed envelopes, exact Host/Origin/cross-site checks, POST/JSON/64 KiB/allowlist, no CORS) with empty Tauri capabilities + C08 supervisor/player inventory extension + polled directive channel (`engine_status`/`events_poll`) + programmatic window-after-server order + exact-origin engine CORS + `OPTIONS` preflight with `X-CamDeck-Capability` + **exact final CSP source list** (no `http://127.0.0.1:*`, no `http://ipc.localhost`) + runtime-port navigation lock + **C07↔C08 fixture drift test** | report path + exit code + runtime app/engine ports and control-API inventory used; must show `/api/ipc` works while Tauri `invoke` is denied, foreign Origin/cross-site 403, exact Host, typed errors/limits, **the emitted CSP source list equals ADR-0004 §3.8.1 and a fetch to a different loopback port is CSP-blocked**, window created after the server, engine media preflight succeeds, navigation pinning, **contract-fixture drift test passes (`apps/web/tests/fixtures/ipc_contract.json` + `ipc_contract.rs` + `ipc-contract.spec.ts`)**, and **`events_poll` backlog/overflow + sequence-continuity assertions for all three event kinds** |
 | Dev-only build (fault/TTL/stats hooks) | C08 `--features dev` build; never shipped | build SHA-256 + hook list |
 | C14 runner | **to be built by C14** on the C03 measurement primitives (see §3) | runner commit + smoke test result |
 
@@ -148,10 +151,15 @@ C14 must build a runner and C08 must expose **dev-only** test seams:
    `IpcError`, unknown command denied, no CORS headers); the main window is created **after** the
    asset/control server exists (no auto-created `tauri.conf.json` window); every ADR §5.1 command C14
    needs is dispatchable; the polled directive channel (`engine_status`/C08's `events_poll`) delivers
-   `engine-status`/`player-directive`/`session-revoked`; there is **zero CSP violation** and no Tauri
-   IPC use; the preflighted engine media requests with `X-CamDeck-Capability` succeed; and navigation
-   to another loopback port is blocked. Without this attachment the device run is not evidence for the
-   integration route.
+   `engine-status`/`player-directive`/`session-revoked` with **strictly increasing sequence numbers,
+   no duplicates, truncation/cursor continuity, terminal stickiness and resync-on-gap**, including a
+   **backlog/overflow test**; the **emitted CSP source list equals ADR-0004 §3.8.1** (exact app/engine
+   origins; no `http://127.0.0.1:*`; no `http://ipc.localhost`), a `fetch` to a **different loopback
+   port is CSP-blocked** (and navigation there is blocked), and the run has no Tauri IPC use; the
+   preflighted engine media requests with `X-CamDeck-Capability` succeed; and the **C07↔C08 contract
+   fixture drift test** (`apps/web/tests/fixtures/ipc_contract.json` + `ipc_contract.rs` +
+   `ipc-contract.spec.ts`) passes for the extended inventory. Without this attachment the device run is
+   not evidence for the integration route.
 3. **C14 runner:** a script (Node or PowerShell) that starts the app through the normal production
    path (supervisor + engine), opens the requested layout, triggers the actions (including dev fault
    injection and short TTL), collects process-tree CPU/RSS samples (same method as
@@ -243,10 +251,12 @@ exploratory / decision input (not a release gate by itself).
 6. **Attach the C08 B9 integration evidence** (§2.2/§3.1 item 2) and the dev-only build:
    production-config loopback UI + same-origin control API (`/api/ipc`, empty Tauri capabilities) +
    C08's supervisor/player inventory extension + polled directive channel + programmatic
-   window-after-server order, `OPTIONS` preflight with `X-CamDeck-Capability`, asset-server CSP
-   without a Tauri IPC origin, navigation pinned to the runtime app port, and the dev fault/TTL hooks.
-   Record the app port, engine port, control-API inventory, CSP and hook switches used for the run; if
-   any is missing the affected items are BLOCKED, not estimated.
+   window-after-server order, `OPTIONS` preflight with `X-CamDeck-Capability`, **exact final CSP
+   source list** (no loopback wildcard, no IPC origin; cross-port fetch CSP-blocked), the
+   C07↔C08 contract-fixture drift test, `events_poll` backlog/overflow + sequence-continuity
+   assertions, navigation pinned to the runtime app port, and the dev fault/TTL hooks. Record the app
+   port, engine port, control-API inventory, the full CSP string/source list and hook switches used
+   for the run; if any is missing the affected items are BLOCKED, not estimated.
 
 ### D1 — Startup, idle, and install size (G for startup/idle; size blocks only the size claim, T1/T17)
 

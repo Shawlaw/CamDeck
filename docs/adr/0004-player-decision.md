@@ -12,12 +12,16 @@
   `fc758bb…`) returned **FAIL** with four new findings C04-R2-01…R2-04 introduced by the R01
   buildability fix; repair round 2 addressed them and the C07 16-up alignment note. Between rounds 2
   and 3 the C07 implementation landed (`task/c07-ui`, head `d80d3c5`) and chose the same-origin
-  loopback control API variant (C04-R01 option b), with an empty Tauri capability set, so **repair
-  round 3 (this revision) freezes that implemented channel** and retires the round-2 Tauri
-  remote-capability recipe; the transport decision, all measurement numbers and the PROVISIONAL
-  outcome are unchanged. The finding-to-fix/alignment maps are in Appendix C. A new independent review
-  is required for the repaired head; a review PASS covers that commit only and does not authorize a
-  merge, a release or a parity claim.
+  loopback control API variant (C04-R01 option b), with an empty Tauri capability set. Review r3
+  (`c04-high-review-r3`) returned **PASS** at head `80d7e3d…`; repair round 3 then aligned the ADR
+  with the implemented channel at `9cc6ac9…`. Review r4 (`c04-high-review-r4-final`, head `9cc6ac9…`)
+  returned **FAIL** with four findings: C04-R4-01 (CSP deviations/B9 assertion), C04-R4-02
+  (payload/fixture parity) and C04-R4-04 (`events_poll` overflow semantics) here, plus C04-R4-03
+  against the C08 brief (fixed by the lead outside this ADR). **Lead-approved repair round 4 (this
+  revision)** applies exactly those three ADR edits; the transport decision, all measurement numbers
+  and the PROVISIONAL outcome are unchanged. The finding-to-fix/alignment maps are in Appendix C. A
+  new independent review is required for the repaired head; a review PASS covers that commit only and
+  does not authorize a merge, a release or a parity claim.
 - Inputs: `docs/upstream/{inventory,licensing,feature-matrix,protocol-endpoints,release-artifacts}.md`,
   `docs/engine/poc-report.md` (C02), `docs/poc/tauri-player-report.md` (C03), task-pack
   `DESIGN.md` / `SECURITY.md`, and the raw evidence packs.
@@ -27,7 +31,9 @@
   - C03: `<repo>/.agent-local/evidence/C03/` — reviewed PASS
     (`C03-review/review-verdict.json`, head `45578e17664e8cd9633acbc79c14e99c48662e2f`)
   - C01: `<repo>/.agent-local/evidence/C01/` — reviewed PASS (`c01-review-r3`)
-  - C04: `<repo>/.agent-local/evidence/C04-review/review-verdict.json` (review r1, FAIL)
+  - C04: `<repo>/.agent-local/evidence/C04-review/` — `review-verdict.json` (r1 FAIL),
+    `review-verdict-r2.json` (r2 FAIL), `review-verdict-r3.json` (r3 PASS at `80d7e3d…`),
+    `review-verdict-r4.json` (r4 final FAIL at `9cc6ac9…`)
   - Paths of the form `<EVID>/C03/...` below are relative to
     `<repo>/.agent-local/evidence/`.
 - Measurement host (for every C03 number): Windows 11 Pro `10.0.28000` x64, AMD Ryzen 7 3700X
@@ -374,9 +380,11 @@ visible desktop; the real-shell pass ran in that same active RDP session. Two co
     carrying the capability header + establish-only token checks. C03 used the test-only wildcard
     CORS and no capability header; C07 proved the C07 control-API shell only (§2.6, §3.8; B9, C08).
 16. The **production CSP and navigation pinning**: the asset-server-owned CSP for the served UI with
-    the exact runtime app/engine origins and **no Tauri IPC origin** (no Tauri IPC is used) and no port
-    wildcard; the runtime-port-pinned navigation lock; the absence of CSP violations; and the denial
-    of `__TAURI_INTERNALS__.invoke` (§3.8; B9, C08).
+    the exact final source list of §3.8.1 (exact runtime app+engine origins; `blob:` limited to media;
+    **no `http://127.0.0.1:*` wildcard and no Tauri IPC origin**) and the runtime-port-pinned
+    navigation lock; the C07 shell still carries the interim wildcard + `ipc.localhost` CSP, so C08's
+    narrowing, the cross-port fetch CSP-block assertion, and the denial of
+    `__TAURI_INTERNALS__.invoke` are all unproven (§3.8; B9, C08).
 
 ### 2.11 Author verification performed for this ADR (cheap re-reads, no PoC re-run)
 
@@ -394,10 +402,13 @@ Commands and results (run from this worktree; evidence root outside it):
 
 No PoC was re-run, no code or evidence file was modified by C04. Repairs did not add or change any
 measurement. Repair round 2's buildability facts were read from the installed Tauri 2.13.0 /
-tauri-utils 2.11.0 crate sources; repair round 3 aligns the record with the implemented C07 shell
+tauri-utils 2.11.0 crate sources; repair round 3 aligned the record with the implemented C07 shell
 (`task/c07-ui` head `d80d3c5`: `apps/desktop/src-tauri/src/server/mod.rs`, `src/ipc/mod.rs`,
-`src/ipc/types.rs`, `tauri.conf.json`, `docs/ui/design.md`) and its real-shell check evidence
-(`.agent-local/evidence/C07/shell/shell-check.json`, 22/22).
+`src/ipc/types.rs`, `apps/web/src/ipc/{types,validate}.ts`, `tauri.conf.json`, `docs/ui/design.md`)
+and its real-shell check evidence (`.agent-local/evidence/C07/shell/shell-check.json`, 22/22);
+repair round 4 re-read those C07 contract files plus `.agent-local/evidence/C07/verification.md` to
+correct the CSP-deviation record, wire-field casing and `events_poll` schema — again without re-running
+the PoC or changing a measurement.
 
 ---
 
@@ -575,8 +586,9 @@ before.
 ### 3.8 Integration topology (blocking finding resolved into a design)
 
 The measured constraint (§2.6) forces this shape. Points 1–6 are frozen; the implementation details
-named in points 2 and 3 are buildability requirements found by C04 review rounds 1 and 2
-(C04-R01/R02/R2-01..R2-04).
+named in points 2 and 3 are buildability requirements found by C04 review rounds 1, 2 and 4
+(C04-R01/R02/R2-01..R2-04/R4-01/R4-02/R4-04; review r3 PASSed the round-2 head and round 3 aligned
+the implemented channel).
 
 1. **The desktop app serves its web UI from a loopback HTTP origin**, e.g.
    `http://127.0.0.1:<app_port>/`, instead of `tauri://localhost` / `http://tauri.localhost`.
@@ -584,13 +596,33 @@ named in points 2 and 3 are buildability requirements found by C04 review rounds
    The local server binds loopback only, validates `Host` (no DNS rebinding), uses a random port,
    serves only the app's own assets, sends the security headers, and hosts the same-origin control
    API (point 3). **This server owns the CSP for the served UI** (`tauri.conf.json` CSP cannot apply
-   to an external-origin page; it remains a defence only for any Tauri-local page). The CSP is
-   generated per launch with the exact runtime app origin and the exact engine origin (no
-   `http://127.0.0.1:*` port wildcard) and delivered as a response header (plus a `<meta>` copy),
-   together with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and
-   `Referrer-Policy: no-referrer`. The renderer never calls Tauri IPC, so the CSP does **not** need a
-   Tauri IPC origin; if a build still lists one as a defensive leftover, C08 removes it from the
-   frozen contract and B9 asserts that no Tauri IPC is used.
+   to an external-origin page; it remains a defence only for any Tauri-local page). The **frozen
+   production CSP source list** is:
+
+   - `default-src 'self'`; `script-src 'self'`; `style-src 'self' 'unsafe-inline'`;
+     `img-src 'self'`; `font-src 'self'`; `worker-src 'self'`; `object-src 'none'`;
+     `base-uri 'none'`; `frame-src 'none'`; `form-action 'none'`;
+   - `media-src 'self' blob: http://127.0.0.1:<app_port> http://127.0.0.1:<engine_port>`;
+   - `connect-src 'self' http://127.0.0.1:<app_port> http://127.0.0.1:<engine_port>`.
+
+   Only these **network sources** may appear: `'self'`, `blob:` (media only) and the two **exact
+   runtime origins** (`<app_port>`, `<engine_port>`). There is **no `http://127.0.0.1:*` port wildcard
+   and no `http://ipc.localhost`** (the renderer never calls Tauri IPC). C07's `index.html` currently
+   embeds the favicon as a `data:` URI; C08 must point it at the served `/favicon.svg` (already in the
+   asset allowlist) so no `data:` source is needed — a lingering `data:` URI is a CSP violation under
+   B9.
+   The CSP is delivered as a response header (plus a `<meta>` copy), with `Cache-Control: no-store`,
+   `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+
+   **Measured C07 deviation (C04-R4-01).** The C07 shell currently ships
+   `media-src 'self' blob: http://127.0.0.1:*` and
+   `connect-src 'self' http://127.0.0.1:* http://ipc.localhost`, and
+   `.agent-local/evidence/C07/verification.md` ("Deferred to C08": *CSP narrowing of media/connect
+   origins*) explicitly hands the narrowing to C08. The C07 22/22 shell check therefore proves the
+   loopback channel/hardening and zero CSP violations **for the interim CSP**, not the production CSP.
+   C08 must emit only the frozen source list above; **B9 must assert the actual CSP source list** and
+   prove that a `fetch` to a different loopback port is blocked by CSP (a violation for that attempt),
+   not merely that the UI run had zero violations.
 2. **The renderer talks to the engine's own loopback origin** for media/signalling
    (`http://127.0.0.1:<engine_port>`), with a per-stream capability token in the frozen
    `X-CamDeck-Capability` header. The app page and the engine are **cross-origin** (different port),
@@ -646,20 +678,25 @@ named in points 2 and 3 are buildability requirements found by C04 review rounds
      redirects, subframes and `window.open` are blocked. A port-race where the bind fails is handled
      by failing closed and retrying on a new port.
    - **Reverse path (core→renderer directives, frozen mechanism = polling).** No Tauri events and no
-     SSE/WebSocket long-lived stream in 1.0. C07 already polls `engine_status`; C08 adds one
-     control-API command in its inventory extension — `events_poll { afterSeq } -> { events, nextSeq }`
-     (bounded, ≤ 64 KiB) — and the renderer polls it (e.g. every 500 ms–1 s). Event payloads:
-     `engine-status` (`{state: Starting|Ready|Restarting|Failed, reason?, engine_version?}`),
-     `player-directive` (`{tile, op: Close | SetMuted{muted} | RefreshCapability, reason?}`) and
-     `session-revoked` (`{reason: Logout | AccountSwitched}`). `Close`/`SetMuted` cover the core-driven
-     reverse operations; `RefreshCapability` asks the renderer to obtain a new token through
+     SSE/WebSocket long-lived stream in 1.0. C07 already polls `engine_status`; C08 adds exactly one
+     control-API command in its inventory extension — `events_poll { afterSeq } →
+     { events, nextSeq, resyncRequired, oldestSeq }` — whose full sequence/queue/coalescing/overflow/
+     gap contract is frozen in §5.1. The renderer polls it (e.g. every 500 ms–1 s), applies the events
+     and advances the cursor. Event payloads: `engine-status`
+     (`{state: Starting|Ready|Restarting|Failed, reason?, engine_version?}`), `player-directive`
+     (`{tile, op: Close | SetMuted{muted} | RefreshCapability, reason?}`) and `session-revoked`
+     (`{reason: Logout | AccountSwitched}`). `Close`/`SetMuted` cover the core-driven reverse
+     operations; `RefreshCapability` asks the renderer to obtain a new token through
      `issue_capability` before its next request; `EngineRestarted` is `engine-status` plus per-tile
      `Close`; `CapabilityExpired` is normally detected by the renderer from HTTP 401 and surfaced to
      the UI (the directive channel is for core-originated actions, not a second detection channel).
-   - **CSP.** Because the control API is same-origin, `connect-src 'self'` suffices for it; the only
-     extra sources are `blob:` for MSE and the exact engine origin (§ point 2). No Tauri IPC origin is
-     needed (the renderer never invokes); if a build still carries one as a defensive leftover, C08
-     removes it from the frozen contract and B9 asserts no Tauri IPC use and zero CSP violations.
+   - **CSP.** Because the control API is same-origin, `'self'` covers it; the frozen CSP source list
+     (exact values in §3.8.1) is `connect-src 'self'` + the exact app origin + the exact engine origin,
+     and `media-src 'self' blob:` + those two exact origins — no `http://127.0.0.1:*` wildcard and no
+     Tauri IPC origin. The C07 shell still carries the interim wildcard + `http://ipc.localhost` CSP
+     and defers narrowing to C08 (measured deviation recorded in §3.8.1); C08 must replace it, and B9
+     asserts the final source list plus a CSP-blocked fetch to a different loopback port — "zero
+     violations" alone is not the acceptance test.
    - **Residual risk (control API).** The control API is unauthenticated at the loopback boundary: any
      **same-user non-browser process** can open a socket, forge `Host`/`Origin`, and call allowlisted
      commands — read device/layout/settings, request shutdown, or mint a per-stream capability token
@@ -686,18 +723,22 @@ named in points 2 and 3 are buildability requirements found by C04 review rounds
    depth, bind loopback, validate `Host` and registered stream ids only, forward only registered
    streams and never accept renderer-supplied URLs — and it requires an ADR update.
 
-CSP/navigation consequences (roll-up): `connect-src` allows `'self'`, `blob:` and the **exact** engine
-loopback origin; `media-src` the same; **no Tauri IPC origin and no loopback-port wildcard**;
-`frame-src 'none'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`, `script-src 'self'`
-(no CDN/remote web content, no inline remote scripts); the asset server delivers this CSP (point 1);
-the Tauri capability set is empty (point 3), not a remote capability; the navigation lock pins
-scheme+host+port. C08's first integration test (B9) must prove, with synthetic media, that
-(a) `/api/ipc` works from the loopback page while `__TAURI_INTERNALS__.invoke` is denied; (b) the
-control-API rejections hold (foreign Origin/cross-site 403, exact Host, POST/JSON/64 KiB/allowlist,
-typed errors, unknown command denied); (c) the window is created only after the port/control server
-exists (config has no auto-created window); (d) there are zero CSP violations and no Tauri IPC use;
-(e) preflighted engine media requests with `X-CamDeck-Capability` succeed; and (f) navigation to a
-different loopback port/origin is blocked.
+CSP/navigation consequences (roll-up): the CSP source list is exactly the frozen set in point 1 —
+`connect-src` = `'self'`, the exact app origin and the **exact** engine loopback origin;
+`media-src` = `'self'`, `blob:` and those same two exact origins; **no `http://127.0.0.1:*` wildcard
+and no Tauri IPC origin**; `frame-src 'none'`, `object-src 'none'`, `base-uri 'none'`,
+`form-action 'none'`, `script-src 'self'` (no CDN/remote web content, no inline remote scripts); the
+asset server delivers this CSP (point 1); the Tauri capability set is empty (point 3), not a remote
+capability; the navigation lock pins scheme+host+port. C08's first integration test (B9) must prove, with synthetic
+media, that (a) `/api/ipc` works from the loopback page while `__TAURI_INTERNALS__.invoke` is denied;
+(b) the control-API rejections hold (foreign Origin/cross-site 403, exact Host, POST/JSON/64 KiB/
+allowlist, typed errors, unknown command denied); (c) the window is created only after the
+port/control server exists (config has no auto-created window); (d) the emitted CSP **source list
+equals the frozen list** (exact app+engine origins, no wildcard, no `ipc.localhost`) and the UI run has
+zero CSP violations with no Tauri IPC use; (e) preflighted engine media requests with
+`X-CamDeck-Capability` succeed; and (f) a `fetch` to a **different loopback port** (and navigation
+away) is blocked — a CSP violation is observed for the cross-port attempt, proving the wildcard is
+gone.
 
 ### 3.9 macOS assumption (BLOCKED, not claimed)
 
@@ -732,7 +773,7 @@ different loopback port/origin is blocked.
 | 12 | **Keep upstream's two player stacks (native desktop + browser)** | Doubles the test matrix and defeats the single `PlayerBackend` abstraction; the fork has no reason to keep both. |
 | 13 | **Same-app loopback reverse proxy for media in 1.0** | Would become a second token verifier/enforcement point beside the engine (ADR-0002 requires engine-side verification), needs its own measured design, and the direct-engine route is the one already measured (C03 loopback run). Removed from 1.0; a future proxy must reuse the C10 verifier, keep engine token enforcement as defence in depth, bind loopback, accept only registered stream ids and never renderer-supplied URLs, and needs an ADR update (§3.8.6). |
 | 14 | **Tauri IPC via a runtime remote capability** (exact-origin dynamic or broad/static) | A loopback page is `Origin::Remote` to Tauri 2 and `invoke` needs a `remote.urls` capability. A build-time capability cannot pin a random runtime port; a wildcard/any-loopback grant is a standing authority; a runtime-generated capability adds ACL-manifest/permission-id machinery and can only be validated in a WebView. The same-origin control API avoids all of that and has no standing grant (`capabilities: []`). Chosen route is §3.8.3; this alternative is rejected. |
-| 15 | **Rely on Tauri's `window.ipc.postMessage` fallback or keep a Tauri IPC origin in CSP** | Not needed: the renderer never invokes, so there is no IPC path to fall back to and no IPC origin to allow. Keeping an IPC origin in CSP would document a channel the architecture forbids. The frozen CSP is `connect-src 'self'` + exact engine origin; B9 asserts no Tauri IPC use and zero CSP violations. |
+| 15 | **Rely on Tauri's `window.ipc.postMessage` fallback or keep a Tauri IPC origin in CSP** | Not needed: the renderer never invokes, so there is no IPC path to fall back to and no IPC origin to allow. Keeping an IPC origin in CSP would document a channel the architecture forbids. The frozen CSP is the exact §3.8.1 source list (`'self'`, `blob:`, exact app+engine origins; no wildcard, no IPC origin); B9 asserts the emitted source list and a CSP-blocked fetch to a different loopback port, not just "zero violations". |
 | 16 | **`tauri-plugin-dialog` for the snapshot/recording directory chooser in 1.0** | Would add a plugin permission/runtime component for one picker (and a plugin command surface the renderer must not have). The frozen route is the `snapshot_dir_pick` control-API command with the native OS picker; the plugin may be considered only with an explicit capability/permission addition and ADR update. |
 | 17 | **Declare the main window in `tauri.conf.json` with `create: true`** | Tauri's setup creates config-declared windows before the user setup closure, i.e. before the app port/asset/control server exists; the first page load would hit a missing control API and the CORS/CSP origin would be too late. The frozen route keeps `app.windows` empty and creates `main` programmatically after the server binds. |
 | 18 | **SSE/WebSocket push channel for core→renderer directives in 1.0** | Adds a long-lived streaming surface and its own auth/framing/lifecycle logic on top of the control API for three low-frequency event types. The frozen 1.0 mechanism is polling (`engine_status` + one `events_poll` inventory-extension command, 500 ms–1 s); SSE can be reconsidered with measurements later. |
@@ -776,26 +817,37 @@ redacted in Rust `Debug` by construction and must never be logged, put in a URL 
 command is exposed to the page; there is no capability file, no app ACL manifest and no permission id
 in this architecture.
 
-**Frozen command inventory (16 commands; exactly what the C07 shell implements):**
+**Frozen command inventory (16 commands; exactly what the C07 shell implements).**
 
-| Command | Arguments → returns | Validation / notes |
+**Wire names are owned by the C07 contract files, not by this table.** The single source of truth is
+`apps/desktop/src-tauri/src/ipc/types.rs` (Rust serde) together with
+`apps/web/src/ipc/types.ts` + `apps/web/src/ipc/validate.ts` (TypeScript mirror) and the fixture
+`apps/web/tests/fixtures/ipc_contract.json`; the C07↔C08 drift tests are
+`apps/desktop/src-tauri/tests/ipc_contract.rs` and `apps/web/tests/ipc-contract.spec.ts`
+(`UPDATE_IPC_FIXTURES=1` regenerates the fixture). The wire convention is: **object fields camelCase,
+enum values snake_case, exactly one `payload` object per command**. `Layout`, `Settings` and
+`PlayerStats` are `deny_unknown_fields`, so a field/casing mismatch is a hard failure — a C08 written
+from this table's field sketches instead of those files would break C07. C08 must extend the fixture
+and both drift tests when it adds its inventory extension; B9/plan must run the drift test.
+
+| Command | Arguments → returns (wire names; see the contract files) | Validation / notes |
 |---|---|---|
 | `app_origin` | `()` → `AppOrigin {origin, scheme, host, port, allocation}` | no args; C08 configures the engine's exact `api.origin` from this value |
-| `about_info` | `()` → `AboutInfo` | build pins from lock/build metadata (upstream SHA, engine base/patch SHA, feature-matrix counts, fork disclaimer), never hardcoded |
-| `device_list` | `{refresh?: bool}` → `DeviceList {devices, account}` | account-scoped; mock backend feature-gated; no tokens/URLs |
-| `device_reconnect` | `{deviceId: string}` → `Device` | device id validated against the current list |
-| `account_switch` | `{accountId: string}` → `Account` | account id validated |
+| `about_info` | `()` → `AboutInfo {appName, appVersion, appChannel, upstream, engine, features, player, dataSource}` | build pins from lock/build metadata, never hardcoded |
+| `device_list` | `{refresh?: boolean}` → `DeviceList {devices, account, fetchedAtMs, source}` | account-scoped; mock backend feature-gated; no tokens/URLs |
+| `device_reconnect` | `{deviceId: string}` → `Device {id, name, model, state, capabilities, lensCount, shared}` | device id validated against the current list |
+| `account_switch` | `{accountId: string}` → `Account {accountId, displayName, region, sharedDeviceCount, authState}` | account id validated |
 | `account_logout` | `()` → `Account` | clears the active session; no token returned |
 | `engine_status` | `()` → `EngineStatus {state, reason?, port?}` | polled by the UI for the engine banner; C08 owns the supervisor |
-| `layout_get` | `()` → `Layout {grid, slots}` | validated enum/slots |
-| `layout_set` | `{layout: Layout}` → `Layout` | slots must match grid capacity and known device ids |
-| `settings_get` | `()` → `Settings` | locale/theme/zoom 80–140, default-muted, remember-layout, dirs |
+| `layout_get` | `()` → `Layout {grid, slots, fullscreenSlot}` | validated grid/slots |
+| `layout_set` | `{layout: Layout}` → `Layout` | slots must match grid capacity and known device ids; `fullscreenSlot` bounded by grid capacity |
+| `settings_get` | `()` → `Settings {locale, theme, defaultMuted, rememberLayout, autoLayout, zoomPercent, snapshotDir, recordingDir}` | zoom 80–140; default-muted; dirs only from the picker |
 | `settings_set` | `{settings: Settings}` → `Settings` | dirs only from the native picker/session allowlist; no arbitrary paths |
 | `snapshot_dir_pick` | `{kind: "snapshot"\|"recording"}` → `PickedDir {path, kind}` | native OS picker; returned path added to the session allowlist |
-| `window_set_fullscreen` | `{enabled: bool}` → `WindowState` | boolean only; maps to the native window |
-| `shutdown` | `()` → `ShutdownState {accepted: true}` | idempotent; renderer calls it on window close, Rust `CloseRequested` also calls it |
-| `issue_capability` | `{streamId: string, scope: "playback"\|"audio"}` → `CapabilityGrant {stream_id, scope, token, expires_at_ms}` | C07 defines the contract, **C08 mints real tokens**; stream id must be registered for this session; token TTL ≤ 300 s, one stream + one scope |
-| `report_player_stats` | `{stats: PlayerStatsDto}` → `StatsAccepted` | bounded sample; no tokens/URLs/DIDs; carries `FellBack`/error evidence for UI and C14 |
+| `window_set_fullscreen` | `{enabled: boolean}` → `WindowState {fullscreen}` | boolean only; maps to the native window |
+| `shutdown` | `()` → `ShutdownState {accepted}` | idempotent; renderer calls it on window close, Rust `CloseRequested` also calls it |
+| `issue_capability` | `{streamId: string, scope: "playback"\|"audio"}` → `CapabilityGrant {streamId, scope, token, expiresAtMs}` | C07 defines the contract, **C08 mints real tokens**; stream id must be registered for this session; token TTL ≤ 300 s, one stream + one scope |
+| `report_player_stats` | `{stats: PlayerStats}` → `StatsAccepted {accepted}` | bounded sample; no tokens/URLs/DIDs; carries `FellBack`/error evidence for UI and C14; Rust DTO is `PlayerStatsDto`, TS type `PlayerStats` |
 
 **C08 inventory extension (recorded, not a second channel).** C08's supervisor/player lifecycle
 commands — `engine_start`, `engine_stop`, stream open/close/reconnect, `snapshot_take`, `ptz_move`,
@@ -805,11 +857,58 @@ this inventory in the ADR (amendment) when implemented; `issue_capability`/`repo
 `shutdown` already cover the token/stats/close bridge. No command may be added silently or through a
 second transport.
 
-**Reverse path (core→renderer directives): polling, frozen for 1.0.** No Tauri events and no
-SSE/WebSocket stream: C07 already polls `engine_status`; C08 adds the single `events_poll {afterSeq}
-→ {events, nextSeq}` inventory-extension command (bounded ≤ 64 KiB, monotonically sequenced queue),
-and the renderer polls it (e.g. 500 ms–1 s), applies the events, and unsubscribes by stopping the poll
-on teardown. Event payloads:
+**Reverse path (core→renderer directives): polling, frozen for 1.0 (C04-R4-04).** No Tauri events
+and no SSE/WebSocket stream: C07 already polls `engine_status`; C08 adds exactly one
+inventory-extension command, `events_poll`. The wire schema below is frozen (add it to the C07↔C08
+contract fixture when implemented); it is the **only** core→renderer directive path:
+
+```
+request:  { "command": "events_poll", "payload": { "afterSeq": <u64, 0 = from oldest retained> } }
+response: { "ok": true, "data": {
+  "events": [ { "seq": <u64>, "kind": "engine-status" | "player-directive" | "session-revoked",
+                "payload": { ... } } ],
+  "nextSeq": <u64>,            // cursor to send as afterSeq on the next poll
+  "resyncRequired": <bool>,    // events were lost/coalesced or the client cursor was invalid
+  "oldestSeq": <u64|null>      // first retained seq; null when the queue is empty
+}}
+```
+
+Sequence/backpressure semantics:
+
+- **Sequence:** every event gets a per-app-process monotonically increasing `u64` `seq` starting at 1;
+  it is never reused or reset by engine restart, account switch or tile churn. Retained `events` are
+  strictly ascending and all have `seq > afterSeq`; sequence gaps from coalescing/eviction are legal
+  and are signalled by `resyncRequired`/`oldestSeq`.
+- **Response bounds:** at most **64 events** and at most **64 KiB serialized response**, whichever
+  hits first; truncation happens **only at event boundaries** (never a partial event), `nextSeq` is
+  the last included event's `seq` (or `afterSeq` if none), and the renderer immediately polls again
+  while data remains. An individual event payload that cannot fit within the 64 KiB cap is a C08
+  `Internal` failure + `resyncRequired`, never truncated.
+- **Acknowledgement = cursor advance:** the renderer applies events and stores `nextSeq`; there is no
+  separate ack command. Events at or below the stored cursor are not re-delivered (terminal stickiness
+  below is the only exception).
+- **Bounded queue and coalescing:** the per-app queue holds at most **256 events**. Repeated
+  **non-terminal** `player-directive` events with the same `{tile, op}` coalesce into one retained
+  entry (original `seq`, latest payload); repeated unchanged `engine-status` coalesces consecutively.
+  **Terminal directives — `session-revoked`, and `player-directive` with `op = Close` — are sticky:
+  they are never dropped or coalesced away until acknowledged by a cursor past their `seq`.** On
+  overflow, the oldest **non-terminal** events are evicted first; if only terminal events remain and
+  the queue still overflows, the response sets `resyncRequired = true`/`oldestSeq` and terminal events
+  are still retained.
+- **Gap / too-old cursor:** if `afterSeq < oldestSeq - 1` (events were evicted/coalesced away) the
+  response returns the retained events with `resyncRequired = true` and `oldestSeq`; the renderer must
+  resync full state (`engine_status` + device/layout state, close/reopen tiles as needed), then
+  continue from `nextSeq`. If `afterSeq >` the latest assigned seq (client ahead/corrupt), return
+  `events: []`, `nextSeq = latestSeq`, `resyncRequired = true`. `afterSeq = 0` on first poll returns
+  the retained set (and `resyncRequired` if loss is detected). **No silent loss:** terminal directives
+  are delivered at least once before the session ends; any lost/coalesced non-terminal event must
+  surface `resyncRequired`, never a silent UI/state divergence.
+- Poll cadence 500 ms–1 s; the renderer stops polling on teardown. B9 must add a backlog/overflow
+  test (fill past 64-event/64 KiB and past the 256-entry queue) plus **sequence-continuity assertions
+  for all three event kinds** (strictly increasing, no duplicates, truncation cursor continuity,
+  terminal stickiness, resync-on-gap).
+
+Event payloads:
 
 | Event | Payload | Consumer action |
 |---|---|---|
@@ -946,9 +1045,10 @@ leave engine consumers or WebRTC peers behind (C08 acceptance tests).
   `app.security.capabilities: []` and `app.windows` empty (or `create:false`), bind the app port and
   start the asset/control server, and only then create the `main` window programmatically (Tauri's
   setup creates config-declared windows before the user setup closure, so a config window would be
-  navigated before the control server exists). It must send the exact app and engine origins in the
-  CSP (no Tauri IPC origin required), fail closed on a bind failure (retry on a new port), and never
-  load any other origin in the main window. These are C08 acceptance items in B9.
+  navigated before the control server exists). It must emit exactly the frozen CSP source list of
+  §3.8.1 (exact app and engine origins; no `http://127.0.0.1:*` wildcard; no `http://ipc.localhost`),
+  fail closed on a bind failure (retry on a new port), and never load any other origin in the main
+  window. These are C08 acceptance items in B9.
 
 ### 5.4 C10 prerequisites introduced by this ADR
 
@@ -1032,11 +1132,12 @@ cameras: at least one H.264 model and one H.265 model (ideally 2.5K/4MP with mai
 Additional mandatory recording (not a threshold): HEVC extension presence/version per machine;
 codec profile/level actually emitted by each camera model; audio codec/sample rate per model;
 window/session/OS build; GPU model and driver; WebView2 runtime version; the runtime app port,
-engine port, control-API inventory, CSP and window-creation-order/navigation assertions used during
-the run. B9 (production integration, incl. `/api/ipc` vs Tauri-invoke denial, control-API hardening,
-polled directives, preflighted capability request, no CSP violation, window-after-server order,
-navigation pinning) is a **C08 acceptance test**, not a C14 device test; its synthetic evidence must
-be attached to the C14 pack as a precondition.
+engine port, control-API inventory, CSP **source list** and window-creation-order/navigation assertions
+used during the run. B9 (production integration, incl. `/api/ipc` vs Tauri-invoke denial, control-API
+hardening, polled directives with backlog/sequence checks, preflighted capability request, **exact
+final CSP source list + cross-port CSP-block**, window-after-server order, fixture drift, navigation
+pinning) is a **C08 acceptance test**, not a C14 device test; its synthetic evidence must be attached
+to the C14 pack as a precondition.
 
 ---
 
@@ -1051,13 +1152,16 @@ does **not** approve a release, does not claim feature parity, and does not clai
 macOS capability. The evidence gap is environmental (no camera, no account, no macOS hardware, no
 24 h run), not a reason to stall implementation; it is a reason to keep every claim conditional.
 
-Repair rounds 1–2 (C04-R01…R10, C04-R2-01…R2-04) made the record buildable, and **repair round 3
-aligns it with the implemented C07 shell**: the renderer→core channel is the same-origin control API
-(`POST /api/ipc`, empty Tauri capabilities), with the complete 16-command inventory, polled directives,
-window-creation order, control-API hardening and residual-risk statement, plus the unchanged
-engine-media CORS/preflight contract, token lifecycle, fallback/multi-unmute evidence items and
-provenance/precision fixes. None of this converts an unmeasured item into a measured one: B9 and
-B13–B15 remain BLOCKED until C08/C14 produce their evidence. The outcome line is unchanged.
+Repair rounds 1–2 (C04-R01…R10, C04-R2-01…R2-04) made the record buildable; repair round 3 aligned
+it with the implemented C07 shell (same-origin control API `POST /api/ipc`, empty Tauri capabilities,
+16-command inventory, polled directives, window order, hardening, residual risk); **lead-approved
+repair round 4** fixes the three precision gaps from review r4: both measured C07 CSP deviations and
+the exact final CSP source list/B9 cross-port assertion, the exact C07 wire fields with the contract
+files as source of truth plus the fixture drift test, and the full `events_poll`
+sequence/queue/overflow/no-silent-loss contract. The unchanged parts are the engine-media
+CORS/preflight contract, token lifecycle, fallback/multi-unmute evidence items and provenance fixes.
+None of this converts an unmeasured item into a measured one: B9 and B13–B15 remain BLOCKED until
+C08/C14 produce their evidence. The outcome line is unchanged.
 
 ### 7.2 BLOCKED evidence items and why
 
@@ -1071,7 +1175,7 @@ B13–B15 remain BLOCKED until C08/C14 produce their evidence. The outcome line 
 | B6 | macOS runtime (WKWebView matrix, engine run, Keychain, DMG size) | no macOS hardware; engine cross-compiled only | C14 D15 on Apple Silicon: build, run probe page, 1/4/9, DMG size |
 | B7 | SD timeline/seek/speeds through MSE | never exercised in C03 | C14 D12 on a real SD-card camera: timeline + seek + 1x/4x/16x |
 | B8 | Snapshot/recording through the new pipeline | not exercised in C03 | C14 D10/D11: one snapshot + 10 min recording, validate files |
-| B9 | Product integration route: loopback UI + same-origin control API (`POST /api/ipc`, empty Tauri capabilities) + programmatic window-after-server order + exact-origin engine CORS/preflight with `X-CamDeck-Capability` + establish-only tokens + asset-server CSP (no Tauri IPC origin) and navigation pinning + polled directives | C03 used test-only `api.origin: "*"`, sent no capability header and had no control API; C10 token/CORS layer and C08's supervisor/player extension do not exist yet | C08 integration test with synthetic media and the production shell: `/api/ipc` works from the loopback page while `__TAURI_INTERNALS__.invoke` is denied; foreign Origin/cross-site 403, exact Host, POST/JSON/64 KiB/allowlist/typed errors; Tauri capability set empty; config has no auto-created window; zero CSP violations; preflight with `X-CamDeck-Capability` succeeds; navigation to another loopback port blocked; `engine_status`/`events_poll` directives work; then C14 confirm on device |
+| B9 | Product integration route: loopback UI + same-origin control API (`POST /api/ipc`, empty Tauri capabilities) + programmatic window-after-server order + exact-origin engine CORS/preflight with `X-CamDeck-Capability` + establish-only tokens + **exact final CSP source list** (no wildcard, no IPC origin) + navigation pinning + polled directives | C03 used test-only `api.origin: "*"`, sent no capability header and had no control API; C07's shell CSP is interim (loopback wildcards + `ipc.localhost`) and C07 defers narrowing to C08; C10 token/CORS layer and C08's supervisor/player extension do not exist yet | C08 integration test with synthetic media and the production shell: `/api/ipc` works from the loopback page while `__TAURI_INTERNALS__.invoke` is denied; foreign Origin/cross-site 403, exact Host, POST/JSON/64 KiB/allowlist/typed errors; Tauri capability set empty; config has no auto-created window; **emitted CSP source list equals the frozen §3.8.1 list and a `fetch` to a different loopback port is CSP-blocked** (not merely zero violations); C07↔C08 contract fixture drift test (`apps/web/tests/fixtures/ipc_contract.json` + `ipc_contract.rs` + `ipc-contract.spec.ts`) passes for the extended inventory; preflight with `X-CamDeck-Capability` succeeds; navigation to another loopback port blocked; `engine_status`/`events_poll` directives work with **backlog/overflow + sequence-continuity assertions for all three event kinds** (terminal stickiness, truncation cursor, resync-on-gap); then C14 confirm on device |
 | B10 | Fully bundled installer/DMG size vs targets | app-only MSI measured; engine sidecar excluded | C10/C11: bundle app + engine, measure Windows MSI/NSIS and macOS DMG, compare to 15/20 MB |
 | B11 | Cloud event / doorbell HLS playback (VID-18/VID-19) | not part of C03; no decision yet | follow-up decision + synthetic HLS fixture; then C14 real doorbell event |
 | B12 | 16-up grid feasibility (DESIGN) | not upstream, not measured; 6-decoder cap suggests risk | C14 exploratory 16-tile run; owner decides scope |
@@ -1089,9 +1193,11 @@ B13–B15 remain BLOCKED until C08/C14 produce their evidence. The outcome line 
   one-fallback bound and switch are unmeasured (B13/T18).
 - Multi-unmute is **not** claimed; only single-tile audio was measured (B14/T19).
 - Token expiry across reconnect is **not** claimed tested (B15/T20).
-- The production control API (C08 supervisor/player extension), polled directive channel, CSP path
-  and window-creation order are **not** claimed verified until C08's B9 evidence exists; the C07
-  control-API shell check proves the C07 command set only, not the player integration.
+- The production control API (C08 supervisor/player extension), the **exact final CSP source list**
+  (C07's interim wildcard CSP is not production), the C07↔C08 contract-fixture drift, the
+  `events_poll` backlog/sequence contract, the polled directive channel and window-creation order are
+  **not** claimed verified until C08's B9 evidence exists; the C07 control-API shell check proves the
+  C07 command set only, not the player integration or production CSP.
 - macOS is **not** claimed supported in any form.
 - The C03 numbers describe one Windows host with synthetic 640x360 media in an active RDP session;
   they are not a product performance guarantee.
@@ -1112,15 +1218,17 @@ B13–B15 remain BLOCKED until C08/C14 produce their evidence. The outcome line 
 - **C08** extends the same-origin control API with its recorded supervisor/player inventory
   (`engine_start/stop`, stream open/close/reconnect, snapshot, PTZ, dual-lens, `events_poll`) and
   implements `PlayerBackend` (§5.1), the renderer modules (§5.2), the loopback asset/control server and
-  its CSP (no Tauri IPC origin needed), the programmatic window-after-server order, the empty Tauri
-  capability set, the polled directive channel and the capability-token hand-off
+  its **exact final CSP source list** (no wildcard, no Tauri IPC origin), the programmatic
+  window-after-server order, the empty Tauri capability set, the polled directive channel and the
+  capability-token hand-off
   (`issue_capability`). It must land the C08 tests behind B9: `/api/ipc` works from the loopback page
   while `__TAURI_INTERNALS__.invoke` is denied; control-API hardening (foreign Origin/cross-site 403,
-  exact Host, POST/JSON/64 KiB/allowlist, typed errors, unknown command denied); no CSP violation and
-  no Tauri IPC use; config has no auto-created window; `OPTIONS` preflight with
-  `X-CamDeck-Capability` succeeds on the engine media endpoints; navigation pinned to the runtime
-  port; plus the token-lifecycle (T20) and fallback fault-injection (T18) suites. Its first acceptance
-  test remains the production integration route (B9).
+  exact Host, POST/JSON/64 KiB/allowlist, typed errors, unknown command denied); the emitted CSP
+  source list equals §3.8.1 and a fetch to a different loopback port is CSP-blocked; config has no
+  auto-created window; `OPTIONS` preflight with `X-CamDeck-Capability` succeeds on the engine media
+  endpoints; the C07↔C08 fixture drift test passes; `events_poll` backlog/overflow + sequence
+  continuity pass; navigation pinned to the runtime port; plus the token-lifecycle (T20) and fallback
+  fault-injection (T18) suites. Its first acceptance test remains the production integration route (B9).
 - **C10** implements the token verifier (establishment-only, `X-CamDeck-Capability`, 401/403) and the
   exact-origin CORS/preflight contract on `/api/stream.mp4` and `/api/webrtc`, plus the mDNS fix;
   keeps ffmpeg out of the media path; engine trimming must not remove the fMP4 consumer or the WebRTC
@@ -1155,9 +1263,9 @@ B13–B15 remain BLOCKED until C08/C14 produce their evidence. The outcome line 
 | Security contract | `docs/security/credentials.md`, `docs/adr/0002-secret-store-and-sidecar-ipc.md` |
 | C03 report (in repo) | `docs/poc/tauri-player-report.md` |
 | Tauri origin/ACL fact (C04-R01) | `poc/tauri-player/web/src/config.ts:11-20`, `poc/tauri-player/src-tauri/capabilities/default.json`, `poc/tauri-player/src-tauri/tauri.conf.json`; installed crate source `tauri 2.13.0 src/webview/mod.rs` (`is_local_url`/`Origin::Remote`; `!is_local` forces the ACL check) and `tauri-utils 2.11.0 acl/resolved.rs` (`ExecutionContext::Remote`); window order `tauri 2.13.0 src/app.rs` (`fn setup`: `create:true` config windows built before the user setup closure) |
-| **C07 implemented control channel (round-3 alignment)** | C07 branch `task/c07-ui`, head `d80d3c5`: `apps/desktop/src-tauri/src/server/mod.rs` (loopback asset+control server, `CONTROL_PATH = /api/ipc`, exact Host/Origin/cross-site checks, POST+JSON, `MAX_CONTROL_BODY = 64 KiB`, asset allowlist, no CORS), `src/ipc/mod.rs` + `src/ipc/types.rs` (`COMMANDS` = the 16 frozen names, `IpcError` typed codes, payload validation), `tauri.conf.json` (`app.security.capabilities: []`, `app.windows: []`), `docs/ui/design.md` §2 (channel decision), `tests/ipc_contract.rs`; real-shell evidence `<EVID>/C07/shell/shell-check.json` (22/22: `/api/ipc` works, `__TAURI_INTERNALS__.invoke` denied, foreign Origin 403, no CSP violations, navigation blocked, shutdown/teardown clean) |
+| **C07 implemented control channel (round-3 alignment; CSP caveat round 4)** | C07 branch `task/c07-ui`, head `d80d3c5`: `apps/desktop/src-tauri/src/server/mod.rs` (loopback asset+control server, `CONTROL_PATH = /api/ipc`, exact Host/Origin/cross-site checks, POST+JSON, `MAX_CONTROL_BODY = 64 KiB`, asset allowlist, no CORS), `src/ipc/mod.rs` + `src/ipc/types.rs` (Rust payload source of truth: `COMMANDS` = the 16 frozen names, camelCase fields, `IpcError` typed codes, `deny_unknown_fields` on `Layout`/`Settings`/`PlayerStats`), `apps/web/src/ipc/types.ts` + `validate.ts` + `apps/web/tests/fixtures/ipc_contract.json` (TS mirror/fixture), `tests/ipc_contract.rs` + `apps/web/tests/ipc-contract.spec.ts` (drift tests), `tauri.conf.json` (`app.security.capabilities: []`, `app.windows: []`), `docs/ui/design.md` §2 (channel decision); real-shell evidence `<EVID>/C07/shell/shell-check.json` (22/22: `/api/ipc` works, `__TAURI_INTERNALS__.invoke` denied, foreign Origin 403, navigation blocked, shutdown/teardown clean). **CSP caveat:** the same shell check ran with C07's **interim** CSP `media-src 'self' blob: http://127.0.0.1:*` / `connect-src 'self' http://127.0.0.1:* http://ipc.localhost`; `<EVID>/C07/verification.md` ("Deferred to C08": *CSP narrowing of media/connect origins*) hands the narrowing to C08, so 22/22 does **not** prove the production CSP of §3.8.1 |
 | Engine CORS/preflight facts (C04-R02) | pinned engine source `<EVID>/C02-review/r3/build-pinned/source/internal/api/api.go` (`Origin == "*"` → `middlewareCORS`, ACAH `Authorization, Content-Type`), `internal/mp4/mp4.go` (`api/stream.mp4` handler is method-agnostic), `internal/webrtc/server.go` (`OPTIONS → 204`) |
-| C04 reviews (repair provenance) | `<EVID>/C04-review/review-verdict.json` and `review-verdict-r2.json`; Appendix C below |
+| C04 reviews (repair provenance) | `<EVID>/C04-review/{review-verdict.json,review-verdict-r2.json,review-verdict-r3.json,review-verdict-r4.json}`; Appendix C below |
 
 ## Appendix B — Reuse/reproduction note
 
@@ -1168,13 +1276,19 @@ sampler and its sink/JSON schema. Do **not** reuse its synthetic RTSP camera fix
 real-device run; C14 must drive the production engine config with a real camera/account. The PoC app
 under `poc/` is not the product app and must not be shipped (ADR-0001 §7).
 
-## Appendix C — Repair rounds 1–3: finding disposition
+## Appendix C — Repair rounds 1–4: finding disposition
 
 Round-3 note: the implemented C07 shell chose C04-R01 **option b** — the same-origin loopback
 control API — and this ADR now freezes it (§3.8.3/§5.1). The round-1/round-2 capability,
 AppManifest and permission-id text below is retained as **historical rationale only**; it is
 superseded by the same-origin control-API contract (no Tauri capability, no AppManifest, no
 permission ids, no Tauri IPC origin in CSP, no SSE/WebSocket).
+
+Round-4 note: the C07 22/22 shell check ran with an **interim** CSP
+(`http://127.0.0.1:*` in `connect-src`/`media-src` plus `http://ipc.localhost`), not the production
+CSP; §3.8.1 and Appendix A record both deviations and require C08/B9 to assert the exact final source
+list and cross-port blocking. The round-4 table below is authoritative on CSP, wire payloads and the
+`events_poll` contract.
 
 Review r1 head `a678e712…` (verdict FAIL, `c04-high-review-r1`); this revision does not change the
 frozen transport decision, any measurement number, or the PROVISIONAL gate outcome.
@@ -1219,5 +1333,18 @@ implemented, measured channel; no measurement or gate outcome changed.
 | Delete the Tauri remote-capability/AppManifest/permission-id recipe and the R2-02 hyphenated-id contract (historical rationale only); remove the Tauri IPC origin from the CSP contract (no Tauri IPC is used; `connect-src 'self'` + exact engine origin) | §3.8.1, §3.8.3, §4 #14–#18, §5.1, Appendix A |
 | Define the reverse path as **polling** (C07 already polls `engine_status`; C08 adds `events_poll` in its inventory extension) with `engine-status`/`player-directive`/`session-revoked` payloads; SSE/WebSocket rejected for 1.0 | §3.8.3, §5.1, §4 #18 |
 | Record the residual risk of the unauthenticated loopback control API (same-user non-browser process can call allowlisted commands / mint per-stream tokens; browser-origin attacks blocked by Origin/Host/JSON/no-CORS) and decide that an app-instance secret is **not warranted for 1.0** (a renderer-delivered secret is readable by the same same-user adversary); C14 review may reopen | §3.8.3 |
-| Keep window-creation order and navigation pinning; B9 and the device plan now assert `/api/ipc` same-origin works, Tauri `invoke` denied, no CSP violation, foreign Origin/cross-site 403, exact Host, typed envelope/limits, engine media preflight, and navigation pinning | §3.8.3, §5.3, §7.2 B9, plan D0.6/§2.2/§3.1 |
+| Keep window-creation order and navigation pinning; B9 and the device plan now assert `/api/ipc` same-origin works, Tauri `invoke` denied, foreign Origin/cross-site 403, exact Host, typed envelope/limits, engine media preflight, and navigation pinning. (Round-3's "no CSP violation" was under the interim C07 CSP; **round 4 replaces it with the exact-source-list + cross-port-block assertion**.) | §3.8.3, §5.3, §7.2 B9, plan D0.6/§2.2/§3.1 |
 | Align 16-up with the implemented C07 presentation: shown only as explicitly labelled experimental/deferred placeholders; no capacity claim; live 16-up still requires Q1 + C14 + ADR update | §3.6, §8, plan D4, Q1 |
+
+### Repair round 4 (lead-approved, after review r4): C04-R4-01/R4-02/R4-04
+
+Review r4 (`c04-high-review-r4-final`, head `9cc6ac9…`) FAILed with three ADR precision findings and
+one C08-brief finding; the lead fixed the C08 brief outside this ADR and authorized this one
+additional repair round. No measurement, channel decision, 16-up deferral or gate outcome changed.
+
+| Finding | Fix in this revision |
+|---|---|
+| C04-R4-01 (medium) C07-shell CSP deviations understated; B9 could pass a wildcard CSP | §3.8.1 now records **both** measured C07 deviations — `media-src 'self' blob: http://127.0.0.1:*` and `connect-src 'self' http://127.0.0.1:* http://ipc.localhost` — and cites `<EVID>/C07/verification.md` ("Deferred to C08": CSP narrowing). It freezes the exact production source list (`'self'`, `blob:`, exact app origin, exact engine origin; no wildcard, no IPC origin) and requires C08 to emit it; C07's data-URI favicon must move to the served `/favicon.svg`. The roll-up and §5.3 repeat it; B9 now asserts the emitted CSP **source list** and that a `fetch` to a different loopback port is CSP-blocked (not merely zero console violations). Appendix A marks the C07 22/22 shell check as proving the interim CSP only; plan D0.6/§2.2/§3.1 carry the same assertions. |
+| C04-R4-02 (medium) inventory payload table not the C07 wire contract | §5.1 now names `apps/desktop/src-tauri/src/ipc/types.rs` + `apps/web/src/ipc/types.ts`/`validate.ts` + `apps/web/tests/fixtures/ipc_contract.json` as the single source of truth (camelCase fields, snake_case enums, `deny_unknown_fields`), cites the drift tests `tests/ipc_contract.rs` + `apps/web/tests/ipc-contract.spec.ts`, and corrects the rows: `CapabilityGrant {streamId, scope, token, expiresAtMs}`, `Layout {grid, slots, fullscreenSlot}`, `DeviceList`/`Settings`/`Account`/`Device`/`AboutInfo` exact field summaries, `report_player_stats {stats: PlayerStats}`. B9/plan add the C07↔C08 fixture drift test for the extended inventory. |
+| C04-R4-04 (medium) `events_poll` 64 KiB bound lacks sequence/overflow semantics | §5.1 freezes the full wire schema (`events[{seq, kind, payload}]`, `nextSeq`, `resyncRequired`, `oldestSeq`), per-app monotonic `seq`, max 64 events and 64 KiB per response, event-boundary truncation, cursor-as-ack, 256-entry queue with non-terminal coalescing, sticky terminal directives (`session-revoked`, `Close`), gap/too-old/ahead cursor handling with mandatory resync, and the no-silent-loss rule; §3.8.3 points at §5.1. B9/plan add the backlog/overflow test and sequence-continuity assertions for all three event kinds. |
+| C04-R4-03 (high) C08 brief conflicts (live 16-up, `session_capability`, missing `events_poll`) | **Out of scope for C04**: the lead fixed `.agent-local/briefs/C08.md` (1/4/9 live, 16 placeholder-only, single `issue_capability` token path, `events_poll` included). The ADR already freezes those semantics; no ADR edit was made for this finding. |

@@ -152,9 +152,11 @@ them and flags any owner deviation.
   establishment-only token semantics and the no-proxy-in-1.0 decision: frozen in
   ADR-0004 §3.2/§3.8/§5.4; C10/C08 tests own the proof.
 - The C07 command semantics (`snapshot_dir_pick` native picker — no dialog plugin, programmatic
-  window-after-server order, CSP without a Tauri IPC origin) are frozen; C08 extends the same control
-  API with its recorded supervisor/player inventory extension. Account switch/logout already exist in
-  the C07 inventory; the real C06/C08 account backend still has to be wired behind them.
+  window-after-server order, **the exact final CSP source list** — no `http://127.0.0.1:*` wildcard and
+  no Tauri IPC origin) are frozen; C08 extends the same control API with its recorded supervisor/player
+  inventory extension, keeps the C07↔C08 contract fixture in sync, and implements the frozen
+  `events_poll` schema. Account switch/logout already exist in the C07 inventory; the real C06/C08
+  account backend still has to be wired behind them.
 - 1/4/9 grid semantics, PTZ/dual-lens control plane, snapshot/recording/SD plumbing ownership
   (Rust core): frozen or assigned to C08; only their real-device behaviour is unmeasured.
 - NAS/Docker web edition (NET-01), RTSP relay (NET-02), iOS/macOS native preview apps: deferred by C01,
