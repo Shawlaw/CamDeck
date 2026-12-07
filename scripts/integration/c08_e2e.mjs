@@ -929,6 +929,64 @@ async function main() {
   await cdp.evaluate("location.reload()");
   await sleep(4000);
 
+  // ---- continuous-source byte-flow probe (harness fixture proof) ----------------
+  // A finite source would starve the MSE sink after a few seconds. Read one 30 s engine
+  // session directly and record the bytes received per second.
+  try {
+    const probeGrant = await postControl(origin, "issue_capability", {
+      streamId: "demo-cam-01",
+      scope: "playback",
+    });
+    const probeStatus = (await postControl(origin, "engine_status", {})).data;
+    const probeOrigin = `http://127.0.0.1:${probeStatus.port}`;
+    const probeStart = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 32000);
+    const probe = await fetch(
+      `${probeOrigin}/api/stream.mp4?src=demo-cam-01&duration=30`,
+      {
+        headers: { "X-CamDeck-Capability": probeGrant.data.token },
+        signal: controller.signal,
+      },
+    );
+    const reader = probe.body.getReader();
+    const buckets = new Array(31).fill(0);
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        const second = Math.min(30, Math.floor((Date.now() - probeStart) / 1000));
+        buckets[second] += value.byteLength;
+        if (Date.now() - probeStart >= 31000) break;
+      }
+    } catch {
+      /* aborted after the probe window */
+    }
+    clearTimeout(timer);
+    controller.abort();
+    const observedSeconds = buckets.filter((bytes) => bytes > 0).length;
+    const emptySeconds = buckets.slice(1, 30).filter((bytes) => bytes === 0).length;
+    evidence.byteFlow = {
+      status: probe.status,
+      totalBytes: total,
+      observedSeconds,
+      emptySeconds,
+      perSecondBytes: buckets.slice(0, 31),
+      windowSeconds: 30,
+    };
+    check(
+      "synthetic source feeds one engine session continuously for >30 s",
+      probe.status === 200 && total > 100_000 && observedSeconds >= 25 && emptySeconds <= 2,
+      JSON.stringify(evidence.byteFlow),
+    );
+  } catch (error) {
+    evidence.byteFlow = { error: String(error) };
+    check("synthetic source feeds one engine session continuously for >30 s", false, String(error));
+  }
+
   // ---- 1 / 4 / 9 grids with real frames ---------------------------------------
   // Diagnostics come from the live store controllers at sample time: a closed controller
   // is removed from the map and can never look decoded.

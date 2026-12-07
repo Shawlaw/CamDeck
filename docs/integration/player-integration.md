@@ -200,6 +200,17 @@ Real C10c engine started by the real supervisor, real WebView2, synthetic loopba
   video sits at `readyState 0` while the controller is alive; only 7/9 controllers are live
   in the sampled window and their frame counters are frozen.
 
+**Continuous-source probe (this round):** the harness publisher already loops the
+synthetic input (`ffmpeg -re -stream_loop -1`); a direct 30 s engine-session read recorded
+**7,390,352 bytes over 30/30 one-second buckets, zero empty seconds** (`e2e/99_summary.json`
+`byteFlow`, status 200). The fixture is therefore **not** starving the MSE sink — the
+remaining liveness failure is not source starvation. It is the renderer's per-segment
+MediaSource recreation: every 4 s the client closes the session (draining the element to
+`readyState 0`) and only then opens the next segment, so a simultaneous all-tile window is
+not reliably observable. This is recorded as a product-side open item, not a harness gap.
+The probe assertion and the pre-run cleanup are test-harness-only changes (no product
+behaviour change).
+
 Ownership work landed this round (kept; no regression):
 - `controller.ts`: diagnostics are lifecycle-owned — `close()` deletes the tile's registry
   entry; `syncDiagnostics()` no-ops when closed; `videoElement()`/`sessionOpen()` exposed.
@@ -224,8 +235,9 @@ remain after the run.
 - **Real device/account acceptance** — no authorized device/account in this environment;
   C14 must measure real codecs, latency, 9-up on real cameras, audio audibility and
   macOS/WebKit. 16-up remains deferred/placeholder-only by design.
-- **R10 simultaneous liveness / post-restart recovery** — renderer controller lifecycle
-  after grid re-render (details in §8.1). BLOCKED with reproduction: 7/9 live controllers,
-  DOM videos at `readyState 0` between 4 s fMP4 segments, frozen frame counters. The
-  ownership fix (diagnostics deleted on close, single rebinding owner) is in place but does
-  not by itself make the media element survive the segment loop; not claimed as passing.
+- **R10 simultaneous liveness / post-restart recovery** — renderer per-segment
+  MediaSource recreation (details in §8.1). BLOCKED with reproduction: source is proven
+  continuous (7.39 MB / 30 s, zero empty seconds), controllers are element-correct, but the
+  client closes the MediaSource every 4 s and the element drains to `readyState 0` before
+  the next segment opens, so no simultaneous all-tile window is reliably observable. Not
+  claimed as passing; not source starvation.
