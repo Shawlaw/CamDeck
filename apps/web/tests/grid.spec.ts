@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import { createFakeIpc, mountApp, settle } from "./helpers";
+import { __setDeferred16GridForTest } from "../src/config/features";
 import type { Layout } from "../src/ipc/types";
 
 afterEach(() => {
   document.body.innerHTML = "";
+  __setDeferred16GridForTest(null);
 });
 
 function layoutWith(grid: Layout["grid"], ids: (string | null)[]): Layout {
@@ -23,7 +25,20 @@ describe("grid layout", () => {
     wrapper.unmount();
   });
 
-  it("switches to the 16-grid, marks it as a fork addition and persists the slot list", async () => {
+  it("exposes only 1/4/9 in the default build and ignores a forced 16-grid", async () => {
+    const { wrapper, store } = await mountApp();
+    expect(wrapper.find('[data-testid="grid-size-one"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="grid-size-four"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="grid-size-nine"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="grid-size-sixteen"]').exists()).toBe(false);
+    await store.setGrid("sixteen");
+    expect(store.state.layout.grid).not.toBe("sixteen");
+    expect(store.state.toasts.at(-1)?.message).toContain("16 宫格默认未启用");
+    wrapper.unmount();
+  });
+
+  it("enables the 16-grid only with the deferred flag and persists its slot list", async () => {
+    __setDeferred16GridForTest(true);
     const ipc = createFakeIpc();
     const { wrapper } = await mountApp(ipc);
     await wrapper.find('[data-testid="grid-size-sixteen"]').trigger("click");
@@ -101,7 +116,8 @@ describe("grid layout", () => {
     wrapper.unmount();
   });
 
-  it("grows the grid when the current one is full, and reports a full 16-grid", async () => {
+  it("grows up to the nine grid and reports the deferred 16-grid as full in the default build", async () => {
+    __setDeferred16GridForTest(false);
     const baseDevices = createFakeIpc().state.devices;
     const manyDevices = Array.from({ length: 17 }, (_, index) => ({
       ...baseDevices[index % baseDevices.length]!,
@@ -123,12 +139,20 @@ describe("grid layout", () => {
       },
     });
     const { wrapper, store } = await mountApp(ipc);
-    await wrapper.find('[data-testid="device-row-fixture-many-4"]').trigger("click");
-    await settle();
+    for (let index = 4; index <= 9; index += 1) {
+      await wrapper.find(`[data-testid="device-row-fixture-many-${index}"]`).trigger("click");
+      await settle();
+    }
     expect(store.state.layout.grid).toBe("nine");
-    expect(store.occupiedCount.value).toBe(5);
+    expect(store.occupiedCount.value).toBe(9);
+    await wrapper.find('[data-testid="device-row-fixture-many-10"]').trigger("click");
+    await settle();
+    expect(store.state.toasts.at(-1)?.message).toBe("布局已满，先移出一台设备");
+    expect(store.occupiedCount.value).toBe(9);
+    wrapper.unmount();
 
-    // A full 16-grid cannot take the 17th camera: report it, do not silently drop it.
+    // Flag-on dev build: a full 16-grid cannot take the 17th camera either.
+    __setDeferred16GridForTest(true);
     const fullIpc = createFakeIpc({
       devices: manyDevices,
       layout: layoutWith("sixteen", manyDevices.slice(0, 16).map((device) => device.id)),
@@ -140,7 +164,6 @@ describe("grid layout", () => {
     expect(mounted.store.state.toasts.at(-1)?.message).toBe("布局已满，先移出一台设备");
     expect(mounted.store.occupiedCount.value).toBe(16);
     mounted.wrapper.unmount();
-    wrapper.unmount();
   });
 
   it("does not persist layout changes when 'remember layout' is off", async () => {
@@ -163,11 +186,11 @@ describe("grid layout", () => {
     wrapper.unmount();
   });
 
-  it("renders the 16-grid fork note (not a parity claim) on the About page", async () => {
+  it("labels the deferred 16-grid as not exposed in the default build", async () => {
     const { wrapper } = await mountApp();
     await wrapper.find('[data-testid="nav-about"]').trigger("click");
     await settle();
-    expect(wrapper.text()).toContain("16 宫格为 fork 新增且尚未批准");
+    expect(wrapper.text()).toContain("16 宫格延后：默认构建不暴露");
     wrapper.unmount();
   });
 });

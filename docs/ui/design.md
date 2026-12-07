@@ -12,7 +12,7 @@ approved) and reacts to the C04 gate review finding on Tauri remote IPC.
 
 Ships:
 
-* `apps/web/` — the real Vue 3 + TypeScript + Vite UI: device rail, 1/4/9 grid plus the flagged experimental 16-grid, per-tile state machine, capability-gated controls, settings, about, keyboard/zoom,
+* `apps/web/` — the real Vue 3 + TypeScript + Vite UI: device rail, 1/4/9 grid (16 only behind the deferred flag), per-tile state machine, capability-gated controls, settings, about, keyboard/zoom,
   failure & recovery interactions, zh-CN (default) + en-US, local-only assets.
 * `apps/desktop/src-tauri/` — the Tauri 2 shell: in-process loopback HTTP server that
   serves the built UI **and** the same-origin typed control API, window/navigation
@@ -47,12 +47,12 @@ trying to avoid.
 
 ### 2.2 Decision (option b): same-origin loopback control API
 
-The renderer does **not** call Tauri IPC. It calls:
+Frozen by ADR-0004 at **9cc6ac9**: the renderer does **not** call Tauri IPC. It calls:
 
 ```
 POST http://127.0.0.1:<ui_port>/api/ipc
 Content-Type: application/json
-{ "command": "<one of 13>", "payload": { ... } }
+{ "command": "<one of 16>", "payload": { ... } }
 
 200 { "ok": true,  "data": <typed result> }
 200 { "ok": false, "error": { "code": "...", "detail": { ... } } }
@@ -62,10 +62,14 @@ The same loopback server that serves the UI assets dispatches the command throug
 same pure command bodies (`src/ipc/mod.rs` → `dispatch`). Consequences:
 
 * **Tauri capability set is empty** (`"capabilities": []`). There is no app-command ACL,
-  no `remote.urls`, no `core:*` permission granted to any page. `invoke` from the
-  loopback page is denied by Tauri itself; the UI never calls it.
+  no `remote.urls`, no `core:*` permission granted to any page, and **no
+  `#[tauri::command]` is registered**. `invoke` from the loopback page therefore fails
+  with a command-not-found/not-allowed error; the shell check asserts that error text and
+  deliberately does **not** claim an ACL-denial posture (there is no registered command
+  for the ACL to deny). The UI never calls it.
 * The transport is same-origin, so there is no CORS surface for control, and the CSP
-  (`connect-src 'self'`) is owned by the same server that serves the assets.
+  (`connect-src 'self'` plus the exact engine origin) is owned by the same server that
+  serves the assets.
 * The typed contract is testable without a WebView: dispatch is a pure function over
   `AppState` + a `WindowControl` seam, covered by Rust tests; the HTTP layer is tested
   with raw TCP requests; the TS side validates the same fixture.
@@ -121,13 +125,16 @@ removed and not needed for the shipping path.
   constructed and the control server is serving. This avoids a config-created window
   navigating before the origin/ACL/CSP story is in place (the C04 review raised this for a
   remote-capability variant; the same rule applies here).
-* **CSP and the Tauri IPC transport.** Tauri on Windows first tries
-  `http://ipc.localhost/<cmd>` and silently falls back to `window.ipc.postMessage` when CSP
-  blocks it. The loopback CSP therefore **explicitly allows `http://ipc.localhost` in
-  `connect-src`**, and `scripts/ui/c07_shell_check.mjs` records DevTools log/CSP violations
-  during UI operation and a deliberate `invoke` probe; the run asserts zero violations.
-  The renderer itself never calls `invoke` (the control API is same-origin), and the empty
-  capability set makes the probe reject at the ACL layer.
+* **CSP is generated per launch from exact origins (ADR-0004 §3.8.1).** The server builds
+  the policy from the bound app origin (`'self'`, never wildcarded) and the **exact**
+  engine origin supplied at startup: C08 passes `CAMDECK_ENGINE_ORIGIN`; the C07 mock build
+  passes the exact synthetic mock origin (`http://127.0.0.1:39201`); no engine → only
+  `'self'`/`blob:`. There is **no `http://127.0.0.1:*` wildcard and no Tauri IPC origin**
+  (`http://ipc.localhost`) in the served policy. `tauri.conf.json` carries a minimal
+  self-only policy because it does not apply to the external HTTP origin. The screenshot
+  harness and the real-shell check both probe a *different* loopback port (must be blocked
+  by CSP) and the exact engine origin (must be permitted / no CSP violation). The renderer
+  never calls Tauri IPC, so nothing needs the IPC transport origin.
 * **No Tauri plugins.** No fs/shell/http/process/dialog plugin is installed and the
   capability set is empty. The native folder picker runs in the Rust process (`rfd`); the
   renderer can only request a picker and receives the user's selection, which is then
@@ -159,13 +166,15 @@ removed and not needed for the shipping path.
   host + port + prefix); remote http(s), `file:`, `data:`, custom protocols and the
   bundled `tauri://` origin are blocked and logged.
 * **CSP** is set by the server, not by `tauri.conf.json`’s Tauri-protocol injection (that
-  injection does not apply to an external HTTP origin):
+  injection does not apply to an external HTTP origin). It is rebuilt per launch from
+  `'self'` + the exact engine origin (see §2.5):
   `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
-  'self' data:; media-src 'self' blob: http://127.0.0.1:*; connect-src 'self'
-  http://127.0.0.1:*; object-src 'none'; base-uri 'none'; frame-src 'none';
+  'self' data:; media-src 'self' blob: <exact engine origin>; connect-src 'self'
+  <exact engine origin>; object-src 'none'; base-uri 'none'; frame-src 'none';
   form-action 'none'`.
-  C08 must narrow `media-src`/`connect-src` to the engine’s exact loopback origin when it
-  wires playback (today the port is not known to the UI at build time).
+  With no engine origin configured, the engine tokens are absent. C08 narrows the
+  engine origin by passing `CAMDECK_ENGINE_ORIGIN` from the supervisor; a second loopback
+  port is never allowed.
 * **No white flash:** the window gets a dark background colour before creation, and
   `index.html` paints `#0b0f14` before any stylesheet loads.
 * **Window close / exit:** `CloseRequested` calls `shutdown()` (engine seam + server
@@ -182,8 +191,8 @@ removed and not needed for the shipping path.
 ┌ top bar: brand · demo badge · Live/Settings/About · engine pill · immersive · ? ┐
 ├──────────────┬──────────────────────────────────────────────────────────────────┤
 │ device rail  │ banners (engine / auth / device-list error)                      │
-│ account card │ toolbar (grid 1/4/9/16 · auto · occupancy · zoom · fullscreen)   │
-│ device rows  │ camera grid (1/4/9/16 tiles)                                     │
+│ account card │ toolbar (grid 1/4/9 · auto · occupancy · zoom · fullscreen)       │
+│ device rows  │ camera grid (1/4/9 tiles; 16 only with the deferred flag)       │
 │              │ tile: header state chip · placeholder media · capability footer  │
 ├──────────────┴──────────────────────────────────────────────────────────────────┤
 │ status bar: engine · data source · loopback origin · layout · zoom · shortcut hint │
@@ -192,24 +201,28 @@ removed and not needed for the shipping path.
 
 ### 4.1 Grid rules
 
-* **1/4/9** are upstream layouts (VID-04). **16** is a CamDeck Fork addition and is
-  presented as **experimental / deferred, not an approved available layout**: the picker
-  badge says `实验性` / `Experimental`, selecting it shows a persistent notice
-  (`grid16-deferred-notice`) quoting ADR-0004 §3.6 (16-up deferred to an owner decision +
-  C14 evidence), the About page repeats “not approved (deferred to owner/C14)”, and no
-  parity or capacity claim is made. The tile placeholders are still rendered for the
-  layout so C14 can evaluate feasibility later; the 9-up decoder-cap finding is not hidden.
-* **Auto layout** (settings, default on) picks the smallest grid that fits the visible
-  camera count (`gridForCount`): 0–1 → 1, 2–4 → 4, 5–9 → 9, 10–16 → 16. Adding/removing a
-  camera re-sizes the grid while auto layout is on; choosing a manual size turns auto off.
-* **First run** fills the layout with all devices from the account (up to 16) so the grid
-  reflects the real list. A persisted layout is hydrated when `remember_layout` is on.
+* **1/4/9** are the only layouts a default build exposes. **16** is deferred behind the
+  disabled-by-default `deferred_16_grid` build flag (`VITE_DEFERRED_16_GRID=1`, exposed by
+  `npm run build:flag16` into `dist-flag16` for dev/evidence only). A default/1.0 build has
+  no 16 picker entry, `Ctrl/Cmd+4` is inert, auto layout caps at nine, and a persisted
+  16-grid is degraded to nine on hydration. With the flag on, the picker badge says
+  `实验性` / `Experimental`, selecting it shows the `grid16-deferred-notice` quoting
+  ADR-0004 §3.6, and the About page says 16-up is deferred/not approved. No parity or
+  capacity claim is made; placeholder tiles exist only so C14 can evaluate feasibility.
+* **Auto layout** (settings, default on) picks the smallest exposed grid that fits the
+  visible camera count (`gridForCount`): 0–1 → 1, 2–4 → 4, 5–9 → 9; with the flag on,
+  10–16 → 16. Adding/removing a camera re-sizes the grid while auto layout is on; choosing
+  a manual size turns auto off.
+* **First run** fills the layout with all devices from the account (up to the exposed
+  capacity, nine by default) so the grid reflects the real list. A persisted layout is
+  hydrated when `remember_layout` is on.
 * **Persistence:** layout changes call `layout_set` only when `remember_layout` is on;
   settings always persist. Manual grid choice persists the exact slot list (capacity
   checked server-side).
 * **Empty slots** are dashed “从左侧设备列表加入摄像头” tiles. Clicking a device row adds it
-  to the first free slot (growing the grid when needed, or reporting “布局已满” on a full
-  16-grid); clicking it again removes it. Tiles also have a remove control.
+  to the first free slot (growing the grid when needed, or reporting “布局已满” on the
+  exposed capacity — nine by default, sixteen only with the flag); clicking it again
+  removes it. Tiles also have a remove control.
 
 ### 4.2 Tile state machine (UI only)
 
@@ -316,9 +329,16 @@ values, typed error envelope.
 | `issue_capability` | `{streamId: string, scope: "playback"\|"audio"}` | `CapabilityGrant` | id charset/length, scope enum; C07 answers through the player bridge seam, C08 mints real tokens |
 | `report_player_stats` | `{stats: PlayerStatsDto}` | `StatsAccepted` | closed shape, bounded frames/dimensions, audio energy 0..1, fallback count ≤ 1 |
 
+**All request payloads are closed shapes.** Every command rejects unknown top-level fields
+with `invalid_argument{field:"payload", reason:"unknown_field"}` (the submitted key is
+never echoed); nested DTOs use serde `deny_unknown_fields`. The Rust test matrix covers
+each command with an extra field, and the Node mock enforces the same allowlist so
+contract tests see identical behaviour.
+
 Error enum: `invalid_argument{field,reason}`, `not_picked{kind}`, `cancelled{kind}`,
 `unavailable{component,reason}`, `persistence{operation}`, `internal{reason}`. Reasons are
-fixed codes, never raw serde strings, file paths, tokens or request bytes.
+fixed codes, never raw serde strings, file paths, tokens or request bytes. The wire shape
+is `{"code": "...", "detail": {...}}` (e.g. `detail.field`/`detail.reason`).
 
 **Directory picks are special:** the WebView cannot supply a path. Only a directory
 returned by the native picker in this process is added to the session allowlist, and
@@ -359,13 +379,17 @@ the player module for a request header, and the engine CORS allowlist is pinned 
 * `scripts/ui/c07_screenshots.mjs` drives the built UI in headless Edge over CDP against
   the mock backend, asserts behaviour per scenario, audits every network request as
   loopback-only and writes PNG + `summary.json` to the evidence root (gitignored).
-  Screenshots and `summary.json` are **not** committed.
+  The default run uses `dist` and asserts 1/4/9 only; a separate flag-on run uses
+  `dist-flag16 --include-16` and labels the 16 screenshot `06_grid_sixteen_flag_on_dev_only.png`.
+  Both runs probe a foreign loopback port (CSP must block it) and the exact mock engine
+  origin (no CSP violation). Screenshots and `summary.json` are **not** committed.
 * `scripts/ui/c07_shell_check.mjs` runs the **real Tauri binary** in this Windows session
-  with a WebView2 DevTools endpoint, asserts the loopback origin/CSP/control API, proves
-  that the loopback page cannot invoke Tauri app commands (C04 finding, option b), checks
-  the navigation lock, captures a real-shell screenshot, then closes the window and
-  verifies the shutdown log, process exit and released loopback port. Evidence goes to
-  `<evidence>/C07/shell/` (gitignored).
+  with a WebView2 DevTools endpoint, asserts the loopback origin/exact-origin CSP/control
+  API, checks that the loopback page has **no Tauri app-command path** (no command is
+  registered; the actual error text is recorded, no ACL-denial overclaim), checks the
+  navigation lock and the CSP foreign-port block, captures a real-shell screenshot, then
+  closes the window and verifies the shutdown log, process exit and released loopback
+  port. Evidence goes to `<evidence>/C07/shell/` (gitignored).
 
 ## 10. Deferred to C08 (and beyond)
 
@@ -386,16 +410,19 @@ the player module for a request header, and the engine CORS allowlist is pinned 
 
 ## 11. ADR conflicts / caveats
 
-* **No conflict with ADR-0004.** C07 renders no video, does not add a second player path,
-  keeps mute-by-default, keeps 1/4/9 as the upstream-backed layouts and marks 16 as
-  fork-only. H.265 is an explicit conditional/unsupported state, not a silent fallback.
-* **C04 review feedback incorporated:** the renderer→core channel is option (b) (section
-  2), the capability file is empty, the CSP is owned by the loopback asset server, the
-  runtime port is pinned in the navigation lock and exposed for C08’s exact-origin CORS.
-  The revised ADR should record this channel; C08 should not re-introduce remote
-  capabilities without a new decision.
-* **16-grid is not parity and not approved** (upstream VID-04 has none; ADR-0004 §3.6
-  defers 16-up to an owner decision + C14). It is shown only as a flagged experimental
-  layout, and 9-up/16-up are not claimed operational: C07 renders placeholders only.
+* **No conflict with ADR-0004 (9cc6ac9).** C07 renders no video, does not add a second
+  player path, keeps mute-by-default, keeps 1/4/9 as the upstream-backed layouts and keeps
+  16 hidden behind `deferred_16_grid` by default. H.265 is an explicit
+  conditional/unsupported state, not a silent fallback.
+* **ADR revision incorporated:** 9cc6ac9 freezes the same-origin `POST /api/ipc` channel,
+  the empty Tauri capability set, the 16-command inventory and polling as the reverse path
+  (C08 adds `events_poll`). The implementation follows it: capability file removed, no
+  app commands registered, per-launch exact-origin CSP, runtime port pinned in the
+  navigation lock and exposed for C08’s exact-origin CORS. C08 must not re-introduce
+  remote capabilities without a new decision.
+* **16-grid is deferred, not approved** (upstream VID-04 has none; ADR-0004 §3.6 defers
+  16-up to an owner decision + C14). The default build never exposes or activates it;
+  the flag-on dev evidence build is clearly labelled, and 9-up/16-up are not claimed
+  operational: C07 renders placeholders only.
 * **Mock port in About** is synthetic (`39201`) and labelled as demo data; the real
   engine port arrives with C08.

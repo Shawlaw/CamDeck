@@ -21,7 +21,7 @@ import { computed, reactive, type ComputedRef } from "vue";
 import { IpcFailure, isTauriShell, type IpcClient } from "../ipc/client";
 import {
   GRID_CAPACITY,
-  GRID_ORDER,
+
   type AboutInfo,
   type AppOrigin,
   type CommandArgs,
@@ -36,6 +36,7 @@ import {
   type PickKind,
   type Settings,
 } from "../ipc/types";
+import { deferred16GridEnabled } from "../config/features";
 import { translate, type MessageKey } from "../i18n/locales";
 
 export type View = "live" | "settings" | "about";
@@ -129,11 +130,18 @@ export interface StoreOptions {
   toastMs?: number;
 }
 
-export function gridForCount(count: number): GridSize {
+export function gridForCount(count: number, allowDeferred16 = deferred16GridEnabled()): GridSize {
   if (count <= 1) return "one";
   if (count <= 4) return "four";
   if (count <= 9) return "nine";
-  return "sixteen";
+  // 16-up is deferred (ADR-0004 §3.6): a default build must never auto-select it.
+  return allowDeferred16 ? "sixteen" : "nine";
+}
+
+/** Grid sizes exposed by this build: 1/4/9 by default, 16 only behind the flag. */
+export function gridOrder(): GridSize[] {
+  const base: GridSize[] = ["one", "four", "nine"];
+  return deferred16GridEnabled() ? [...base, "sixteen"] : base;
 }
 
 function emptyTile(slot: number, muted: boolean): TileState {
@@ -528,6 +536,15 @@ export function createAppStore(options: StoreOptions): AppStore {
         safeCall("about_info", {}),
       ]);
       if (layoutResult.ok) state.layout = layoutResult.value;
+      // A persisted 16-grid from a flag-on build must degrade (not expose 16) in a
+      // default build; slots beyond nine are dropped.
+      if (state.layout.grid === "sixteen" && !deferred16GridEnabled()) {
+        state.layout = {
+          grid: "nine",
+          slots: state.layout.slots.slice(0, 9),
+          fullscreenSlot: null,
+        };
+      }
       if (engineResult.ok) state.engine = engineResult.value;
       if (originResult.ok) state.origin = originResult.value;
       if (aboutResult.ok) state.about = aboutResult.value;
@@ -575,8 +592,9 @@ export function createAppStore(options: StoreOptions): AppStore {
       let slots = [...state.layout.slots];
       let index = slots.indexOf(null);
       if (index < 0) {
-        const currentIndex = GRID_ORDER.indexOf(state.layout.grid);
-        const nextGrid = GRID_ORDER[currentIndex + 1];
+        const order = gridOrder();
+        const currentIndex = order.indexOf(state.layout.grid);
+        const nextGrid = order[currentIndex + 1];
         if (!nextGrid) {
           pushToast("warning", t("deviceList.full"));
           return;
@@ -612,6 +630,10 @@ export function createAppStore(options: StoreOptions): AppStore {
       await persistLayout(next);
     },
     async setGrid(grid) {
+      if (grid === "sixteen" && !deferred16GridEnabled()) {
+        pushToast("info", t("grid.forkDisabled"));
+        return;
+      }
       const capacity = GRID_CAPACITY[grid];
       const slots = [...state.layout.slots].slice(0, capacity);
       while (slots.length < capacity) slots.push(null);

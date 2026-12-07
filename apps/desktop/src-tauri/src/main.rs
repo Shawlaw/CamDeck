@@ -96,13 +96,14 @@ fn main() {
                 camdeck_desktop::buildinfo::app_channel()
             );
 
-            // 4. Serve assets + the same-origin control API.
+            // 4. Serve assets + the same-origin control API. The CSP is generated for this
+            //    launch from the bound app origin ('self') and the exact engine origin.
             let windows: Arc<dyn WindowControl> =
                 Arc::new(TauriWindowControl::new(app.handle().clone()));
             let control = Arc::new(IpcControl::new(state.clone(), windows));
             let source = Arc::new(TauriAssetSource::new(app.handle().clone()));
             let server = bound
-                .serve(source, control)
+                .serve(source, control, resolve_engine_origin())
                 .map_err(|err| format!("loopback UI server failed to start: {err}"))?;
             app.manage(state);
             app.manage(ServerHandle(Mutex::new(Some(server))));
@@ -241,6 +242,37 @@ fn build_services() -> (Arc<dyn DeviceService>, Arc<dyn EngineLifecycle>) {
             Arc::new(camdeck_desktop::services::device::UnavailableDeviceService),
             Arc::new(camdeck_desktop::engine::UnintegratedEngine::new()),
         )
+    }
+}
+
+/// Resolves the exact engine origin allowed by the CSP for this launch.
+///
+/// C08 supplies `CAMDECK_ENGINE_ORIGIN` once the supervisor has bound its port; C07's
+/// mock build uses the synthetic mock origin so the shipped policy still contains an
+/// exact origin rather than a loopback wildcard. An invalid value fails closed (no engine
+/// origin allowed) and is logged.
+fn resolve_engine_origin() -> Option<String> {
+    if let Ok(raw) = std::env::var("CAMDECK_ENGINE_ORIGIN") {
+        return match camdeck_desktop::server::normalize_engine_origin(&raw) {
+            Some(origin) => Some(origin),
+            None => {
+                eprintln!(
+                    "camdeck-desktop: ignoring invalid CAMDECK_ENGINE_ORIGIN={raw:?}; CSP allows no engine origin"
+                );
+                None
+            }
+        };
+    }
+    #[cfg(feature = "mock-backend")]
+    {
+        Some(format!(
+            "http://127.0.0.1:{}",
+            camdeck_desktop::engine::MOCK_ENGINE_PORT
+        ))
+    }
+    #[cfg(not(feature = "mock-backend"))]
+    {
+        None
     }
 }
 

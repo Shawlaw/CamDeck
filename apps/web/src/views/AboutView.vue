@@ -8,10 +8,14 @@ import { computed } from "vue";
 
 import Icon from "../components/Icon.vue";
 import { useAppStore } from "../stores/context";
+import { deferred16GridEnabled } from "../config/features";
 
 const store = useAppStore();
 const about = computed(() => store.state.about);
 const isMock = computed(() => about.value?.dataSource === "mock");
+const grid16Label = computed(() =>
+  store.t(deferred16GridEnabled() ? "about.grid16" : "about.grid16Disabled"),
+);
 </script>
 
 <template>
@@ -129,7 +133,7 @@ const isMock = computed(() => about.value?.dataSource === "mock");
           </div>
           <div class="stat stat--fork">
             <span class="stat__value">16</span>
-            <span class="stat__label">{{ store.t('about.grid16') }}</span>
+            <span class="stat__label">{{ grid16Label }}</span>
           </div>
         </div>
       </section>

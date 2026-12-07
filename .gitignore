@@ -47,6 +47,7 @@ Thumbs.db
 /target/
 /node_modules/
 /apps/web/dist/
+/apps/web/dist-flag16/
 /apps/web/node_modules/
 /apps/web/coverage/
 /apps/web/.vite/

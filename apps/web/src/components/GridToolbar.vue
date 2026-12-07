@@ -4,11 +4,13 @@ import { computed } from "vue";
 
 import Icon from "./Icon.vue";
 import { useAppStore } from "../stores/context";
-import { GRID_LABEL, GRID_ORDER, type GridSize } from "../ipc/types";
+import { GRID_LABEL, type GridSize } from "../ipc/types";
+import { gridOrder } from "../stores/app";
 
 const store = useAppStore();
 const autoLayout = computed(() => store.state.settings.autoLayout);
 const grid = computed(() => store.state.layout.grid);
+const sizes = computed(() => gridOrder());
 
 function pick(size: GridSize): void {
   void store.setGrid(size);
@@ -20,7 +22,7 @@ function pick(size: GridSize): void {
     <div class="toolbar__group" role="group" :aria-label="store.t('a11y.layoutGroup')">
       <span class="toolbar__label"><Icon name="grid" :size="14" />{{ store.t('grid.title') }}</span>
       <button
-        v-for="size in GRID_ORDER"
+        v-for="size in sizes"
         :key="size"
         type="button"
         class="seg"

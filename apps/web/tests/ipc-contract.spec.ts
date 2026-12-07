@@ -153,6 +153,15 @@ describe("Rust ↔ TypeScript IPC contract", () => {
     const unknown = await backend.handle("run_shell", {});
     expect(unknown).toMatchObject({ ok: false, error: { code: "invalid_argument" } });
 
+    const extraField = await backend.handle("device_list", { refresh: true, extra: true });
+    expect(extraField).toMatchObject({
+      ok: false,
+      error: { code: "invalid_argument", detail: { field: "payload", reason: "unknown_field" } },
+    });
+
+    const noArgExtra = await backend.handle("layout_get", { extra: true });
+    expect(noArgExtra).toMatchObject({ ok: false, error: { detail: { reason: "unknown_field" } } });
+
     const badScope = await backend.handle("issue_capability", {
       streamId: "demo-cam-01",
       scope: "admin",

@@ -54,6 +54,7 @@ const args = {
   edge: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
   width: 1440,
   height: 900,
+  "include-16": false,
   keep: false,
 };
 for (let index = 2; index < process.argv.length; index += 1) {
@@ -90,10 +91,13 @@ const MIME = {
   ".woff2": "font/woff2",
 };
 
+const MOCK_ENGINE_ORIGIN = "http://127.0.0.1:39201";
+// Mirrors the Rust `build_csp`: exact app origin ("self") + the exact mock engine origin.
+// No loopback wildcard and no Tauri IPC origin in the frozen channel (ADR-0004 §3.8.1).
 const CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-  "img-src 'self' data:; media-src 'self' blob: http://127.0.0.1:*; " +
-  "connect-src 'self' http://127.0.0.1:* http://ipc.localhost; worker-src 'self'; object-src 'none'; " +
+  `img-src 'self' data:; media-src 'self' blob: ${MOCK_ENGINE_ORIGIN}; ` +
+  `connect-src 'self' ${MOCK_ENGINE_ORIGIN}; worker-src 'self'; object-src 'none'; ` +
   "base-uri 'none'; frame-src 'none'; form-action 'none'";
 
 function startStaticServer(webDist, backend) {
@@ -281,6 +285,7 @@ const evidence = {
   assertions: results,
   network: { requests: [], external: [], apiCalls: 0 },
   console: { errors: [], warnings: [] },
+  cspViolations: [],
   csp: null,
   environment: {},
 };
@@ -419,16 +424,21 @@ async function main() {
   });
   cdp.on("Runtime.consoleAPICalled", (params) => {
     if (params.type === "error") {
-      evidence.console.errors.push(
-        params.args.map((arg) => arg.value ?? arg.description ?? "").join(" "),
-      );
+      const text = params.args.map((arg) => arg.value ?? arg.description ?? "").join(" ");
+      evidence.console.errors.push(text);
+      if (/content security policy|refused to connect/i.test(text)) evidence.cspViolations.push(text);
     }
   });
   cdp.on("Runtime.exceptionThrown", (params) => {
     evidence.console.errors.push(params.exceptionDetails?.text ?? "exception");
   });
   cdp.on("Log.entryAdded", (params) => {
-    if (params.entry.level === "error") evidence.console.errors.push(params.entry.text);
+    if (params.entry.level === "error") {
+      evidence.console.errors.push(params.entry.text);
+      if (/content security policy|refused to connect/i.test(params.entry.text)) {
+        evidence.cspViolations.push(params.entry.text);
+      }
+    }
   });
 
   const screenshot = async (name) => {
@@ -543,24 +553,43 @@ async function main() {
   );
   await screenshot("05_grid_nine.png");
 
-  // 6. Fork-only 16-grid (explicitly marked as a fork addition).
-  await scenario("grid-sixteen-fork");
-  await click('[data-testid="grid-size-sixteen"]');
-  check(
-    "16-grid renders 16 tiles and the fork badge",
-    await cdp.evaluate(
-      "document.querySelectorAll('[data-testid=\"camera-grid\"] .tile').length === 16 && document.querySelector('[data-testid=\"grid-size-sixteen\"]').textContent.includes('实验性')",
-    ),
-  );
-  // Reload to capture the persisted 16-grid without the transient settings toast.
-  await reload("ready");
-  check(
-    "16-grid layout persists across a reload",
-    await cdp.evaluate(
-      "document.querySelectorAll('[data-testid=\"camera-grid\"] .tile').length === 16",
-    ),
-  );
-  await screenshot("06_grid_sixteen_fork.png");
+  // 6. Fork-only 16-grid: deferred/experimental; only a flag-on evidence build exposes it.
+  if (args["include-16"]) {
+    await scenario("grid-sixteen-flag-on-dev-only");
+    await click('[data-testid="grid-size-sixteen"]');
+    check(
+      "flag-on build renders 16 tiles and the experimental badge",
+      await cdp.evaluate(
+        "document.querySelectorAll('[data-testid=\"camera-grid\"] .tile').length === 16 && document.querySelector('[data-testid=\"grid-size-sixteen\"]').textContent.includes('实验性')",
+      ),
+    );
+    check(
+      "flag-on build shows the deferred 16-grid notice",
+      await cdp.evaluate("Boolean(document.querySelector('[data-testid=\"grid16-deferred-notice\"]'))"),
+    );
+    // Reload to capture the persisted 16-grid without the transient settings toast.
+    await reload("ready");
+    check(
+      "flag-on 16-grid layout persists across a reload",
+      await cdp.evaluate(
+        "document.querySelectorAll('[data-testid=\"camera-grid\"] .tile').length === 16",
+      ),
+    );
+    await screenshot("06_grid_sixteen_flag_on_dev_only.png");
+  } else {
+    await scenario("grid-sixteen-deferred");
+    check(
+      "default build exposes only 1/4/9 (16-up deferred)",
+      await cdp.evaluate(
+        "!document.querySelector('[data-testid=\"grid-size-sixteen\"]') && document.querySelectorAll('[data-testid^=\"grid-size-\"]').length === 3",
+      ),
+    );
+    await press({ key: "4", code: "Digit4", virtualKeyCode: 52, modifiers: 2 });
+    check(
+      "Ctrl+4 is inert in the default build",
+      await cdp.evaluate("document.querySelector('[data-testid=\"grid-size-nine\"]').getAttribute('aria-pressed') === 'true'"),
+    );
+  }
 
   // 7. Engine down banner.
   await scenario("engine-down");
@@ -689,6 +718,45 @@ async function main() {
     `${evidence.network.apiCalls} calls`,
   );
   check("no console errors", evidence.console.errors.length === 0, evidence.console.errors.join(" | "));
+
+  // ---------------------------------------------------------------- CSP exact-origin probe
+  // Another loopback port must be blocked; the exact engine origin must be permitted.
+  // Console CSP messages are expected only in this section and are recorded separately.
+  const foreign = createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("foreign loopback service");
+  });
+  await new Promise((done) => foreign.listen(0, "127.0.0.1", done));
+  const foreignPort = foreign.address().port;
+  evidence.cspProbe = { foreignPort, engineOrigin: MOCK_ENGINE_ORIGIN };
+  try {
+    const beforeForeign = evidence.cspViolations.length;
+    await cdp.evaluate(
+      `fetch('http://127.0.0.1:${foreignPort}/').then(() => 'resolved', (error) => 'rejected:' + error)`,
+    );
+    await sleep(500);
+    const foreignViolations = evidence.cspViolations.slice(beforeForeign);
+    check(
+      "CSP blocks a different loopback port",
+      foreignViolations.some((text) => text.includes(`127.0.0.1:${foreignPort}`)),
+      foreignViolations.join(" | ") || "no CSP violation recorded",
+    );
+
+    const beforeEngine = evidence.cspViolations.length;
+    await cdp.evaluate(
+      `fetch('${MOCK_ENGINE_ORIGIN}/').then(() => 'resolved', (error) => 'rejected:' + error)`,
+    );
+    await sleep(500);
+    const engineViolations = evidence.cspViolations.slice(beforeEngine);
+    check(
+      "CSP permits the exact engine origin (no violation)",
+      !engineViolations.some((text) => text.includes("127.0.0.1:39201")),
+      engineViolations.join(" | ") || undefined,
+    );
+    evidence.cspProbe.violations = evidence.cspViolations;
+  } finally {
+    await new Promise((done) => foreign.close(done));
+  }
 
   const failed = results.filter((result) => !result.passed);
   exitCode = failed.length === 0 ? 0 : 1;

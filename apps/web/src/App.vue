@@ -18,6 +18,7 @@ import AboutView from "./views/AboutView.vue";
 import { useAppStore } from "./stores/context";
 import { focusTile, resolveShortcut } from "./lib/keyboard";
 import type { BannerState } from "./stores/app";
+import { deferred16GridEnabled } from "./config/features";
 
 const store = useAppStore();
 
@@ -42,6 +43,8 @@ function onKeydown(event: KeyboardEvent): void {
   event.preventDefault();
   switch (action.type) {
     case "grid":
+      // 16-up is deferred: Ctrl/Cmd+4 is inert in a default build.
+      if (action.grid === "sixteen" && !deferred16GridEnabled()) break;
       void store.setGrid(action.grid);
       break;
     case "focus":
@@ -109,7 +112,9 @@ onBeforeUnmount(() => {
 
 const shortcuts = computed(() => [
   { key: "F11 / Esc", label: store.t("shortcuts.fullscreen") },
-  { key: "Ctrl/Cmd + 1–4", label: store.t("shortcuts.grid") },
+  deferred16GridEnabled()
+    ? { key: "Ctrl/Cmd + 1–4", label: store.t("shortcuts.grid16") }
+    : { key: "Ctrl/Cmd + 1–3", label: store.t("shortcuts.grid") },
   { key: "1–9", label: store.t("shortcuts.focus") },
   { key: "Ctrl/Cmd + +/−", label: store.t("shortcuts.zoom") },
   { key: "Ctrl/Cmd + ,", label: store.t("shortcuts.settings") },

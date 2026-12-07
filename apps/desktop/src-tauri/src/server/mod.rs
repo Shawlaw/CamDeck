@@ -43,23 +43,58 @@ use crate::ipc::types::{IpcError, OriginAllocation};
 /// Same-origin control endpoint used by the renderer instead of Tauri IPC.
 pub const CONTROL_PATH: &str = "/api/ipc";
 
-/// Content-Security-Policy served with every UI response.
+/// Builds the Content-Security-Policy for one launch.
 ///
-/// `connect-src` additionally allows the engine's loopback origin for C08 media/signalling;
-/// it must be narrowed to the engine's exact origin when C08 wires playback. There is no
-/// `unsafe-eval`, no remote host and no CDN. The control API is same-origin (`'self'`).
-pub const CSP: &str = "default-src 'self'; \
+/// ADR-0004 §3.8.1 requires the asset server to derive the policy from the **exact**
+/// runtime app origin (`'self'`, so the app origin is never wildcarded) and the **exact**
+/// engine origin when the engine is running. There is deliberately:
+/// * no `http://127.0.0.1:*` wildcard — another loopback port must be blocked by CSP;
+/// * no Tauri IPC origin (`http://ipc.localhost`) — the frozen renderer→core channel is
+///   the same-origin `POST /api/ipc` API, not Tauri IPC;
+/// * no remote host, no `unsafe-eval`, no CDN.
+///
+/// `engine_origin` must already be normalized by [`normalize_engine_origin`].
+pub fn build_csp(engine_origin: Option<&str>) -> String {
+    let engine = engine_origin.unwrap_or("");
+    let media_engine = if engine.is_empty() {
+        String::new()
+    } else {
+        format!(" {engine}")
+    };
+    let connect_engine = media_engine.clone();
+    format!(
+        "default-src 'self'; \
 script-src 'self'; \
 style-src 'self' 'unsafe-inline'; \
 img-src 'self' data:; \
-media-src 'self' blob: http://127.0.0.1:*; \
-connect-src 'self' http://127.0.0.1:* http://ipc.localhost; \
+media-src 'self' blob:{media_engine}; \
+connect-src 'self'{connect_engine}; \
 font-src 'self'; \
 worker-src 'self'; \
 object-src 'none'; \
 base-uri 'none'; \
 frame-src 'none'; \
-form-action 'none'";
+form-action 'none'"
+    )
+}
+
+/// Normalizes a loopback engine origin (`http://127.0.0.1:<port>`) or rejects it.
+///
+/// C08 supplies this at supervisor start; C07's mock build uses the exact synthetic mock
+/// origin. Anything that is not a bare loopback http origin (path, credentials, wildcard,
+/// non-loopback host, port 0) is refused so it can never enter the CSP.
+pub fn normalize_engine_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let port_part = trimmed.strip_prefix("http://127.0.0.1:")?;
+    if port_part.is_empty() || !port_part.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_part.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(format!("http://127.0.0.1:{port}"))
+}
 
 /// Maximum accepted request line/header sizes.
 const MAX_REQUEST_LINE: usize = 8 * 1024;
@@ -100,6 +135,7 @@ pub struct UiServer {
     origin: String,
     port: u16,
     allocation: OriginAllocation,
+    csp: String,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -153,10 +189,15 @@ impl BoundUiServer {
     }
 
     /// Starts the accept loop with the asset source and control handler.
+    ///
+    /// `engine_origin` must be the exact engine origin for this launch (C08 passes it;
+    /// the mock build passes the synthetic mock origin); `None` means no engine is
+    /// running yet and the policy only allows same-origin media/control.
     pub fn serve(
         self,
         source: Arc<dyn AssetSource>,
         control: Arc<dyn ControlHandler>,
+        engine_origin: Option<String>,
     ) -> io::Result<UiServer> {
         let Self {
             listener,
@@ -164,6 +205,8 @@ impl BoundUiServer {
             port,
             allocation,
         } = self;
+        let csp = build_csp(engine_origin.as_deref());
+        let csp_for_server = csp.clone();
         let expected_host = format!("127.0.0.1:{port}");
         let expected_origin = origin.clone();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -178,11 +221,12 @@ impl BoundUiServer {
                             let control = Arc::clone(&control);
                             let host = expected_host.clone();
                             let origin = expected_origin.clone();
+                            let csp = csp.clone();
                             let _ = thread::Builder::new()
                                 .name("camdeck-ui-conn".to_string())
                                 .spawn(move || {
                                     let _ = serve_connection(
-                                        stream, source, control, &host, &origin,
+                                        stream, source, control, &host, &origin, &csp,
                                     );
                                 });
                         }
@@ -197,6 +241,7 @@ impl BoundUiServer {
             origin,
             port,
             allocation,
+            csp: csp_for_server,
             shutdown,
             accept_thread: Some(accept_thread),
         })
@@ -209,8 +254,14 @@ impl UiServer {
         source: Arc<dyn AssetSource>,
         control: Arc<dyn ControlHandler>,
         preferred_port: Option<u16>,
+        engine_origin: Option<String>,
     ) -> io::Result<Self> {
-        BoundUiServer::bind(preferred_port)?.serve(source, control)
+        BoundUiServer::bind(preferred_port)?.serve(source, control, engine_origin)
+    }
+
+    /// The CSP served with every response for this launch.
+    pub fn csp(&self) -> &str {
+        &self.csp
     }
 
     /// Full origin, e.g. `http://127.0.0.1:53412`.
@@ -305,6 +356,7 @@ fn serve_connection(
     control: Arc<dyn ControlHandler>,
     expected_host: &str,
     expected_origin: &str,
+    csp: &str,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -316,24 +368,24 @@ fn serve_connection(
     };
     let Some(request) = request else {
         let rejection = rejection.expect("rejection accompanies a missing request");
-        return write_rejection(&mut stream, &rejection, false);
+        return write_rejection(&mut stream, csp, &rejection, false);
     };
 
     // Host check first: DNS-rebinding protection. The page is only ever reachable as
     // 127.0.0.1:<port>.
     if request.header("host") != Some(expected_host) {
-        return write_rejection(&mut stream, &Rejection::ForbiddenHost, false);
+        return write_rejection(&mut stream, csp, &Rejection::ForbiddenHost, false);
     }
     // A browser sends Origin on POST. Whatever it sends must be our own origin; anything
     // else is refused rather than answered.
     if let Some(origin) = request.header("origin") {
         if origin != expected_origin {
-            return write_rejection(&mut stream, &Rejection::ForbiddenOrigin, false);
+            return write_rejection(&mut stream, csp, &Rejection::ForbiddenOrigin, false);
         }
     }
     if let Some(site) = request.header("sec-fetch-site") {
         if site.eq_ignore_ascii_case("cross-site") {
-            return write_rejection(&mut stream, &Rejection::ForbiddenCrossSite, false);
+            return write_rejection(&mut stream, csp, &Rejection::ForbiddenCrossSite, false);
         }
     }
 
@@ -344,30 +396,30 @@ fn serve_connection(
         .unwrap_or_default();
 
     if target_path == CONTROL_PATH {
-        return handle_control(&mut stream, &mut reader, &request, &control);
+        return handle_control(&mut stream, &mut reader, &request, &control, csp);
     }
 
     // Static assets: GET/HEAD only.
     let head_only = request.method.eq_ignore_ascii_case("HEAD");
     if !request.method.eq_ignore_ascii_case("GET") && !head_only {
-        return write_rejection(&mut stream, &Rejection::MethodNotAllowed, false);
+        return write_rejection(&mut stream, csp, &Rejection::MethodNotAllowed, false);
     }
     let Some((asset_path, expected_mime)) = map_path(&request.target) else {
-        return write_rejection(&mut stream, &Rejection::NotFound, head_only);
+        return write_rejection(&mut stream, csp, &Rejection::NotFound, head_only);
     };
     let Some(asset) = source.get(&asset_path) else {
-        return write_rejection(&mut stream, &Rejection::NotFound, head_only);
+        return write_rejection(&mut stream, csp, &Rejection::NotFound, head_only);
     };
     // The asset resolver has an SPA fallback that can return index.html for a missing
     // bundle file; serving HTML with a JS MIME would be confusing and hides build errors.
     if !mime_matches(&asset.mime, expected_mime) {
-        return write_rejection(&mut stream, &Rejection::NotFound, head_only);
+        return write_rejection(&mut stream, csp, &Rejection::NotFound, head_only);
     }
     let mut extra = vec![
         ("Content-Type".to_string(), asset.mime.clone()),
         ("Cache-Control".to_string(), "no-store".to_string()),
     ];
-    write_response(&mut stream, 200, "OK", &asset.bytes, &mut extra, head_only)
+    write_response(&mut stream, csp, 200, "OK", &asset.bytes, &mut extra, head_only)
 }
 
 fn handle_control(
@@ -375,9 +427,10 @@ fn handle_control(
     reader: &mut BufReader<TcpStream>,
     request: &Request,
     control: &Arc<dyn ControlHandler>,
+    csp: &str,
 ) -> io::Result<()> {
     if !request.method.eq_ignore_ascii_case("POST") {
-        return write_rejection(stream, &Rejection::MethodNotAllowed, false);
+        return write_rejection(stream, csp, &Rejection::MethodNotAllowed, false);
     }
     let content_type = request.header("content-type").unwrap_or_default();
     if !content_type
@@ -386,6 +439,7 @@ fn handle_control(
     {
         return write_control_error(
             stream,
+            csp,
             &Rejection::UnsupportedMediaType,
             serde_json::to_string(&control_error_envelope(&Rejection::UnsupportedMediaType))
                 .unwrap_or_default(),
@@ -397,6 +451,7 @@ fn handle_control(
     else {
         return write_control_error(
             stream,
+            csp,
             &Rejection::BadRequest,
             serde_json::to_string(&control_error_envelope(&Rejection::BadRequest))
                 .unwrap_or_default(),
@@ -405,6 +460,7 @@ fn handle_control(
     if length > MAX_CONTROL_BODY {
         return write_control_error(
             stream,
+            csp,
             &Rejection::PayloadTooLarge,
             serde_json::to_string(&control_error_envelope(&Rejection::PayloadTooLarge))
                 .unwrap_or_default(),
@@ -415,6 +471,7 @@ fn handle_control(
         if reader.read_exact(&mut body).is_err() {
             return write_control_error(
                 stream,
+                csp,
                 &Rejection::BadRequest,
                 serde_json::to_string(&control_error_envelope(&Rejection::BadRequest))
                     .unwrap_or_default(),
@@ -426,6 +483,7 @@ fn handle_control(
         Err(_) => {
             return write_control_error(
                 stream,
+                csp,
                 &Rejection::BadRequest,
                 serde_json::to_string(&control_error_envelope(&Rejection::BadRequest))
                     .unwrap_or_default(),
@@ -437,6 +495,7 @@ fn handle_control(
         Err(_) => {
             return write_control_error(
                 stream,
+                csp,
                 &Rejection::BadRequest,
                 serde_json::to_string(&control_error_envelope(&Rejection::BadRequest))
                     .unwrap_or_default(),
@@ -451,10 +510,10 @@ fn handle_control(
             "ok": false,
             "error": IpcError::invalid("payload", "expected_command_envelope"),
         });
-        return write_control_error(stream, &Rejection::BadRequest, error.to_string());
+        return write_control_error(stream, csp, &Rejection::BadRequest, error.to_string());
     };
     let response = control.handle(command, payload);
-    write_control_ok(stream, response)
+    write_control_ok(stream, csp, response)
 }
 
 fn control_error_envelope(rejection: &Rejection) -> Value {
@@ -585,9 +644,9 @@ fn mime_matches(actual: &str, expected: &str) -> bool {
     actual.to_ascii_lowercase().starts_with(expected)
 }
 
-fn hardening_headers() -> Vec<(&'static str, String)> {
+fn hardening_headers(csp: &str) -> Vec<(&'static str, String)> {
     vec![
-        ("Content-Security-Policy", CSP.to_string()),
+        ("Content-Security-Policy", csp.to_string()),
         ("X-Content-Type-Options", "nosniff".to_string()),
         ("Referrer-Policy", "no-referrer".to_string()),
         ("Cross-Origin-Opener-Policy", "same-origin".to_string()),
@@ -600,7 +659,7 @@ fn hardening_headers() -> Vec<(&'static str, String)> {
     ]
 }
 
-fn write_rejection(stream: &mut TcpStream, rejection: &Rejection, head_only: bool) -> io::Result<()> {
+fn write_rejection(stream: &mut TcpStream, csp: &str, rejection: &Rejection, head_only: bool) -> io::Result<()> {
     let (status, reason) = rejection.status();
     let mut extra = vec![
         ("Content-Type".to_string(), "text/plain; charset=utf-8".to_string()),
@@ -608,6 +667,7 @@ fn write_rejection(stream: &mut TcpStream, rejection: &Rejection, head_only: boo
     ];
     write_response(
         stream,
+        csp,
         status,
         reason,
         rejection.body().as_bytes(),
@@ -616,25 +676,26 @@ fn write_rejection(stream: &mut TcpStream, rejection: &Rejection, head_only: boo
     )
 }
 
-fn write_control_error(stream: &mut TcpStream, rejection: &Rejection, body: String) -> io::Result<()> {
+fn write_control_error(stream: &mut TcpStream, csp: &str, rejection: &Rejection, body: String) -> io::Result<()> {
     let (status, reason) = rejection.status();
     let mut extra = vec![
         ("Content-Type".to_string(), "application/json; charset=utf-8".to_string()),
         ("Cache-Control".to_string(), "no-store".to_string()),
     ];
-    write_response(stream, status, reason, body.as_bytes(), &mut extra, false)
+    write_response(stream, csp, status, reason, body.as_bytes(), &mut extra, false)
 }
 
-fn write_control_ok(stream: &mut TcpStream, body: String) -> io::Result<()> {
+fn write_control_ok(stream: &mut TcpStream, csp: &str, body: String) -> io::Result<()> {
     let mut extra = vec![
         ("Content-Type".to_string(), "application/json; charset=utf-8".to_string()),
         ("Cache-Control".to_string(), "no-store".to_string()),
     ];
-    write_response(stream, 200, "OK", body.as_bytes(), &mut extra, false)
+    write_response(stream, csp, 200, "OK", body.as_bytes(), &mut extra, false)
 }
 
 fn write_response(
     stream: &mut TcpStream,
+    csp: &str,
     status: u16,
     reason: &str,
     body: &[u8],
@@ -642,7 +703,7 @@ fn write_response(
     head_only: bool,
 ) -> io::Result<()> {
     let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
-    for (name, value) in hardening_headers() {
+    for (name, value) in hardening_headers(csp) {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     for (name, value) in extra.iter() {
@@ -730,9 +791,49 @@ mod tests {
             Arc::new(FixtureAssets::new()),
             control.clone() as Arc<dyn ControlHandler>,
             None,
+            Some("http://127.0.0.1:39201".to_string()),
         )
         .expect("start server");
         (server, control)
+    }
+
+    #[test]
+    fn csp_is_built_from_exact_origins_without_loopback_wildcards() {
+        let with_engine = build_csp(Some("http://127.0.0.1:39201"));
+        assert!(with_engine.contains("media-src 'self' blob: http://127.0.0.1:39201;"));
+        assert!(with_engine.contains("connect-src 'self' http://127.0.0.1:39201;"));
+        assert!(!with_engine.contains("127.0.0.1:*"));
+        assert!(!with_engine.contains("ipc.localhost"));
+        assert!(!with_engine.contains("http://127.0.0.1:39202"));
+
+        let without_engine = build_csp(None);
+        assert!(without_engine.contains("media-src 'self' blob:;"));
+        assert!(without_engine.contains("connect-src 'self';"));
+        assert!(!without_engine.contains("127.0.0.1"));
+        assert!(!without_engine.contains("ipc.localhost"));
+    }
+
+    #[test]
+    fn engine_origin_normalization_rejects_widening() {
+        assert_eq!(
+            normalize_engine_origin("http://127.0.0.1:39201"),
+            Some("http://127.0.0.1:39201".to_string())
+        );
+        assert_eq!(
+            normalize_engine_origin("http://127.0.0.1:39201/"),
+            Some("http://127.0.0.1:39201".to_string())
+        );
+        for bad in [
+            "http://127.0.0.1:*",
+            "http://127.0.0.1:0",
+            "http://localhost:39201",
+            "https://127.0.0.1:39201",
+            "http://127.0.0.1:39201/engine",
+            "http://user:pass@127.0.0.1:39201",
+            "http://0.0.0.0:39201",
+        ] {
+            assert_eq!(normalize_engine_origin(bad), None, "must reject {bad}");
+        }
     }
 
     fn raw_request(port: u16, request: &str) -> String {
@@ -782,6 +883,10 @@ mod tests {
         assert_eq!(status(&response), 200);
         assert!(response.contains("Content-Type: text/html"));
         assert!(response.contains("Content-Security-Policy: default-src 'self'"));
+        assert!(response.contains("media-src 'self' blob: http://127.0.0.1:39201;"));
+        assert!(response.contains("connect-src 'self' http://127.0.0.1:39201;"));
+        assert!(!response.contains("127.0.0.1:*"));
+        assert!(!response.contains("ipc.localhost"));
         assert!(response.contains("X-Content-Type-Options: nosniff"));
         assert!(response.contains("Cross-Origin-Opener-Policy: same-origin"));
         assert!(!response.to_ascii_lowercase().contains("access-control-allow-origin"));

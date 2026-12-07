@@ -702,6 +702,21 @@ pub type IpcResult<T> = Result<T, IpcError>;
 // --------------------------------------------------------------------------- parsing
 
 /// Returns the payload as an object, rejecting arrays/scalars/null.
+/// Expects an object payload and rejects any field outside `allowed` (closed request
+/// shape). The rejected field name is never echoed back; the error is a fixed code.
+pub fn expect_closed_object<'a>(payload: &'a Value, allowed: &[&str]) -> IpcResult<&'a Map<String, Value>> {
+    let map = expect_object(payload)?;
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            // Never echo the submitted field name back to the renderer.
+            return Err(IpcError::invalid("payload", "unknown_field"));
+        }
+    }
+    Ok(map)
+}
+
+/// Expects a JSON object payload (shape-only; commands should use
+/// [`expect_closed_object`] so unknown fields are rejected).
 pub fn expect_object(payload: &Value) -> IpcResult<&Map<String, Value>> {
     payload
         .as_object()

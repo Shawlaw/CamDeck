@@ -2,9 +2,11 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { focusTile, isEditableTarget, resolveShortcut } from "../src/lib/keyboard";
 import { createFakeIpc, mountApp, press } from "./helpers";
+import { __setDeferred16GridForTest } from "../src/config/features";
 
 afterEach(() => {
   document.body.innerHTML = "";
+  __setDeferred16GridForTest(null);
 });
 
 function key(init: KeyboardEventInit & { key: string }): KeyboardEvent {
@@ -55,15 +57,24 @@ describe("keyboard map (pure)", () => {
 });
 
 describe("keyboard integration", () => {
-  it("switches grid size with Ctrl+1..4", async () => {
+  it("switches grid size with Ctrl+1..3 and keeps Ctrl+4 inert without the 16 flag", async () => {
     const { wrapper, store } = await mountApp();
     await press({ key: "3", ctrlKey: true });
     expect(store.state.layout.grid).toBe("nine");
     await press({ key: "1", ctrlKey: true });
     expect(store.state.layout.grid).toBe("one");
     await press({ key: "4", ctrlKey: true });
+    expect(store.state.layout.grid).toBe("one");
+    wrapper.unmount();
+  });
+
+  it("allows Ctrl+4 only when the deferred 16-grid flag is on", async () => {
+    __setDeferred16GridForTest(true);
+    const { wrapper, store } = await mountApp();
+    await press({ key: "4", ctrlKey: true });
     expect(store.state.layout.grid).toBe("sixteen");
     wrapper.unmount();
+    __setDeferred16GridForTest(false);
   });
 
   it("focuses tiles with number keys and never traps Tab", async () => {

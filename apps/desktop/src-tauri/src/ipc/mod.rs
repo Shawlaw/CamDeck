@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 pub use crate::ipc::types::{IpcError, IpcResult};
 use crate::ipc::types::{
-    expect_no_args, expect_object, optional_bool, required_str, required_typed, Account,
+    expect_closed_object, expect_no_args, optional_bool, required_str, required_typed, Account,
     AboutInfo, AppOrigin, CapabilityGrant, CapabilityScope, Device, DeviceList, EngineStatus,
     Layout, PickKind, PickedDir, PlayerStatsDto, Settings, ShutdownState, StatsAccepted,
     WindowState,
@@ -54,21 +54,21 @@ pub mod core {
 
     /// Device list; payload: `{ refresh?: bool }`.
     pub fn device_list(state: &AppState, payload: &Value) -> IpcResult<DeviceList> {
-        let map = expect_object(payload)?;
+        let map = expect_closed_object(payload, &["refresh"])?;
         let refresh = optional_bool(map, "refresh", false)?;
         state.device_list(refresh)
     }
 
     /// Reconnect one device; payload: `{ deviceId: string }`.
     pub fn device_reconnect(state: &AppState, payload: &Value) -> IpcResult<Device> {
-        let map = expect_object(payload)?;
+        let map = expect_closed_object(payload, &["deviceId"])?;
         let device_id = required_str(map, "deviceId")?;
         state.device_reconnect(device_id)
     }
 
     /// Switch account; payload: `{ accountId: string }`.
     pub fn account_switch(state: &AppState, payload: &Value) -> IpcResult<Account> {
-        let map = expect_object(payload)?;
+        let map = expect_closed_object(payload, &["accountId"])?;
         let account_id = required_str(map, "accountId")?;
         state.account_switch(account_id)
     }
@@ -93,7 +93,7 @@ pub mod core {
 
     /// Replace layout; payload: `{ layout: Layout }`.
     pub fn layout_set(state: &AppState, payload: &Value) -> IpcResult<Layout> {
-        let map = expect_object(payload)?;
+        let map = expect_closed_object(payload, &["layout"])?;
         let layout: Layout = required_typed(map, "layout")?;
         state.layout_set(layout)
     }
@@ -106,7 +106,7 @@ pub mod core {
 
     /// Replace settings; payload: `{ settings: Settings }`.
     pub fn settings_set(state: &AppState, payload: &Value) -> IpcResult<Settings> {
-        let map = expect_object(payload)?;
+        let map = expect_closed_object(payload, &["settings"])?;
         let settings: Settings = required_typed(map, "settings")?;
         state.settings_set(settings)
     }
@@ -146,7 +146,7 @@ pub mod core {
     /// C07 defines the contract; C08 mints real tokens. The token is returned over the
     /// typed control channel and must never be logged or placed in a URL.
     pub fn issue_capability(state: &AppState, payload: &Value) -> IpcResult<CapabilityGrant> {
-        let map = expect_object(payload)?;
+        let map = expect_closed_object(payload, &["streamId", "scope"])?;
         let stream_id = required_str(map, "streamId")?;
         let scope: CapabilityScope = required_typed(map, "scope")?;
         state.issue_capability(stream_id, scope)
@@ -154,20 +154,20 @@ pub mod core {
 
     /// Accept one bounded playback statistics sample; payload: `{ stats: PlayerStatsDto }`.
     pub fn report_player_stats(state: &AppState, payload: &Value) -> IpcResult<StatsAccepted> {
-        let map = expect_object(payload)?;
+        let map = expect_closed_object(payload, &["stats"])?;
         let stats: PlayerStatsDto = required_typed(map, "stats")?;
         state.report_player_stats(&stats)
     }
 
     /// Parses the picker kind.
     pub fn parse_pick_kind(payload: &Value) -> IpcResult<PickKind> {
-        let map = expect_object(payload)?;
+        let map = expect_closed_object(payload, &["kind"])?;
         required_typed::<PickKind>(map, "kind")
     }
 
     /// Parses the fullscreen flag.
     pub fn parse_fullscreen(payload: &Value) -> IpcResult<bool> {
-        let map = expect_object(payload)?;
+        let map = expect_closed_object(payload, &["enabled"])?;
         match map.get("enabled") {
             Some(Value::Bool(enabled)) => Ok(*enabled),
             None => Err(IpcError::invalid("enabled", "missing")),
@@ -509,5 +509,60 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(rejected["error"]["code"], "invalid_argument");
+    }
+
+    #[test]
+    fn commands_reject_unknown_top_level_fields() {
+        let state = state();
+        let control = FakeWindowControl::default();
+        let layout = serde_json::to_value(state.layout_get().expect("layout")).expect("json");
+        let settings = serde_json::to_value(state.settings_get().expect("settings")).expect("json");
+        let stats = json!({
+            "transport": "mse",
+            "firstFrameMs": 420,
+            "presentedFrames": 300,
+            "decodedFrames": 305,
+            "droppedFrames": 2,
+            "width": 1920,
+            "height": 1080,
+            "audioState": "muted",
+            "audioEnergy": 0.0,
+            "capabilityExpiresAtMs": null,
+            "fallbackCount": 0
+        });
+        let cases = [
+            ("device_list", json!({"refresh": true, "extra": true})),
+            (
+                "device_reconnect",
+                json!({"deviceId": "demo-cam-01", "extra": true}),
+            ),
+            (
+                "account_switch",
+                json!({"accountId": "demo-account-01", "extra": true}),
+            ),
+            ("layout_set", json!({"layout": layout, "extra": true})),
+            ("settings_set", json!({"settings": settings, "extra": true})),
+            (
+                "snapshot_dir_pick",
+                json!({"kind": "snapshot", "extra": true}),
+            ),
+            (
+                "window_set_fullscreen",
+                json!({"enabled": true, "extra": true}),
+            ),
+            (
+                "issue_capability",
+                json!({"streamId": "demo-cam-01", "scope": "playback", "extra": true}),
+            ),
+            ("report_player_stats", json!({"stats": stats, "extra": true})),
+        ];
+        for (command, payload) in cases {
+            let envelope: Value =
+                serde_json::from_str(&dispatch(&state, &control, command, &payload)).unwrap();
+            assert_eq!(envelope["ok"], false, "{command} must reject extra fields");
+            assert_eq!(envelope["error"]["code"], "invalid_argument", "{command}");
+            assert_eq!(envelope["error"]["detail"]["field"], "payload", "{command}");
+            assert_eq!(envelope["error"]["detail"]["reason"], "unknown_field", "{command}");
+        }
     }
 }

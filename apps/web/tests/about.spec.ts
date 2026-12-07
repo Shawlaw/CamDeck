@@ -70,7 +70,7 @@ describe("about page", () => {
     expect(wrapper.find('[data-testid="about-mock-badge"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="about-origin"]').text()).toBe("http://127.0.0.1:4317");
     expect(wrapper.text()).toContain("引擎的 CORS 必须固定为此完整来源");
-    expect(wrapper.text()).toContain("16 宫格为 fork 新增");
+    expect(wrapper.text()).toContain("16 宫格延后：默认构建不暴露");
     wrapper.unmount();
   });
 

@@ -22,6 +22,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -256,8 +257,11 @@ async function main() {
   const csp = indexResponse.headers.get("content-security-policy");
   check("loopback asset server sends the strict CSP", Boolean(csp?.includes("default-src 'self'")), csp ?? undefined);
   check(
-    "CSP deliberately allows the Tauri IPC origin (windows transport)",
-    Boolean(csp?.includes("http://ipc.localhost")),
+    "CSP pins the exact mock engine origin and has no loopback wildcard",
+    Boolean(csp?.includes("http://127.0.0.1:39201")) &&
+      !csp?.includes("127.0.0.1:*") &&
+      !csp?.includes("ipc.localhost"),
+    csp ?? undefined,
   );
   check(
     "no CORS headers on the UI origin",
@@ -329,34 +333,62 @@ async function main() {
 
   let tauriInvokeRejected = false;
   let tauriInvokeError = null;
+  const violationsBeforeInvoke = evidence.cspViolations.length;
   if (pageState.hasTauriInternals) {
-    try {
-      await cdp.evaluate(
-        "window.__TAURI_INTERNALS__.invoke('app_origin', { payload: {} })",
-        5000,
-      );
-    } catch (error) {
-      tauriInvokeRejected = true;
-      tauriInvokeError = String(error).slice(0, 300);
-    }
+    const invokeResult = await cdp.evaluate(
+      `(async () => {
+        try {
+          await window.__TAURI_INTERNALS__.invoke('app_origin', { payload: {} });
+          return { ok: true, error: null };
+        } catch (error) {
+          return { ok: false, error: String(error) };
+        }
+      })()`,
+    );
+    tauriInvokeRejected = invokeResult?.ok === false;
+    tauriInvokeError = invokeResult?.error ?? null;
     evidence.webview.tauriInvokeError = tauriInvokeError;
+    // No `#[tauri::command]` is registered by design (ADR-0004 freezes the same-origin
+    // control channel). This assertion proves there is no app-command path and names the
+    // actual error; it does not claim an ACL-denial posture.
     check(
-      "loopback page cannot invoke Tauri app commands (empty capability set)",
-      tauriInvokeRejected,
+      "loopback page has no Tauri app-command path (no app commands registered)",
+      tauriInvokeRejected &&
+        typeof tauriInvokeError === "string" &&
+        /not allowed|not found|unknown|denied/i.test(tauriInvokeError),
       tauriInvokeError ?? "invoke unexpectedly succeeded",
     );
   } else {
     check("Tauri IPC bridge is not required by the renderer", true, "no __TAURI_INTERNALS__");
   }
 
+  // Normal UI operation must not produce CSP violations. The deliberate probes below are
+  // isolated so their expected console messages cannot mask a real regression here.
+  check(
+    "no CSP violations during normal UI operation",
+    violationsBeforeInvoke === 0,
+    evidence.cspViolations.slice(0, violationsBeforeInvoke).join(" | ") || undefined,
+  );
+
   // Player bridge + shutdown commands (C08 hand-off surface; the real token minting and
   // player stats collection land in C08, this build answers through the mock backend).
-  const postControl = (command, payload) =>
-    fetch(`${evidence.origin}/api/ipc`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ command, payload }),
-    }).then((response) => response.json());
+  const postControl = async (command, payload) => {
+    let lastError = null;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        const response = await fetch(`${evidence.origin}/api/ipc`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ command, payload }),
+        });
+        return await response.json();
+      } catch (error) {
+        lastError = error;
+        await sleep(250);
+      }
+    }
+    throw new Error(`control ${command} failed: ${lastError}`);
+  };
 
   const capability = await postControl("issue_capability", {
     streamId: "demo-cam-01",
@@ -412,11 +444,6 @@ async function main() {
     "report_player_stats rejects an out-of-range sample",
     rejectedStats.ok === false && rejectedStats.error?.code === "invalid_argument",
   );
-  const shutdownResponse = await postControl("shutdown", {});
-  check(
-    "shutdown releases resources and acknowledges",
-    shutdownResponse.ok === true && shutdownResponse.data?.accepted === true,
-  );
 
   // 5. Navigation lock: a remote navigation must be refused.
   await cdp.evaluate("window.location.href = 'https://example.invalid/'").catch(() => {});
@@ -428,14 +455,58 @@ async function main() {
     afterNavigation ?? "page gone",
   );
   await sleep(400);
-  check(
-    "no CSP violations during UI operation or the IPC probe",
-    evidence.cspViolations.length === 0,
-    evidence.cspViolations.join(" | ") || undefined,
-  );
+
+  // CSP exact-origin probe: another loopback port must be blocked, the exact mock engine
+  // origin must be permitted (a connection error is fine; a CSP error is not).
+  const foreign = createServer((request, response) => {
+    response.writeHead(200, { "Content-Type": "text/plain" });
+    response.end("foreign loopback service");
+  });
+  await new Promise((done) => foreign.listen(0, "127.0.0.1", done));
+  const foreignPort = foreign.address().port;
+  evidence.cspProbe = { foreignPort, engineOrigin: "http://127.0.0.1:39201" };
+  try {
+    const beforeForeign = evidence.cspViolations.length;
+    await cdp.evaluate(
+      `fetch('http://127.0.0.1:${foreignPort}/').then(() => 'resolved', (error) => 'rejected:' + error)`,
+    );
+    await sleep(500);
+    const foreignViolations = evidence.cspViolations.slice(beforeForeign);
+    check(
+      "CSP blocks a different loopback port",
+      foreignViolations.some((text) => text.includes(`127.0.0.1:${foreignPort}`)),
+      foreignViolations.join(" | ") || "no CSP violation recorded",
+    );
+
+    const beforeEngine = evidence.cspViolations.length;
+    await cdp.evaluate(
+      "fetch('http://127.0.0.1:39201/').then(() => 'resolved', (error) => 'rejected:' + error)",
+    );
+    await sleep(500);
+    const engineViolations = evidence.cspViolations.slice(beforeEngine);
+    check(
+      "CSP permits the exact engine origin (no violation)",
+      !engineViolations.some((text) => text.includes("127.0.0.1:39201")),
+      engineViolations.join(" | ") || undefined,
+    );
+    evidence.cspProbe.violations = evidence.cspViolations;
+  } finally {
+    await new Promise((done) => foreign.close(done));
+  }
 
   // 6. Real shell screenshot (WebView2 may return JPEG even when PNG is requested; keep
   //    the real encoding in the evidence filename so the artifact is not mislabelled).
+  const finalPage = await cdp.evaluate(
+    "({ href: location.href, title: document.title, body: (document.body?.innerText ?? '').slice(0, 160) })",
+  );
+  evidence.webview.finalPage = finalPage;
+  check(
+    "the shell still shows the app UI after the probes",
+    typeof finalPage?.body === "string" &&
+      finalPage.body.includes("CamDeck Fork") &&
+      finalPage.href.startsWith(evidence.origin),
+    JSON.stringify(finalPage),
+  );
   const shot = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true }, 20000);
   const buffer = Buffer.from(shot.data, "base64");
   const extension = buffer[0] === 0xff && buffer[1] === 0xd8 ? "jpg" : "png";
@@ -449,6 +520,14 @@ async function main() {
     bytes: buffer.length,
   };
   check("captured a real-shell screenshot", buffer.length > 1000, `${buffer.length} B (${extension})`);
+
+  // The `shutdown` command releases engine/player resources without stopping the UI
+  // server; run it after the screenshot so the captured shell shows the live UI.
+  const shutdownResponse = await postControl("shutdown", {});
+  check(
+    "shutdown releases resources and acknowledges",
+    shutdownResponse.ok === true && shutdownResponse.data?.accepted === true,
+  );
 
   // 7. Graceful window close. `taskkill` without `/F` posts WM_CLOSE to the app window,
   //    which must run the CloseRequested shutdown path (engine seam + loopback server).

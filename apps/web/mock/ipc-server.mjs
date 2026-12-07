@@ -304,7 +304,38 @@ export function createMockBackend(options = {}) {
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+  // Closed request shapes: exact same allowlist as the Rust `expect_closed_object`
+  // checks, so mock and shell reject unknown top-level fields identically.
+  const payloadFields = {
+    device_list: ["refresh"],
+    device_reconnect: ["deviceId"],
+    account_switch: ["accountId"],
+    layout_set: ["layout"],
+    settings_set: ["settings"],
+    snapshot_dir_pick: ["kind"],
+    window_set_fullscreen: ["enabled"],
+    issue_capability: ["streamId", "scope"],
+    report_player_stats: ["stats"],
+  };
+  const noArgCommands = new Set([
+    "app_origin",
+    "about_info",
+    "account_logout",
+    "engine_status",
+    "layout_get",
+    "settings_get",
+    "shutdown",
+  ]);
+
   async function handle(command, payload = {}) {
+    const isPlainObject = payload !== null && typeof payload === "object" && !Array.isArray(payload);
+    if (noArgCommands.has(command)) {
+      if (!isPlainObject || Object.keys(payload).length > 0) return invalid("payload", "unknown_field");
+    } else if (payloadFields[command]) {
+      const allowed = payloadFields[command];
+      const keys = isPlainObject ? Object.keys(payload) : [];
+      if (keys.some((key) => !allowed.includes(key))) return invalid("payload", "unknown_field");
+    }
     switch (command) {
       case "app_origin": {
         const url = new URL(origin);
