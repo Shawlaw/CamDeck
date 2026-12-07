@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -171,6 +172,48 @@ def spawn_engine_expect_transport_refusal(matrix: Matrix, binary: Path, workdir:
         ok)
 
 
+class HoldConsumer(threading.Thread):
+    """One long-lived MSE consumer used to fill the per-stream consumer cap.
+
+    It is test equipment only: it reads the fMP4 stream (so the engine keeps the
+    consumer attached) until stop_event is set or the bounded duration expires.
+    """
+
+    def __init__(self, engine: H.Engine, source: str, token: str, duration: int,
+                 origin: str):
+        super().__init__(daemon=True)
+        self.engine = engine
+        self.source = source
+        self.token = token
+        self.duration = duration
+        self.origin = origin
+        self.stop_event = threading.Event()
+        self.status: int | None = None
+        self.error: str | None = None
+
+    def run(self) -> None:
+        import http.client
+
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", self.engine.port,
+                                              timeout=self.duration + 30)
+            conn.request(
+                "GET", f"/api/stream.mp4?src={self.source}&duration={self.duration}",
+                headers={"Host": f"127.0.0.1:{self.engine.port}",
+                         "Origin": self.origin,
+                         "X-CamDeck-Capability": self.token})
+            response = conn.getresponse()
+            self.status = response.status
+            deadline = time.time() + self.duration
+            while time.time() < deadline and not self.stop_event.is_set():
+                data = response.read(65536)
+                if not data:
+                    break
+            conn.close()
+        except Exception as exc:  # noqa: BLE001 - recorded as evidence
+            self.error = repr(exc)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", type=Path, required=True,
@@ -188,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
 
     key = os.urandom(32)
     api_port = H.free_port()
+    cam_port = H.free_port()
     app_origin = f"http://127.0.0.1:{APP_ORIGIN_PORT}"
     config = f"""api:
   listen: "127.0.0.1:{api_port}"
@@ -203,6 +247,7 @@ streams:
   front_door: "rtsp://127.0.0.1:1/offline#backchannel=0"
   tcp_pull: "rtsp://127.0.0.1:1/offline#transport=tcp"
   sd_card: "xiaomi://12345:cn@192.168.1.50?did=999&model=chuangmi.camera.1"
+  live: "rtsp://127.0.0.1:{cam_port}/s1#backchannel=0"
 xiaomi:
   "12345": "synthetic-placeholder-token"
 """
@@ -294,17 +339,54 @@ xiaomi:
     finally:
         transport_listener.close()
 
-    # ---- 2. start the engine ---------------------------------------------------
-    engine = H.Engine(args.engine, key, config, engine_dir)
-    engine.start()
-    started = engine.wait_port(api_port)
-    if not started:
+    # ---- 2. start the engine (plus a synthetic camera for the live/cap checks) --
+    camera = None
+    publisher = None
+    try:
+        ffmpeg = H.find_ffmpeg()
+        H.generate_media(workdir, ffmpeg)
+        cam_api = H.free_port()
+        camera = H.Engine(args.engine, os.urandom(32), f"""api:
+  listen: "127.0.0.1:{cam_api}"
+rtsp:
+  listen: "127.0.0.1:{cam_port}"
+log:
+  level: warn
+streams:
+  s1:
+""", workdir / "camera-cwd", log_dir=workdir / "logs")
+        (workdir / "camera-cwd").mkdir(parents=True, exist_ok=True)
+        camera.start()
+        if not camera.wait_port(cam_port):
+            raise RuntimeError("camera instance did not start")
+        pub_log = open(workdir / "publisher.log", "wb")
+        publisher = subprocess.Popen(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-re", "-stream_loop", "-1",
+             "-i", str(workdir / "media" / "h264.mp4"), "-c", "copy", "-f", "rtsp",
+             "-rtsp_transport", "tcp", f"rtsp://127.0.0.1:{cam_port}/s1"],
+            stdout=pub_log, stderr=pub_log)
+        time.sleep(1.5)
+
+        engine = H.Engine(args.engine, key, config, engine_dir)
+        engine.start()
+        started = engine.wait_port(api_port)
+        if not started:
+            matrix.evidence.finalize(matrix.summary({
+                "result": "harness-error",
+                "detail": "engine did not start with a valid handshake",
+                "stderr": engine.stderr_text()[:1000],
+            }))
+            engine.stop()
+            return 2
+    except Exception as exc:  # noqa: BLE001 - setup failure
+        if camera is not None:
+            camera.stop()
+        if publisher is not None and publisher.poll() is None:
+            publisher.terminate()
         matrix.evidence.finalize(matrix.summary({
-            "result": "harness-error",
-            "detail": "engine did not start with a valid handshake",
-            "stderr": engine.stderr_text()[:1000],
+            "result": "harness-error", "detail": repr(exc),
         }))
-        engine.stop()
+        print(f"harness error: {exc}", file=sys.stderr)
         return 2
 
     try:
@@ -430,6 +512,80 @@ xiaomi:
                                    headers={"X-CamDeck-Capability": read_token})
         matrix.check("method.webrtc", "non-POST signalling method is 405", "405", status,
                      status == 405)
+
+        # ---- 4b. multi-consumer fan-out: auth + per-stream cap -----------------
+        # The C10c fan-out path is a new consumer path on the live stream: it must keep
+        # the same 401/403 token semantics and must refuse the consumer beyond the cap
+        # explicitly (503 + Retry-After) instead of silently serving an init-only stream.
+        live_read = H.mint_capability(key, "live", H.OPS_READ)
+        live_expired = H.mint_capability(key, "live", H.OPS_READ, ttl=1,
+                                         now=int(time.time()) - 10)
+        status, _, _ = engine.http("/api/stream.mp4?src=live")
+        matrix.check("multi.unauthenticated",
+                     "multi-consumer path still requires a capability token",
+                     "401", status, status == 401)
+        status, _, _ = engine.http(
+            "/api/stream.mp4?src=live",
+            headers={"X-CamDeck-Capability": read_token})
+        matrix.check("multi.wrong-stream-token",
+                     "token for another stream is 403 on the live path",
+                     "403", status, status == 403)
+        status, _, _ = engine.http(
+            "/api/stream.mp4?src=live",
+            headers={"X-CamDeck-Capability": live_expired})
+        matrix.check("multi.expired-token",
+                     "expired token is 401 on the live path", "401", status,
+                     status == 401)
+
+        max_consumers = 16  # MaxConsumersPerStream in internal/streams (C10c)
+        holders = [
+            HoldConsumer(engine, "live",
+                         H.mint_capability(key, "live", H.OPS_READ), 20, app_origin)
+            for _ in range(max_consumers)
+        ]
+        for holder in holders:
+            holder.start()
+        deadline = time.time() + 20
+        while time.time() < deadline and sum(
+                1 for holder in holders if holder.status == 200) < max_consumers:
+            time.sleep(0.2)
+        time.sleep(0.5)
+        status, headers, body = engine.http(
+            "/api/stream.mp4?src=live&duration=2",
+            headers={"Origin": app_origin,
+                     "X-CamDeck-Capability": H.mint_capability(
+                         key, "live", H.OPS_READ)}, timeout=10)
+        matrix.check("consumer-cap.oversubscribed",
+                     "consumer beyond the per-stream cap is refused explicitly",
+                     "503 + Retry-After: 1",
+                     {"status": status, "retry_after": headers.get("retry-after"),
+                      "body": body[:120].decode(errors="replace")},
+                     status == 503 and headers.get("retry-after") == "1")
+        replay_status, _, _ = engine.http(
+            "/api/stream.mp4?src=live&duration=2",
+            headers={"Origin": app_origin,
+                     "X-CamDeck-Capability": live_read}, timeout=10)
+        matrix.check("consumer-cap.replay-at-cap",
+                     "a replayed bearer token cannot bypass the consumer cap",
+                     "503", replay_status, replay_status == 503)
+        for holder in holders:
+            holder.stop_event.set()
+        for holder in holders:
+            holder.join(timeout=15)
+        time.sleep(0.5)
+        status, _, _ = engine.http(
+            "/api/stream.mp4?src=live&duration=2",
+            headers={"Origin": app_origin,
+                     "X-CamDeck-Capability": H.mint_capability(
+                         key, "live", H.OPS_READ)}, timeout=30)
+        matrix.check("consumer-cap.released-slot",
+                     "a released consumer slot is reusable", "200", status,
+                     status == 200)
+        matrix.evidence.write(
+            "14_consumer_cap.json",
+            [check for check in matrix.checks
+             if check["id"].startswith(("multi.", "consumer-cap."))],
+            "multi-consumer auth and per-stream cap checks")
 
         # ---- 5. control API ---------------------------------------------------
         status, _, _ = engine.http("/control/health")
@@ -585,6 +741,15 @@ xiaomi:
         # (covered by the removed-endpoint list; no extra check needed here)
     finally:
         engine.stop()
+        if camera is not None:
+            camera.stop()
+        if publisher is not None and publisher.poll() is None:
+            publisher.terminate()
+            try:
+                publisher.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                publisher.kill()
+                publisher.wait(timeout=5)
 
     summary = matrix.summary({
         "result": "pass" if not matrix.failed else "fail",

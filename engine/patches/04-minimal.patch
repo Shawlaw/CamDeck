@@ -1,3 +1,20 @@
+diff --git a/internal/api/api.go b/internal/api/api.go
+index f67350e..9578b89 100644
+--- a/internal/api/api.go
++++ b/internal/api/api.go
+@@ -295,3 +295,12 @@ func Error(w http.ResponseWriter, err error) {
+ 
+ 	http.Error(w, err.Error(), http.StatusInsufficientStorage)
+ }
++
++// ErrorTooManyConsumers answers a request that would exceed the per-stream consumer cap.
++// 503 + Retry-After is explicit backpressure: the client must close a consumer before
++// opening another, instead of the engine silently starving one of them (C10c). The body
++// is generic and never contains a token, stream id or engine internals.
++func ErrorTooManyConsumers(w http.ResponseWriter) {
++	w.Header().Set("Retry-After", "1")
++	http.Error(w, "too many concurrent consumers", http.StatusServiceUnavailable)
++}
 diff --git a/internal/ffmpeg/api.go b/internal/ffmpeg/api.go
 deleted file mode 100644
 index d802f87..0000000
@@ -1218,14 +1235,13 @@ index 191e038..0000000
 -	return verFF, verErr
 -}
 diff --git a/internal/mjpeg/mjpeg.go b/internal/mjpeg/mjpeg.go
-index 1361727..f3956c8 100644
+index 1361727..a260c68 100644
 --- a/internal/mjpeg/mjpeg.go
 +++ b/internal/mjpeg/mjpeg.go
-@@ -2,33 +2,28 @@ package mjpeg
- 
+@@ -3,32 +3,28 @@ package mjpeg
  import (
  	"context"
--	"errors"
+ 	"errors"
 -	"io"
  	"net/http"
  	"net/url"
@@ -1260,7 +1276,7 @@ index 1361727..f3956c8 100644
  func Init() {
  	api.HandleFunc("api/frame.jpeg", handlerKeyframe)
  
-@@ -39,7 +34,6 @@ var log zerolog.Logger
+@@ -39,7 +35,6 @@ var log zerolog.Logger
  
  const keyframeTimeout = 15 * time.Second
  
@@ -1268,15 +1284,21 @@ index 1361727..f3956c8 100644
  func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
  	if r.Method != http.MethodGet && r.Method != http.MethodHead {
  		w.Header().Set("Allow", "GET, HEAD")
-@@ -94,6 +88,7 @@ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
+@@ -93,7 +88,12 @@ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
+ 	cons.WithRequest(r)
  
  	if err := stream.AddConsumer(cons); err != nil {
- 		log.Error().Err(err).Caller().Send()
-+		http.Error(w, err.Error(), http.StatusInternalServerError)
+-		log.Error().Err(err).Caller().Send()
++		if errors.Is(err, streams.ErrTooManyConsumers) {
++			api.ErrorTooManyConsumers(w)
++		} else {
++			log.Error().Err(err).Caller().Send()
++			http.Error(w, err.Error(), http.StatusInternalServerError)
++		}
  		return
  	}
  
-@@ -162,117 +157,9 @@ func writeJPEGResponse(w http.ResponseWriter, b []byte) {
+@@ -162,117 +162,9 @@ func writeJPEGResponse(w http.ResponseWriter, b []byte) {
  	h.Set("Cache-Control", "no-cache")
  	h.Set("Connection", "close")
  	h.Set("Pragma", "no-cache")
@@ -1395,6 +1417,54 @@ index 1361727..f3956c8 100644
 -
 -	stream.RemoveConsumer(cons)
 -}
+diff --git a/internal/mp4/mp4.go b/internal/mp4/mp4.go
+index d7cfe47..9316ed6 100644
+--- a/internal/mp4/mp4.go
++++ b/internal/mp4/mp4.go
+@@ -2,6 +2,7 @@ package mp4
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"net/http"
+ 	"strconv"
+ 	"strings"
+@@ -70,8 +71,7 @@ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
+ 	cons := mp4.NewKeyframe(nil)
+ 
+ 	if err := stream.AddConsumer(cons); err != nil {
+-		log.Error().Err(err).Caller().Send()
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
++		writeAddConsumerError(w, err)
+ 		return
+ 	}
+ 
+@@ -141,8 +141,7 @@ func handlerMP4(w http.ResponseWriter, r *http.Request) {
+ 	cons.WithRequest(r)
+ 
+ 	if err := stream.AddConsumer(cons); err != nil {
+-		log.Error().Err(err).Caller().Send()
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
++		writeAddConsumerError(w, err)
+ 		return
+ 	}
+ 
+@@ -180,3 +179,15 @@ func handlerMP4(w http.ResponseWriter, r *http.Request) {
+ 
+ 	_, _ = cons.WriteTo(w)
+ }
++
++// writeAddConsumerError maps the per-stream consumer cap to an explicit 503 so a client
++// cannot mistake a refused consumer for a media-less stream (C10c). Every other attach
++// error keeps the existing 500 behaviour and generic body.
++func writeAddConsumerError(w http.ResponseWriter, err error) {
++	if errors.Is(err, streams.ErrTooManyConsumers) {
++		api.ErrorTooManyConsumers(w)
++		return
++	}
++	log.Error().Err(err).Caller().Send()
++	http.Error(w, err.Error(), http.StatusInternalServerError)
++}
 diff --git a/internal/mp4/ws.go b/internal/mp4/ws.go
 deleted file mode 100644
 index c1afac2..0000000
@@ -1475,6 +1545,268 @@ index c1afac2..0000000
 -
 -	return nil
 -}
+diff --git a/internal/streams/add_consumer.go b/internal/streams/add_consumer.go
+index 82106b4..d0aa06d 100644
+--- a/internal/streams/add_consumer.go
++++ b/internal/streams/add_consumer.go
+@@ -19,6 +19,26 @@ func (s *Stream) AddConsumerMedias(cons core.Consumer, medias []*core.Media) (er
+ }
+ 
+ func (s *Stream) addConsumer(cons core.Consumer, consMedias []*core.Media, isNew bool) (err error) {
++	// C10c: reserve a consumer slot before dialing/matching. The reservation (not just
++	// the appended slice) counts toward MaxConsumersPerStream, so N concurrent attaches
++	// cannot race past the cap; it is released on every error path.
++	if isNew {
++		s.mu.Lock()
++		if len(s.consumerSet)+s.pendingConsumers >= MaxConsumersPerStream {
++			s.mu.Unlock()
++			return ErrTooManyConsumers
++		}
++		s.pendingConsumers++
++		s.mu.Unlock()
++		defer func() {
++			if err != nil {
++				s.mu.Lock()
++				s.pendingConsumers--
++				s.mu.Unlock()
++			}
++		}()
++	}
++
+ 	// support for multiple simultaneous pending from different consumers
+ 	consN := s.pending.Add(1) - 1
+ 
+@@ -123,7 +143,9 @@ func (s *Stream) addConsumer(cons core.Consumer, consMedias []*core.Media, isNew
+ 
+ 	if isNew {
+ 		s.mu.Lock()
++		s.pendingConsumers--
+ 		s.consumers = append(s.consumers, cons)
++		s.consumerSet[cons] = struct{}{}
+ 		s.mu.Unlock()
+ 	}
+ 
+diff --git a/internal/streams/multi_consumer_test.go b/internal/streams/multi_consumer_test.go
+new file mode 100644
+index 0000000..c95b594
+--- /dev/null
++++ b/internal/streams/multi_consumer_test.go
+@@ -0,0 +1,87 @@
++package streams
++
++import (
++	"testing"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/stretchr/testify/require"
++)
++
++// capProducer is a connected producer that exposes one H.264 recvonly track, so
++// AddConsumer succeeds without any network or media.
++type capProducer struct {
++	core.Connection
++}
++
++func (p *capProducer) GetMedias() []*core.Media { return p.Medias }
++
++func (p *capProducer) Start() error { return nil }
++
++func newCapProducer() *capProducer {
++	return &capProducer{Connection: core.Connection{
++		Medias: []*core.Media{{
++			Kind:      core.KindVideo,
++			Direction: core.DirectionRecvonly,
++			Codecs:    []*core.Codec{{Name: core.CodecH264}},
++		}},
++	}}
++}
++
++func newCapConsumer() *testConsumer {
++	return &testConsumer{Connection: core.Connection{
++		Medias: []*core.Media{{
++			Kind:      core.KindVideo,
++			Direction: core.DirectionSendonly,
++			Codecs:    []*core.Codec{{Name: core.CodecH264}},
++		}},
++	}}
++}
++
++// TestAddConsumerCap verifies the C10c per-stream bound: the (Max+1)-th concurrent
++// consumer is refused with ErrTooManyConsumers, and a slot is released again when a
++// consumer is removed (the cap is not a one-way latch).
++func TestAddConsumerCap(t *testing.T) {
++	stream := NewStream(nil)
++	stream.AddProducer(newCapProducer())
++
++	consumers := make([]*testConsumer, 0, MaxConsumersPerStream)
++	for i := 0; i < MaxConsumersPerStream; i++ {
++		cons := newCapConsumer()
++		require.NoError(t, stream.AddConsumer(cons), "consumer %d", i)
++		consumers = append(consumers, cons)
++	}
++
++	extra := newCapConsumer()
++	require.ErrorIs(t, stream.AddConsumer(extra), ErrTooManyConsumers)
++
++	stream.RemoveConsumer(consumers[0])
++	require.NoError(t, stream.AddConsumer(extra),
++		"a released slot must be reusable by the next consumer")
++}
++
++// TestAddConsumerCapConcurrent verifies that concurrent attaches cannot race past the
++// cap: the reservation is taken before dialing/matching, not when the consumer is
++// appended.
++func TestAddConsumerCapConcurrent(t *testing.T) {
++	stream := NewStream(nil)
++	stream.AddProducer(newCapProducer())
++
++	results := make(chan error, MaxConsumersPerStream+8)
++	for i := 0; i < MaxConsumersPerStream+8; i++ {
++		go func() {
++			results <- stream.AddConsumer(newCapConsumer())
++		}()
++	}
++
++	var ok, refused int
++	for i := 0; i < MaxConsumersPerStream+8; i++ {
++		if err := <-results; err != nil {
++			require.ErrorIs(t, err, ErrTooManyConsumers)
++			refused++
++		} else {
++			ok++
++		}
++	}
++	require.Equal(t, MaxConsumersPerStream, ok)
++	require.Equal(t, 8, refused)
++}
+diff --git a/internal/streams/stream.go b/internal/streams/stream.go
+index 984c73e..25ba993 100644
+--- a/internal/streams/stream.go
++++ b/internal/streams/stream.go
+@@ -2,33 +2,56 @@ package streams
+ 
+ import (
+ 	"encoding/json"
++	"errors"
+ 	"sync"
+ 	"sync/atomic"
+ 
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+ )
+ 
++// MaxConsumersPerStream bounds the number of concurrent consumers attached to one
++// registered stream. The product grid needs 9 video tiles (one MSE consumer each) and
++// up to one WebRTC audio consumer per unmuted tile, so 16 leaves room for a full 9-up
++// grid with audio plus reconnects. Without a bound, any holder of one valid capability
++// token could open an unlimited number of consumers and exhaust engine memory / the
++// camera's RTSP client slots. Rejection is explicit (503), never a silent init-only
++// response. C10c.
++const MaxConsumersPerStream = 16
++
++// ErrTooManyConsumers is returned by Stream.AddConsumer when the per-stream consumer
++// cap is reached. Handlers map it to HTTP 503 (Retry-After) or close the RTSP session.
++var ErrTooManyConsumers = errors.New("streams: too many concurrent consumers")
++
+ type Stream struct {
+ 	producers []*Producer
+ 	consumers []core.Consumer
+-	mu        sync.Mutex
+-	pending   atomic.Int32
++	// consumerSet mirrors consumers for O(1) idempotent removal; pendingConsumers
++	// reserves a slot for an AddConsumer that is still matching/dialing producers, so
++	// concurrent attaches cannot race past the cap.
++	consumerSet      map[core.Consumer]struct{}
++	pendingConsumers int
++	mu               sync.Mutex
++	pending          atomic.Int32
++}
++
++func newStream() *Stream {
++	return &Stream{consumerSet: map[core.Consumer]struct{}{}}
+ }
+ 
+ func NewStream(source any) *Stream {
+ 	switch source := source.(type) {
+ 	case string:
+-		return &Stream{
+-			producers: []*Producer{NewProducer(source)},
+-		}
++		s := newStream()
++		s.producers = []*Producer{NewProducer(source)}
++		return s
+ 	case []string:
+-		s := new(Stream)
++		s := newStream()
+ 		for _, str := range source {
+ 			s.producers = append(s.producers, NewProducer(str))
+ 		}
+ 		return s
+ 	case []any:
+-		s := new(Stream)
++		s := newStream()
+ 		for _, src := range source {
+ 			str, ok := src.(string)
+ 			if !ok {
+@@ -41,15 +64,18 @@ func NewStream(source any) *Stream {
+ 	case map[string]any:
+ 		return NewStream(source["url"])
+ 	case nil:
+-		return new(Stream)
++		return newStream()
+ 	default:
+ 		panic(core.Caller())
+ 	}
+ }
+ 
+ func (s *Stream) Sources() []string {
+-	sources := make([]string, 0, len(s.producers))
+-	for _, prod := range s.producers {
++	s.mu.Lock()
++	producers := append([]*Producer(nil), s.producers...)
++	s.mu.Unlock()
++	sources := make([]string, 0, len(producers))
++	for _, prod := range producers {
+ 		sources = append(sources, prod.url)
+ 	}
+ 	return sources
+@@ -65,10 +91,13 @@ func (s *Stream) RemoveConsumer(cons core.Consumer) {
+ 	_ = cons.Stop()
+ 
+ 	s.mu.Lock()
+-	for i, consumer := range s.consumers {
+-		if consumer == cons {
+-			s.consumers = append(s.consumers[:i], s.consumers[i+1:]...)
+-			break
++	if _, ok := s.consumerSet[cons]; ok {
++		delete(s.consumerSet, cons)
++		for i, consumer := range s.consumers {
++			if consumer == cons {
++				s.consumers = append(s.consumers[:i], s.consumers[i+1:]...)
++				break
++			}
+ 		}
+ 	}
+ 	s.mu.Unlock()
+@@ -119,12 +148,17 @@ producers:
+ }
+ 
+ func (s *Stream) MarshalJSON() ([]byte, error) {
++	s.mu.Lock()
++	producers := append([]*Producer(nil), s.producers...)
++	consumers := append([]core.Consumer(nil), s.consumers...)
++	s.mu.Unlock()
++
+ 	var info = struct {
+ 		Producers []*Producer     `json:"producers"`
+ 		Consumers []core.Consumer `json:"consumers"`
+ 	}{
+-		Producers: s.producers,
+-		Consumers: s.consumers,
++		Producers: producers,
++		Consumers: consumers,
+ 	}
+ 	return json.Marshal(info)
+ }
 diff --git a/internal/webrtc/candidates.go b/internal/webrtc/candidates.go
 index d378022..69578ec 100644
 --- a/internal/webrtc/candidates.go
@@ -2625,6 +2957,34 @@ index 9c2bc5f..0000000
 -	b, _ := json.Marshal(r)
 -	return string(b)
 -}
+diff --git a/internal/webrtc/server.go b/internal/webrtc/server.go
+index cf60b02..c5aa319 100644
+--- a/internal/webrtc/server.go
++++ b/internal/webrtc/server.go
+@@ -3,6 +3,7 @@ package webrtc
+ import (
+ 	"encoding/base64"
+ 	"encoding/json"
++	"errors"
+ 	"io"
+ 	"net/http"
+ 	"strings"
+@@ -103,6 +104,10 @@ func outputWebRTC(w http.ResponseWriter, r *http.Request) {
+ 
+ 	answer, err := ExchangeSDP(stream, offer, desc, r.UserAgent())
+ 	if err != nil {
++		if errors.Is(err, streams.ErrTooManyConsumers) {
++			api.ErrorTooManyConsumers(w)
++			return
++		}
+ 		log.Error().Err(err).Caller().Send()
+ 		http.Error(w, err.Error(), http.StatusInternalServerError)
+ 		return
+@@ -139,4 +144,3 @@ func outputWebRTC(w http.ResponseWriter, r *http.Request) {
+ 		http.Error(w, err.Error(), http.StatusInternalServerError)
+ 	}
+ }
+-
 diff --git a/internal/webrtc/switchbot.go b/internal/webrtc/switchbot.go
 deleted file mode 100644
 index 6f72e55..0000000
@@ -3086,3 +3446,153 @@ index fa34842..92bfec0 100644
 +	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 +	<-sigs
  }
+diff --git a/pkg/core/fanout_test.go b/pkg/core/fanout_test.go
+new file mode 100644
+index 0000000..26fa4ba
+--- /dev/null
++++ b/pkg/core/fanout_test.go
+@@ -0,0 +1,60 @@
++package core
++
++import (
++	"reflect"
++	"sync"
++	"testing"
++)
++
++// TestReceiverInputSnapshotSurvivesRemoveChild is the deterministic C10c-R01
++// regression test. It does not need -race (which is unavailable on this host because
++// cgo is disabled):
++//
++//   - Receiver.Input must copy the child ELEMENTS before fan-out.
++//   - Node.RemoveChild compacts the same backing array in place. If Input only copied
++//     the slice header, the first child's Input can remove a sibling and the old header
++//     then observes the compacted array: one child is skipped and the last child is
++//     delivered twice (the reviewer observed [0 2 3 3] for [0 1 2 3]).
++//
++// The first child removes the second child during its own delivery, so the interleaving
++// is deterministic and fails on the header-only snapshot without a race detector.
++func TestReceiverInputSnapshotSurvivesRemoveChild(t *testing.T) {
++	receiver := NewReceiver(
++		&Media{Kind: KindVideo},
++		&Codec{Name: CodecH264},
++	)
++
++	var mu sync.Mutex
++	delivered := make([]int, 0, 4)
++	nodes := make([]*Node, 4)
++
++	for i := 0; i < len(nodes); i++ {
++		id := i
++		node := &Node{id: uint32(id), Codec: &Codec{Name: CodecH264}}
++		node.Input = func(*Packet) {
++			mu.Lock()
++			delivered = append(delivered, id)
++			mu.Unlock()
++
++			if id == 0 {
++				// Teardown of consumer 1 runs while the producer is fanning out.
++				receiver.RemoveChild(nodes[1])
++			}
++		}
++		nodes[i] = node
++		receiver.AppendChild(node)
++	}
++
++	receiver.Input(&Packet{})
++
++	mu.Lock()
++	got := append([]int(nil), delivered...)
++	mu.Unlock()
++
++	want := []int{0, 1, 2, 3}
++	if !reflect.DeepEqual(got, want) {
++		t.Fatalf("fan-out delivered %v, want %v: Receiver.Input must copy child elements, "+
++			"not only the slice header (RemoveChild compacts the backing array in place)",
++			got, want)
++	}
++}
+diff --git a/pkg/core/node.go b/pkg/core/node.go
+index a6d9544..9e5d585 100644
+--- a/pkg/core/node.go
++++ b/pkg/core/node.go
+@@ -85,15 +85,27 @@ func (n *Node) RemoveChild(child *Node) {
+ }
+ 
+ func (n *Node) Close() {
+-	if parent := n.parent; parent != nil {
++	// C10c: snapshot the child slice and the parent link under the node lock. Closing a
++	// sender removes it from its parent while the producer/consumer teardown path may be
++	// iterating children concurrently; the unsynchronised range was a data race and could
++	// skip a sibling that still had to be closed (multi-consumer teardown).
++	n.mu.Lock()
++	parent := n.parent
++	children := append([]*Node(nil), n.childs...)
++	n.mu.Unlock()
++
++	if parent != nil {
+ 		parent.RemoveChild(n)
+ 
+-		if len(parent.childs) == 0 {
++		parent.mu.Lock()
++		empty := len(parent.childs) == 0
++		parent.mu.Unlock()
++		if empty {
+ 			parent.Close()
+ 		}
+ 	} else {
+-		for _, childs := range n.childs {
+-			childs.Close()
++		for _, child := range children {
++			child.Close()
+ 		}
+ 	}
+ }
+diff --git a/pkg/core/track.go b/pkg/core/track.go
+index f363a9f..60854dd 100644
+--- a/pkg/core/track.go
++++ b/pkg/core/track.go
+@@ -29,7 +29,17 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
+ 	r.Input = func(packet *Packet) {
+ 		r.Bytes += len(packet.Payload)
+ 		r.Packets++
+-		for _, child := range r.childs {
++		// C10c: snapshot the child slice under the node lock. Consumers attach and
++		// detach while the producer is already delivering packets; iterating r.childs
++		// directly was a data race (and could miss a just-attached consumer, which then
++		// saw only the fMP4 init segment). Copy the ELEMENTS, not just the slice header:
++		// RemoveChild compacts the same backing array in place during teardown, so a
++		// header-only snapshot could fan a packet out to a skipped/duplicated child
++		// (C10c-R01). The snapshot keeps the fan-out lock-free for the child handlers.
++		r.mu.Lock()
++		children := append([]*Node(nil), r.childs...)
++		r.mu.Unlock()
++		for _, child := range children {
+ 			child.Input(packet)
+ 		}
+ 	}
+@@ -43,7 +53,11 @@ func (r *Receiver) WriteRTP(packet *rtp.Packet) {
+ 
+ // Deprecated: should be removed
+ func (r *Receiver) Senders() []*Sender {
+-	if len(r.childs) > 0 {
++	// C10c: read the child count under the lock; consumers attach/detach concurrently.
++	r.mu.Lock()
++	hasChildren := len(r.childs) > 0
++	r.mu.Unlock()
++	if hasChildren {
+ 		return []*Sender{{}}
+ 	} else {
+ 		return nil
+@@ -189,7 +203,10 @@ func (r *Receiver) MarshalJSON() ([]byte, error) {
+ 		Bytes:   r.Bytes,
+ 		Packets: r.Packets,
+ 	}
+-	for _, child := range r.childs {
++	r.mu.Lock()
++	children := append([]*Node(nil), r.childs...)
++	r.mu.Unlock()
++	for _, child := range children {
+ 		v.Childs = append(v.Childs, child.id)
+ 	}
+ 	return json.Marshal(v)
