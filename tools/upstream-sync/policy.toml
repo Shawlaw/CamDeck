@@ -1,0 +1,32 @@
+# CamDeck-local consumer policy — NOT part of the authority configuration schema.
+#
+# `config.toml` selects what to watch; this file decides what the consumer is allowed to
+# do.  It is a security boundary: a repository/ref that is not listed here cannot be
+# scanned even if it appears in `config.toml` (fail-closed double-entry).
+
+schema_version = 1
+
+[allowlist]
+# Only these upstream repositories may ever be read by the scanner.
+repositories = ["lovemelong1/CamDeck", "AlexxIT/go2rtc"]
+# Only these fully qualified refs may be resolved.  `ref = "default"` is resolved by the
+# local mirror's HEAD and must still be one of these refs.
+refs = ["refs/heads/main", "refs/heads/master", "refs/tags/v0.4.4", "refs/tags/v1.10.0"]
+
+[rate_limit]
+# HTTP 403/429 with Retry-After -> QUOTA_WAIT for max(min_cooldown, Retry-After), capped.
+min_cooldown_seconds = 60
+max_retry_after_seconds = 3600
+# 5xx is retryable, never "no upstream changes"; back off and record UPSTREAM_ERROR.
+server_error_backoff_seconds = 300
+
+[scan]
+# Contract `upstream.commits` allows at most 250 entries.  The task id covers the whole
+# range, so a longer range still has one identity; the commit list is a bounded sample.
+max_commits_per_task = 250
+
+[mirrors]
+# Local read-only git mirrors (gitignored, operator-provided).  Leave empty to require
+# explicit `--mirror ID=PATH` on every run.  The consumer never clones or fetches.
+camdeck = ""
+go2rtc = ""

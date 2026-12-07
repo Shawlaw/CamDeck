@@ -1,0 +1,35 @@
+# UpstreamSync configuration — CamDeck Fork.
+#
+# Shape: authority UpstreamSync `config.toml` schema 1.0.0, byte-compatible with the
+# loader in `Shawlaw/UpstreamSync@f9a36ced` (src/upstream_sync/config.py).  When the
+# authority publishes the v0.2.0 CLI this file must be accepted unchanged:
+#
+#   upstream-sync validate --config tools/upstream-sync/config.toml
+#
+# Consumer-local knobs (trusted allowlist, rate-limit policy, scan window) are NOT here
+# because the authority rejects unknown keys; they live in `policy.toml` next to this
+# file.  See docs/protocol/upstream-sync-integration.md.
+
+schema_version = "1.0.0"
+repository = "Shawlaw/CamDeck"       # target repository that receives the issues
+scan_owner = "local"                 # local | cloud | disabled (startup default: local dry-run)
+execution_owner = "disabled"         # disabled until owner authorization; see dry-run -> enable
+priority = "P2"
+state_mode = "local"                 # local ledger; remote state ref is a later milestone
+
+[watch]
+interval_hours = 6
+
+[[upstream]]
+id = "camdeck"
+repository = "lovemelong1/CamDeck"
+ref = "default"                      # resolved to refs/heads/main by the mirror's HEAD
+track = ["commits", "releases", "security"]
+baseline = "explicit"                # never auto-baseline: the tracker records the baseline
+
+[[upstream]]
+id = "go2rtc"
+repository = "AlexxIT/go2rtc"
+ref = "default"                      # resolved to refs/heads/master by the mirror's HEAD
+track = ["commits", "releases", "security"]
+baseline = "explicit"

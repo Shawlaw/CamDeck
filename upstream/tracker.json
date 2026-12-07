@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "tracker": "independent-porting-baseline",
+  "description": "Human-owned porting baseline for CamDeck Fork. Independent of the consumer's scan cursor: a scan seeing a commit never advances this file, and this file never advances the consumer's cursor. Updated only by a reviewable PR that links the downstream commit/PR and test evidence.",
+  "recorded_at": "2026-12-07T06:50:00Z",
+  "recorded_by": "C12 (task/c12-upstreamsync)",
+  "target_repository": "Shawlaw/CamDeck",
+  "not_the_scan_cursor": true,
+  "rules": [
+    "baseline stays 8c5312809f805c6e5caa08323ac07c88eaab0b14 until a port decision is recorded for every covered commit",
+    "status=pending is a placeholder, not a disposition: it is neither ported nor equivalent nor not-applicable",
+    "deferred and blocked are never counted as done (PROTOCOL.md §处置与关闭)",
+    "only a done disposition (ported | equivalent | not-applicable) with evidence may move the baseline",
+    "never copy permissions, commands, runner names or secrets from upstream or issue text"
+  ],
+  "upstreams": {
+    "camdeck": {
+      "repository": "lovemelong1/CamDeck",
+      "tracked_ref": "refs/heads/main",
+      "baseline": {
+        "tag": "v0.4.4",
+        "tag_object": "b9afd9bc41a999818999afd129d6564f652498cd",
+        "commit": "8c5312809f805c6e5caa08323ac07c88eaab0b14",
+        "source": "tools.lock.toml [upstreams] + docs/fork/BASELINE.md"
+      },
+      "evaluated_main": {
+        "commit": "be68b26d6b93ec5e33c216408e757112561f0b0d",
+        "tag": "v0.4.5",
+        "note": "main observed at fork time by C00/C01; recorded for reference only, not ported or tested by C12"
+      },
+      "observed": {
+        "main_commit": "27203584b9b301e5ee4c9981336f9047206a45d4",
+        "as_of": "2026-12-07T06:45:00Z",
+        "source": "gh api repos/lovemelong1/CamDeck/commits/main ; gh api repos/lovemelong1/CamDeck/compare/8c53128...main ; gh api repos/lovemelong1/CamDeck/git/refs/tags"
+      },
+      "observed_tags": [
+        {
+          "tag": "v0.4.5",
+          "tag_object": "68c7032674a0136a173da02316882706366d1916",
+          "target_commit": "be68b26d6b93ec5e33c216408e757112561f0b0d",
+          "observed_after_baseline": true,
+          "status": "pending"
+        },
+        {
+          "tag": "v0.4.6",
+          "tag_object": "463c28e99e454202def7080bb4862d9464d1d062",
+          "target_commit": "27203584b9b301e5ee4c9981336f9047206a45d4",
+          "observed_after_baseline": true,
+          "status": "pending"
+        }
+      ],
+      "items": [
+        {
+          "kind": "commit",
+          "id": "1c49596e0f03c4791954b8f561cd2b6f16205512",
+          "title": "feat(nas): add multi-arch NAS Docker edition with same-origin proxy, auth & Web SD playback",
+          "committed_at": "2026-12-07T02:52:57Z",
+          "status": "pending",
+          "disposition": null,
+          "downstream_sha": null,
+          "pr": null,
+          "note": "ancestor of the fork point (origin/main 1c49596, inherited with the fork); behaviour not independently evaluated in the fork, so not ported by definition"
+        },
+        {
+          "kind": "commit",
+          "id": "be68b26d6b93ec5e33c216408e757112561f0b0d",
+          "title": "release: v0.4.5 unified NAS Web UI & LAN/WAN route indicator",
+          "committed_at": "2026-12-07T05:07:03Z",
+          "status": "pending",
+          "disposition": null,
+          "downstream_sha": null,
+          "pr": null,
+          "note": "tag v0.4.5; not evaluated by C12"
+        },
+        {
+          "kind": "commit",
+          "id": "8165e0cfce5db69a42c60141f14d66f186a868af",
+          "title": "release: v0.4.6 fix 24s desktop RTSP reconnect & harden 4G/WAN CS2 engine",
+          "committed_at": "2026-12-07T05:23:58Z",
+          "status": "pending",
+          "disposition": null,
+          "downstream_sha": null,
+          "pr": null,
+          "note": "not evaluated by C12"
+        },
+        {
+          "kind": "commit",
+          "id": "27203584b9b301e5ee4c9981336f9047206a45d4",
+          "title": "fix(ui): default status badges OFF & zero-reconnect primary switch (v0.4.6)",
+          "committed_at": "2026-12-07T06:28:27Z",
+          "status": "pending",
+          "disposition": null,
+          "downstream_sha": null,
+          "pr": null,
+          "note": "tag v0.4.6; upstream main head at observation time; not evaluated by C12"
+        }
+      ]
+    },
+    "go2rtc": {
+      "repository": "AlexxIT/go2rtc",
+      "tracked_ref": "refs/heads/master",
+      "baseline": {
+        "tag": "v1.10.0",
+        "commit": "e220416fd477324be6d4e85491b1b2903a8bf4ee",
+        "source": "tools.lock.toml [upstreams] engine_base_commit"
+      },
+      "observed": {
+        "main_commit": "d6ef09fcb917fa24b752c013ceeee372a4cb127f",
+        "as_of": "2026-12-07T06:45:00Z",
+        "source": "gh api repos/AlexxIT/go2rtc/commits/master ; gh api repos/AlexxIT/go2rtc/tags"
+      },
+      "observed_tags": [],
+      "items": [
+        {
+          "kind": "commit-range",
+          "id": "e220416fd477324be6d4e85491b1b2903a8bf4ee..d6ef09fcb917fa24b752c013ceeee372a4cb127f",
+          "title": "commits after engine base v1.10.0 up to observed master",
+          "committed_at": null,
+          "status": "pending",
+          "disposition": null,
+          "downstream_sha": null,
+          "pr": null,
+          "note": "commit list deliberately not enumerated by C12; no newer release tag than v1.10.0 observed; engine pin stays at e220416 until the C02/C10 owners evaluate"
+        }
+      ]
+    }
+  }
+}
