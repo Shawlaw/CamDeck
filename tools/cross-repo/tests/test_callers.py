@@ -50,12 +50,13 @@ class CallerContractTests(unittest.TestCase):
             self.assertEqual(report["evidence"]["tags"], [])
             self.assertEqual(report["evidence"]["releases"], [])
 
-    def test_c03_agentloop_missing_license_is_an_explicit_blocker(self) -> None:
+    def test_c03_agentloop_missing_repository_licence_is_an_explicit_blocker(self) -> None:
         lock = support.load_lock()
         spec = next(spec for spec in callers.CALLERS if spec.caller_id == "agentloop-issue-task")
         report = callers.evaluate(spec, lock)
-        support.note(f"ASSERT AgentLoop blocker list includes the licence: {report['missing']}")
-        self.assertTrue(any("license" in item for item in report["missing"]))
+        support.note(f"ASSERT AgentLoop blocker list includes the repository-level licence: {report['missing']}")
+        self.assertTrue(any("repository-level licence" in item for item in report["missing"]))
+        self.assertFalse(any(item == "explicit license for the authority repository" for item in report["missing"]))
         ids = {item["id"] for item in report["blocked_dependencies"]}
         self.assertIn("BD-AGENTLOOP-REUSABLE-WORKFLOW", ids)
 
@@ -109,6 +110,15 @@ class CallerContractTests(unittest.TestCase):
         support.note("ASSERT no AgentLoop caller can be rendered before a workflow path exists")
         with self.assertRaises(ValueError):
             callers.render_caller_yaml(spec, FAKE_SHA)
+
+    def test_c07b_agentloop_render_works_once_the_path_is_published(self) -> None:
+        spec = next(spec for spec in callers.CALLERS if spec.caller_id == "agentloop-issue-task")
+        text = callers.render_caller_yaml(spec, FAKE_SHA, ".github/workflows/task.yml")
+        support.note("ASSERT a published AgentLoop workflow path renders a pinned caller")
+        self.assertIn(f"uses: Shawlaw/AgentLoop/.github/workflows/task.yml@{FAKE_SHA}", text)
+        self.assertIn("issues: write", text)
+        with self.assertRaises(ValueError):
+            callers.render_caller_yaml(spec, FAKE_SHA, ".github/workflows/task.yaml.bak")
 
     def test_c08_ready_path_is_not_hard_coded(self) -> None:
         lock = json.loads(json.dumps(support.load_lock()))

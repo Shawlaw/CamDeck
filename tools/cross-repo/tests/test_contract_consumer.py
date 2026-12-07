@@ -58,7 +58,34 @@ class LockFixtureTests(unittest.TestCase):
         support.note(f"ASSERT PROTOCOL.md declares the frozen version: {first_line}")
         self.assertIn(support.EXPECTED_CONTRACT_VERSION, first_line)
 
-    def test_c04_only_unpublished_reusable_workflows_are_locked_null(self) -> None:
+    def test_c05_agentloop_licence_scope_is_recorded_correctly(self) -> None:
+        lock = support.load_lock()
+        agentloop = lock["authorities"]["agentloop"]
+        support.note(
+            "ASSERT AgentLoop ships an MIT licence only for the vendored contract, "
+            "not for its own source/workflow"
+        )
+        self.assertTrue(agentloop["license_file_present"])
+        self.assertFalse(agentloop["repository_level_license_file_present"])
+        self.assertEqual(agentloop["license_scope"], "vendored-contract-only")
+        self.assertEqual(agentloop["license_spdx"], "MIT")
+        paths = {item["path"]: item for item in agentloop["license_files"]}
+        self.assertIn("contracts/issue-task/LICENSE", paths)
+        self.assertEqual(
+            paths["contracts/issue-task/LICENSE"]["sha256"],
+            "d33ae3fcc8017c88b83e43a043eb4bb75808dcd9b3d9a7e6cfeb2ccc217a7a96",
+        )
+        self.assertTrue(paths["contracts/issue-task/LICENSE"]["byte_identical_to_upstreamsync_license_at_pin"])
+        self.assertIsNone(agentloop["repository_level_license_spdx"])
+
+    def test_c06_planned_caller_workflow_source_cites_the_readme(self) -> None:
+        lock = support.load_lock()
+        source = lock["authorities"]["upstreamsync"]["planned_reusable_workflow"]["source"]
+        support.note(f"ASSERT planned reusable workflow source: {source}")
+        self.assertIn("README.md", source)
+        self.assertNotIn("architecture.md milestone table", source)
+
+    def test_c07_only_unpublished_reusable_workflows_are_locked_null(self) -> None:
         lock = support.load_lock()
         for name in ("upstreamsync", "agentloop"):
             authority = lock["authorities"][name]
@@ -224,12 +251,38 @@ class AuthorityCheckoutTests(unittest.TestCase):
         self.assertTrue(report["identical"])
 
     def test_c32_checkout_at_the_wrong_commit_is_refused(self) -> None:
+        import subprocess as sp
+
         with tempfile.TemporaryDirectory() as scratch:
             fake = Path(scratch)
-            (fake / ".git").write_text("gitdir: nowhere\n", encoding="utf-8")
-            support.note("ASSERT a checkout that cannot prove its commit is refused")
+            sp.run(["git", "init", "-q", str(fake)], check=True)
+            for key, value in (("user.name", "Synthetic"), ("user.email", "synthetic@example.invalid")):
+                sp.run(["git", "-C", str(fake), "config", key, value], check=True)
+            (fake / "README.md").write_text("wrong history\n", encoding="utf-8")
+            sp.run(["git", "-C", str(fake), "add", "README.md"], check=True)
+            sp.run(["git", "-C", str(fake), "commit", "-q", "-m", "not the authority"], check=True)
+            head = sp.run(
+                ["git", "-C", str(fake), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            ).stdout.strip()
+            self.assertNotEqual(head, support.EXPECTED_AUTHORITY_COMMIT)
+            support.note(f"ASSERT a real repository at the wrong HEAD ({head[:8]}) is refused")
             with self.assertRaises(authority_lock.ContractViolation):
                 authority_lock.verify_authority_checkout(support.load_lock(), fake)
+
+    def test_c33_a_plain_directory_cannot_prove_the_pinned_commit(self) -> None:
+        import shutil
+
+        with tempfile.TemporaryDirectory() as scratch:
+            plain = Path(scratch) / "authority-without-git"
+            destination = plain / "contracts" / "issue-task" / "v1"
+            destination.parent.mkdir(parents=True)
+            shutil.copytree(support.CONTRACT_DIR, destination)
+            support.note("ASSERT byte-identical contract bytes without a git checkout are refused")
+            with self.assertRaises(authority_lock.ContractViolation):
+                authority_lock.verify_authority_checkout(support.load_lock(), plain)
 
 
 if __name__ == "__main__":

@@ -53,6 +53,10 @@ API_ROOT = "https://api.github.com"
 
 # owner/repo@<hex>  (the value is the tag, parsed separately)
 PIN_KEY_RE = re.compile(r"^(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@(?P<sha>[0-9a-f]{40})$")
+# owner/repo/.github/workflows/<name>.yml@<hex>: a reusable workflow, pinned the same way.
+REUSABLE_KEY_RE = re.compile(
+    r"^(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?P<path>[^@\s]+\.ya?ml)@(?P<sha>[0-9a-f]{40})$"
+)
 USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*[\"']?(?P<uses>[^\s\"'#]+)[\"']?\s*(?:#.*)?$", re.M)
 
 
@@ -94,15 +98,51 @@ def collect_uses(workflow_dir: Path = WORKFLOW_DIR) -> list[dict[str, str]]:
     return found
 
 
-def check_uses(pins: dict[str, str], uses_entries: list[dict[str, str]]) -> list[str]:
+def load_workflow_pins(path: Path = LOCK_FILE) -> dict[str, str]:
+    """Reusable workflows the repository is allowed to call (empty until one is published)."""
+    import tomllib
+
+    with path.open("rb") as handle:
+        data = tomllib.load(handle)
+    table = data.get("reusable_workflows") or {}
+    if not isinstance(table, dict):
+        raise VerifyError(f"{path}: [reusable_workflows] must be a table")
+    pins: dict[str, str] = {}
+    for key, tag in table.items():
+        if not isinstance(tag, str):
+            raise VerifyError(f"{path}: {key!r} tag must be a string")
+        if REUSABLE_KEY_RE.match(key) is None:
+            raise VerifyError(
+                f"{path}: {key!r} is not 'owner/repo/.github/workflows/name.yml@<40-hex sha>'"
+            )
+        pins[key] = tag
+    return pins
+
+
+def check_uses(
+    pins: dict[str, str],
+    workflow_pins: dict[str, str],
+    uses_entries: list[dict[str, str]],
+) -> list[str]:
     problems: list[str] = []
+    used_actions: set[str] = set()
+    used_workflows: set[str] = set()
     for entry in uses_entries:
         ref = entry["uses"]
         where = f"{entry['file']}:{entry['line']}"
         if ref.startswith("./") or ref.startswith("docker://"):
             # Local composite actions are reviewed as source; container actions are not
-            # used by this repository at all.
+            # used by this repository at all (and a reusable workflow is not a container).
             problems.append(f"{where}: unsupported uses reference {ref!r}")
+            continue
+        if REUSABLE_KEY_RE.match(ref):
+            if ref not in workflow_pins:
+                problems.append(
+                    f"{where}: reusable workflow {ref!r} is not recorded in "
+                    "tools.lock.toml [reusable_workflows]"
+                )
+                continue
+            used_workflows.add(ref)
             continue
         name, _, rev = ref.partition("@")
         key = f"{name}@{rev}"
@@ -114,10 +154,19 @@ def check_uses(pins: dict[str, str], uses_entries: list[dict[str, str]]) -> list
             continue
         if key not in pins:
             problems.append(f"{where}: {ref!r} is not recorded in tools.lock.toml")
-    used = {entry["uses"] for entry in uses_entries if "@" in entry["uses"]}
-    unused = sorted(set(pins) - used)
-    if unused:
-        problems.append("tools.lock.toml pins actions not used by any workflow: " + ", ".join(unused))
+            continue
+        used_actions.add(ref)
+    unused_actions = sorted(set(pins) - used_actions)
+    if unused_actions:
+        problems.append(
+            "tools.lock.toml pins actions not used by any workflow: " + ", ".join(unused_actions)
+        )
+    unused_workflows = sorted(set(workflow_pins) - used_workflows)
+    if unused_workflows:
+        problems.append(
+            "tools.lock.toml reusable-workflow pins not used by any workflow: "
+            + ", ".join(unused_workflows)
+        )
     return problems
 
 
@@ -239,12 +288,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         pins = load_lock(args.lock)
+        workflow_pins = load_workflow_pins(args.lock)
         uses_entries = collect_uses(args.workflows)
     except VerifyError as exc:
         print(f"FAIL {exc}", file=sys.stderr)
         return 2
 
-    problems = check_uses(pins, uses_entries)
+    problems = check_uses(pins, workflow_pins, uses_entries)
     records: list[dict[str, object]] = []
     if problems:
         for problem in problems:
@@ -275,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
         "lock_file": str(args.lock.relative_to(REPO_ROOT)) if args.lock.is_relative_to(REPO_ROOT) else str(args.lock),
         "workflow_uses": uses_entries,
         "pins": records,
+        "reusable_workflow_pins": workflow_pins,
         "problems": problems,
         "verified": not problems,
         "checked_remotely": bool(records),

@@ -20,8 +20,8 @@ UpstreamSync publishes no tag/release, so nothing is installed and no schedule e
 | `authority_lock.py` | Loader + independent verifier: vendored file set/hashes, `SHA256SUMS` digest, declared version, and agreement with `verify_vendored.py`, `VENDORED.md`, `tools.lock.toml`. |
 | `contract_consumer.py` | CLI: offline verification by default; `--authority` pinned-checkout byte-identity; `--cli` authority `contract verify`; `--require-cli` makes a missing published CLI fatal. |
 | `callers.py` | The caller contracts (inputs/outputs, permissions, failure semantics, versioning), readiness evaluation, install plan, and a renderer that refuses anything but a full 40-hex SHA. |
-| `integration_policy.py` | 7 offline policy checks (see the integration doc) with `--json` evidence output. |
-| `tests/` | 42 stdlib `unittest` cases, including the tampered-fixture and unpinned-reference negatives. |
+| `integration_policy.py` | 8 offline policy checks (see the integration doc) with `--json` evidence output. |
+| `tests/` | 50 stdlib `unittest` cases, including the tampered-fixture and unpinned-reference negatives. |
 
 ## Usage
 
@@ -43,11 +43,17 @@ python tools/cross-repo/callers.py --json .agent-local/evidence/C13/callers.json
 
 * The authority commit and every contract byte are pinned; `main`/`latest`/tags are never
   execution dependencies.
+* `--authority` must be a **git checkout at the pinned commit**; a byte-identical directory
+  without history is refused, because bytes alone cannot prove which commit they came from.
 * A bump needs a **reviewed re-vendor** (bytes + `SHA256SUMS` + `VENDORED.md` +
   `verify_vendored.py` + `tools.lock.toml` + this lock + tests, in one PR) — the negative
   tests prove a partial bump is rejected.
 * No workflow may reference an unpinned action, and no authority reusable workflow may be
   referenced before the authority publishes one at a full commit SHA (a reviewed install, not
-  a pin edit).
+  a pin edit). The lock only accepts a published reusable workflow together with a recorded
+  owner `install_authorization`.
+* Licences are recorded as observed: AgentLoop ships an MIT `contracts/issue-task/LICENSE` for
+  the vendored contract (byte-identical to UpstreamSync's) but has **no repository-level
+  licence** for its own source/workflow — the blocker says so instead of claiming "no licence".
 * A missing artifact is reported as `BLOCKED_DEPENDENCY` with its evidence; it is never
   simulated and never counted as a pass.

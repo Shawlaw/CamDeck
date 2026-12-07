@@ -4,6 +4,12 @@ Status: **consumer + policy tests implemented and green locally; both caller wor
 `BLOCKED_DEPENDENCY`.** No caller, schedule or tag/release exists. GitHub Actions is still
 disabled on `Shawlaw/CamDeck`, so nothing here has run (or can run) on GitHub yet.
 
+Repair round 1 (C13-R01…R06) corrected the AgentLoop licence record (it ships MIT for the
+vendored contract, not for its own source), made the authority checkout prove its commit,
+made a tampered contract a reported policy FAIL, completed the install-PR change list, fixed
+the planned-workflow source citation, and replaced the reconstructed clean-environment
+evidence with a real captured run.
+
 This document is the C13 record: what the two authorities actually publish (re-probed
 read-only on 2026-12-08, not copied from the task brief), what this repository now verifies
 offline, what is blocked with the exact unblock condition, and the reviewed install plan for
@@ -19,12 +25,12 @@ counterpart of this document is `tools/cross-repo/authority-lock.json`.
 
 | Artefact | Purpose |
 |---|---|
-| `tools/cross-repo/authority-lock.json` | Committed fixture of the observed authority state: pinned contract commit + per-file SHA-256, observed heads, tags/releases, workflow bytes and `workflow_call` flags, and the blocked-dependency table. |
-| `tools/cross-repo/authority_lock.py` | Offline loader/verifier: vendored file set, every hash, `SHA256SUMS` digest, declared contract version, and agreement between the lock, `verify_vendored.py`, `VENDORED.md` and `tools.lock.toml`. Independent re-implementation (does not import the C12 verifier). |
-| `tools/cross-repo/contract_consumer.py` | The `contract`-group consumer: offline by default; `--authority PATH` proves byte-identity with a pinned checkout; `--cli` runs the authority `contract verify`. A missing CLI is reported as `BLOCKED_DEPENDENCY`, never as a pass. |
+| `tools/cross-repo/authority-lock.json` | Committed fixture of the observed authority state: pinned contract commit + per-file SHA-256, observed heads, tags/releases, workflow bytes and `workflow_call` flags, the licence-file enumeration, the blocked-dependency table and an (empty) `install_authorization` list. |
+| `tools/cross-repo/authority_lock.py` | Offline loader/verifier: vendored file set, every hash, `SHA256SUMS` digest, declared contract version, agreement between the lock, `verify_vendored.py`, `VENDORED.md` and `tools.lock.toml`, plus the strict rule that an `--authority` checkout must be a git repository at the pinned commit (bytes alone cannot prove a commit). |
+| `tools/cross-repo/contract_consumer.py` | The `contract`-group consumer: offline by default; `--authority PATH` proves byte-identity with a pinned git checkout; `--cli` runs the authority `contract verify`. A missing CLI is reported as `BLOCKED_DEPENDENCY`, never as a pass. |
 | `tools/cross-repo/callers.py` | The caller contracts we control (inputs/outputs, permissions, failure semantics, versioning) plus readiness evaluation, install plan and a pinned-only YAML renderer. |
-| `tools/cross-repo/integration_policy.py` | Executable policy: 7 checks (below) run offline in the `contract` CI job. |
-| `tools/cross-repo/tests/` | 42 stdlib `unittest` cases pinning every policy claim, including the tampered-fixture and unpinned-reference negatives. |
+| `tools/cross-repo/integration_policy.py` | Executable policy: 8 checks (below) run offline in the `contract` CI job; a tampered contract or stale pin is reported as a `FAIL` check with JSON evidence, never an unhandled traceback. |
+| `tools/cross-repo/tests/` | 50 stdlib `unittest` cases pinning every policy claim, including the tampered-fixture, wrong-commit, licence-scope and unpinned-reference negatives. |
 | `docs/integration/cross-repo.md` | This file. |
 
 The `contract` job in `.github/workflows/ci.yml` now runs, in addition to the two existing
@@ -62,14 +68,15 @@ exit code: `authority_probe.txt`, `contract_probe.txt`, `authority_probe.json`,
 | Contract bytes at the pinned commit | **13/13 byte-identical** to the vendored copy |
 | Contract bytes at the observed head | **13/13 byte-identical** to the pinned commit — the five commits since `f9a36ce` (U03, docs, contract identity docs, U04 taskgen) did **not** touch `contracts/issue-task/v1` |
 | CLI | no published artifact. A source install of the pinned commit in an isolated venv reports `upstream-sync 0.1.0 (contract 1.0.0)` and `contract verify --path contracts/issue-task/v1` → exit 0, `contract OK version=1.0.0 files=13` |
-| Planned reusable workflow | milestone **v1.0.0**: `.github/workflows/watch.yml`, `.github/workflows/scheduler-example.yml`, `docs/workflow.md` (authority `docs/architecture.md`, U07) |
+| Planned reusable workflow | milestone **v1.0.0**: `.github/workflows/watch.yml`, `.github/workflows/scheduler-example.yml`, `docs/workflow.md` (authority `README.md` "Status" milestone table: *v1.0.0 = reusable workflow plus joint acceptance*; `docs/architecture.md` only owns the U07 file row) |
 | Branches in flight | `feat/U05-ledger`, `feat/U06-issue-writer` — v0.2.0 CLI work not merged |
 
 ### 2.2 `Shawlaw/AgentLoop` (caller/consumer)
 
 | Item | Observed value |
 |---|---|
-| Default branch / visibility / license | `main` · public · **no license file** (`license: null` via the API) |
+| Default branch / visibility / repository licence | `main` · public · **no repository-level licence**: the GitHub API reports `license: null` and a recursive tree walk finds no root `LICENSE`/`COPYING` |
+| Licence files (tree enumeration) | `contracts/issue-task/LICENSE` — 1064-byte **MIT**, sha256 `d33ae3fcc8017c88b83e43a043eb4bb75808dcd9b3d9a7e6cfeb2ccc217a7a96`, byte-identical to UpstreamSync's `LICENSE`; scope **vendored contract only**. AgentLoop's own source/workflow is not covered by it |
 | Head at probe time | `f574b1fab681680708dd660de7021f5b2791a876` — `Fail closed when test selection is empty or unresolvable (#3)`, 2026-12-07T10:46:27Z |
 | Tags / releases | **none** / **none** |
 | Workflows | `.github/workflows/contract.yml` (push/workflow_dispatch) and `.github/workflows/tests.yml` (pull_request/push/workflow_dispatch) — **no `workflow_call`**: both are its own CI |
@@ -99,8 +106,15 @@ gh release list -R Shawlaw/UpstreamSync
 gh api repos/Shawlaw/UpstreamSync/contents/.github/workflows --jq .[].name
 gh api repos/Shawlaw/AgentLoop/commits/main --jq .sha
 gh api repos/Shawlaw/AgentLoop/contents/.github/workflows --jq .[].name
-python tools/cross-repo/contract_consumer.py --authority <pinned-clone>
+# licence nuance: GitHub's repo API reports license=null; enumerate the tree instead
+gh api repos/Shawlaw/AgentLoop/git/commits/main --jq .tree.sha
+gh api "repos/Shawlaw/AgentLoop/git/trees/<tree-sha>?recursive=1" --jq '.tree[].path' | grep -i 'LICENSE\|COPYING'
+# --authority must be a git checkout at the pinned commit (bytes alone cannot prove a commit)
+python tools/cross-repo/contract_consumer.py --authority <pinned-git-checkout>
 ```
+
+`.agent-local/evidence/C13/probe_license.py` automates the licence enumeration for both
+authorities and records the per-file SHA-256.
 
 A changed `main` head is **not** by itself a failure: `tools/cross-repo/authority-lock.json`
 records `contract_unchanged_since_pin`, and the consumer refuses the tree the moment the
@@ -111,18 +125,20 @@ read.
 
 ## 3. Policy checks that prove the wiring (offline)
 
-`python tools/cross-repo/integration_policy.py` runs seven checks; each maps to a claim in
-this document.
+`python tools/cross-repo/integration_policy.py` runs eight checks; each maps to a claim in
+this document. Any check that raises a contract/pin violation becomes a `FAIL` result with
+its message (and a JSON report when `--json` is given), never an unhandled traceback.
 
 | Check | Claim it proves |
 |---|---|
 | `vendored-contract` | The vendored `issue-task/v1` tree is exactly the lock: 13 files, no extra/missing file, every SHA-256, the pinned `SHA256SUMS` digest and the version declared by `PROTOCOL.md`. |
 | `pin-consistency` | `verify_vendored.py`, `VENDORED.md`, `tools.lock.toml` and `tools/upstream-sync/tests/test_contract.py` all name the same authority commit and manifest digest as the lock. A pin edited in one place cannot pass. |
+| `observed-state` | The recorded observations are the ones the probes found: the planned-workflow citation comes from the authority `README.md` milestone table, AgentLoop's licence is recorded as MIT **scoped to the vendored contract only** (no repository-level licence), and both observed heads are full 40-hex commits. |
 | `reviewed-revendor` | Five negative cases are rejected: a hand-edited vendored byte, an extra file, an authority-commit bump without new bytes, a contract-version bump, and a `SHA256SUMS` digest bump. Each rejection names the reviewed re-vendor requirement. |
-| `action-pins` | Every `uses:` in `.github/workflows/` is a full 40-hex action SHA recorded in `tools.lock.toml`. Any reusable-workflow reference is rejected while no authority publishes one — installing a caller is a reviewed change, not a pin edit. No reference may name `Shawlaw/UpstreamSync` or `Shawlaw/AgentLoop` today. |
+| `action-pins` | Every `uses:` in `.github/workflows/` is a full 40-hex action SHA recorded in `tools.lock.toml`. A reusable-workflow reference is accepted only when it is the exact reviewed lock entry (none is published today), so installing a caller is a reviewed change, not a pin edit. No reference may name `Shawlaw/UpstreamSync` or `Shawlaw/AgentLoop` today. |
 | `version-compatibility` | The contract version is stable (`1.0.0`), the compatibility policy is recorded, `PROTOCOL.md` declares the frozen version and the new-major rule, and `VENDORED.md` states the reviewed re-vendor rule. |
-| `caller-blocked` | Both caller contracts evaluate to `BLOCKED_DEPENDENCY` with the recorded missing artifacts and a specific unblock condition, and no caller workflow file is installed. |
-| `docs` | This document still names both authorities, the observed heads, the pinned contract commit, and the blocked/install/owner/permissions/compatibility facts. |
+| `caller-blocked` | Both caller contracts evaluate to `BLOCKED_DEPENDENCY` with the recorded missing artifacts and a specific unblock condition, and no caller workflow file is installed. Once the lock records a reviewed published workflow plus `install_authorization`, the same check requires the installed caller and accepts the READY state instead. |
+| `docs` | This document still names both authorities, the observed heads, the pinned contract commit, the licence scope, `install_authorization`, and the blocked/install/owner/permissions/compatibility facts. |
 
 ### Versioning and compatibility policy
 
@@ -157,7 +173,7 @@ enabled.
 | `BD-UPSTREAMSYNC-REUSABLE-WORKFLOW` | `workflow_call` reusable caller workflow (planned `.github/workflows/watch.yml`) | `gh api repos/Shawlaw/UpstreamSync/contents/.github/workflows --jq .[].name` + fetch each file and search `workflow_call` | UpstreamSync merges a `workflow_call` workflow on `main` (v1.0.0 / U07) **at a full 40-hex commit SHA** with `docs/workflow.md` describing inputs/outputs/permissions. Then resolve the SHA, add a `[reusable_workflows]` pin and install the caller. |
 | `BD-UPSTREAMSYNC-PUBLISHED-CLI` | published CLI artifact (v0.2.0+: `scan --apply`, ledger, issue writer) plus a tag/release | `gh release list -R Shawlaw/UpstreamSync`; `gh api repos/Shawlaw/UpstreamSync/tags` | A release exists whose resolved commit implements the write path (U05 ledger + U06 issue writer merged). Resolve tag → SHA, re-vendor if contract bytes changed, record tag + SHA + artifact hash. |
 | `BD-OWNER-ENABLES-ACTIONS` | Actions enabled on `Shawlaw/CamDeck` with a read-only default token | `gh api repos/Shawlaw/CamDeck/actions/permissions` | Owner follows `docs/ci/README.md` §8 and opens the enablement PR. Until then no caller can run on GitHub; local reproduction is the only executable evidence. |
-| `BD-AGENTLOOP-REUSABLE-WORKFLOW` | AgentLoop `workflow_call` reusable workflow **and** an explicit license | fetch AgentLoop `.github/workflows/*` and search `workflow_call`; `gh api repos/Shawlaw/AgentLoop --jq .license` | AgentLoop publishes a `workflow_call` workflow at a full SHA with a documented input/output contract **and** adds a licence file the owner approves; only then is a caller installed. |
+| `BD-AGENTLOOP-REUSABLE-WORKFLOW` | AgentLoop `workflow_call` reusable workflow **and** a repository-level licence/usage decision | fetch AgentLoop `.github/workflows/*` and search `workflow_call`; `gh api repos/Shawlaw/AgentLoop --jq .license`; recursive tree walk for `LICENSE`/`COPYING` | AgentLoop publishes a `workflow_call` workflow at a full SHA with a documented input/output contract **and** the owner explicitly approves a licence/usage decision for AgentLoop's own source and workflow. Its `contracts/issue-task/LICENSE` (MIT, byte-identical to UpstreamSync's) covers only the vendored contract; the repo API reports `license: null` because there is no repository-level licence. |
 | `BD-REAL-SANDBOX-LOOP-EVIDENCE` | owner-authorized private sandbox repository and a real issue-task loop run (E04–E11) | n/a — requires owner access, not a probe | Owner supplies an isolated private sandbox repo, authorizes Actions and live execution (`execution_owner` is `disabled` today), then a dry run is followed by one controlled real task whose run/issue/task-id evidence is recorded. |
 
 The consumer never upgrades a `BLOCKED_DEPENDENCY` to a pass: `contract_consumer.py` prints
@@ -180,13 +196,32 @@ render a caller without a full 40-hex SHA.
    `docs/workflow.md` interface matches the caller contract in `tools/cross-repo/callers.py`.
 2. The SHA is resolved and recorded in `tools.lock.toml` `[reusable_workflows]` **before**
    first use; the `uses:` line names the SHA, and the tag appears only as a comment.
-3. **Tooling extension required by the install PR** (recorded now so the plan is actionable):
-   `scripts/ci/validate_workflows.py` rejects unknown workflow files and the `schedule`
-   trigger must move from "forbidden" to the reviewed allowlist for the watch caller;
-   `scripts/ci/verify_action_pins.py` currently understands only `owner/repo@sha` action
-   refs and must learn the `owner/repo/.github/workflows/x.yml@sha` reusable-workflow form
-   and validate it against `[reusable_workflows]`. Both are small, testable changes and are
-   deliberately **not** made while no authority publishes a reusable workflow.
+3. **Every code change the install PR must contain** (the policy tooling already exists for
+   each item; the install PR adds the pinned workflow entry, not a new mechanism):
+   - `tools/cross-repo/authority-lock.json`: add the authority workflow to
+     `authorities.<key>.workflows` with `workflow_call: true`, set
+     `authorities.<key>.reusable_workflow` `{path, sha, workflow_call: true,
+     reviewed_at_utc, reviewed_by}`, and add a matching `install_authorization` entry
+     (`caller`, `authority_repository`, `reusable_workflow_path`, `owner_authorized: true`,
+     `authorized_at_utc`). `authority_lock.load_lock` accepts a published workflow **only**
+     with that owner authorization recorded (otherwise the lock is rejected).
+   - `tools.lock.toml`: record the same `owner/repo/.github/workflows/x.yml@<sha>` key in
+     `[reusable_workflows]`; both validators fail if a referenced workflow is not pinned
+     there or if a pin is unused.
+   - `scripts/ci/validate_workflows.py`: add the workflow file to `WORKFLOW_ALLOWLIST` and
+     its job id to `REQUIRED_JOBS`; the reusable-job shape is already enforced (no
+     `runs-on`/`steps`/`timeout-minutes`, keys limited to
+     `name/uses/with/secrets/permissions/needs/if/concurrency/strategy`); `issues: write`
+     is already allowed **only** in a workflow that calls a pinned reusable workflow; the
+     `schedule` trigger is already allowed only in such a caller (the cron itself is part of
+     the review).
+   - `scripts/ci/verify_action_pins.py`: already accepts the reusable-workflow form and
+     verifies it against `[reusable_workflows]`; the install PR re-runs it and records the
+     transformed tag as the lock comment.
+   - `tools/cross-repo/integration_policy.py`: no code change; it flips the caller from
+     `BLOCKED_DEPENDENCY` to `READY_FOR_OWNER_AUTHORIZATION` **only** when the lock records
+     the published workflow and the installed caller references exactly that repo/path/SHA
+     (covered by `test_c61` in `tools/cross-repo/tests/test_integration_policy.py`).
 4. Owner enables Actions (`docs/ci/README.md` §8) and the install PR is reviewed by an
    independent reviewer who names base/head SHAs (`AGENTS.md`).
 
@@ -198,7 +233,7 @@ name: upstream-sync-watch
 on:
   workflow_dispatch: {}          # dry runs and re-runs after QUOTA_WAIT
   schedule:
-    - cron: "17 */6 * * *"       # 4/day; requires the reviewed trigger-policy change
+    - cron: "17 */6 * * *"       # 4/day; allowed only in a pinned reusable-workflow caller
 permissions:
   contents: read                 # read the pinned caller + contract only
   issues: write                  # the only write scope the consumer needs
@@ -250,16 +285,20 @@ jobs:
 Requirements: dispatch-only until a sandbox dry run passes (`workflow_dispatch` inputs are
 passed through `env:`/`with:`, never interpolated into shell text); no `secrets`;
 authorization is verified from the issue author/run id/task id, never from issue text; the
-verdict is bound to base/head SHAs; merges need explicit owner approval. AgentLoop's missing
-license must be resolved before its workflow is consumed.
+verdict is bound to base/head SHAs; merges need explicit owner approval. AgentLoop's
+`contracts/issue-task/LICENSE` is MIT but covers only the vendored contract; its own
+source/workflow has no repository-level licence, so the owner must approve a licence/usage
+decision before its workflow is consumed.
 
 ### 5.4 Enable → verify → rollback
 
-1. Pin the authority SHA in `tools.lock.toml`, run
-   `python tools/cross-repo/integration_policy.py` and
-   `python scripts/ci/verify_action_pins.py --workflows-only` (both must pass).
+1. Pin the authority SHA in `tools.lock.toml` `[reusable_workflows]` and record the reviewed
+   workflow + `install_authorization` in `tools/cross-repo/authority-lock.json`; run
+   `python tools/cross-repo/integration_policy.py`,
+   `python tools/cross-repo/callers.py` and `python scripts/ci/verify_action_pins.py
+   --workflows-only` (all must pass).
 2. Open the install PR; the independent reviewer checks the SHA, permissions, triggers and
-   the absence of `secrets`/write scopes.
+   the absence of `secrets`/unreviewed write scopes.
 3. After merge and owner authorization: dispatch with `dry-run: true` against the
    owner-authorized sandbox repository (E11), record run id, issue numbers, task ids, and
    prove re-running creates no duplicate.

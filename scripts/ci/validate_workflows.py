@@ -60,6 +60,31 @@ USES_LINE_RE = re.compile(
     r"^\s*(?:-\s*)?uses:\s*(?P<ref>[^\s#\"']+)\s*(?:#\s*(?P<comment>\S+))?\s*$", re.M
 )
 PINNED_REF_RE = re.compile(r"^(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@(?P<sha>[0-9a-f]{40})$")
+# Reusable-workflow reference: owner/repo/.github/workflows/<name>.yml@<40-hex commit>.
+# C13 teaches the validator this form (and the reviewed `issues: write` allowance plus the
+# reusable-job shape) so the install PR can add a caller without weakening the action rules.
+REUSABLE_REF_RE = re.compile(
+    r"^(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?P<path>[^@\s]+\.ya?ml)@(?P<sha>[0-9a-f]{40})$"
+)
+REUSABLE_JOB_KEYS = {
+    "name",
+    "uses",
+    "with",
+    "secrets",
+    "permissions",
+    "needs",
+    "if",
+    "concurrency",
+    "strategy",
+}
+REUSABLE_JOB_FORBIDDEN = {"runs-on", "steps", "timeout-minutes"}
+# Unanchored detection of a reusable-workflow reference anywhere in the workflow text.
+REUSABLE_REF_SEARCH = re.compile(
+    r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[^@\s]+\.ya?ml@[0-9a-f]{40}"
+)
+# The only non-read permission a reviewed caller may need: creating/updating issues with the
+# issue-task protocol. It is allowed solely in a workflow that calls a pinned reusable one.
+ALLOWED_WRITE_PERMISSION = {"issues": "write"}
 SECRETS_RE = re.compile(r"\$\{\{\s*secrets\.")
 FORBIDDEN_TRIGGERS = {
     "pull_request_target",
@@ -141,6 +166,24 @@ def load_lock_pins(path: Path = LOCK_FILE) -> dict[str, str]:
     return pins
 
 
+def load_workflow_pins(path: Path = LOCK_FILE) -> dict[str, str]:
+    """Reusable workflows this repository may call (empty until an authority publishes one)."""
+    with path.open("rb") as handle:
+        data = tomllib.load(handle)
+    table = data.get("reusable_workflows") or {}
+    if not isinstance(table, dict):
+        raise SystemExit(f"{path}: [reusable_workflows] must be a table")
+    pins: dict[str, str] = {}
+    for key, tag in table.items():
+        if REUSABLE_REF_RE.match(str(key)) is None:
+            raise SystemExit(
+                f"{path}: reusable workflow {key!r} is not "
+                "'owner/repo/.github/workflows/name.yml@<40-hex sha>'"
+            )
+        pins[str(key)] = str(tag)
+    return pins
+
+
 def as_mapping(value: Any, where: str, problems: list[str]) -> dict[str, Any]:
     if not isinstance(value, dict):
         problems.append(f"{where}: expected a mapping")
@@ -180,31 +223,59 @@ def steps_text(job: dict[str, Any]) -> str:
 
 
 def check_actions(
-    uses_entries: list[dict[str, str]], pins: dict[str, str], problems: list[str]
+    uses_entries: list[dict[str, str]],
+    pins: dict[str, str],
+    workflow_pins: dict[str, str],
+    problems: list[str],
 ) -> None:
-    referenced: set[str] = set()
+    referenced_actions: set[str] = set()
+    referenced_workflows: set[str] = set()
     for entry in uses_entries:
         where = f"{entry['file']}:{entry['line']}"
         match = PINNED_REF_RE.match(entry["ref"])
-        if not match:
-            problems.append(
-                f"{where}: uses {entry['ref']!r} is not pinned to a full 40-hex commit SHA"
-            )
+        workflow_match = REUSABLE_REF_RE.match(entry["ref"])
+        if match:
+            key = entry["ref"]
+            if key not in pins:
+                problems.append(f"{where}: {key} is not recorded in tools.lock.toml")
+                continue
+            referenced_actions.add(key)
+            comment = entry.get("comment") or ""
+            if comment != pins[key]:
+                problems.append(
+                    f"{where}: comment {comment!r} does not match the locked tag {pins[key]!r}"
+                )
             continue
-        key = entry["ref"]
-        if key not in pins:
-            problems.append(f"{where}: {key} is not recorded in tools.lock.toml")
+        if workflow_match:
+            key = entry["ref"]
+            if key not in workflow_pins:
+                problems.append(
+                    f"{where}: reusable workflow {key!r} is not recorded in "
+                    "tools.lock.toml [reusable_workflows]"
+                )
+                continue
+            referenced_workflows.add(key)
+            comment = entry.get("comment") or ""
+            if comment != workflow_pins[key]:
+                problems.append(
+                    f"{where}: comment {comment!r} does not match the locked workflow tag "
+                    f"{workflow_pins[key]!r}"
+                )
             continue
-        referenced.add(key)
-        comment = entry.get("comment") or ""
-        if comment != pins[key]:
-            problems.append(
-                f"{where}: comment {comment!r} does not match the locked tag {pins[key]!r}"
-            )
-    stale = sorted(set(pins) - referenced)
-    if stale:
         problems.append(
-            "tools.lock.toml pins not referenced by any workflow: " + ", ".join(stale)
+            f"{where}: uses {entry['ref']!r} is neither a full 40-hex action pin nor a "
+            "pinned reusable workflow reference"
+        )
+    stale_actions = sorted(set(pins) - referenced_actions)
+    if stale_actions:
+        problems.append(
+            "tools.lock.toml action pins not referenced by any workflow: " + ", ".join(stale_actions)
+        )
+    stale_workflows = sorted(set(workflow_pins) - referenced_workflows)
+    if stale_workflows:
+        problems.append(
+            "tools.lock.toml reusable-workflow pins not referenced by any workflow: "
+            + ", ".join(stale_workflows)
         )
 
 
@@ -213,6 +284,7 @@ def check_workflow(
     text: str,
     workflow: dict[str, Any],
     pins: dict[str, str],
+    workflow_pins: dict[str, str],
     problems: list[str],
 ) -> dict[str, Any]:
     where = name
@@ -220,10 +292,18 @@ def check_workflow(
         del problem_any_secrets
         problems.append(f"{where}: references the `secrets` context (PR jobs must be secret-free)")
 
+    # A caller workflow is a thin `uses:` of a pinned reusable workflow; only such a workflow
+    # may request the reviewed `issues: write` scope (it creates contract issue tasks).
+    has_reusable = bool(REUSABLE_REF_SEARCH.search(text))
+
     triggers = trigger_map(workflow)
     if not triggers:
         problems.append(f"{where}: no trigger defined")
     for trigger in triggers:
+        if trigger == "schedule" and has_reusable:
+            # A scheduled caller is allowed only as a thin wrapper around a pinned reusable
+            # workflow (the schedule itself is still reviewed as part of the install PR).
+            continue
         if trigger in FORBIDDEN_TRIGGERS:
             problems.append(f"{where}: forbidden trigger {trigger!r}")
         elif trigger not in ALLOWED_TRIGGERS:
@@ -243,7 +323,11 @@ def check_workflow(
     if permissions.get("contents") != "read":
         problems.append(f"{where}: permissions.contents must be 'read'")
     for scope, value in permissions.items():
-        if scope != "contents" and value not in ("read", "none"):
+        if scope == "contents":
+            continue
+        if has_reusable and ALLOWED_WRITE_PERMISSION.get(scope) == value:
+            continue
+        if value not in ("read", "none"):
             problems.append(f"{where}: permission {scope}: {value!r} is not read-only")
     if not permissions:
         problems.append(f"{where}: missing workflow-level permissions block")
@@ -274,6 +358,50 @@ def check_workflow(
     summary: dict[str, Any] = {"jobs": {}, "actions": []}
     for job_id, job in jobs.items():
         job = as_mapping(job, f"{where}: jobs.{job_id}", problems)
+        reusable_uses = job.get("uses")
+        if reusable_uses:
+            # Reusable-workflow calling job: GitHub forbids runs-on/steps/timeout-minutes here
+            # and the authority workflow owns the runner. Everything else stays read-only.
+            ref = str(reusable_uses)
+            if REUSABLE_REF_RE.match(ref) is None:
+                problems.append(
+                    f"{where}: jobs.{job_id}: uses {ref!r} is not a full 40-hex reusable-workflow pin"
+                )
+            elif ref not in workflow_pins:
+                problems.append(
+                    f"{where}: jobs.{job_id}: {ref!r} is not recorded in "
+                    "tools.lock.toml [reusable_workflows]"
+                )
+            forbidden = sorted(REUSABLE_JOB_FORBIDDEN & set(job))
+            if forbidden:
+                problems.append(
+                    f"{where}: jobs.{job_id}: a reusable-workflow job may not set "
+                    + ", ".join(forbidden)
+                )
+            unknown_keys = sorted(set(job) - REUSABLE_JOB_KEYS)
+            if unknown_keys:
+                problems.append(
+                    f"{where}: jobs.{job_id}: unreviewed key(s) on a reusable-workflow job: "
+                    + ", ".join(unknown_keys)
+                )
+            job_permissions = as_mapping(
+                job.get("permissions") or {}, f"{where}: jobs.{job_id}.permissions", problems
+            )
+            for scope, value in job_permissions.items():
+                if scope == "contents" and value == "read":
+                    continue
+                if ALLOWED_WRITE_PERMISSION.get(scope) == value:
+                    continue
+                if value not in ("read", "none"):
+                    problems.append(
+                        f"{where}: jobs.{job_id}: permission {scope}: {value!r} is not allowed"
+                    )
+            summary["jobs"][job_id] = {
+                "runs_on": "reusable-workflow",
+                "timeout_minutes": None,
+                "steps": 0,
+            }
+            continue
         runs_on = job.get("runs-on")
         if not runs_on:
             problems.append(f"{where}: jobs.{job_id}: missing runs-on")
@@ -361,6 +489,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         pins = load_lock_pins(args.lock)
+        workflow_pins = load_workflow_pins(args.lock)
     except (OSError, SystemExit) as exc:
         print(f"FAIL {exc}", file=sys.stderr)
         return 2
@@ -396,9 +525,9 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if not workflow.get("name"):
             problems.append(f"{path.name}: missing workflow name")
-        summary[path.name] = check_workflow(path.name, text, workflow, pins, problems)
+        summary[path.name] = check_workflow(path.name, text, workflow, pins, workflow_pins, problems)
 
-    check_actions(uses_entries, pins, problems)
+    check_actions(uses_entries, pins, workflow_pins, problems)
 
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
@@ -408,6 +537,7 @@ def main(argv: list[str] | None = None) -> int:
                     "schema": "camdeck.ci.workflow-policy/v1",
                     "workflows": summary,
                     "pins": pins,
+                    "reusable_workflow_pins": workflow_pins,
                     "uses": uses_entries,
                     "problems": problems,
                     "ok": not problems,
@@ -424,12 +554,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FAIL {problem}", file=sys.stderr)
         print(f"\nRESULT FAIL: {len(problems)} workflow policy problem(s)", file=sys.stderr)
         return 1
-    total_steps = sum(job["steps"] for wf in summary.values() for job in wf["jobs"].values())
+    total_steps = sum(job["steps"] or 0 for wf in summary.values() for job in wf["jobs"].values())
     print(
         f"RESULT PASS: {len(summary)} workflows, "
         f"{sum(len(wf['jobs']) for wf in summary.values())} jobs, "
         f"{total_steps} steps, {len(uses_entries)} pinned action references, "
-        f"{len(pins)} pins in tools.lock.toml"
+        f"{len(pins)} pins in tools.lock.toml, {len(workflow_pins)} reusable-workflow pins"
     )
     return 0
 

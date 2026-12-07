@@ -298,10 +298,10 @@ on 2026-12-07 in worktree `task/c11-ci` at reviewed base commit
 | Job | Command | Exit | Note |
 |---|---|---|---|
 | `policy` | `check_tool_pins.py --tool python` | 0 | `expected 3.14, found 3.14` |
-| `policy` | `python scripts/ci/validate_workflows.py` | 0 | `RESULT PASS: 3 workflows, 11 jobs, 80 steps, 28 pinned action references, 6 pins` |
+| `policy` | `python scripts/ci/validate_workflows.py` | 0 | `RESULT PASS: 3 workflows, 11 jobs, 83 steps, 28 pinned action references, 6 pins in tools.lock.toml, 0 reusable-workflow pins` |
 | `policy` | `python scripts/ci/verify_action_pins.py --workflows-only` | 0 | lock ↔ workflow consistency (offline) |
 | `policy` | `python scripts/ci/verify_action_pins.py` | 0 | `RESULT PASS: 6 action pins independently verified against their tags` |
-| `policy` | `python -m unittest discover -s scripts/ci/tests` | 0 | 7 tests, `OK` (includes the C11-R01 pin-comparison regression) |
+| `policy` | `python -m unittest discover -s scripts/ci/tests` | 0 | 12 tests, `OK` (includes the C11-R01 pin-comparison regression and the C13 reusable-workflow caller tests) |
 | `rust` | `check_tool_pins.py --tool rust` | 0 | `expected 1.95.0, found 1.95.0` |
 | `rust` | `cargo fmt --all --check` | 0 | green since the integrator commit (see history note) |
 | `rust` | `cargo clippy --workspace --all-targets -- -D warnings` | 0 | green since the integrator commit (checks were **not** loosened) |
@@ -310,8 +310,8 @@ on 2026-12-07 in worktree `task/c11-ci` at reviewed base commit
 | `contract` | `python contracts/issue-task/verify_vendored.py` | 0 | 13 files, `SHA256SUMS` pinned digest, byte-identical to task-pack copy |
 | `contract` | `python contracts/issue-task/v1/verify_contract.py` | 0 | `contract hashes, fixtures and task_id OK` |
 | `contract` | `python tools/cross-repo/contract_consumer.py` | 0 | `RESULT PASS: vendored contract matches the pinned authority lock`; the authority CLI reports `BLOCKED_DEPENDENCY` where no published CLI exists (C13) |
-| `contract` | `python tools/cross-repo/integration_policy.py` | 0 | `RESULT PASS: 7 cross-repo integration policy checks` |
-| `contract` | `python -m unittest discover -s tools/cross-repo/tests` | 0 | 42 tests, `OK` (C13) |
+| `contract` | `python tools/cross-repo/integration_policy.py` | 0 | `RESULT PASS: 8 cross-repo integration policy checks` |
+| `contract` | `python -m unittest discover -s tools/cross-repo/tests` | 0 | 50 tests, `OK` (C13) |
 | `upstream-sync` | `python -m unittest discover -s tools/upstream-sync/tests` | 0 | 109 tests, `OK` |
 | `web` | `check_tool_pins.py --tool node` | 0 | `expected 24.23.0, found 24.23.0` |
 | `web` | `npm ci` / `npm run typecheck` / `npm test` / `npm run build` | 0 | typecheck clean, 82 tests passed, `vite build` produced `dist/` |

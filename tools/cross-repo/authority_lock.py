@@ -144,13 +144,99 @@ def load_lock(path: Path = DEFAULT_LOCK) -> dict[str, Any]:
             _expect_str(workflow, "path", f"authorities.{key}.workflows")
             _expect_str(workflow, "sha256", f"authorities.{key}.workflows", HEX64)
             _require(
-                workflow.get("workflow_call") is False,
-                f"authorities.{key}.workflows[{workflow['path']}]: locking a reusable workflow "
-                "requires the caller wiring + reviewed install plan, not a lock edit alone",
+                isinstance(workflow.get("workflow_call"), bool),
+                f"authorities.{key}.workflows[{workflow['path']}].workflow_call must be a boolean",
             )
+        reusable = entry.get("reusable_workflow")
+        if reusable is None:
+            _require(
+                all(workflow.get("workflow_call") is False for workflow in workflows),
+                f"authorities.{key}.workflows: an entry claims workflow_call=true but "
+                "authorities.<key>.reusable_workflow is null",
+            )
+        else:
+            # A published reusable workflow may only be recorded by the reviewed install PR,
+            # which must also record the owner authorization for exactly that caller/workflow.
+            _require(isinstance(reusable, dict), f"authorities.{key}.reusable_workflow must be an object")
+            for field_name in ("path", "sha", "reviewed_at_utc", "reviewed_by"):
+                _expect_str(reusable, field_name, f"authorities.{key}.reusable_workflow")
+            _require(
+                HEX40.match(reusable["sha"]) is not None,
+                f"authorities.{key}.reusable_workflow.sha must be a full 40-hex commit SHA",
+            )
+            _require(
+                reusable.get("workflow_call") is True,
+                f"authorities.{key}.reusable_workflow.workflow_call must be true",
+            )
+            matches = [workflow for workflow in workflows if workflow["path"] == reusable["path"]]
+            _require(
+                len(matches) == 1 and matches[0]["workflow_call"] is True,
+                f"authorities.{key}.reusable_workflow.path {reusable['path']!r} is not a "
+                "workflow_call workflow at the observed head",
+            )
+            authorizations = lock.get("install_authorization")
+            _require(
+                isinstance(authorizations, list)
+                and any(
+                    isinstance(item, dict)
+                    and item.get("owner_authorized") is True
+                    and item.get("reusable_workflow_path") == reusable["path"]
+                    and item.get("authority_repository") == entry["repository"]
+                    for item in authorizations
+                ),
+                f"authorities.{key}.reusable_workflow needs a matching install_authorization "
+                "entry (owner_authorized=true) recorded by the same reviewed install PR",
+            )
+    authorizations = lock.get("install_authorization")
+    _require(isinstance(authorizations, list), "lock.install_authorization must be a list")
+    for item in authorizations:
+        _require(isinstance(item, dict), "install_authorization entries must be objects")
+        for field_name in ("caller", "authority_repository", "reusable_workflow_path", "authorized_at_utc"):
+            _expect_str(item, field_name, "install_authorization")
         _require(
-            entry.get("reusable_workflow") is None,
-            f"authorities.{key}.reusable_workflow must be null while no workflow_call exists",
+            item.get("owner_authorized") is True,
+            "install_authorization entries must record owner_authorized=true",
+        )
+    if "agentloop" in authorities:
+        agentloop = authorities["agentloop"]
+        _require(
+            isinstance(agentloop.get("license_file_present"), bool),
+            "authorities.agentloop.license_file_present must be a boolean",
+        )
+        _require(
+            isinstance(agentloop.get("repository_level_license_file_present"), bool),
+            "authorities.agentloop.repository_level_license_file_present must be a boolean",
+        )
+        _expect_str(agentloop, "license_scope", "authorities.agentloop")
+        license_files = agentloop.get("license_files")
+        _require(
+            isinstance(license_files, list),
+            "authorities.agentloop.license_files must be a list (tree enumeration, may be empty)",
+        )
+        for item in license_files:
+            _require(isinstance(item, dict), "authorities.agentloop.license_files entries must be objects")
+            _expect_str(item, "path", "authorities.agentloop.license_files")
+            _expect_str(item, "sha256", "authorities.agentloop.license_files", HEX64)
+            _require(
+                isinstance(item.get("repository_level"), bool),
+                "authorities.agentloop.license_files[].repository_level must be a boolean",
+            )
+            _require(
+                item["repository_level"] == ("/" not in item["path"]),
+                f"authorities.agentloop.license_files[{item['path']}]: repository_level disagrees with the path",
+            )
+        expected_scope = (
+            "repository"
+            if any(item.get("repository_level") is True for item in license_files)
+            else ("vendored-contract-only" if license_files else "none")
+        )
+        _require(
+            agentloop["license_scope"] == expected_scope,
+            f"authorities.agentloop.license_scope is {agentloop['license_scope']!r}, expected {expected_scope!r}",
+        )
+        _require(
+            agentloop["license_file_present"] == bool(license_files),
+            "authorities.agentloop.license_file_present disagrees with license_files",
         )
     blocked = lock.get("blocked_dependencies")
     _require(isinstance(blocked, list) and blocked, "lock.blocked_dependencies must be a non-empty list")
@@ -315,14 +401,27 @@ def head_commit(path: Path) -> str | None:
 
 
 def verify_authority_checkout(lock: dict[str, Any], path: Path) -> dict[str, Any]:
-    """Verify a pinned authority clone: HEAD must be the locked commit, bytes must match."""
-    contract_dir = path / "contracts" / "issue-task" / "v1"
-    head = head_commit(path)
-    if head is not None and head != lock["contract"]["authority_commit"]:
+    """Verify a pinned authority clone: it must be a git checkout at the locked commit.
+
+    A plain directory whose bytes happen to match cannot prove *which* authority commit it
+    came from, so it is refused rather than accepted on bytes alone.
+    """
+    pinned = lock["contract"]["authority_commit"]
+    if not (path / ".git").exists():
         raise ContractViolation(
-            f"{path}: HEAD {head} != pinned authority commit {lock['contract']['authority_commit']}; "
+            f"{path}: not a git checkout; the pinned authority commit {pinned} cannot be proven "
+            "from bytes alone. Clone Shawlaw/UpstreamSync and check out the pinned commit, or "
+            "omit --authority (the committed lock is the offline source of truth)."
+        )
+    head = head_commit(path)
+    if head is None:
+        raise ContractViolation(f"{path}: git checkout has no resolvable HEAD")
+    if head != pinned:
+        raise ContractViolation(
+            f"{path}: HEAD {head} != pinned authority commit {pinned}; "
             "check out the pinned commit before comparing bytes"
         )
+    contract_dir = path / "contracts" / "issue-task" / "v1"
     return {"path": str(path), "head": head, **compare_authority_tree(lock, contract_dir)}
 
 

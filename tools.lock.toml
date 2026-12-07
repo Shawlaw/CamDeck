@@ -136,8 +136,9 @@ agentloop_caller_status = "BLOCKED_DEPENDENCY: no workflow_call reusable workflo
 
 # Reusable workflows this repository is allowed to call, once the authorities publish them.
 # Format: "owner/repo/path/to/workflow.yml@<40-hex commit sha>" = "<tag or milestone>".
-# This table stays EMPTY until an authority publishes a `workflow_call` workflow and the
-# install PR (see docs/integration/cross-repo.md) teaches scripts/ci/validate_workflows.py
-# and scripts/ci/verify_action_pins.py about reusable-workflow references. No workflow may
-# reference an entry that is not listed here.
+# This table stays EMPTY until an authority publishes a `workflow_call` workflow. The
+# install PR (docs/integration/cross-repo.md §5.1) records the pinned workflow here and in
+# tools/cross-repo/authority-lock.json (with an owner `install_authorization` entry);
+# scripts/ci/validate_workflows.py and scripts/ci/verify_action_pins.py already validate
+# this form, and no workflow may reference an entry that is not listed here.
 [reusable_workflows]

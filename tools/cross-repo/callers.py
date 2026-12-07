@@ -142,8 +142,10 @@ CALLERS: tuple[CallerSpec, ...] = (
         extra_preconditions=(
             "AgentLoop must publish a `workflow_call` reusable workflow with a documented "
             "input/output interface; its `tests.yml`/`contract.yml` are its own CI",
-            "AgentLoop has no LICENSE file at the observed head: consuming its workflow/code "
-            "needs an explicit license before the caller is installed",
+            "AgentLoop ships an MIT LICENSE only for the vendored contract "
+            "(`contracts/issue-task/LICENSE`, byte-identical to UpstreamSync's); its own "
+            "source/workflow has no repository-level licence, so the owner must approve a "
+            "licence/usage decision before its workflow is consumed",
         ),
     ),
 )
@@ -168,8 +170,11 @@ def evaluate(spec: CallerSpec, lock: dict[str, Any]) -> dict[str, Any]:
         missing.append("published workflow_call reusable workflow")
     if authority.get("reusable_workflow") is None:
         missing.append("locked reusable-workflow commit (full 40-hex SHA) in the authority lock")
-    if spec.authority_key == "agentloop" and not authority.get("license_file_present"):
-        missing.append("explicit license for the authority repository")
+    if spec.authority_key == "agentloop" and authority.get("repository_level_license_file_present") is not True:
+        missing.append(
+            "repository-level licence covering AgentLoop's own source/workflow "
+            "(only its vendored contract is MIT; the repo API reports license=null)"
+        )
     if spec.authority_key == "upstreamsync":
         revision = (lock["contract"].get("version") or "")
         if revision != spec.consumes_contract.split("@", 1)[-1]:
@@ -241,9 +246,25 @@ def install_plan(spec: CallerSpec, lock: dict[str, Any]) -> dict[str, Any]:
         "failure_semantics": list(spec.failure_semantics),
         "preconditions": [
             "authority publishes workflow_call at a full commit SHA",
-            "the resolved SHA is reviewed and recorded in tools.lock.toml before first use",
-            "scripts/ci/validate_workflows.py allowlist + scripts/ci/verify_action_pins.py support "
-            "the `owner/repo/.github/workflows/x.yml@<sha>` reusable-workflow reference",
+            "the resolved SHA is reviewed and recorded in tools.lock.toml [reusable_workflows] "
+            "before first use",
+            "the install PR records the reviewed workflow in "
+            "tools/cross-repo/authority-lock.json (authorities.<key>.reusable_workflow with "
+            "workflow_call=true) plus a matching install_authorization entry "
+            "(owner_authorized=true); authority_lock.load_lock rejects a published workflow "
+            "without that owner authorization",
+            "scripts/ci/validate_workflows.py is extended for this workflow in the same PR: the "
+            "file is added to the reviewed allowlist, a reusable `uses:` job is accepted (no "
+            "runs-on/steps/checkout/timeout-minutes; keys limited to "
+            "name/uses/with/secrets/permissions/needs/if/concurrency/strategy), the job id is "
+            "added to REQUIRED_JOBS where applicable, and the reviewed `issues: write` allowance "
+            "is limited to workflows containing a pinned reusable-workflow reference",
+            "scripts/ci/verify_action_pins.py is extended for the same PR: it must accept "
+            "`owner/repo/.github/workflows/x.yml@<sha>` references recorded in "
+            "tools.lock.toml [reusable_workflows] (not only `owner/repo@<sha>` actions)",
+            "tools/cross-repo/integration_policy.py accepts the READY caller only when the lock "
+            "records the published workflow and the installed caller workflow references that "
+            "exact repo/path/SHA",
             *spec.extra_preconditions,
         ],
         "owner_authorization": list(spec.owner_authorization),
@@ -258,22 +279,28 @@ def install_plan(spec: CallerSpec, lock: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def render_caller_yaml(spec: CallerSpec, sha: str) -> str:
+def render_caller_yaml(spec: CallerSpec, sha: str, authority_workflow_path: str | None = None) -> str:
     """Render the reviewed caller workflow for a *pinned* authority commit.
 
     Refuses anything that is not a full 40-hex commit: an unpinned caller is the exact
     failure mode this task is meant to prevent, and it is deliberately not renderable.
+    ``authority_workflow_path`` is required for an authority (AgentLoop) whose reusable
+    workflow path is only known after publication.
     """
     if HEX40.match(sha) is None:
         raise ValueError(
             f"{sha!r} is not a full 40-hex commit SHA; the caller must be pinned to an immutable commit"
         )
-    if not spec.planned_authority_workflows:
+    workflow_path = authority_workflow_path or (
+        spec.planned_authority_workflows[0] if spec.planned_authority_workflows else None
+    )
+    if not workflow_path:
         raise ValueError(
             f"{spec.caller_id}: the authority has not published a reusable workflow path yet; "
             "there is nothing to pin"
         )
-    workflow_path = spec.planned_authority_workflows[0]
+    if not workflow_path.endswith(".yml") and not workflow_path.endswith(".yaml"):
+        raise ValueError(f"{workflow_path!r} is not a workflow file")
     authority_repo = {
         "upstreamsync": "Shawlaw/UpstreamSync",
         "agentloop": "Shawlaw/AgentLoop",
@@ -310,6 +337,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", type=Path, default=None)
     parser.add_argument("--render", choices=[spec.caller_id for spec in CALLERS], default=None)
     parser.add_argument("--sha", default=None, help="full 40-hex authority commit for --render")
+    parser.add_argument(
+        "--workflow-path",
+        default=None,
+        help="authority reusable-workflow path for --render (required when it is only known after publication)",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -328,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
         try:
-            sys.stdout.write(render_caller_yaml(spec, args.sha))
+            sys.stdout.write(render_caller_yaml(spec, args.sha, args.workflow_path))
         except ValueError as exc:
             print(f"FAIL {exc}", file=sys.stderr)
             return 1

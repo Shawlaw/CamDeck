@@ -11,15 +11,31 @@
         "version": "1.0.0"
       },
       "default_branch": "main",
-      "license_file_present": false,
-      "license_spdx": null,
+      "license_file_present": true,
+      "license_files": [
+        {
+          "byte_identical_to_upstreamsync_license_at_pin": true,
+          "path": "contracts/issue-task/LICENSE",
+          "repository_level": false,
+          "scope": "vendored-contract-only",
+          "sha256": "d33ae3fcc8017c88b83e43a043eb4bb75808dcd9b3d9a7e6cfeb2ccc217a7a96",
+          "spdx": "MIT"
+        }
+      ],
+      "license_note": "the vendored contract carries an MIT LICENSE (byte-identical to UpstreamSync's LICENSE); AgentLoop's own source and workflows have no repository-level licence, so consuming its workflow needs an owner licensing decision",
+      "license_probed_at_utc": "2026-12-07T17:23:07Z",
+      "license_scope": "vendored-contract-only",
+      "license_spdx": "MIT",
       "live_execution_default": "disabled",
       "observed_at_utc": "2026-12-07T16:21:01Z",
       "observed_head": "f574b1fab681680708dd660de7021f5b2791a876",
       "observed_head_date_utc": "2026-12-07T10:46:27Z",
       "observed_head_subject": "Fail closed when test selection is empty or unresolvable (#3)",
       "releases": [],
+      "repo_api_license": null,
       "repository": "Shawlaw/AgentLoop",
+      "repository_level_license_file_present": false,
+      "repository_level_license_spdx": null,
       "reusable_workflow": null,
       "tags": [],
       "visibility": "public",
@@ -69,7 +85,7 @@
           ".github/workflows/watch.yml",
           ".github/workflows/scheduler-example.yml"
         ],
-        "source": "docs/architecture.md milestone table (U07) at the observed head"
+        "source": "README.md 'Status' milestone table (v1.0.0 = 'reusable workflow plus joint acceptance'); docs/architecture.md only has the U07 file-ownership row"
       },
       "published_cli": null,
       "releases": [],
@@ -115,10 +131,10 @@
     },
     {
       "id": "BD-AGENTLOOP-REUSABLE-WORKFLOW",
-      "issue": "tests.yml/contract.yml are AgentLoop's own CI (no workflow_call); repository has no LICENSE file",
+      "issue": "tests.yml/contract.yml are AgentLoop's own CI (no workflow_call); contracts/issue-task/LICENSE is MIT but no repository-level licence covers AgentLoop's source/workflow (repo API license=null)",
       "repository": "Shawlaw/AgentLoop",
-      "required_artifact": "workflow_call reusable caller workflow",
-      "unblock_condition": "AgentLoop publishes a workflow_call reusable workflow at a full 40-hex SHA with a documented input/output contract and an explicit license, and the owner authorizes the integration; only then is a caller installed"
+      "required_artifact": "workflow_call reusable caller workflow plus a repository-level licence decision",
+      "unblock_condition": "AgentLoop publishes a workflow_call reusable workflow at a full 40-hex SHA with a documented input/output contract, and the owner explicitly approves a licence/usage decision for AgentLoop's own source and workflow (only its vendored contract carries MIT today); then pin the SHA and install the caller"
     },
     {
       "id": "BD-REAL-SANDBOX-LOOP-EVIDENCE",
@@ -158,10 +174,16 @@
       "verdict.schema.json": "4e343679d11b36fc64c37cca19c604fc0d3dca7a69738643a296cc5a7da632d4",
       "verify_contract.py": "eacd06372a324db75f0389f323dc3d60f61329f979c99abbabc551a47c630f31"
     },
+    "license": {
+      "path": "LICENSE",
+      "sha256": "d33ae3fcc8017c88b83e43a043eb4bb75808dcd9b3d9a7e6cfeb2ccc217a7a96",
+      "spdx": "MIT"
+    },
     "protocol": "issue-task",
     "sha256sums_sha256": "bdaff671c15819434da84adce211ec20ffad945ab4de9ec4d433c95e3ec61240",
     "version": "1.0.0"
   },
+  "install_authorization": [],
   "lock_version": 1,
   "recorded_at_utc": "2026-12-07T16:21:01Z",
   "recorded_by": "C13 (task/c13-crossrepo)",

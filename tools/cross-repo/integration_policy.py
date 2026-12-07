@@ -80,23 +80,20 @@ def load_tools_lock_pins() -> dict[str, str]:
     return {str(key): str(value) for key, value in table.items()}
 
 
-def _read_workflows() -> dict[str, str]:
-    if not WORKFLOW_DIR.is_dir():
-        raise CheckFailure(f"{WORKFLOW_DIR}: workflow directory is missing")
-    return {
-        path.name: path.read_text(encoding="utf-8")
-        for path in sorted(WORKFLOW_DIR.glob("*.yml")) + sorted(WORKFLOW_DIR.glob("*.yaml"))
-    }
-
-
 # --------------------------------------------------------------------------- checks
-def check_vendored(lock: dict[str, Any]) -> dict[str, Any]:
-    report = authority_lock.verify_vendored(lock)
+def check_vendored(lock: dict[str, Any], contract_dir: Path | None = None) -> dict[str, Any]:
+    try:
+        report = authority_lock.verify_vendored(lock, contract_dir or authority_lock.DEFAULT_CONTRACT_DIR)
+    except authority_lock.ContractViolation as exc:
+        raise CheckFailure(str(exc)) from exc
     return {"status": "PASS", "detail": report}
 
 
 def check_pin_consistency(lock: dict[str, Any]) -> dict[str, Any]:
-    report = authority_lock.verify_pin_consistency(lock)
+    try:
+        report = authority_lock.verify_pin_consistency(lock)
+    except authority_lock.ContractViolation as exc:
+        raise CheckFailure(str(exc)) from exc
     tests_text = UPSTREAM_SYNC_TESTS.read_text(encoding="utf-8")
     for name in ("PINNED_AUTHORITY_COMMIT", "PINNED_SUMS_SHA256"):
         expected = lock["contract"]["authority_commit"] if name.endswith("COMMIT") else lock["contract"]["sha256sums_sha256"]
@@ -104,6 +101,46 @@ def check_pin_consistency(lock: dict[str, Any]) -> dict[str, Any]:
             raise CheckFailure(f"{UPSTREAM_SYNC_TESTS}: {name} does not equal the lock value {expected}")
     report["checked"].append(str(UPSTREAM_SYNC_TESTS.relative_to(REPO_ROOT)))
     return {"status": "PASS", "detail": report}
+
+
+def check_observed_state(lock: dict[str, Any]) -> dict[str, Any]:
+    """The recorded observed state must be the state the probes actually found (C13-R01/R05)."""
+    us = lock["authorities"]["upstreamsync"]
+    al = lock["authorities"]["agentloop"]
+    source = us.get("planned_reusable_workflow", {}).get("source", "")
+    if "README.md" not in source:
+        raise CheckFailure(
+            "authorities.upstreamsync.planned_reusable_workflow.source must cite the authority "
+            f"README.md milestone table (got {source!r})"
+        )
+    license_files = al.get("license_files") or []
+    vendored = [item for item in license_files if item["path"] == "contracts/issue-task/LICENSE"]
+    if not vendored:
+        raise CheckFailure("agentloop.license_files must include contracts/issue-task/LICENSE (MIT)")
+    if vendored[0]["spdx"] != "MIT" or vendored[0]["repository_level"] is not False:
+        raise CheckFailure("contracts/issue-task/LICENSE must be recorded as MIT, scope=vendored-contract-only")
+    if al.get("repository_level_license_file_present") is not False:
+        raise CheckFailure(
+            "agentloop.repository_level_license_file_present must be false (no repository licence) "
+            "while license_file_present reflects the vendored contract licence"
+        )
+    if al.get("license_file_present") is not True:
+        raise CheckFailure("agentloop.license_file_present must be true (the vendored contract ships a LICENSE)")
+    if al.get("license_scope") != "vendored-contract-only":
+        raise CheckFailure("agentloop.license_scope must be 'vendored-contract-only'")
+    for name, authority in (("upstreamsync", us), ("agentloop", al)):
+        if len(authority.get("observed_head", "")) != 40:
+            raise CheckFailure(f"authorities.{name}.observed_head is not a full 40-hex commit")
+    return {
+        "status": "PASS",
+        "detail": {
+            "planned_workflow_source": source,
+            "agentloop_license_scope": al["license_scope"],
+            "agentloop_license_files": [item["path"] for item in license_files],
+            "upstreamsync_head": us["observed_head"],
+            "agentloop_head": al["observed_head"],
+        },
+    }
 
 
 def check_reviewed_revendor(lock: dict[str, Any]) -> dict[str, Any]:
@@ -160,8 +197,14 @@ def check_reviewed_revendor(lock: dict[str, Any]) -> dict[str, Any]:
     return {"status": "PASS", "detail": evidence}
 
 
-def scan_uses(pins: dict[str, str], has_reusable: bool, workflows: dict[str, str]) -> dict[str, Any]:
+def scan_uses(
+    pins: dict[str, str],
+    has_reusable: bool,
+    workflows: dict[str, str],
+    allowed_workflow_refs: set[str] | None = None,
+) -> dict[str, Any]:
     """Pure `uses:` policy scan (no filesystem) so the rule itself is unit-testable."""
+    allowed_workflow_refs = allowed_workflow_refs or set()
     problems: list[str] = []
     seen: list[dict[str, str]] = []
     for name, text in workflows.items():
@@ -196,6 +239,11 @@ def scan_uses(pins: dict[str, str], has_reusable: bool, workflows: dict[str, str
                         f"{name}:{line}: {ref!r} is not an authority reusable workflow; only the two "
                         "reviewed authorities may be called"
                     )
+                elif ref not in allowed_workflow_refs:
+                    problems.append(
+                        f"{name}:{line}: {ref!r} is not the reviewed reusable workflow recorded in "
+                        "tools/cross-repo/authority-lock.json + tools.lock.toml [reusable_workflows]"
+                    )
             else:
                 problems.append(
                     f"{name}:{line}: {ref!r} is neither a full-SHA action nor a full-SHA reusable "
@@ -204,13 +252,32 @@ def scan_uses(pins: dict[str, str], has_reusable: bool, workflows: dict[str, str
     return {"problems": problems, "references": seen}
 
 
-def check_action_pins(lock: dict[str, Any]) -> dict[str, Any]:
+def _read_workflows(workflow_dir: Path | None = None) -> dict[str, str]:
+    directory = workflow_dir or WORKFLOW_DIR
+    if not directory.is_dir():
+        raise CheckFailure(f"{directory}: workflow directory is missing")
+    return {
+        path.name: path.read_text(encoding="utf-8")
+        for path in sorted(directory.glob("*.yml")) + sorted(directory.glob("*.yaml"))
+    }
+
+
+def _locked_workflow_refs(lock: dict[str, Any]) -> set[str]:
+    refs: set[str] = set()
+    for authority in lock["authorities"].values():
+        reusable = authority.get("reusable_workflow")
+        if reusable is not None:
+            refs.add(f"{authority['repository']}/{reusable['path']}@{reusable['sha']}")
+    return refs
+
+
+def check_action_pins(lock: dict[str, Any], workflow_dir: Path | None = None) -> dict[str, Any]:
     """Every `uses:` must be a full-SHA action in tools.lock.toml; authority refs are blocked."""
     pins = load_tools_lock_pins()
     has_reusable = any(
         authority["reusable_workflow"] is not None for authority in lock["authorities"].values()
     )
-    scan = scan_uses(pins, has_reusable, _read_workflows())
+    scan = scan_uses(pins, has_reusable, _read_workflows(workflow_dir), _locked_workflow_refs(lock))
     if scan["problems"]:
         raise CheckFailure("; ".join(scan["problems"]))
     return {"status": "PASS", "detail": {"references": scan["references"], "pins": len(pins)}}
@@ -249,35 +316,52 @@ def check_version_compatibility(lock: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def check_caller_blocked(lock: dict[str, Any]) -> dict[str, Any]:
-    installations = [spec.install_workflow_path for spec in callers.CALLERS]
-    installed = [name for name in _read_workflows() if f".github/workflows/{name}" in installations]
-    if installed:
-        raise CheckFailure(
-            "a caller workflow is installed while the authority reusable workflow is missing: "
-            + ", ".join(installed)
-        )
+def check_caller_blocked(lock: dict[str, Any], workflow_dir: Path | None = None) -> dict[str, Any]:
+    workflows = _read_workflows(workflow_dir)
     blocked_ids = {item["id"] for item in lock["blocked_dependencies"]}
     reports = []
     problems: list[str] = []
     for spec in callers.CALLERS:
         report = callers.evaluate(spec, lock)
+        workflow_name = spec.install_workflow_path.rsplit("/", 1)[-1]
+        installed_text = workflows.get(workflow_name)
         reports.append(
             {
                 "caller_id": report["caller_id"],
                 "status": report["status"],
                 "missing": report["missing"],
                 "blocked_dependency_ids": list(spec.blocked_dependency_ids),
+                "installed": installed_text is not None,
             }
         )
-        if report["status"] != "BLOCKED_DEPENDENCY":
-            problems.append(f"{report['caller_id']}: status {report['status']} without a published workflow")
-        for dependency_id in spec.blocked_dependency_ids:
-            if dependency_id not in blocked_ids:
-                problems.append(f"{report['caller_id']}: blocked dependency {dependency_id} is not in the lock")
-        for dependency in report["blocked_dependencies"]:
-            if len(dependency["unblock_condition"]) < 40:
-                problems.append(f"{dependency['id']}: unblock condition is not specific enough")
+        if report["status"] == "BLOCKED_DEPENDENCY":
+            if installed_text is not None:
+                problems.append(
+                    f"{report['caller_id']}: caller workflow {workflow_name} is installed while the "
+                    "authority reusable workflow is missing"
+                )
+            for dependency_id in spec.blocked_dependency_ids:
+                if dependency_id not in blocked_ids:
+                    problems.append(
+                        f"{report['caller_id']}: blocked dependency {dependency_id} is not in the lock"
+                    )
+            for dependency in report["blocked_dependencies"]:
+                if len(dependency["unblock_condition"]) < 40:
+                    problems.append(f"{dependency['id']}: unblock condition is not specific enough")
+        else:
+            # READY means the lock records the reviewed published workflow + owner authorization;
+            # then the installed caller must reference exactly that pinned reusable workflow.
+            if installed_text is None:
+                problems.append(
+                    f"{report['caller_id']}: status {report['status']} but {workflow_name} is not installed"
+                )
+                continue
+            locked_refs = _locked_workflow_refs(lock)
+            if not any(ref in installed_text for ref in locked_refs):
+                problems.append(
+                    f"{report['caller_id']}: installed caller does not reference the reviewed "
+                    f"reusable workflow ({sorted(locked_refs)})"
+                )
     if problems:
         raise CheckFailure("; ".join(problems))
     return {"status": "PASS", "detail": {"callers": reports}}
@@ -297,19 +381,23 @@ def check_docs(lock: dict[str, Any], doc_path: Path | None = None) -> dict[str, 
         "BLOCKED_DEPENDENCY",
         "workflow_call",
         "permissions",
+        "issues: write",
         "owner",
         "re-vendor",
         "compatibility",
+        "install_authorization",
+        "contracts/issue-task/LICENSE",
     ]
     missing = [token for token in required if token not in text]
     if missing:
-        raise CheckFailure(f"{DOC}: missing required content: {missing}")
+        raise CheckFailure(f"{doc}: missing required content: {missing}")
     return {"status": "PASS", "detail": {"path": str(doc), "tokens": len(required)}}
 
 
 CHECKS = (
     ("vendored-contract", check_vendored),
     ("pin-consistency", check_pin_consistency),
+    ("observed-state", check_observed_state),
     ("reviewed-revendor", check_reviewed_revendor),
     ("action-pins", check_action_pins),
     ("version-compatibility", check_version_compatibility),
@@ -318,13 +406,26 @@ CHECKS = (
 )
 
 
-def run_all(lock: dict[str, Any]) -> list[dict[str, Any]]:
+def run_all(
+    lock: dict[str, Any], contract_dir: Path | None = None, workflow_dir: Path | None = None
+) -> list[dict[str, Any]]:
+    """Run every check and return per-check results; never raise for a policy violation.
+
+    `authority_lock.ContractViolation` (a tampered contract or a stale pin) is a policy
+    failure like any other: it is converted to a FAIL result so the JSON report is still
+    written and the operator sees which check failed.
+    """
     results: list[dict[str, Any]] = []
     for name, check in CHECKS:
         try:
-            detail = check(lock)
+            if name == "vendored-contract":
+                detail = check(lock, contract_dir)  # type: ignore[call-arg]
+            elif name == "action-pins" or name == "caller-blocked":
+                detail = check(lock, workflow_dir)  # type: ignore[call-arg]
+            else:
+                detail = check(lock)
             results.append({"name": name, **detail})
-        except CheckFailure as exc:
+        except (CheckFailure, authority_lock.ContractViolation) as exc:
             results.append({"name": name, "status": "FAIL", "detail": str(exc)})
     return results
 
@@ -332,6 +433,8 @@ def run_all(lock: dict[str, Any]) -> list[dict[str, Any]]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Cross-repo integration policy checks")
     parser.add_argument("--lock", type=Path, default=authority_lock.DEFAULT_LOCK)
+    parser.add_argument("--contract-dir", type=Path, default=None, help="override the vendored contract tree")
+    parser.add_argument("--workflows", type=Path, default=None, help="override the workflow directory")
     parser.add_argument("--json", type=Path, default=None)
     args = parser.parse_args(argv)
     try:
@@ -340,7 +443,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL lock invalid: {exc}", file=sys.stderr)
         return 2
 
-    results = run_all(lock)
+    results = run_all(lock, contract_dir=args.contract_dir, workflow_dir=args.workflows)
     report = {"schema": SCHEMA, "checks": results, "ok": all(item["status"] == "PASS" for item in results)}
     if args.json is not None:
         args.json.parent.mkdir(parents=True, exist_ok=True)

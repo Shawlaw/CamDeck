@@ -112,9 +112,23 @@ class ActionPinTests(unittest.TestCase):
                     f"    uses: Shawlaw/AgentLoop/.github/workflows/task.yml@{SHA40}\n"
                 )
             },
+            allowed_workflow_refs={f"Shawlaw/AgentLoop/.github/workflows/task.yml@{SHA40}"},
         )
-        support.note("ASSERT an authority reusable workflow is accepted only once one is published")
+        support.note("ASSERT an authority reusable workflow is accepted only once it is the locked one")
         self.assertEqual(accepted_reusable["problems"], [])
+        unlocked_reusable = integration_policy.scan_uses(
+            pins,
+            has_reusable=True,
+            workflows={
+                "caller.yml": (
+                    "jobs:\n  a:\n"
+                    f"    uses: Shawlaw/AgentLoop/.github/workflows/task.yml@{SHA40}\n"
+                )
+            },
+            allowed_workflow_refs=set(),
+        )
+        support.note("ASSERT a reusable workflow that is not the reviewed lock entry is rejected")
+        self.assertTrue(unlocked_reusable["problems"])
         foreign = integration_policy.scan_uses(
             pins,
             has_reusable=True,
@@ -225,6 +239,109 @@ class BlockedDependencyTests(unittest.TestCase):
         support.note(f"ASSERT {len(ids)} blocked dependencies with concrete unblock conditions")
         self.assertEqual(len(ids), len(lock["blocked_dependencies"]))
         self.assertTrue(all(len(item["unblock_condition"]) > 40 for item in lock["blocked_dependencies"]))
+
+
+class PolicyFailureReportingTests(unittest.TestCase):
+    def test_c50_tampered_contract_fails_with_a_report_not_a_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            copy = support.copy_contract_to(root)
+            (copy / "PROTOCOL.md").write_text("tampered protocol\n", encoding="utf-8")
+            target = root / "policy.json"
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                exit_code = integration_policy.main(
+                    ["--contract-dir", str(copy), "--json", str(target)]
+                )
+            support.note(f"ASSERT tampered contract -> CLI exit {exit_code}, JSON report written")
+            self.assertEqual(exit_code, 1)
+            report = json.loads(target.read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+        names = {item["name"]: item for item in report["checks"]}
+        self.assertEqual(names["vendored-contract"]["status"], "FAIL")
+        self.assertIn("PROTOCOL.md", names["vendored-contract"]["detail"])
+        self.assertEqual(len(report["checks"]), len(integration_policy.CHECKS))
+
+    def test_c51_observed_state_rejects_a_wrong_planned_workflow_source(self) -> None:
+        lock = json.loads(json.dumps(support.load_lock()))
+        lock["authorities"]["upstreamsync"]["planned_reusable_workflow"]["source"] = (
+            "docs/architecture.md milestone table (U07)"
+        )
+        with self.assertRaises(integration_policy.CheckFailure):
+            integration_policy.check_observed_state(lock)
+        lock = json.loads(json.dumps(support.load_lock()))
+        lock["authorities"]["agentloop"]["repository_level_license_file_present"] = True
+        with self.assertRaises(integration_policy.CheckFailure):
+            integration_policy.check_observed_state(lock)
+
+
+class InstallPlanTests(unittest.TestCase):
+    """C13-R04: the simulated post-publication state must be representable and pass policy."""
+
+    WORKFLOW_SHA = "89abcdef0123456789abcdef0123456789abcdef"
+    WORKFLOW_PATH = ".github/workflows/watch.yml"
+    AUTHORIZED_AT = "2026-12-20T00:00:00Z"
+
+    def _published_lock(self) -> dict:
+        lock = json.loads(json.dumps(support.load_lock()))
+        authority = lock["authorities"]["upstreamsync"]
+        # The authority publishes a new workflow; `ci.yml` keeps its own CI triggers.
+        authority["workflows"].append(
+            {
+                "path": self.WORKFLOW_PATH,
+                "sha256": "a" * 64,
+                "workflow_call": True,
+                "triggers": ["workflow_dispatch", "schedule"],
+            }
+        )
+        authority["reusable_workflow"] = {
+            "path": self.WORKFLOW_PATH,
+            "sha": self.WORKFLOW_SHA,
+            "workflow_call": True,
+            "reviewed_at_utc": self.AUTHORIZED_AT,
+            "reviewed_by": "reviewer (base/head named in the install PR)",
+        }
+        lock["install_authorization"] = [
+            {
+                "caller": "upstreamsync-watch",
+                "authority_repository": "Shawlaw/UpstreamSync",
+                "reusable_workflow_path": self.WORKFLOW_PATH,
+                "owner_authorized": True,
+                "authorized_at_utc": self.AUTHORIZED_AT,
+            }
+        ]
+        return lock
+
+    def test_c60_published_workflow_needs_a_recorded_owner_authorization(self) -> None:
+        lock = self._published_lock()
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "lock.json"
+            path.write_text(json.dumps(lock), encoding="utf-8")
+            authority_lock.load_lock(path)  # accepted once the authorization is recorded
+            lock_without_authorization = json.loads(json.dumps(lock))
+            lock_without_authorization["install_authorization"] = []
+            path.write_text(json.dumps(lock_without_authorization), encoding="utf-8")
+            support.note("ASSERT a published reusable workflow cannot be recorded without owner authorization")
+            with self.assertRaises(authority_lock.LockError):
+                authority_lock.load_lock(path)
+
+    def test_c61_published_lock_and_installed_caller_pass_policy(self) -> None:
+        lock = self._published_lock()
+        spec = next(spec for spec in integration_policy.callers.CALLERS if spec.caller_id == "upstreamsync-watch")
+        rendered = integration_policy.callers.render_caller_yaml(spec, self.WORKFLOW_SHA, self.WORKFLOW_PATH)
+        self.assertIn(self.WORKFLOW_SHA, rendered)
+        with tempfile.TemporaryDirectory() as scratch:
+            workflows = Path(scratch)
+            (workflows / spec.install_workflow_path.rsplit("/", 1)[-1]).write_text(rendered, encoding="utf-8")
+            results = integration_policy.run_all(lock, workflow_dir=workflows)
+        support.note(
+            "ASSERT published lock + installed caller => "
+            + ", ".join(f"{item['name']}={item['status']}" for item in results)
+        )
+        for item in results:
+            self.assertEqual(item["status"], "PASS", f"{item['name']}: {item['detail']}")
+        callers_result = next(item for item in results if item["name"] == "caller-blocked")
+        statuses = {item["caller_id"]: item["status"] for item in callers_result["detail"]["callers"]}
+        self.assertEqual(statuses["upstreamsync-watch"], "READY_FOR_OWNER_AUTHORIZATION")
 
 
 if __name__ == "__main__":

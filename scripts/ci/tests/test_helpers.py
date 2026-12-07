@@ -25,6 +25,8 @@ if str(SCRIPT_DIR) not in sys.path:
 import check_tool_pins  # noqa: E402
 import build_manifest  # noqa: E402
 import verify_artifact  # noqa: E402
+import validate_workflows  # noqa: E402
+import verify_action_pins  # noqa: E402
 
 
 class PinCheckerTests(unittest.TestCase):
@@ -102,6 +104,149 @@ class ArtifactVerifierTests(unittest.TestCase):
             self.assertEqual(
                 verify_artifact.main(["--root", str(root), "--manifest", "SHA256SUMS"]), 1
             )
+
+
+class ReusableWorkflowPolicyTests(unittest.TestCase):
+    """C13: the validator/verifier must accept a *reviewed, pinned* reusable-workflow caller.
+
+    The authority repositories publish no `workflow_call` workflow today, so the real tree
+    contains no caller. These tests simulate the post-publication state (documented in
+    docs/integration/cross-repo.md §5) and prove the policy accepts exactly that state and
+    nothing looser.
+    """
+
+    ACTION_SHA = "0123456789abcdef0123456789abcdef01234567"
+    WORKFLOW_SHA = "89abcdef0123456789abcdef0123456789abcdef"
+    ACTION_REF = f"actions/checkout@{ACTION_SHA}"
+    REUSABLE_REF = (
+        f"Shawlaw/UpstreamSync/.github/workflows/watch.yml@{WORKFLOW_SHA}"
+    )
+
+    CALLER_WORKFLOW = (
+        "name: upstream-sync-watch\n"
+        "on:\n"
+        "  workflow_dispatch: {}\n"
+        "  schedule:\n"
+        '    - cron: "17 */6 * * *"\n'
+        "permissions:\n"
+        "  contents: read\n"
+        "  issues: write\n"
+        "concurrency:\n"
+        "  group: upstream-sync-${{ github.repository }}\n"
+        "  cancel-in-progress: false\n"
+        "jobs:\n"
+        "  watch:\n"
+        f"    uses: {REUSABLE_REF}\n"
+        "    permissions:\n"
+        "      contents: read\n"
+        "      issues: write\n"
+        "    with:\n"
+        "      config: tools/upstream-sync/config.toml\n"
+        "  checkout:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 10\n"
+        "    steps:\n"
+        f"      - uses: {ACTION_REF}\n"
+        "        with:\n"
+        "          persist-credentials: false\n"
+    )
+
+    def _write_lock(self, root: Path, *, with_reusable: bool = True) -> Path:
+        lock = root / "tools.lock.toml"
+        text = f'[github_actions]\n"{self.ACTION_REF}" = "v7.0.1"\n'
+        if with_reusable:
+            text += f'\n[reusable_workflows]\n"{self.REUSABLE_REF}" = "v1.0.0"\n'
+        else:
+            text += "\n[reusable_workflows]\n"
+        lock.write_text(text, encoding="utf-8")
+        return lock
+
+    def _validate(self, root: Path, text: str, *, with_reusable: bool = True) -> list[str]:
+        import yaml
+
+        lock = self._write_lock(root, with_reusable=with_reusable)
+        pins = validate_workflows.load_lock_pins(lock)
+        workflow_pins = validate_workflows.load_workflow_pins(lock)
+        problems: list[str] = []
+        validate_workflows.check_workflow(
+            "caller.yml", text, yaml.safe_load(text), pins, workflow_pins, problems
+        )
+        return problems
+
+    def test_published_lock_and_caller_pass_after_the_documented_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            problems = self._validate(root, self.CALLER_WORKFLOW)
+        self.assertEqual(problems, [])
+        # The same pinned state passes verify_action_pins' offline lock check.
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            lock = self._write_lock(root)
+            workflows = root / "workflows"
+            workflows.mkdir()
+            (workflows / "caller.yml").write_text(self.CALLER_WORKFLOW, encoding="utf-8")
+            self.assertEqual(
+                verify_action_pins.main(
+                    ["--lock", str(lock), "--workflows", str(workflows), "--workflows-only"]
+                ),
+                0,
+            )
+
+    def test_issues_write_is_rejected_without_a_pinned_reusable_workflow(self) -> None:
+        text = (
+            "name: bad\n"
+            "on:\n"
+            "  workflow_dispatch: {}\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "  issues: write\n"
+            "concurrency:\n"
+            "  group: bad-${{ github.repository }}\n"
+            "  cancel-in-progress: false\n"
+            "jobs:\n"
+            "  job:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    timeout-minutes: 10\n"
+            "    steps:\n"
+            f"      - uses: {self.ACTION_REF}\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            problems = self._validate(Path(scratch), text)
+        self.assertTrue(problems)
+        self.assertTrue(any("permission issues" in problem for problem in problems), problems)
+
+    def test_unlocked_reusable_reference_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            problems = self._validate(Path(scratch), self.CALLER_WORKFLOW, with_reusable=False)
+        self.assertTrue(any("[reusable_workflows]" in problem for problem in problems), problems)
+
+    def test_reusable_job_may_not_set_runs_on_steps_or_timeout(self) -> None:
+        text = self.CALLER_WORKFLOW.replace(
+            f"    uses: {self.REUSABLE_REF}\n",
+            f"    uses: {self.REUSABLE_REF}\n    runs-on: ubuntu-latest\n    timeout-minutes: 20\n",
+        ).replace(
+            "    with:\n      config: tools/upstream-sync/config.toml\n",
+            "    with:\n      config: tools/upstream-sync/config.toml\n    steps:\n      - run: echo no\n",
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            problems = self._validate(Path(scratch), text)
+        self.assertTrue(any("may not set" in problem for problem in problems), problems)
+
+    def test_unpinned_or_unknown_reusable_workflow_is_rejected(self) -> None:
+        problems = verify_action_pins.check_uses(
+            {},
+            {},
+            [{"file": "w.yml", "line": "1", "uses": self.REUSABLE_REF}],
+        )
+        self.assertTrue(any("reusable workflow" in problem for problem in problems), problems)
+        problems = verify_action_pins.check_uses(
+            {},
+            {},
+            [{"file": "w.yml", "line": "1", "uses": "Shawlaw/AgentLoop/.github/workflows/x.yml@main"}],
+        )
+        self.assertTrue(any("not pinned to a 40-hex" in problem for problem in problems), problems)
 
 
 if __name__ == "__main__":
