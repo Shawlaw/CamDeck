@@ -51,7 +51,13 @@ camdeck_license = "MIT"
 engine_repository = "AlexxIT/go2rtc"
 engine_base_commit = "e220416fd477324be6d4e85491b1b2903a8bf4ee" # == tag v1.10.0
 engine_license = "MIT"
-engine_build_flags = "CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -ldflags=-s -w"
+# Authoritative builder: scripts/engine/build_engine.py (C02).  It passes exactly these
+# flags; `-buildvcs=false` is required because the patched tree is dirty and Go would
+# otherwise stamp VCS state into the binary (different size/hash, not reproducible from
+# source alone).  tools.lock.toml previously omitted `-buildvcs=false`; corrected in C02
+# repair round 1 (review finding C02-R01).
+engine_build_builder = "scripts/engine/build_engine.py"
+engine_build_flags = "CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -buildvcs=false -ldflags=-s -w"
 
 [engine_patch_assets]
 # SHA-256 of the upstream patch assets that reproduce the CamDeck engine build.
