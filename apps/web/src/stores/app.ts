@@ -223,6 +223,8 @@ export interface AppStore {
   toggleMute: (slot: number) => void;
   /** C08: attaches/detaches a tile player controller (component-owned lifecycle). */
   attachController: (slot: number, controller: TileController) => void;
+  getController: (slot: number) => TileController | null;
+  liveDiagnostics: () => ReturnType<TileController["diagnostics"]>[];
   detachController: (slot: number, controller: TileController) => void;
   setTilePlayback: (slot: number, patch: TilePlaybackPatch) => void;
   takeSnapshot: (slot: number) => Promise<void>;
@@ -990,12 +992,33 @@ export function createAppStore(options: StoreOptions): AppStore {
     attachController(slot, controller) {
       const existing = controllers.get(slot);
       if (existing && existing !== controller) {
-        // A rebind (layout re-render / video element replacement) must stop the previous
-        // controller: otherwise a detached controller keeps writing stale diagnostics and
-        // holds an engine consumer for the same tile.
+        const sameSession =
+          !existing.isClosed() &&
+          existing.diagnostics().streamId === controller.diagnostics().streamId;
+        if (sameSession) {
+          // Same logical tile/session, replacement element: rebind the existing controller
+          // and discard the redundant one instead of tearing the session down.
+          existing.rebindVideo(controller.videoElement());
+          void controller.close();
+          return;
+        }
+        // Genuine session replacement: close the old controller (its diagnostics entry is
+        // removed by close()).
         void existing.close();
       }
       controllers.set(slot, controller);
+    },
+
+    getController(slot) {
+      return controllers.get(slot) ?? null;
+    },
+
+    liveDiagnostics() {
+      const out: ReturnType<TileController["diagnostics"]>[] = [];
+      for (const controller of controllers.values()) {
+        if (!controller.isClosed()) out.push(controller.diagnostics());
+      }
+      return out;
     },
     detachController(slot, controller) {
       if (controllers.get(slot) === controller) controllers.delete(slot);
@@ -1147,6 +1170,12 @@ export function createAppStore(options: StoreOptions): AppStore {
       enginePoll = null;
     },
   };
+
+  // E2E reads diagnostics through the live store controllers, never through a retained
+  // registry: a closed controller cannot look decoded.
+  (
+    globalThis as unknown as { __CAMDECK_E2E_LIVE_DIAGNOSTICS__?: () => unknown }
+  ).__CAMDECK_E2E_LIVE_DIAGNOSTICS__ = () => store.liveDiagnostics();
 
   return store;
 }

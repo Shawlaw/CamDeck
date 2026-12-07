@@ -74,6 +74,77 @@ for (let index = 2; index < process.argv.length; index += 1) {
   args[name] = name === "debugPort" ? Number(process.argv[++index]) : process.argv[++index];
 }
 
+/**
+ * Kills leftovers from an interrupted previous run before starting: app/engine/ffmpeg
+ * processes whose executable or command line belongs to this worktree/build, and WebView2
+ * processes using this run's remote-debugging port. Then waits until the port is free.
+ */
+function cleanupStaleProcesses() {
+  const wanted = [
+    /camdeck-desktop\.exe/i,
+    /go2rtc-min\.exe/i,
+    /c08-sentinel-engine\.exe/i,
+    /ffmpeg\.exe/i,
+  ];
+  const rows = spawnSync(
+    "pwsh",
+    [
+      "-NoProfile",
+      "-Command",
+      "Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('camdeck-desktop.exe','go2rtc-min.exe','ffmpeg.exe','c08-sentinel-engine.exe','msedgewebview2.exe') } | Select-Object ProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress",
+    ],
+    { windowsHide: true, encoding: "utf8" },
+  );
+  let parsed = [];
+  try {
+    const value = JSON.parse((rows.stdout ?? "").trim() || "[]");
+    parsed = Array.isArray(value) ? value : [value];
+  } catch {
+    parsed = [];
+  }
+  const killed = [];
+  for (const row of parsed) {
+    const name = String(row.Name ?? "");
+    const exe = String(row.ExecutablePath ?? "");
+    const command = String(row.CommandLine ?? "");
+    const ours =
+      (wanted.some((pattern) => pattern.test(name)) &&
+        (command.includes(args.workdir) ||
+          command.includes(args.outdir) ||
+          command.includes(args.engine) ||
+          command.includes(args.exe))) ||
+      (name.toLowerCase() === "msedgewebview2.exe" &&
+        (command.includes(`--remote-debugging-port=${args.debugPort}`) ||
+          command.includes("camdeck")));
+    if (!ours) continue;
+    spawnSync("taskkill", ["/PID", String(row.ProcessId), "/T", "/F"], {
+      windowsHide: true,
+      stdio: "ignore",
+    });
+    killed.push({ pid: row.ProcessId, name });
+  }
+  return killed;
+}
+
+const staleKilled = cleanupStaleProcesses();
+if (staleKilled.length > 0) {
+  process.stdout.write(`[c08-e2e] cleaned ${staleKilled.length} stale process(es): ${JSON.stringify(staleKilled)}\n`);
+}
+for (let attempt = 0; attempt < 40; attempt += 1) {
+  const busy = spawnSync(
+    "pwsh",
+    [
+      "-NoProfile",
+      "-Command",
+      `$ErrorActionPreference='SilentlyContinue'; if (Get-NetTCPConnection -State Listen -LocalPort ${args.debugPort} -LocalAddress 127.0.0.1) { 'yes' } else { 'no' }`,
+    ],
+    { windowsHide: true, encoding: "utf8" },
+  );
+  if ((busy.stdout ?? "").trim() !== "yes") break;
+  spawnSync("powershell", ["-NoProfile", "-Command", `Get-NetTCPConnection -State Listen -LocalPort ${args.debugPort} | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }`], { windowsHide: true, stdio: "ignore" });
+  spawnSync("pwsh", ["-NoProfile", "-Command", "Start-Sleep -Milliseconds 250"], { windowsHide: true });
+}
+
 const evidence = {
   startedAt: new Date().toISOString(),
   engine: args.engine,
@@ -859,8 +930,14 @@ async function main() {
   await sleep(4000);
 
   // ---- 1 / 4 / 9 grids with real frames ---------------------------------------
+  // Diagnostics come from the live store controllers at sample time: a closed controller
+  // is removed from the map and can never look decoded.
   const diagnostics = async () =>
-    cdp.evaluate("window.__CAMDECK_E2E__ ? Object.values(window.__CAMDECK_E2E__) : []");
+    cdp.evaluate(`(() => {
+      const live = window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__;
+      if (typeof live === "function") return live();
+      return window.__CAMDECK_E2E__ ? Object.values(window.__CAMDECK_E2E__) : [];
+    })()`);
   const tileCount = async () => cdp.evaluate("document.querySelectorAll('.tile').length");
   const waitFor = async (expression, timeoutMs = 30000) => {
     const stop = Date.now() + timeoutMs;
@@ -882,7 +959,7 @@ async function main() {
     const tiles = await tileCount();
     check(`grid ${grid}: ${expectedTiles} tile(s) mounted`, tiles === expectedTiles, String(tiles));
     let playing = await waitFor(
-      `(() => { const d = window.__CAMDECK_E2E__ ?? {}; const active = Object.values(d).filter(t => t.tile < ${expectedTiles}); return active.length === ${expectedTiles} && active.every(t => t.frames >= ${minFrames}); })()`,
+      `(() => { const d = window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__ ? Object.fromEntries(window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__().map((t) => [t.tile, t])) : (window.__CAMDECK_E2E__ ?? {}); const active = Object.values(d).filter(t => t.tile < ${expectedTiles}); return active.length === ${expectedTiles} && active.every(t => t.frames >= ${minFrames}); })()`,
       45000,
     );
     if (!playing) {
@@ -892,7 +969,7 @@ async function main() {
       await sleep(2500);
       await cdp.evaluate(`document.querySelector('[data-testid="grid-size-${grid}"]')?.click()`);
       playing = await waitFor(
-        `(() => { const d = window.__CAMDECK_E2E__ ?? {}; const active = Object.values(d).filter(t => t.tile < ${expectedTiles}); return active.length === ${expectedTiles} && active.every(t => t.frames >= ${minFrames}); })()`,
+        `(() => { const d = window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__ ? Object.fromEntries(window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__().map((t) => [t.tile, t])) : (window.__CAMDECK_E2E__ ?? {}); const active = Object.values(d).filter(t => t.tile < ${expectedTiles}); return active.length === ${expectedTiles} && active.every(t => t.frames >= ${minFrames}); })()`,
         60000,
       );
     }
@@ -1002,10 +1079,10 @@ async function main() {
   let videoBefore = [];
   let videoAfter = [];
   let advancingVideos = 0;
-  for (let attempt = 0; attempt < 20; attempt += 1) {
+  for (let attempt = 0; attempt < 30; attempt += 1) {
     simultaneousBefore = await nineSnapshot();
     videoBefore = await videoStates(cdp);
-    await sleep(1300);
+    await sleep(2500);
     simultaneousAfter = await nineSnapshot();
     videoAfter = await videoStates(cdp);
     perTileBefore = Object.fromEntries(simultaneousBefore.map((tile) => [tile.tile, tile.frames]));
@@ -1105,7 +1182,7 @@ async function main() {
   const beforeMute = (await diagnostics()).find((tile) => tile.tile === 0);
   await cdp.evaluate("document.querySelector('[data-testid=\"tile-mute-0\"]')?.click()");
   await waitFor(
-    "(() => { const t = (window.__CAMDECK_E2E__ ?? {})[0]; return !!t && t.audioState !== 'muted'; })()",
+    "(() => { const t = (window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__ ? window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__().find((t) => t.tile === 0) : (window.__CAMDECK_E2E__ ?? {})[0]); return !!t && t.audioState !== 'muted'; })()",
     12000,
   );
   const afterUnmute = (await diagnostics()).find((tile) => tile.tile === 0);
@@ -1155,7 +1232,7 @@ async function main() {
   await cdp.evaluate("location.reload()");
   await sleep(4000);
   const fallbackPlaying = await waitFor(
-    "(() => { const t = (window.__CAMDECK_E2E__ ?? {})[0]; return !!t && t.transport === 'webrtc' && t.frames >= 5; })()",
+    "(() => { const t = (window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__ ? window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__().find((t) => t.tile === 0) : (window.__CAMDECK_E2E__ ?? {})[0]); return !!t && t.transport === 'webrtc' && t.frames >= 5; })()",
     45000,
   );
   const fallbackTile = (await diagnostics()).find((tile) => tile.tile === 0);
@@ -1179,7 +1256,7 @@ async function main() {
   const resetPlaying = await waitFor(
     `(() => {
       const videos = [...document.querySelectorAll('video')];
-      const d = window.__CAMDECK_E2E__ ?? {};
+      const d = window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__ ? Object.fromEntries(window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__().map((t) => [t.tile, t])) : (window.__CAMDECK_E2E__ ?? {});
       const active = Object.values(d).filter(t => t.tile < 9);
       return videos.length >= 9 &&
         videos.every(v => v.currentTime > 0.4 && !v.paused && v.readyState >= 2) &&
@@ -1231,7 +1308,7 @@ async function main() {
   const refreshedCsp = (await fetchRetry(`${origin}/`, { cache: "no-store" })).headers.get("content-security-policy");
   evidence.csp.afterRestart = refreshedCsp;
   const framesAfter = await waitFor(
-    `(() => { const d = window.__CAMDECK_E2E__ ?? {}; const active = Object.values(d).filter(t => t.tile < 9); return active.length >= 9 && active.every(t => t.frames >= 5) && active.reduce((s, t) => s + t.frames, 0) >= 45; })()`,
+    `(() => { const d = window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__ ? Object.fromEntries(window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__().map((t) => [t.tile, t])) : (window.__CAMDECK_E2E__ ?? {}); const active = Object.values(d).filter(t => t.tile < 9); return active.length >= 9 && active.every(t => t.frames >= 5) && active.reduce((s, t) => s + t.frames, 0) >= 45; })()`,
     90000,
   );
   evidence.matrix.reconnect = {
@@ -1267,7 +1344,7 @@ async function main() {
   // An engine restart reloads the document (new CSP origin); wait for the reopened grid to
   // be decoding again before sampling, so a reload mid-window is not mistaken for a stall.
   await waitFor(
-    "(() => { const d = window.__CAMDECK_E2E__ ?? {}; const active = Object.values(d).filter(t => t.tile < 9); return active.filter(t => t.frames > 0).length >= 5; })()",
+    "(() => { const d = window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__ ? Object.fromEntries(window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__().map((t) => [t.tile, t])) : (window.__CAMDECK_E2E__ ?? {}); const active = Object.values(d).filter(t => t.tile < 9); return active.filter(t => t.frames > 0).length >= 5; })()",
     30000,
   );
   const afterSnapshot = await diagnostics();

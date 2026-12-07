@@ -137,7 +137,18 @@ export class TileController {
   }
 
   private syncDiagnostics(): void {
+    if (this.closed) return;
     diagnosticsRegistry()[this.options.tileIndex] = this.diagnostics();
+  }
+
+  /** Live element this controller is attached to (used by the store rebind invariant). */
+  videoElement(): HTMLVideoElement {
+    return this.video;
+  }
+
+  /** Whether this controller currently owns a live media session. */
+  sessionOpen(): boolean {
+    return !this.closed && (this.video.srcObject !== null || this.video.src !== "");
   }
 
   /** Whether the controller was closed (the tile recreates a session after a core close). */
@@ -272,7 +283,8 @@ export class TileController {
     } catch {
       /* teardown is best effort; the core also closes on shutdown */
     }
-    this.diagnostics();
+    // A closed controller must never look decoded: drop its diagnostics entry.
+    delete diagnosticsRegistry()[this.options.tileIndex];
     this.update({ playing: false, phase: "stopped" });
   }
 

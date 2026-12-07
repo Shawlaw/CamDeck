@@ -79,7 +79,23 @@ function ensurePlayer(): void {
       controllerVideo = videoEl.value;
     }
   }
-  if (props.tile.phase !== "ready" || controller) return block(`phase_${props.tile.phase}_controller_${Boolean(controller)}`);
+  if (props.tile.phase !== "ready") return block(`phase_${props.tile.phase}_controller_${Boolean(controller)}`);
+  const activeStream = props.tile.activeStreamId ?? device.id;
+  const existing = store.getController(props.index);
+  if (existing && !existing.isClosed() && existing.diagnostics().streamId === activeStream) {
+    // Single owner: the store's live controller for this tile is reused. If its element was
+    // replaced, re-attach the session to the current element instead of creating a new one.
+    if (videoEl.value && existing.videoElement() !== videoEl.value) {
+      existing.rebindVideo(videoEl.value);
+    }
+    controller = existing;
+    controllerVideo = videoEl.value;
+    return;
+  }
+  if (existing && existing.isClosed()) {
+    store.detachController(props.index, existing);
+  }
+  if (controller) return block(`phase_${props.tile.phase}_controller_${Boolean(controller)}`);
   const origin = engineOrigin.value;
   if (!origin) return block("no_engine_origin");
   if (!videoEl.value || !audioEl.value) return block(`no_media_elements_v${Boolean(videoEl.value)}_a${Boolean(audioEl.value)}`);

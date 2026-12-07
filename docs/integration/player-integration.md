@@ -181,36 +181,43 @@ Real C10c engine started by the real supervisor, real WebView2, synthetic loopba
 | R09 flag/docs mismatch | parser accepts `--debug-port` and `--debugPort` (kebab→camel normalization) | `scripts/integration/c08_e2e.mjs` | PASS |
 | R10 cumulative frame assertion / black tiles | controller diagnostics add `maxVideoWidth/Height`, `mseAttempts/Failures`; E2E asserts a simultaneous window via `<video>.currentTime` advancement **and** rvfc counters, decoded dimensions and a canvas luminance check on every video; screenshot is taken in that window | `controller.ts`; `scripts/integration/c08_e2e.mjs`; `e2e/22_simultaneous_liveness.json` | **OPEN** — after grid growth/restart some tiles' controllers remain bound to detached `<video>` elements (diagnostics show decoded dimensions while the DOM video is empty). Grid/mute/snapshot/fallback/events assertions pass; the simultaneous-liveness and post-restart recovery assertions fail (see §8.1). |
 
-### 8.1 Measured state at this head (repair round 2)
+### 8.1 Measured state at this head (repair round 3)
 
-- E2E `node scripts/integration/c08_e2e.mjs`: **49/55**, exit 1. Passing: CSP,
-  CORS/preflight/token contract, 1/4/9 grid decode, mute/audio, snapshot, capability
-  refresh, consumer cap, events_poll shape/sequence/ack/revoke, secrets, teardown.
-- Failing: simultaneous liveness, non-black screenshot, post-restart recovery, plus the
-  two assertions downstream of the same defect (fallback/reload-state and refresh
-  liveness sampling in some runs).
-- Root cause (round 2 investigation): controllers are **element-correct** — each reports
-  `videoDomIndex` 0…8 matching `document.querySelectorAll('video')` and
-  `videoConnected: true` — but those DOM videos are `paused`, `readyState: 0`, with no
-  `src`/`srcObject`, while the diagnostic frames/decoded dimensions are frozen at the
-  values they had before the element was detached. That is the signature of **closed
-  controllers whose diagnostics entries were never cleared**: `TileController.close()`
-  clears the element source, but the E2E diagnostics registry keeps publishing the last
-  snapshot, so the driver sees “decoded dimensions” for a dead session. Grid 1→4→9
-  re-renders replace tile components; the `attachController` close-on-replace path and
-  `onBeforeUnmount(teardown)` then close the old controller, and the replacement
-  component can be blocked (`phase_ready_controller_true`) before it opens a new session.
-- Fixes attempted this round (kept): stable `:key="tile.slot"` on the grid, element-driven
-  `MseSession.rebind` (re-create the object URL against the same MediaSource, re-attach
-  frame callbacks), controller `rebindVideo` (re-assign WebRTC `srcObject`, keep tracks),
-  `videoConnected`/`videoDomIndex` diagnostics, close-on-replace in `attachController`.
-- Remaining defect: the diagnostics registry is not cleared on controller close and the
-  replacement component's `ensurePlayer` can be blocked by `phase_ready_controller_true`
-  (stale store controller entry). Next step is to make diagnostics lifecycle-owned
-  (remove on close) and to make `attachController` the single owner that rebinds an
-  existing controller instead of closing it when the element changed.
-- Release seam proof: **9/9**, exit 0. Unit/integration: workspace `cargo test` 0, desktop
-  plain + feature 0, web 91/91, typecheck 0, production build 0.
+- E2E `node scripts/integration/c08_e2e.mjs`: **49/55**, exit 1 — identical score to the
+  round-2 baseline (`7ec7f99`), so the ownership change is kept but R10 is reported
+  **BLOCKED**, not claimed.
+- Passing (49): CSP exact origins/cross-port block, engine CORS/preflight/token contract,
+  1-up/4-up/9-up grid mount + decode, mute/audio consumer, snapshot, real
+  MSE-attempt→WebRTC fallback (`fallbackCount=1`, `mseAttempts=1`, `mseFailures=1`),
+  capability refresh (grants increase, tiles decode), consumer cap (max 2 vs 16, zero 503),
+  events_poll frozen shape/sequence/bounds/ack+prune/sticky session-revoked, secret scan,
+  teardown (exit 0, no app/engine/ffmpeg process, no listening port).
+- Failing (6): simultaneous liveness (currentTime + rVFC), decoded dimensions on every tile,
+  non-black canvas screenshot, live screenshot, and “page returns to MSE after the
+  fault-injection seam is cleared”. Root cause is unchanged from round 2: after grid
+  re-renders the tile lifecycle is still owned in two places — the live store controller can
+  be attached to a `<video>` that is re-created/cleared between 4 s fMP4 segments, so the
+  video sits at `readyState 0` while the controller is alive; only 7/9 controllers are live
+  in the sampled window and their frame counters are frozen.
+
+Ownership work landed this round (kept; no regression):
+- `controller.ts`: diagnostics are lifecycle-owned — `close()` deletes the tile's registry
+  entry; `syncDiagnostics()` no-ops when closed; `videoElement()`/`sessionOpen()` exposed.
+- `stores/app.ts`: `attachController` is the single owner — for the same logical session it
+  rebinds the existing controller to the incoming element and discards the redundant one;
+  it closes only on a genuine session replacement; `getController`/`liveDiagnostics` added.
+- `CameraTile.vue`: adopts the live store controller for the slot (rebinds if the element
+  changed) instead of creating a second one; `CameraGrid.vue` keys tiles by `tile.slot`.
+- E2E: diagnostics are read from `__CAMDECK_E2E_LIVE_DIAGNOSTICS__` (live store controllers)
+  at sample time, never from a retained registry; the driver kills stale
+  app/engine/ffmpeg/WebView2 processes and waits for the debug port before starting.
+- New unit invariants `apps/web/tests/player-lifecycle.spec.ts`: a closed controller's
+  diagnostics entry is removed; `attachController` keeps one owner and rebinds on element
+  change.
+
+Release seam proof: **9/9**, exit 0. Unit/integration: workspace `cargo test` 0, desktop
+plain + feature 0, web 93/93, typecheck 0, production build 0. No orphan processes/ports
+remain after the run.
 
 ## 9. BLOCKED (not claimed)
 
@@ -218,6 +225,7 @@ Real C10c engine started by the real supervisor, real WebView2, synthetic loopba
   C14 must measure real codecs, latency, 9-up on real cameras, audio audibility and
   macOS/WebKit. 16-up remains deferred/placeholder-only by design.
 - **R10 simultaneous liveness / post-restart recovery** — renderer controller lifecycle
-  after grid re-render: closed controllers keep publishing diagnostics while the
-  replacement component is blocked by the stale store entry (details in §8.1); not
-  claimed as passing.
+  after grid re-render (details in §8.1). BLOCKED with reproduction: 7/9 live controllers,
+  DOM videos at `readyState 0` between 4 s fMP4 segments, frozen frame counters. The
+  ownership fix (diagnostics deleted on close, single rebinding owner) is in place but does
+  not by itself make the media element survive the segment loop; not claimed as passing.
