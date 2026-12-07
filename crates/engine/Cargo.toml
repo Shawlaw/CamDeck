@@ -7,5 +7,39 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "camdeck-mock-sidecar"
+path = "src/bin/camdeck-mock-sidecar.rs"
+# The mock sidecar is the contract test double for the inherited-pipe protocol and the
+# Windows Job Object lifecycle tests. It NEVER ships inside the desktop app: the
+# packaging task (C11) must exclude `camdeck-mock-sidecar*` from release artifacts.
+
 [dependencies]
-camdeck-core = { path = "../core" }
+camdeck-security = { path = "../security" }
+async-trait = "0.1"
+thiserror = "2.0"
+tokio = { version = "1.48", features = [
+    "rt-multi-thread",
+    "macros",
+    "process",
+    "io-util",
+    "net",
+    "time",
+    "sync",
+    "fs",
+] }
+zeroize = { version = "1.8", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+] }
+
+[dev-dependencies]
+tempfile = "3.16"
