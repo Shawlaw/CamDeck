@@ -90,12 +90,12 @@ gone, and the engine's working directory stays empty in the negative matrix
 (`config.not-written`). Xiaomi pass tokens exist in the in-memory YAML only.
 
 Accepted TLS residual (recorded, not over-claimed): the Xiaomi local protocol's
-PSK-only DTLS handshake (`pkg/tutk/dtls`, compiled through the product `xiaomi:` path)
-sets `InsecureSkipVerify`/`InsecureSkipVerifyHello` because there is no X.509
-certificate to verify; the peer is authenticated by the configured pass-token PSK. It
-is not reachable from request data or source text and is unchanged by C10b. All
-certificate-based TLS paths (`pkg/tcp.Dial`, `pkg/tcp.Do`, the removed WebSocket
-transport) no longer contain any `InsecureSkipVerify` option.
+PSK-only DTLS package `pkg/tutk/dtls` is **not in the shipped minimal engine**: it is
+compiled only in the non-shipped C02 reference build, its only importer `pkg/wyze` is
+excluded from the minimal build, and the compiled `pkg/tutk` used by the Xiaomi
+legacy/MISS paths imports no `crypto/tls`/`pion/dtls`. Its PSK comes from the Wyze
+ENR/MAC (`CalculateAuthKey`/`DerivePSK`), not a Xiaomi pass-token, so with PSK-only
+ciphers there is no X.509 certificate whose verification could be disabled.
 
 ### 2.2 Kept (each with a positive test)
 
