@@ -830,16 +830,26 @@ class Scanner:
         return None
 
     def _handle_create(self, action: PlannedAction) -> dict[str, Any]:
-        # Defence in depth: the CLI refuses --apply for a disabled execution_owner, and the
-        # write path itself refuses a real backend under the same configuration so a caller
-        # cannot bypass the flag check by constructing CliBackend directly.
-        if isinstance(self.backend, CliBackend) and not self.config.execution_enabled:
-            reason = (
-                "execution_owner='disabled': the write path is disabled by configuration; "
-                "set execution_owner to 'local' or 'cloud' only after owner authorization"
-            )
-            self._record_state("BLOCKED", reason)
-            raise PolicyError(reason)
+        # Defence in depth, on the write path itself: the CLI refuses --apply for a
+        # disabled or mismatched execution_owner, and a directly constructed Scanner with
+        # a real CliBackend must refuse the same pairing without calling the backend.  A
+        # CliBackend is the local executor; anything else (mock/cloud) is not a local
+        # write.  Flags alone can never bypass the configuration.
+        if isinstance(self.backend, CliBackend):
+            refusal: str | None = None
+            if not self.config.execution_enabled:
+                refusal = (
+                    "execution_owner='disabled': the write path is disabled by configuration; "
+                    "set execution_owner to 'local' or 'cloud' only after owner authorization"
+                )
+            elif self.config.execution_owner != "local":
+                refusal = (
+                    f"execution_owner={self.config.execution_owner!r} does not match the cli "
+                    "backend ('local'): the write path refuses a mismatched owner/backend pairing"
+                )
+            if refusal is not None:
+                self._record_state("BLOCKED", refusal)
+                raise PolicyError(refusal)
         envelope = self.build_action_envelope(action.upstream_id, action)
         body = render_body(envelope)
         expected_content = content_sha256(envelope)

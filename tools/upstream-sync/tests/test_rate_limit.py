@@ -145,6 +145,34 @@ class MockFailureTests(unittest.TestCase):
         self.assertEqual(self.harness.issues(), [])
         self.assertFalse(any(r["method"] == "POST" for r in self.harness.mock.requests))
 
+    def test_r18_write_path_refuses_backend_owner_mismatch(self) -> None:
+        self.add_commit()
+        calls: list = []
+
+        def runner(args, stdin=None):
+            calls.append(list(args))
+            raise AssertionError("the backend runner must not be called on a refused pairing")
+
+        cloud_config = support.make_config(execution_owner="cloud", scan_owner="disabled")
+        scanner = scan.Scanner(
+            cloud_config,
+            policy=self.harness.policy,
+            ledger=self.harness.ledger,
+            backend=CliBackend(allow_create=True, runner=runner),
+            mirrors={self.harness.upstream_id: self.upstream.bare},
+            now=self.clock,
+        )
+        result = scanner.scan()
+        note(
+            "ASSERT the write path refuses a cli backend under execution_owner='cloud' "
+            "without calling the runner"
+        )
+        self.assertEqual(result.state, "BLOCKED")
+        self.assertIn("does not match", result.reason)
+        self.assertIn("cloud", result.reason)
+        self.assertEqual(calls, [])
+        self.assertEqual(self.harness.issues(), [])
+
 
 class ResponseClassifierTests(unittest.TestCase):
     @staticmethod

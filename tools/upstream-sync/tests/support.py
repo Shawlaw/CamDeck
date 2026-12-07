@@ -215,13 +215,15 @@ def make_config(
     ref: str = "refs/heads/main",
     baseline: str = "explicit",
     priority: str = "P2",
+    scan_owner: str = "local",
+    execution_owner: str = "disabled",
     policy: consumer_config.Policy | None = None,
 ) -> consumer_config.Config:
     return consumer_config.Config(
         schema_version="1.0.0",
         repository=target_repo,
-        scan_owner="local",
-        execution_owner="disabled",
+        scan_owner=scan_owner,
+        execution_owner=execution_owner,
         priority=priority,
         state_mode="local",
         watch=consumer_config.WatchConfig(interval_hours=6),
