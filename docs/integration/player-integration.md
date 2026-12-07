@@ -166,8 +166,39 @@ Real C10c engine started by the real supervisor, real WebView2, synthetic loopba
 - C09/C14: reuse the same capability verifier and control-API inventory; no second token
   implementation or proxy verifier.
 
-## 8. BLOCKED (not claimed)
+## 8. High-gate repair round 1 (findings C08-R01 … C08-R10)
+
+| Finding | Fix | Evidence | Status |
+|---|---|---|---|
+| R01 `events_poll` flattened payload | Rust `AppEvent` now serializes exactly `{seq, kind, payload:{…}}` (manual strict `Serialize`, typed `EventPayload`/`EventKind`); TS `PollEvent` union + closed outer validator + per-kind payload validators; fixture, Rust drift test and TS contract test assert the nested shape and reject a flattened field | `crates/player/src/events.rs` unit `wire_shape_matches_the_frozen_schema`; `apps/web/tests/ipc-contract.spec.ts`; E2E `80_events_poll.json` | PASS |
+| R02 acknowledge never called; no `session-revoked`/mute directives | `DesktopPlayer::events_poll` calls `EventQueue::acknowledge(after_seq)`; `stream_open` emits the authoritative `set_muted` directive; `account_logout`/`account_switch` revoke the session (close consumers, drop capabilities, sticky `session-revoked`); E2E asserts backlog, sequence continuity, ≤64 events/≤64 KiB, ack drain + pruning resync, sticky terminal event | `apps/desktop/src-tauri/src/player.rs`, `state.rs`; `events.rs` `acknowledge_prunes…`, `response_is_capped_by_serialized_bytes_too`; E2E `80_events_poll.json` | PASS |
+| R03 plain `cargo test` exit 101 (fixture channel) | Fixture generation normalizes `appChannel` to `mock-preview` for both feature modes | `apps/desktop/src-tauri/tests/ipc_contract.rs`; both `cargo test` and `--features mock-backend` pass | PASS |
+| R04 release honours spawn seams | `CAMDECK_E2E`, `CAMDECK_E2E_STREAMS`, `CAMDECK_ENGINE_BIN`, `CAMDECK_ENGINE_WORKDIR`, `CAMDECK_FFMPEG_BIN`, `CAMDECK_UI_PORT`, `CAMDECK_MOCK_SCENARIO`, `CAMDECK_CAPABILITY_TTL_SECS` are `#[cfg(debug_assertions)]` only (release: no env read, no engine auto-start from env, random port); release proof scans the binary and launches it with every seam set | `apps/desktop/src-tauri/src/main.rs`, `player.rs`; `scripts/integration/c08_release_seams.mjs` → `seams/99_release_seams.json` (9/9, exit 0) | PASS |
+| R05 renderer fault seam in production | `__CAMDECK_E2E_SEAMS__` vite define: true only for `npm run build:e2e`, false in `npm run build` (dead-code eliminated); E2E fallback assertion now requires `mseAttempts>=1 && mseFailures>=1 && fallbackCount===1` | `apps/web/src/config/e2e-seams.ts`, `vite.config.ts`, `package.json`; release proof scans production bundle | PASS |
+| R06 dual lens never opens second stream | `TileState.activeStreamId`/`lens`; `dualLensSwitch` stores the core's `activeStreamId` and reopens on it; `CameraTile` opens `activeStreamId` and the dual button toggles lens 0/1; vitest proves the lens-1 stream is opened | `apps/web/src/stores/app.ts`, `CameraTile.vue`, `tests/dual-lens.spec.ts` | PASS |
+| R07 `webrtc` wire value unguarded | Fixture adds `streamOpenedWebRtc` + `playerStatsWebRtc`; both drift tests validate them and reject `web_rtc`; Rust unit asserts serde values | `ipc_contract.rs`, `ipc-contract.spec.ts`, `types.rs` | PASS |
+| R08 `CapabilityGrant` Debug leaks token | manual redacted `Debug` (`token: "<redacted>"`); test asserts the token never appears | `apps/desktop/src-tauri/src/ipc/types.rs` | PASS |
+| R09 flag/docs mismatch | parser accepts `--debug-port` and `--debugPort` (kebab→camel normalization) | `scripts/integration/c08_e2e.mjs` | PASS |
+| R10 cumulative frame assertion / black tiles | controller diagnostics add `maxVideoWidth/Height`, `mseAttempts/Failures`; E2E asserts a simultaneous window via `<video>.currentTime` advancement **and** rvfc counters, decoded dimensions and a canvas luminance check on every video; screenshot is taken in that window | `controller.ts`; `scripts/integration/c08_e2e.mjs`; `e2e/22_simultaneous_liveness.json` | **OPEN** — after grid growth/restart some tiles' controllers remain bound to detached `<video>` elements (diagnostics show decoded dimensions while the DOM video is empty). Grid/mute/snapshot/fallback/events assertions pass; the simultaneous-liveness and post-restart recovery assertions fail (see §8.1). |
+
+### 8.1 Measured state at this head
+
+- E2E `node scripts/integration/c08_e2e.mjs`: **50/55**, exit 1. Passing: CSP,
+  CORS/preflight/token contract, 1/4/9 grid decode, mute/audio, snapshot, real
+  MSE-attempt→WebRTC fallback, capability refresh, consumer cap, events_poll shape/
+  sequence/ack/revoke, secrets, teardown.
+- Failing: simultaneous liveness (8/9 DOM videos empty while diagnostics report decoded
+  dimensions), non-black screenshot, post-restart recovery — all one renderer defect:
+  a tile controller can stay attached to a replaced `<video>` element after a layout
+  re-render. Grid transitions and the restart reload replace elements; the
+  rebind guard (`controllerVideo.isConnected`, close-on-replace) is not sufficient yet.
+- Release seam proof: **9/9**, exit 0. Unit/integration: workspace `cargo test` 0, desktop
+  plain + feature 0, web 91/91, typecheck 0, production build 0.
+
+## 9. BLOCKED (not claimed)
 
 - **Real device/account acceptance** — no authorized device/account in this environment;
   C14 must measure real codecs, latency, 9-up on real cameras, audio audibility and
   macOS/WebKit. 16-up remains deferred/placeholder-only by design.
+- **R10 simultaneous liveness / post-restart recovery** — renderer controller↔video
+  rebinding after layout re-render (details in §8.1); not claimed as passing.

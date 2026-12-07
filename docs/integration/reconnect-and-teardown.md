@@ -69,7 +69,26 @@ control-API response body (866) and all captured shell stderr:
 - no `c1.` token and no pipe-handshake text in the captured logs;
 - the session key is never exposed to the renderer (only the core mints tokens).
 
-## 6. Consumer concurrency
+## 6. Events channel lifecycle (C08-R02)
+
+- `events_poll {afterSeq}` acknowledges the renderer cursor (`EventQueue::acknowledge`), so
+  delivered terminal entries are pruned; a cursor behind the retained window gets
+  `resyncRequired: true`, a cursor ahead is clamped without churn.
+- Logout/account switch revokes the session: consumers closed, capabilities dropped, sticky
+  `session-revoked` event retained until acknowledged.
+- `stream_open` emits the core's authoritative `set_muted` directive (the only core→renderer
+  mute path).
+
+## 7. Release hardening (C08-R04)
+
+All developer/evidence seams are `#[cfg(debug_assertions)]`: a release build ignores
+`CAMDECK_E2E`, `CAMDECK_E2E_STREAMS`, `CAMDECK_ENGINE_BIN`, `CAMDECK_ENGINE_WORKDIR`,
+`CAMDECK_FFMPEG_BIN`, `CAMDECK_UI_PORT`, `CAMDECK_MOCK_SCENARIO`,
+`CAMDECK_CAPABILITY_TTL_SECS`, starts no engine from the environment and serves a random
+loopback port. Proof: `scripts/integration/c08_release_seams.mjs` (9/9, exit 0), which also
+verifies the production web bundle has no renderer fault-injection seam.
+
+## 8. Consumer concurrency
 
 The C10c engine caps concurrent consumers per stream at **16** (17th → 503 +
 `Retry-After: 1`). Measured max **2 concurrent** consumers per stream (the renderer tile

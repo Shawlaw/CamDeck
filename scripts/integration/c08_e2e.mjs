@@ -63,8 +63,10 @@ const args = {
 for (let index = 2; index < process.argv.length; index += 1) {
   const flag = process.argv[index];
   if (!flag.startsWith("--")) throw new Error(`unexpected argument ${flag}`);
-  const name = flag.slice(2);
-  if (name === "keep-work") {
+  // Accept both kebab-case (documented) and camelCase flags: --debug-port / --debugPort.
+  const raw = flag.slice(2);
+  const name = raw.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+  if (name === "keepWork") {
     args.keepWork = true;
     continue;
   }
@@ -421,6 +423,23 @@ function killPid(pid) {
 }
 
 // --------------------------------------------------------------- main
+
+
+const videoStates = (cdp) =>
+  cdp.evaluate(`(() => {
+    const videos = [...document.querySelectorAll('video')];
+    return videos.map((video) => {
+      const buffered = video.buffered;
+      return {
+        currentTime: video.currentTime,
+        paused: video.paused,
+        readyState: video.readyState,
+        videoWidth: video.videoWidth,
+        videoHeight: video.videoHeight,
+        bufferedEnd: buffered.length ? buffered.end(buffered.length - 1) : 0,
+      };
+    });
+  })()`);
 
 async function main() {
   if (!existsSync(args.engine)) {
@@ -936,10 +955,144 @@ async function main() {
 
   writeEvidence("20_grids.json", evidence.matrix);
 
+  // ---- R10: simultaneous liveness across all nine tiles ------------------------
+  // A cumulative frame counter does not prove concurrency (a tile could have played earlier
+  // and be black now). Require every tile to advance within the same interval, report real
+  // decoded dimensions, and render non-black pixels inside the same sampling window.
+  const nineSnapshot = async () =>
+    (await diagnostics()).filter((tile) => tile.tile < 9);
+  const luminanceCheck = () =>
+    cdp.evaluate(`(() => {
+      const videos = [...document.querySelectorAll('video')];
+      return videos.map((video) => {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = 32;
+          canvas.height = 18;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+          let luminance = 0;
+          for (let i = 0; i < data.length; i += 4) {
+            luminance += 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+          }
+          return luminance / (data.length / 4);
+        } catch (error) {
+          return -1;
+        }
+      });
+    })()`);
+  // Wait until every DOM <video> is attached to a media source before sampling: controllers
+  // opened during the grid transition may still be attaching their element.
+  await waitFor(
+    `(() => {
+      const videos = [...document.querySelectorAll('video')];
+      return videos.length >= 9 && videos.every(v => v.readyState >= 2 && !v.paused);
+    })()`,
+    45000,
+  );
+  // Segment swaps can briefly pause a tile; sample until one window proves *simultaneous*
+  // advancement on every tile (bounded retries, still a hard assertion).
+  let simultaneousTiles = 0;
+  let dimensionedTiles = 0;
+  let blackCheck = [];
+  let simultaneousBefore = [];
+  let simultaneousAfter = [];
+  let perTileBefore = {};
+  let videoBefore = [];
+  let videoAfter = [];
+  let advancingVideos = 0;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    simultaneousBefore = await nineSnapshot();
+    videoBefore = await videoStates(cdp);
+    await sleep(1300);
+    simultaneousAfter = await nineSnapshot();
+    videoAfter = await videoStates(cdp);
+    perTileBefore = Object.fromEntries(simultaneousBefore.map((tile) => [tile.tile, tile.frames]));
+    simultaneousTiles = simultaneousAfter.filter(
+      (tile) => tile.frames > (perTileBefore[tile.tile] ?? 0),
+    ).length;
+    dimensionedTiles = simultaneousAfter.filter(
+      (tile) => tile.maxVideoWidth >= 640 && tile.maxVideoHeight >= 360,
+    ).length;
+    advancingVideos = videoAfter.filter(
+      (video, index) => video.currentTime - (videoBefore[index]?.currentTime ?? 0) > 0.4,
+    ).length;
+    blackCheck = await luminanceCheck();
+    if (
+      advancingVideos === 9 &&
+      [...blackCheck].filter((value) => value < 4).length === 0
+    ) {
+      break;
+    }
+    await sleep(700);
+  }
+  const blackVideos = (blackCheck ?? []).filter((value) => value < 4);
+  evidence.simultaneousLiveness = {
+    tiles: simultaneousAfter.length,
+    simultaneousTiles,
+    dimensionedTiles,
+    advancingVideos,
+    videoBefore,
+    videoAfter,
+    videoElements: (blackCheck ?? []).length,
+    blackVideos: blackVideos.length,
+    luminance: blackCheck,
+    perTile: simultaneousAfter.map((tile) => ({
+      tile: tile.tile,
+      streamId: tile.streamId,
+      framesBefore: perTileBefore[tile.tile] ?? 0,
+      framesAfter: tile.frames,
+      maxVideoWidth: tile.maxVideoWidth,
+      maxVideoHeight: tile.maxVideoHeight,
+      transport: tile.transport,
+    })),
+  };
+  writeEvidence("22_simultaneous_liveness.json", evidence.simultaneousLiveness);
+  check(
+    "all 9 tiles play live video within the same sampling interval (currentTime advances)",
+    advancingVideos === 9,
+    `${advancingVideos}/9 ${JSON.stringify(evidence.simultaneousLiveness.videoAfter)}`,
+  );
+  check(
+    "all 9 tiles advance requestVideoFrameCallback counters in the same window",
+    simultaneousTiles === 9,
+    `${simultaneousTiles}/9 ${JSON.stringify(evidence.simultaneousLiveness.perTile)}`,
+  );
+  check(
+    "all 9 tiles report real decoded dimensions (>=640x360)",
+    dimensionedTiles === 9,
+    `${dimensionedTiles}/9`,
+  );
+  check(
+    "no tile is black in the same window (canvas luminance check on every video element)",
+    (blackCheck ?? []).length === 9 && blackVideos.length === 0,
+    `black=${blackVideos.length} luminance=${JSON.stringify(blackCheck)}`,
+  );
+
+  // Evidence screenshot while every tile is provably live (not after logout).
+  const liveShot = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true }, 20000);
+  const liveShotBuffer = Buffer.from(liveShot.data, "base64");
+  const liveShotPath = resolve(args.outdir, "70_grid_nine_live.png");
+  writeFileSync(liveShotPath, liveShotBuffer);
+  evidence.screenshot = {
+    file: liveShotPath,
+    bytes: liveShotBuffer.length,
+    sha256: createHash("sha256").update(liveShotBuffer).digest("hex"),
+  };
+  check(
+    "captured a live 9-up screenshot while every tile was non-black",
+    liveShotBuffer.length > 1000 && blackVideos.length === 0,
+    `${liveShotBuffer.length} B`,
+  );
+
   // ---- mute (per tile, default muted) -----------------------------------------
   const beforeMute = (await diagnostics()).find((tile) => tile.tile === 0);
   await cdp.evaluate("document.querySelector('[data-testid=\"tile-mute-0\"]')?.click()");
-  await sleep(1800);
+  await waitFor(
+    "(() => { const t = (window.__CAMDECK_E2E__ ?? {})[0]; return !!t && t.audioState !== 'muted'; })()",
+    12000,
+  );
   const afterUnmute = (await diagnostics()).find((tile) => tile.tile === 0);
   check(
     "tile 0 starts muted and unmute opens the audio consumer path",
@@ -997,16 +1150,28 @@ async function main() {
     .catch(() => []);
   writeEvidence("40_fallback.json", { tile: fallbackTile ?? null, trace: evidence.fallbackTrace });
   check(
-    "fault-injected MSE failure uses the single bounded WebRTC fallback and decodes frames",
-    fallbackPlaying && fallbackTile?.fallbackCount === 1,
+    "fault-injected MSE failure is attempted, fails, then uses exactly one bounded WebRTC fallback",
+    fallbackPlaying &&
+      fallbackTile?.fallbackCount === 1 &&
+      fallbackTile?.transport === "webrtc" &&
+      (fallbackTile?.mseAttempts ?? 0) >= 1 &&
+      (fallbackTile?.mseFailures ?? 0) >= 1,
     JSON.stringify(fallbackTile ?? null),
   );
   await cdp.evaluate("localStorage.removeItem('__camdeck_force_mse_fail')");
   await cdp.evaluate("location.reload()");
   await sleep(5000);
   const resetPlaying = await waitFor(
-    "(() => { const d = window.__CAMDECK_E2E__ ?? {}; const active = Object.values(d).filter(t => t.tile < 9); return active.length >= 9 && active.every(t => t.frames >= 5); })()",
-    45000,
+    `(() => {
+      const videos = [...document.querySelectorAll('video')];
+      const d = window.__CAMDECK_E2E__ ?? {};
+      const active = Object.values(d).filter(t => t.tile < 9);
+      return videos.length >= 9 &&
+        videos.every(v => v.currentTime > 0.4 && !v.paused && v.readyState >= 2) &&
+        active.length >= 9 &&
+        active.every(t => t.frames >= 5);
+    })()`,
+    60000,
   );
   check("page returns to MSE live playback after the fault-injection seam is cleared", resetPlaying);
 
@@ -1031,10 +1196,22 @@ async function main() {
     enginePortBefore,
     statusAfter: statusAfter.data,
   };
-  // The renderer adopts the regenerated CSP by reloading the document; drive one explicit
-  // reload here too so the recovery assertion does not race the in-page watcher.
+  // The renderer adopts the regenerated CSP by reloading the document once per new engine
+  // port. Wait for that reload (a marker set before the kill disappears); only fall back to
+  // an explicit reload if the in-page watcher did not act, so a double reload cannot race
+  // two controller generations.
   await sleep(1500);
-  await cdp.evaluate("location.reload()").catch(() => undefined);
+  let reloaded = false;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    reloaded = await cdp
+      .evaluate("window.__C08_RESTART_MARK__ === undefined")
+      .catch(() => false);
+    if (reloaded) break;
+    await sleep(500);
+  }
+  if (!reloaded) {
+    await cdp.evaluate("location.reload()").catch(() => undefined);
+  }
   await sleep(4000);
   const refreshedCsp = (await fetchRetry(`${origin}/`, { cache: "no-store" })).headers.get("content-security-policy");
   evidence.csp.afterRestart = refreshedCsp;
@@ -1120,6 +1297,179 @@ async function main() {
     }),
   );
 
+  // ---- R02: events_poll frozen shape, backlog, sequencing, ack, mute + revocation ----
+  const pollEvents = async (afterSeq) => {
+    const response = await postControl(origin, "events_poll", { afterSeq });
+    return { envelope: response, poll: response.data };
+  };
+  const shapeOk = (events) =>
+    events.every((event) => {
+      const keys = Object.keys(event).sort();
+      return (
+        keys.length === 3 &&
+        keys[0] === "kind" &&
+        keys[1] === "payload" &&
+        keys[2] === "seq" &&
+        typeof event.payload === "object" &&
+        event.payload !== null &&
+        typeof event.kind === "string"
+      );
+    });
+  const firstPoll = await pollEvents(0);
+  const firstEvents = firstPoll.poll?.events ?? [];
+  evidence.eventsPoll = {
+    first: {
+      count: firstEvents.length,
+      bytes: JSON.stringify(firstPoll.poll).length,
+      nextSeq: firstPoll.poll?.nextSeq,
+      oldestSeq: firstPoll.poll?.oldestSeq,
+      resyncRequired: firstPoll.poll?.resyncRequired,
+    },
+  };
+  check(
+    "events_poll returns the frozen {seq, kind, payload:{...}} shape (never flattened)",
+    firstPoll.envelope.ok === true &&
+      firstEvents.length > 0 &&
+      shapeOk(firstEvents) &&
+      firstEvents.every((event) => event.payload && typeof event.payload === "object"),
+    JSON.stringify(firstEvents.slice(0, 2)),
+  );
+  check(
+    "events_poll sequence is strictly ascending and starts at >= 1",
+    firstEvents.every((event, index) => index === 0 || event.seq > firstEvents[index - 1].seq) &&
+      (firstEvents[0]?.seq ?? 0) >= 1,
+    `first=${firstEvents[0]?.seq} last=${firstEvents[firstEvents.length - 1]?.seq}`,
+  );
+  check(
+    "events_poll response is bounded to <=64 events and <=64 KiB",
+    firstEvents.length <= 64 && JSON.stringify(firstPoll.poll).length <= 64 * 1024 + 512,
+    `events=${firstEvents.length} bytes=${JSON.stringify(firstPoll.poll).length}`,
+  );
+
+  // A fresh stream_open emits the core's authoritative set_muted directive; poll from the
+  // previous cursor and require it. This also proves the queue is not empty of directives.
+  const cursorBeforeMute = firstPoll.poll?.nextSeq ?? 0;
+  const freshGrant = await postControl(origin, "issue_capability", {
+    streamId: "demo-cam-01",
+    scope: "playback",
+  });
+  const freshOpen = await postControl(origin, "stream_open", {
+    streamId: "demo-cam-01",
+    tile: 0,
+    transport: "mse",
+    muted: true,
+  });
+  await sleep(300);
+  const afterOpen = await pollEvents(cursorBeforeMute);
+  const muteDirective = (afterOpen.poll?.events ?? []).find(
+    (event) => event.kind === "player-directive" && event.payload?.op === "set_muted",
+  );
+  evidence.eventsPoll.mute = {
+    openOk: freshOpen.ok,
+    pollNextSeq: afterOpen.poll?.nextSeq,
+    directive: muteDirective ?? null,
+  };
+  check(
+    "stream_open emits a core-driven set_muted player-directive",
+    freshGrant.ok === true &&
+      freshOpen.ok === true &&
+      Boolean(muteDirective) &&
+      muteDirective.payload.muted === true,
+    JSON.stringify(evidence.eventsPoll.mute),
+  );
+
+  // Cursor acknowledgement: after consuming through nextSeq the next poll is empty and
+  // does not report a resync (no terminal-retention churn).
+  let drainedCursor = Math.max(cursorBeforeMute, afterOpen.poll?.nextSeq ?? 0);
+  let drainPolls = 0;
+  let drainEvents = 0;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const drained = await pollEvents(drainedCursor);
+    drainPolls += 1;
+    const events = drained.poll?.events ?? [];
+    drainEvents += events.length;
+    drainedCursor = Math.max(drainedCursor, drained.poll?.nextSeq ?? drainedCursor);
+    if (events.length === 0) break;
+    await sleep(150);
+  }
+  const stable = await pollEvents(drainedCursor);
+  evidence.eventsPoll.ack = {
+    drainedCursor,
+    drainPolls,
+    drainEvents,
+    stable: (stable.poll?.events ?? []).length,
+    resync: stable.poll?.resyncRequired,
+  };
+  // Acknowledged entries are pruned. Generate one fresh directive, then poll from the old
+  // cursor: the retained queue now starts after that cursor, so the core must request a
+  // resync (it cannot replay pruned events).
+  const ackGrant = await postControl(origin, "issue_capability", {
+    streamId: "demo-cam-01",
+    scope: "playback",
+  });
+  const ackOpen = await postControl(origin, "stream_open", {
+    streamId: "demo-cam-01",
+    tile: 0,
+    transport: "mse",
+    muted: true,
+  });
+  const staleCursorPoll = await pollEvents(cursorBeforeMute);
+  evidence.eventsPoll.ack.freshOpen = { grantOk: ackGrant.ok, openOk: ackOpen.ok };
+  evidence.eventsPoll.ack.staleCursor = {
+    resyncRequired: staleCursorPoll.poll?.resyncRequired,
+    oldestSeq: staleCursorPoll.poll?.oldestSeq,
+    events: (staleCursorPoll.poll?.events ?? []).length,
+  };
+  check(
+    "events_poll cursor acknowledgement drains and prunes the queue (no resync churn)",
+    stable.envelope.ok === true &&
+      (stable.poll?.events ?? []).length === 0 &&
+      stable.poll?.resyncRequired === false &&
+      staleCursorPoll.poll?.resyncRequired === true,
+    JSON.stringify(evidence.eventsPoll.ack),
+  );
+
+  // session-revoked is sticky until acknowledged (logout emits it; no silent drop).
+  const beforeLogout = await pollEvents(drainedCursor);
+  const revokeCursor = beforeLogout.poll?.nextSeq ?? drainedCursor;
+  const logout = await postControl(origin, "account_logout", {});
+  let revoked = null;
+  let revokedCursor = revokeCursor;
+  for (let attempt = 0; attempt < 20 && !revoked; attempt += 1) {
+    const poll = await pollEvents(revokedCursor);
+    revoked = (poll.poll?.events ?? []).find((event) => event.kind === "session-revoked") ?? null;
+    if (!revoked) {
+      revokedCursor = poll.poll?.nextSeq ?? revokedCursor;
+      await sleep(250);
+    } else {
+      revokedCursor = revoked.seq;
+    }
+  }
+  const sticky = revoked ? await pollEvents(revokedCursor - 1) : null;
+  const stickyAgain = revoked ? await pollEvents(revokedCursor - 1) : null;
+  const stickyStillThere = (stickyAgain?.poll?.events ?? []).some(
+    (event) => event.kind === "session-revoked" && event.seq === revoked.seq,
+  );
+  const acknowledgedPoll = revoked ? await pollEvents(revokedCursor) : null;
+  const acknowledgedGone = !(acknowledgedPoll?.poll?.events ?? []).some(
+    (event) => event.kind === "session-revoked" && event.seq === revoked.seq,
+  );
+  evidence.eventsPoll.revoked = {
+    logoutOk: logout.ok,
+    revoked,
+    stickyStillThere,
+    acknowledgedGone,
+  };
+  check(
+    "logout emits a sticky session-revoked event that survives until acknowledged",
+    Boolean(revoked) &&
+      revoked.payload?.reason === "logout" &&
+      stickyStillThere === true &&
+      acknowledgedGone === true,
+    JSON.stringify(evidence.eventsPoll.revoked),
+  );
+  writeEvidence("80_events_poll.json", evidence.eventsPoll);
+
   // ---- secret scan ------------------------------------------------------------
   const tokenPattern = /c1\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g;
   const tokenInUrls = urls.filter((url) => (url.match(tokenPattern) ?? []).length > 0);
@@ -1144,14 +1494,6 @@ async function main() {
     JSON.stringify(evidence.secrets.nonGrantTokenBodies),
   );
   check("no capability token or pipe handshake in any captured log", tokenInLogs === 0 && !evidence.secrets.pipeHandshakeInLogs, `tokens=${tokenInLogs} handshake=${evidence.secrets.pipeHandshakeInLogs}`);
-
-  // ---- screenshots (evidence only) -------------------------------------------
-  const shot = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true }, 20000);
-  const screenshot = Buffer.from(shot.data, "base64");
-  const shotPath = resolve(args.outdir, "70_grid_nine_live.png");
-  writeFileSync(shotPath, screenshot);
-  evidence.screenshot = { file: shotPath, bytes: screenshot.length, sha256: createHash("sha256").update(screenshot).digest("hex") };
-  check("captured a real WebView2 screenshot of the live grid", screenshot.length > 1000, `${screenshot.length} B`);
 
   // ---- teardown ----------------------------------------------------------------
   cdp.close();

@@ -90,7 +90,11 @@ fn build_fixture() -> Value {
         reason: Some(EngineReason::SupervisorNotIntegrated),
         port: None,
     };
-    let about = buildinfo::about_info(DataSource::Mock);
+    let mut about = buildinfo::about_info(DataSource::Mock);
+    // C08-R03: the fixture is a wire contract, not a build-channel assertion. Normalize the
+    // channel so plain `cargo test` (AppChannel = development) and the mock-backend run
+    // (mock-preview) compare against the same committed file.
+    about.app_channel = "mock-preview".to_string();
     let app_origin = AppOrigin {
         origin: "http://127.0.0.1:53100".to_string(),
         scheme: "http".to_string(),
@@ -124,10 +128,29 @@ fn build_fixture() -> Value {
                 expires_at_ms: 1_765_000_060_000,
             },
             "statsAccepted": StatsAccepted { accepted: true },
+            "playerStatsWebRtc": PlayerStatsDto {
+                transport: Some(PlaybackTransport::WebRtc),
+                first_frame_ms: Some(1_200),
+                presented_frames: 58,
+                decoded_frames: 60,
+                dropped_frames: 0,
+                width: 640,
+                height: 360,
+                audio_state: PlayerAudioState::Muted,
+                audio_energy: 0.0,
+                capability_expires_at_ms: Some(1_765_000_060_000),
+                fallback_count: 1,
+            },
             "streamOpened": StreamOpened {
                 stream_id: "demo-cam-01".to_string(),
                 tile: 0,
                 transport: PlaybackTransport::Mse,
+                accepted: true,
+            },
+            "streamOpenedWebRtc": StreamOpened {
+                stream_id: "demo-cam-01".to_string(),
+                tile: 0,
+                transport: PlaybackTransport::WebRtc,
                 accepted: true,
             },
             "streamClosed": StreamClosed { tile: 0, accepted: true },
@@ -153,9 +176,9 @@ fn build_fixture() -> Value {
             },
             "eventsPoll": json!({
                 "events": [
-                    {"seq": 1, "kind": "engine-status", "state": "ready"},
-                    {"seq": 2, "kind": "player-directive", "tile": 0, "op": "set_muted", "muted": true},
-                    {"seq": 3, "kind": "session-revoked", "reason": "logout"}
+                    {"seq": 1, "kind": "engine-status", "payload": {"state": "ready"}},
+                    {"seq": 2, "kind": "player-directive", "payload": {"tile": 0, "op": "set_muted", "muted": true}},
+                    {"seq": 3, "kind": "session-revoked", "payload": {"reason": "logout"}}
                 ],
                 "nextSeq": 3,
                 "resyncRequired": false,

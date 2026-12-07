@@ -10,7 +10,11 @@
 
 export const MSE_MIME = 'video/mp4; codecs="avc1.42E01E"';
 export const MSE_PATH = "/api/stream.mp4";
-/** Milliseconds of fMP4 the engine streams per request (bounded by `duration`). */
+/**
+ * Live mode: one long-lived fMP4 request (no `duration`), so playback is continuous instead
+ * of restarting a MediaSource every few seconds. Capabilities are still refreshed on their
+ * own timer/directive; a stream end is treated as a transient failure and reconnects.
+ */
 export const MSE_SEGMENT_MS = 4000;
 
 export type MseStats = {

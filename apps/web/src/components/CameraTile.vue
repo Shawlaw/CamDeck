@@ -36,11 +36,14 @@ const blockers = (globalThis as unknown as { __CAMDECK_E2E_BLOCKERS__?: { calls:
   globalThis as unknown as { __CAMDECK_E2E_BLOCKERS__?: { calls: number; reasons: string[]; enabledTransitions?: number } }
 ).__CAMDECK_E2E_BLOCKERS__ = blockers;
 
+let controllerVideo: HTMLVideoElement | null = null;
+
 function teardown(): void {
   if (!controller) return;
   store.detachController(props.index, controller);
   void controller.close();
   controller = null;
+  controllerVideo = null;
 }
 
 /**
@@ -63,7 +66,8 @@ function ensurePlayer(): void {
     controller &&
     (controller.isClosed() ||
       props.tile.phase === "error" ||
-      controller.diagnostics().streamId !== device.id)
+      (controllerVideo !== videoEl.value && !controllerVideo?.isConnected) ||
+      controller.diagnostics().streamId !== (props.tile.activeStreamId ?? device.id))
   ) {
     // The core may have closed every tile (engine restart / session revoke): drop the
     // dead controller so this tile can open a fresh session with a new capability.
@@ -77,7 +81,7 @@ function ensurePlayer(): void {
   try {
     created = new TileController({
     ipc: store.ipc,
-    streamId: device.id,
+    streamId: props.tile.activeStreamId ?? device.id,
     tileIndex: props.index,
     engineOrigin: () => engineOrigin.value,
     muted: props.tile.muted,
@@ -91,8 +95,9 @@ function ensurePlayer(): void {
   }
   try {
     controller = created;
+    controllerVideo = videoEl.value;
     store.attachController(props.index, created);
-    void created.open();
+    void created.open().catch(() => undefined);
   } catch (error) {
     return block(`start_fail:${String(error)}`);
   }
@@ -106,6 +111,12 @@ watch(
   },
 );
 watch(() => props.tile.phase, ensurePlayer);
+watch(() => props.tile.activeStreamId, ensurePlayer);
+// The DOM element can be replaced by a layout re-render; a controller bound to a detached
+// <video> would never show frames, so rebind it to the live element.
+watch(videoEl, () => {
+  if (controllerVideo && !controllerVideo.isConnected) ensurePlayer();
+});
 watch(() => props.device?.id, ensurePlayer);
 watch(engineOrigin, ensurePlayer);
 watch(
@@ -127,7 +138,8 @@ function runCapability(action: TileAction): void {
   } else if (action.key === "ptz") {
     void store.ptzMove(props.index, 0, 0, 0.1);
   } else if (action.key === "dual") {
-    void store.dualLensSwitch(props.index, 0);
+    // Toggle the selected sensor: request the *other* lens so the second stream opens.
+    void store.dualLensSwitch(props.index, props.tile.lens === 0 ? 1 : 0);
   } else {
     store.deferredFeature(action.featureKey);
   }
@@ -225,7 +237,6 @@ function remove(): void {
     :aria-busy="busy ? 'true' : 'false'"
   >
     <video
-      v-if="device"
       ref="videoEl"
       class="tile__video"
       :class="{ 'tile__video--on': tile.playing }"

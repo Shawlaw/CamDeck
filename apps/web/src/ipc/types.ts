@@ -189,17 +189,34 @@ export interface DualLensSwitched {
 
 export type EventKind = "engine-status" | "player-directive" | "session-revoked";
 
-/** One core→renderer event (flattened payload, frozen ADR-0004 §5.1 schema). */
-export interface PollEvent {
-  seq: number;
-  kind: EventKind;
-  state?: "starting" | "ready" | "restarting" | "failed";
+/** `engine-status` payload (nested under `payload`, never flattened). */
+export interface EngineStatusEventPayload {
+  state: "starting" | "ready" | "restarting" | "failed";
   reason?: string;
   engineVersion?: string;
-  tile?: number;
-  op?: "close" | "set_muted" | "refresh_capability";
-  muted?: boolean;
 }
+
+/** `player-directive` payload. */
+export interface PlayerDirectiveEventPayload {
+  tile: number;
+  op: "close" | "set_muted" | "refresh_capability";
+  muted?: boolean;
+  reason?: string;
+}
+
+/** `session-revoked` payload. */
+export interface SessionRevokedEventPayload {
+  reason: "logout" | "account_switched";
+}
+
+/**
+ * One core→renderer event: the frozen ADR-0004 §5.1 shape `{seq, kind, payload}`. The
+ * payload is **nested**; a flattened field is a contract break and fails validation.
+ */
+export type PollEvent =
+  | { seq: number; kind: "engine-status"; payload: EngineStatusEventPayload }
+  | { seq: number; kind: "player-directive"; payload: PlayerDirectiveEventPayload }
+  | { seq: number; kind: "session-revoked"; payload: SessionRevokedEventPayload };
 
 /** `events_poll` response (the only core→renderer directive channel). */
 export interface EventsPoll {

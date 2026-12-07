@@ -97,6 +97,12 @@ export function optional<T>(inner: Schema<T>, fallback: T): Schema<T> {
   return (value, path) => (value === undefined || value === null ? fallback : inner(value, path));
 }
 
+export function maybe<T>(inner: Schema<T>): Schema<T | undefined> {
+  return (value, path) => (value === undefined ? undefined : inner(value, path));
+}
+
+const anyValue: Schema<unknown> = (value) => value;
+
 export function arrayOf<T>(item: Schema<T>, maxLength = 10_000): Schema<T[]> {
   return (value, path) => {
     if (!Array.isArray(value)) fail(path, "expected array");
@@ -366,28 +372,56 @@ export const dualLensSwitchedSchema: Schema<DualLensSwitched> = object({
 });
 
 /**
- * One flattened core→renderer event. The four event kinds are validated separately so a
- * malformed payload cannot poison the tile/banner state.
+ * One core→renderer event, frozen ADR-0004 §5.1 shape `{seq, kind, payload}`.
+ *
+ * The outer object is closed (unknown fields rejected), so a payload field flattened into
+ * the event object fails validation — this is the Rust↔TS drift guard for C08-R01. The
+ * payload is then validated strictly for the declared kind.
  */
 export const pollEventSchema: Schema<PollEvent> = (value, path) => {
-  const record = object({
+  const outer = object({
     seq: nonNegativeInteger,
     kind: oneOf(["engine-status", "player-directive", "session-revoked"] as const),
-    state: optional(oneOf(["starting", "ready", "restarting", "failed"] as const), undefined as never),
-    reason: optional(string, undefined as never),
-    engineVersion: optional(string, undefined as never),
-    tile: optional(nonNegativeInteger, undefined as never),
-    op: optional(oneOf(["close", "set_muted", "refresh_capability"] as const), undefined as never),
-    muted: optional(boolean, undefined as never),
+    payload: anyValue,
   })(value, path);
-  const event = record as unknown as PollEvent;
-  if (event.kind === "engine-status" && event.state === undefined) {
-    fail(`${path}.state`, "engine-status needs a state");
+  if (outer.kind === "engine-status") {
+    const payload = object({
+      state: oneOf(["starting", "ready", "restarting", "failed"] as const),
+      reason: maybe(string),
+      engineVersion: maybe(string),
+    })(outer.payload, `${path}.payload`);
+    return {
+      seq: outer.seq,
+      kind: "engine-status",
+      payload: {
+        state: payload.state,
+        ...(payload.reason !== undefined ? { reason: payload.reason } : {}),
+        ...(payload.engineVersion !== undefined ? { engineVersion: payload.engineVersion } : {}),
+      },
+    };
   }
-  if (event.kind === "player-directive" && (event.tile === undefined || event.op === undefined)) {
-    fail(`${path}.op`, "player-directive needs tile and op");
+  if (outer.kind === "player-directive") {
+    const payload = object({
+      tile: nonNegativeInteger,
+      op: oneOf(["close", "set_muted", "refresh_capability"] as const),
+      muted: maybe(boolean),
+      reason: maybe(string),
+    })(outer.payload, `${path}.payload`);
+    return {
+      seq: outer.seq,
+      kind: "player-directive",
+      payload: {
+        tile: payload.tile,
+        op: payload.op,
+        ...(payload.muted !== undefined ? { muted: payload.muted } : {}),
+        ...(payload.reason !== undefined ? { reason: payload.reason } : {}),
+      },
+    };
   }
-  return event;
+  const payload = object({
+    reason: oneOf(["logout", "account_switched"] as const),
+  })(outer.payload, `${path}.payload`);
+  return { seq: outer.seq, kind: "session-revoked", payload };
 };
 
 export const eventsPollSchema: Schema<EventsPoll> = (value, path) => {

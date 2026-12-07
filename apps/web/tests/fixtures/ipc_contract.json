@@ -193,19 +193,25 @@
       "events": [
         {
           "kind": "engine-status",
-          "seq": 1,
-          "state": "ready"
+          "payload": {
+            "state": "ready"
+          },
+          "seq": 1
         },
         {
           "kind": "player-directive",
-          "muted": true,
-          "op": "set_muted",
-          "seq": 2,
-          "tile": 0
+          "payload": {
+            "muted": true,
+            "op": "set_muted",
+            "tile": 0
+          },
+          "seq": 2
         },
         {
           "kind": "session-revoked",
-          "reason": "logout",
+          "payload": {
+            "reason": "logout"
+          },
           "seq": 3
         }
       ],
@@ -245,6 +251,19 @@
       "transport": "mse",
       "width": 1920
     },
+    "playerStatsWebRtc": {
+      "audioEnergy": 0.0,
+      "audioState": "muted",
+      "capabilityExpiresAtMs": 1765000060000,
+      "decodedFrames": 60,
+      "droppedFrames": 0,
+      "fallbackCount": 1,
+      "firstFrameMs": 1200,
+      "height": 360,
+      "presentedFrames": 58,
+      "transport": "webrtc",
+      "width": 640
+    },
     "ptzMoved": {
       "accepted": true,
       "streamId": "demo-cam-01"
@@ -280,6 +299,12 @@
       "streamId": "demo-cam-01",
       "tile": 0,
       "transport": "mse"
+    },
+    "streamOpenedWebRtc": {
+      "accepted": true,
+      "streamId": "demo-cam-01",
+      "tile": 0,
+      "transport": "webrtc"
     },
     "streamReconnect": {
       "accepted": true,

@@ -7,7 +7,13 @@ import { createMockBackend, mockMiddleware } from "./mock/ipc-server.mjs";
 // implements the same `POST /api/ipc` contract.
 const mockBackend = createMockBackend();
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
+  // C08-R05: the renderer fault-injection seam exists only in the explicit `e2e` build
+  // mode used by the evidence driver. `npm run build` (production) compiles it to false
+  // and Vite dead-code-eliminates the seam.
+  define: {
+    __CAMDECK_E2E_SEAMS__: JSON.stringify(mode === "e2e"),
+  },
   plugins: [
     vue(),
     {
@@ -37,4 +43,4 @@ export default defineConfig({
     restoreMocks: true,
     clearMocks: true,
   },
-});
+}));

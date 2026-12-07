@@ -439,17 +439,31 @@ pub enum CapabilityScope {
 ///
 /// The token is short-lived, minimally scoped and must only be written into the media
 /// request header by the player module: never a URL, log, toast or persisted store.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CapabilityGrant {
     /// Engine stream id this grant is bound to.
     pub stream_id: String,
     /// Scope.
     pub scope: CapabilityScope,
-    /// Opaque token (redacted in `Debug` by construction: never logged here).
+    /// Opaque token (never logged; redacted by the manual `Debug` impl).
     pub token: String,
     /// Expiry, Unix milliseconds.
     pub expires_at_ms: u64,
+}
+
+impl std::fmt::Debug for CapabilityGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // C08-R08: the derived form printed the raw bearer token. The wire type is still
+        // serialized for the renderer (that is the one allowed exposure), but any debug
+        // formatting — logs, panics, diagnostics — must never contain it.
+        f.debug_struct("CapabilityGrant")
+            .field("stream_id", &self.stream_id)
+            .field("scope", &self.scope)
+            .field("token", &"<redacted>")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
 }
 
 /// Transport a tile actually used (`report_player_stats`).
@@ -1197,6 +1211,37 @@ mod tests {
         assert!(validate_engine_status(&status).is_err());
         let status = EngineStatus { state: EngineState::Ready, reason: None, port: Some(19840) };
         assert!(validate_engine_status(&status).is_ok());
+    }
+
+    #[test]
+    fn capability_grant_debug_never_contains_the_token() {
+        let grant = CapabilityGrant {
+            stream_id: "demo-cam-01".to_string(),
+            scope: CapabilityScope::Playback,
+            token: "c1.secret-token-value.secret-mac".to_string(),
+            expires_at_ms: 1_765_000_060_000,
+        };
+        let debug = format!("{grant:?}");
+        assert!(!debug.contains("secret-token-value"), "{debug}");
+        assert!(!debug.contains("c1."), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        // The serialized grant is the one intended exposure (media header construction).
+        let value = serde_json::to_value(&grant).expect("serialize");
+        assert_eq!(value["token"], "c1.secret-token-value.secret-mac");
+    }
+
+    #[test]
+    fn playback_transport_webrtc_wire_value_is_webrtc_not_web_rtc() {
+        // Guards the C07 TS contract: serde's default snake_case for `WebRtc` would emit
+        // `web_rtc`, which the renderer rejects as a schema violation.
+        assert_eq!(
+            serde_json::to_string(&PlaybackTransport::WebRtc).expect("serialize"),
+            "\"webrtc\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PlaybackTransport::Mse).expect("serialize"),
+            "\"mse\""
+        );
     }
 
     #[test]

@@ -60,6 +60,9 @@ struct RuntimeHandle {
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
+            // C08-R04: the UI-port override is a developer seam and does not exist in a
+            // release build (no environment-controlled listener port).
+            #[cfg(debug_assertions)]
             let preferred_port = match std::env::var("CAMDECK_UI_PORT") {
                 Ok(raw) => match raw.trim().parse::<u16>() {
                     Ok(port) if port > 0 => Some(port),
@@ -70,6 +73,8 @@ fn main() {
                 },
                 Err(_) => None,
             };
+            #[cfg(not(debug_assertions))]
+            let preferred_port: Option<u16> = None;
 
             // 1. Allocate the loopback port. The origin is fixed for this process; the
             //    engine CORS origin and the CSP are derived from it.
@@ -317,7 +322,10 @@ fn build_services(ui_origin: &str) -> (Arc<dyn DeviceService>, Arc<dyn EngineCon
     {
         use camdeck_desktop::engine::{MockEngine, MockEngineScenario};
         use camdeck_desktop::services::device::{MockDeviceService, MockScenario};
+        #[cfg(debug_assertions)]
         let raw = std::env::var("CAMDECK_MOCK_SCENARIO").ok();
+        #[cfg(not(debug_assertions))]
+        let raw: Option<String> = None;
         let scenario = MockScenario::from_env(raw.as_deref());
         let engine_scenario = if raw.as_deref() == Some("engine_down") {
             MockEngineScenario::Down
@@ -335,7 +343,7 @@ fn build_services(ui_origin: &str) -> (Arc<dyn DeviceService>, Arc<dyn EngineCon
             MockDeviceService, MockScenario, UnavailableDeviceService,
         };
         let synthetic_devices = e2e_mode().then(|| {
-            let scenario = MockScenario::from_env(std::env::var("CAMDECK_MOCK_SCENARIO").ok().as_deref());
+            let scenario = MockScenario::from_env(mock_scenario_raw().as_deref());
             Arc::new(MockDeviceService::new(scenario)) as Arc<dyn DeviceService>
         });
         let devices: Arc<dyn DeviceService> =
@@ -401,9 +409,29 @@ fn build_players(
     }
 }
 
+/// Debug-only mock scenario name (release builds never read the environment).
+#[cfg(debug_assertions)]
+fn mock_scenario_raw() -> Option<String> {
+    std::env::var("CAMDECK_MOCK_SCENARIO").ok()
+}
+
+#[cfg(not(debug_assertions))]
+fn mock_scenario_raw() -> Option<String> {
+    None
+}
+
 /// Debug-only E2E posture toggle. Release builds always return `false`.
 fn e2e_mode() -> bool {
-    cfg!(debug_assertions) && std::env::var("CAMDECK_E2E").as_deref() == Ok("1")
+    // C08-R04: the seam does not exist in release builds (the environment cannot switch a
+    // shipped app into the synthetic device/stream posture).
+    #[cfg(debug_assertions)]
+    {
+        std::env::var("CAMDECK_E2E").as_deref() == Ok("1")
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
 }
 
 /// Builds the supervisor launch configuration from environment variables.
@@ -414,57 +442,77 @@ fn e2e_mode() -> bool {
 /// pins an absolute ffmpeg for snapshots. All values are validated by the engine config
 /// renderer (loopback RTSP only, absolute paths only).
 fn engine_launch_config(ui_origin: &str) -> Option<EngineLaunchConfig> {
-    let binary = std::env::var("CAMDECK_ENGINE_BIN").ok()?;
-    let binary_path = PathBuf::from(binary.trim());
-    if !binary_path.is_absolute() {
-        eprintln!("camdeck-desktop: CAMDECK_ENGINE_BIN must be absolute; engine disabled");
+    // C08-R04: `CAMDECK_ENGINE_BIN` would otherwise be an arbitrary absolute-binary spawn
+    // surface (`exec`) controllable from the environment in a shipped build. It is a
+    // developer/evidence seam only; release builds start no engine from the environment
+    // (engine packaging/launch is C11's decision).
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = ui_origin;
         return None;
     }
-    let streams = match stream_registrations_from_env() {
-        Ok(streams) => streams,
-        Err(error) => {
-            eprintln!("camdeck-desktop: ignoring CAMDECK_E2E_STREAMS ({error:?})");
-            Vec::new()
+    #[cfg(debug_assertions)]
+    {
+        let binary = std::env::var("CAMDECK_ENGINE_BIN").ok()?;
+        let binary_path = PathBuf::from(binary.trim());
+        if !binary_path.is_absolute() {
+            eprintln!("camdeck-desktop: CAMDECK_ENGINE_BIN must be absolute; engine disabled");
+            return None;
         }
-    };
-    let ffmpeg_bin = std::env::var("CAMDECK_FFMPEG_BIN")
-        .ok()
-        .map(|value| PathBuf::from(value.trim()))
-        .filter(|path| path.is_absolute());
-    let work_dir = std::env::var("CAMDECK_ENGINE_WORKDIR")
-        .ok()
-        .map(|value| PathBuf::from(value.trim()))
-        .filter(|path| path.is_absolute());
-    Some(EngineLaunchConfig {
-        binary_path,
-        app_origin: ui_origin.to_string(),
-        streams,
-        ffmpeg_bin,
-        work_dir,
-    })
+        let streams = match stream_registrations_from_env() {
+            Ok(streams) => streams,
+            Err(error) => {
+                eprintln!("camdeck-desktop: ignoring CAMDECK_E2E_STREAMS ({error:?})");
+                Vec::new()
+            }
+        };
+        let ffmpeg_bin = std::env::var("CAMDECK_FFMPEG_BIN")
+            .ok()
+            .map(|value| PathBuf::from(value.trim()))
+            .filter(|path| path.is_absolute());
+        let work_dir = std::env::var("CAMDECK_ENGINE_WORKDIR")
+            .ok()
+            .map(|value| PathBuf::from(value.trim()))
+            .filter(|path| path.is_absolute());
+        Some(EngineLaunchConfig {
+            binary_path,
+            app_origin: ui_origin.to_string(),
+            streams,
+            ffmpeg_bin,
+            work_dir,
+        })
+    }
 }
 
 fn stream_registrations_from_env() -> IpcResult<Vec<camdeck_engine::StreamRegistration>> {
-    let raw = match std::env::var("CAMDECK_E2E_STREAMS") {
-        Ok(raw) => raw,
-        Err(_) => return Ok(Vec::new()),
-    };
-    let parsed: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|_| IpcError::invalid("streams", "invalid_json"))?;
-    let map = parsed
-        .as_object()
-        .ok_or_else(|| IpcError::invalid("streams", "expected_object"))?;
-    let mut streams = Vec::new();
-    for (stream_id, source) in map {
-        let source = source
-            .as_str()
-            .ok_or_else(|| IpcError::invalid("streams", "expected_string"))?;
-        streams.push(
-            camdeck_engine::StreamRegistration::new(stream_id.clone(), source.to_string())
-                .map_err(|_| IpcError::invalid("streams", "invalid_stream"))?,
-        );
+    // C08-R04: synthetic stream registration is a debug/evidence seam only.
+    #[cfg(not(debug_assertions))]
+    {
+        return Ok(Vec::new());
     }
-    Ok(streams)
+    #[cfg(debug_assertions)]
+    {
+        let raw = match std::env::var("CAMDECK_E2E_STREAMS") {
+            Ok(raw) => raw,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|_| IpcError::invalid("streams", "invalid_json"))?;
+        let map = parsed
+            .as_object()
+            .ok_or_else(|| IpcError::invalid("streams", "expected_object"))?;
+        let mut streams = Vec::new();
+        for (stream_id, source) in map {
+            let source = source
+                .as_str()
+                .ok_or_else(|| IpcError::invalid("streams", "expected_string"))?;
+            streams.push(
+                camdeck_engine::StreamRegistration::new(stream_id.clone(), source.to_string())
+                    .map_err(|_| IpcError::invalid("streams", "invalid_stream"))?,
+            );
+        }
+        Ok(streams)
+    }
 }
 
 fn stream_ids_from_env() -> Vec<String> {

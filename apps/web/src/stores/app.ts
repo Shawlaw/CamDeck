@@ -77,6 +77,10 @@ export interface TileState {
   errorCode: string | null;
   /** Transport fallbacks used by this tile (max 1). */
   fallbackCount: number;
+  /** Engine stream the tile currently opens (lens-suffixed after a dual-lens switch). */
+  activeStreamId: string | null;
+  /** Selected dual-lens index (0 = main). */
+  lens: number;
 }
 
 export type ToastKind = "info" | "success" | "warning" | "error";
@@ -179,6 +183,8 @@ function emptyTile(slot: number, muted: boolean): TileState {
     audioState: "muted",
     errorCode: null,
     fallbackCount: 0,
+    activeStreamId: null,
+    lens: 0,
   };
 }
 
@@ -448,7 +454,12 @@ export function createAppStore(options: StoreOptions): AppStore {
       tile.attempt = 0;
       return;
     }
+    if (tile.deviceId !== device.id) {
+      tile.activeStreamId = device.id;
+      tile.lens = 0;
+    }
     tile.deviceId = device.id;
+    if (!tile.activeStreamId) tile.activeStreamId = device.id;
     tile.failure = null;
     tile.muted = state.settings.defaultMuted;
     if (device.capabilities.h265) {
@@ -708,10 +719,10 @@ export function createAppStore(options: StoreOptions): AppStore {
       }
       return;
     }
-    if (event.kind !== "player-directive" || event.tile === undefined) return;
-    const slot = event.tile;
+    if (event.kind !== "player-directive") return;
+    const slot = event.payload.tile;
     const controller = controllers.get(slot);
-    switch (event.op) {
+    switch (event.payload.op) {
       case "close":
         void controller?.close();
         controllers.delete(slot);
@@ -722,7 +733,7 @@ export function createAppStore(options: StoreOptions): AppStore {
         break;
       case "set_muted": {
         const tile = tileAt(slot);
-        const muted = event.muted ?? true;
+        const muted = event.payload.muted ?? true;
         tile.muted = muted;
         void controller?.setMuted(muted);
         break;
@@ -977,6 +988,13 @@ export function createAppStore(options: StoreOptions): AppStore {
       void controllers.get(slot)?.setMuted(tile.muted);
     },
     attachController(slot, controller) {
+      const existing = controllers.get(slot);
+      if (existing && existing !== controller) {
+        // A rebind (layout re-render / video element replacement) must stop the previous
+        // controller: otherwise a detached controller keeps writing stale diagnostics and
+        // holds an engine consumer for the same tile.
+        void existing.close();
+      }
       controllers.set(slot, controller);
     },
     detachController(slot, controller) {
@@ -1025,14 +1043,17 @@ export function createAppStore(options: StoreOptions): AppStore {
         return;
       }
       const tile = tileAt(slot);
+      // Open the lens stream the core selected (lens-suffixed engine id), not the main id.
+      tile.activeStreamId = response.value.activeStreamId;
+      tile.lens = response.value.lens;
       state.layout = { ...state.layout };
       if (tile.deviceId) {
-        // Reopen the tile on the selected lens stream with a fresh capability.
         const controller = controllers.get(slot);
         if (controller) {
           void controller.close();
           controllers.delete(slot);
         }
+        tile.phase = "idle";
         startTile(slot, "connecting");
       }
     },

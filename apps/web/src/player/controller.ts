@@ -16,6 +16,7 @@
 import type { IpcClient } from "../ipc/client";
 import { IpcFailure } from "../ipc/client";
 import type { CapabilityScope, PlaybackTransport, PlayerStats } from "../ipc/types";
+import { E2E_SEAMS_ENABLED } from "../config/e2e-seams";
 import { MSE_SEGMENT_MS, MseSession } from "./mse";
 import { WebRtcSession } from "./webrtc";
 
@@ -44,6 +45,12 @@ export type TileDiagnostics = {
   opens: number;
   videoWidth: number;
   videoHeight: number;
+  /** Largest decoded frame size seen by this controller (survives 4 s MediaSource swaps). */
+  maxVideoWidth: number;
+  maxVideoHeight: number;
+  /** MSE session launches and MSE-class failures (fallback proof: attempted then failed). */
+  mseAttempts: number;
+  mseFailures: number;
   capabilityExpiresAtMs: number | null;
 };
 
@@ -69,7 +76,9 @@ const diagnosticsRegistry = (): E2EDiagnostics => {
 
 /** Fault-injection seams for the C08 E2E (dev/production evidence builds only). */
 function faultInjection(): { forceMseFail: boolean } {
-  if (import.meta.env.MODE === "test") return { forceMseFail: false };
+  // C08-R05: production bundles compile `E2E_SEAMS_ENABLED` to false, so the localStorage
+  // seam does not exist there at all.
+  if (!E2E_SEAMS_ENABLED || import.meta.env.MODE === "test") return { forceMseFail: false };
   try {
     return { forceMseFail: localStorage.getItem("__camdeck_force_mse_fail") === "1" };
   } catch {
@@ -98,6 +107,11 @@ export class TileController {
   private lastError: string | null = null;
   private segmentEnds = 0;
   private opens = 0;
+  private maxVideoWidth = 0;
+  private maxVideoHeight = 0;
+  private mseAttempts = 0;
+  private mseFailures = 0;
+  private firstFrameTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private lastOrigin: string | null = null;
   private capabilityExpiresAtMs: number | null = null;
@@ -141,11 +155,33 @@ export class TileController {
       opens: this.opens,
       videoWidth: this.options.video.videoWidth,
       videoHeight: this.options.video.videoHeight,
+      maxVideoWidth: this.maxVideoWidth,
+      maxVideoHeight: this.maxVideoHeight,
+      mseAttempts: this.mseAttempts,
+      mseFailures: this.mseFailures,
       capabilityExpiresAtMs: this.capabilityExpiresAtMs,
     };
   }
 
   /** Opens the tile: capability → stream_open → MSE (or the fault-injected fallback). */
+  private armFirstFrameWatchdog(): void {
+    this.clearFirstFrameWatchdog();
+    this.firstFrameTimer = setTimeout(() => {
+      this.firstFrameTimer = null;
+      if (this.closed || this.firstFrameMs !== null) return;
+      // No decoded frame within the bound: treat as a transient media failure so the tile
+      // reconnects with a fresh capability instead of waiting forever.
+      void this.onMseError("first_frame_timeout").catch(() => undefined);
+    }, 8000);
+  }
+
+  private clearFirstFrameWatchdog(): void {
+    if (this.firstFrameTimer !== null) {
+      clearTimeout(this.firstFrameTimer);
+      this.firstFrameTimer = null;
+    }
+  }
+
   async open(): Promise<void> {
     const origin = this.options.engineOrigin();
     if (origin && this.lastOrigin && origin !== this.lastOrigin) {
@@ -183,10 +219,15 @@ export class TileController {
     }
     this.transport = transport;
     this.update({ transport, phase: "connecting" });
-    if (transport === "webrtc") {
-      await this.startWebRtc(token);
-    } else {
-      await this.startMse(token);
+    try {
+      if (transport === "webrtc") {
+        await this.startWebRtc(token);
+      } else {
+        await this.startMse(token);
+      }
+    } catch (error) {
+      this.fail(error);
+      return;
     }
     this.startStats();
   }
@@ -294,6 +335,8 @@ export class TileController {
   }
 
   private async startMse(token: string): Promise<void> {
+    this.mseAttempts += 1;
+    this.armFirstFrameWatchdog();
     const session = new MseSession(this.options.video, {
       onFirstFrame: (elapsed) => {
         this.firstFrameMs = elapsed;
@@ -301,7 +344,7 @@ export class TileController {
       },
       onSegmentEnd: () => {
         this.segmentEnds += 1;
-        void this.nextSegment();
+        void this.nextSegment().catch(() => undefined);
       },
       onError: (stage, status) => {
         void this.onMseError(stage, status);
@@ -321,14 +364,17 @@ export class TileController {
       const token = await this.mint("playback");
       this.mse?.close();
       this.mse = null;
+      this.mseAttempts += 1;
+      this.armFirstFrameWatchdog();
       const session = new MseSession(this.options.video, {
         onFirstFrame: (elapsed) => {
+          this.clearFirstFrameWatchdog();
           if (this.firstFrameMs === null) this.firstFrameMs = elapsed;
           this.update({ phase: "ready", playing: true, firstFrameMs: this.firstFrameMs });
         },
         onSegmentEnd: () => {
           this.segmentEnds += 1;
-          void this.nextSegment();
+          void this.nextSegment().catch(() => undefined);
         },
         onError: (stage, status) => {
           void this.onMseError(stage, status);
@@ -360,6 +406,7 @@ export class TileController {
 
   private async onMseError(stage: string, status?: number): Promise<void> {
     if (this.closed) return;
+    this.mseFailures += 1;
     if (status === 401 || status === 403) {
       // Token problem: refresh once, then terminal (never a fallback trigger).
       try {
@@ -428,7 +475,7 @@ export class TileController {
     }
     if (code === "unavailable") {
       // Engine down / auth required: bounded reconnect handles recovery.
-      void this.reconnect();
+      void this.reconnect().catch(() => undefined);
       return;
     }
     this.terminal(code);
@@ -448,7 +495,11 @@ export class TileController {
       const mseStats = this.mse?.stats;
       if (mseStats) {
         this.frames = Math.max(this.frames, mseStats.presentedFrames);
+        this.maxVideoWidth = Math.max(this.maxVideoWidth, mseStats.width);
+        this.maxVideoHeight = Math.max(this.maxVideoHeight, mseStats.height);
       }
+      this.maxVideoWidth = Math.max(this.maxVideoWidth, this.options.video.videoWidth);
+      this.maxVideoHeight = Math.max(this.maxVideoHeight, this.options.video.videoHeight);
       this.update({
         frames: this.frames,
         transport: this.transport,
@@ -473,6 +524,18 @@ export class TileController {
     const rtcStats = await this.rtc?.stats().catch(() => null);
     const mseStats = this.mse?.stats;
     this.frames = Math.max(this.frames, rtcStats?.framesDecoded ?? 0, mseStats?.presentedFrames ?? 0);
+    this.maxVideoWidth = Math.max(
+      this.maxVideoWidth,
+      rtcStats?.videoWidth ?? 0,
+      mseStats?.width ?? 0,
+      this.options.video.videoWidth,
+    );
+    this.maxVideoHeight = Math.max(
+      this.maxVideoHeight,
+      rtcStats?.videoHeight ?? 0,
+      mseStats?.height ?? 0,
+      this.options.video.videoHeight,
+    );
     const stats: PlayerStats = {
       transport: this.transport,
       firstFrameMs: this.firstFrameMs,

@@ -387,12 +387,12 @@ const MAX_STORED_STATS: usize = 256;
 /// so the C08/C14 expiry+refresh seam can be exercised in seconds. Release builds always
 /// use the 60 s default; the bound stays within the ADR's 300 s ceiling either way.
 fn media_capability_ttl_secs() -> u64 {
-    if cfg!(debug_assertions) {
-        if let Ok(raw) = std::env::var("CAMDECK_CAPABILITY_TTL_SECS") {
-            if let Ok(ttl) = raw.trim().parse::<u64>() {
-                if (2..=300).contains(&ttl) {
-                    return ttl;
-                }
+    // C08-R04: the short-TTL seam exists only in debug/evidence builds.
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("CAMDECK_CAPABILITY_TTL_SECS") {
+        if let Ok(ttl) = raw.trim().parse::<u64>() {
+            if (2..=300).contains(&ttl) {
+                return ttl;
             }
         }
     }
@@ -458,6 +458,11 @@ pub trait PlayerLifecycle: Send + Sync {
     fn events_poll(&self, after_seq: u64) -> IpcResult<PollResponse>;
     /// Observes the engine status (called by the monitor thread) and emits directives.
     fn note_engine_status(&self, status: &EngineStatus);
+    /// Revokes the session (logout / account switch): closes every tile, drops in-memory
+    /// capabilities and emits the sticky `session-revoked` event.
+    fn session_revoked(&self, reason: camdeck_player::events::RevokeReason);
+    /// Emits a core-driven per-tile mute directive (the renderer applies it idempotently).
+    fn note_tile_mute(&self, tile: u32, muted: bool);
     /// Releases every session and the queue on shutdown.
     fn on_shutdown(&self);
 }
@@ -674,6 +679,8 @@ impl PlayerLifecycle for DesktopPlayer {
         let handle = registry.open(session, now).map_err(map_player_error)?;
         drop(registry);
         self.tiles.lock().expect("tiles lock").insert(tile, handle.0);
+        // Emit the core's authoritative mute state through the frozen directive channel.
+        self.note_tile_mute(tile, muted);
         Ok(StreamOpened {
             stream_id: stream_id.to_string(),
             tile,
@@ -840,7 +847,11 @@ impl PlayerLifecycle for DesktopPlayer {
     }
 
     fn events_poll(&self, after_seq: u64) -> IpcResult<PollResponse> {
-        Ok(self.event_queue().poll(after_seq))
+        // C08-R02: the cursor acknowledges what the renderer already consumed. Without
+        // this, terminal entries would be retained forever and every poll would resync.
+        let mut queue = self.event_queue();
+        queue.acknowledge(after_seq);
+        Ok(queue.poll(after_seq))
     }
 
     fn note_engine_status(&self, status: &EngineStatus) {
@@ -902,6 +913,27 @@ impl PlayerLifecycle for DesktopPlayer {
             );
         }
         *self.last_engine.lock().expect("engine status lock") = Some(status.clone());
+    }
+
+    fn session_revoked(&self, reason: camdeck_player::events::RevokeReason) {
+        // Drop every in-memory capability and close the consumers, then publish the sticky
+        // terminal event (retained until the renderer acknowledges its seq).
+        self.registry.lock().expect("registry lock").close_all();
+        self.tiles.lock().expect("tiles lock").clear();
+        self.grants.lock().expect("grants lock").clear();
+        self.event_queue()
+            .push_session_revoked(camdeck_player::events::SessionRevokedPayload { reason });
+    }
+
+    fn note_tile_mute(&self, tile: u32, muted: bool) {
+        self.event_queue().push_player_directive(
+            camdeck_player::events::PlayerDirectivePayload {
+                tile,
+                op: camdeck_player::events::DirectiveOpKind::SetMuted,
+                muted: Some(muted),
+                reason: None,
+            },
+        );
     }
 
     fn on_shutdown(&self) {
@@ -1011,6 +1043,10 @@ impl PlayerLifecycle for UnintegratedPlayer {
 
     fn note_engine_status(&self, _status: &EngineStatus) {}
 
+    fn session_revoked(&self, _reason: camdeck_player::events::RevokeReason) {}
+
+    fn note_tile_mute(&self, _tile: u32, _muted: bool) {}
+
     fn on_shutdown(&self) {}
 }
 
@@ -1094,6 +1130,10 @@ impl PlayerLifecycle for MockPlayer {
     }
 
     fn note_engine_status(&self, _status: &EngineStatus) {}
+
+    fn session_revoked(&self, _reason: camdeck_player::events::RevokeReason) {}
+
+    fn note_tile_mute(&self, _tile: u32, _muted: bool) {}
 
     fn on_shutdown(&self) {}
 }

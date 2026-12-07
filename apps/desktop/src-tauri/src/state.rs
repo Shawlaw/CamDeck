@@ -141,15 +141,25 @@ impl AppState {
         self.inner.devices.reconnect(device_id)
     }
 
-    /// Switch account.
+    /// Switch account. The old session is revoked: every tile/capability is dropped and a
+    /// sticky `session-revoked` event is published on the events_poll channel.
     pub fn account_switch(&self, account_id: &str) -> IpcResult<Account> {
         crate::ipc::types::validate_id("accountId", account_id)?;
-        self.inner.devices.switch_account(account_id)
+        let account = self.inner.devices.switch_account(account_id)?;
+        self.inner
+            .lifecycle
+            .session_revoked(camdeck_player::events::RevokeReason::AccountSwitched);
+        Ok(account)
     }
 
-    /// Sign out.
+    /// Sign out. The session is revoked locally (capabilities dropped, tiles closed, sticky
+    /// `session-revoked` event); a server-side revocation cannot be proven here.
     pub fn account_logout(&self) -> IpcResult<Account> {
-        self.inner.devices.logout()
+        let account = self.inner.devices.logout()?;
+        self.inner
+            .lifecycle
+            .session_revoked(camdeck_player::events::RevokeReason::Logout);
+        Ok(account)
     }
 
     /// Current layout.

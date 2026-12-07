@@ -106,18 +106,60 @@ pub struct SessionRevokedPayload {
 }
 
 /// One retained event.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind")]
+/// Payload body of one event. Serialized as the nested `payload` object of [`AppEvent`]
+/// (ADR-0004 §5.1), never flattened into the event object.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventPayload {
     /// Supervisor state changed.
-    #[serde(rename = "engine-status")]
     EngineStatus(EngineStatusPayload),
     /// Core-driven tile action.
-    #[serde(rename = "player-directive")]
     PlayerDirective(PlayerDirectivePayload),
     /// All tiles must close and in-memory capabilities be dropped.
-    #[serde(rename = "session-revoked")]
     SessionRevoked(SessionRevokedPayload),
+}
+
+impl EventPayload {
+    /// Frozen wire kind name.
+    pub fn kind(&self) -> EventKind {
+        match self {
+            EventPayload::EngineStatus(_) => EventKind::EngineStatus,
+            EventPayload::PlayerDirective(_) => EventKind::PlayerDirective,
+            EventPayload::SessionRevoked(_) => EventKind::SessionRevoked,
+        }
+    }
+}
+
+impl Serialize for EventPayload {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            EventPayload::EngineStatus(payload) => payload.serialize(serializer),
+            EventPayload::PlayerDirective(payload) => payload.serialize(serializer),
+            EventPayload::SessionRevoked(payload) => payload.serialize(serializer),
+        }
+    }
+}
+
+/// Event kinds on the wire (`engine-status` / `player-directive` / `session-revoked`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EventKind {
+    /// Supervisor state changed.
+    EngineStatus,
+    /// Core-driven tile action.
+    PlayerDirective,
+    /// Session revoked (logout/account switch/credential invalidation).
+    SessionRevoked,
+}
+
+impl EventKind {
+    /// Frozen wire name.
+    pub fn wire(self) -> &'static str {
+        match self {
+            EventKind::EngineStatus => "engine-status",
+            EventKind::PlayerDirective => "player-directive",
+            EventKind::SessionRevoked => "session-revoked",
+        }
+    }
 }
 
 impl EventPayload {
@@ -141,28 +183,35 @@ impl EventPayload {
     }
 }
 
-/// One event as returned over the wire.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// One event as returned over the wire: exactly `{ seq, kind, payload }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppEvent {
     /// Monotonic sequence number.
     pub seq: u64,
-    /// Event payload (tagged with `kind`).
-    #[serde(flatten)]
+    /// Event kind (frozen wire enum).
+    pub kind: EventKind,
+    /// Nested payload object (never flattened into the event).
     pub payload: EventPayload,
+}
+
+impl Serialize for AppEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("AppEvent", 3)?;
+        state.serialize_field("seq", &self.seq)?;
+        state.serialize_field("kind", &self.kind)?;
+        state.serialize_field("payload", &self.payload)?;
+        state.end()
+    }
 }
 
 /// Wire name of an event kind (used by tests and the renderer).
 pub fn event_kind(event: &AppEvent) -> &'static str {
-    match event.payload {
-        EventPayload::EngineStatus(_) => "engine-status",
-        EventPayload::PlayerDirective(_) => "player-directive",
-        EventPayload::SessionRevoked(_) => "session-revoked",
-    }
+    event.kind.wire()
 }
 
 /// Result of one `events_poll`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PollResponse {
     /// Retained events with `seq > afterSeq`, ascending.
@@ -250,7 +299,8 @@ impl EventQueue {
     fn assign(&mut self, payload: EventPayload) -> u64 {
         self.next_seq += 1;
         let seq = self.next_seq;
-        self.events.push(AppEvent { seq, payload });
+        let kind = payload.kind();
+        self.events.push(AppEvent { seq, kind, payload });
         self.enforce_bounds();
         seq
     }
@@ -536,10 +586,63 @@ mod tests {
         assert_eq!(value["resyncRequired"], false);
         assert_eq!(value["oldestSeq"], 1);
         assert_eq!(value["events"][0]["kind"], "engine-status");
-        assert_eq!(value["events"][0]["state"], "ready");
+        assert_eq!(value["events"][0]["payload"]["state"], "ready");
         assert_eq!(value["events"][1]["kind"], "player-directive");
-        assert_eq!(value["events"][1]["tile"], 2);
-        assert_eq!(value["events"][1]["op"], "set_muted");
-        assert_eq!(value["events"][1]["muted"], true);
+        assert_eq!(value["events"][1]["payload"]["tile"], 2);
+        assert_eq!(value["events"][1]["payload"]["op"], "set_muted");
+        assert_eq!(value["events"][1]["payload"]["muted"], true);
+        // The frozen schema is exactly {seq, kind, payload}; a flattened payload field is a
+        // contract break and must fail this test (C08-R01).
+        let mut event_keys: Vec<&str> = value["events"][0]
+            .as_object()
+            .expect("event object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        event_keys.sort_unstable();
+        assert_eq!(event_keys, vec!["kind", "payload", "seq"]);
+        assert!(value["events"][0]["state"].is_null(), "payload must not be flattened");
+        assert!(value["events"][1]["tile"].is_null(), "payload must not be flattened");
+    }
+
+    #[test]
+    fn acknowledge_prunes_delivered_events_and_prevents_churn() {
+        let mut queue = EventQueue::new();
+        let terminal = queue.push_close_directive(directive(0, DirectiveOpKind::Close, None));
+        queue.push_player_directive(directive(1, DirectiveOpKind::SetMuted, Some(true)));
+        // Cursor at the terminal seq: it is retained until acknowledged, then pruned.
+        let first = queue.poll(0);
+        assert_eq!(first.events.len(), 2);
+        queue.acknowledge(terminal);
+        assert_eq!(queue.len(), 1);
+        let second = queue.poll(terminal);
+        assert_eq!(second.events.len(), 1);
+        assert_eq!(second.next_seq, terminal + 1);
+        assert!(!second.resync_required, "acknowledged cursor must not churn");
+        queue.acknowledge(terminal + 1);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn response_is_capped_by_serialized_bytes_too() {
+        let mut queue = EventQueue::new();
+        // Force the byte bound: 64 events whose payloads approach the 64 KiB response cap.
+        for tile in 0..MAX_EVENTS_PER_POLL as u32 {
+            queue.push_player_directive(PlayerDirectivePayload {
+                tile,
+                op: DirectiveOpKind::SetMuted,
+                muted: Some(true),
+                reason: Some("x".repeat(1_200)),
+            });
+        }
+        let first = queue.poll(0);
+        assert!(first.events.len() < MAX_EVENTS_PER_POLL, "byte cap must truncate first");
+        let bytes = serde_json::to_vec(&first).expect("serialize");
+        assert!(bytes.len() <= MAX_RESPONSE_BYTES + 64, "response exceeds the 64 KiB bound");
+        // Truncation happens only at event boundaries: the cursor is the last included seq.
+        assert_eq!(first.next_seq, first.events.last().expect("event").seq);
+        let second = queue.poll(first.next_seq);
+        assert!(!second.events.is_empty());
+        assert_eq!(second.events[0].seq, first.next_seq + 1);
     }
 }
