@@ -30,14 +30,18 @@ import {
   type Device,
   type DeviceList,
   type EngineStatus,
+  type EventsPoll,
   type GridSize,
   type Layout,
   type PickedDir,
   type PickKind,
+  type PlaybackTransport,
+  type PollEvent,
   type Settings,
 } from "../ipc/types";
 import { deferred16GridEnabled } from "../config/features";
 import { translate, type MessageKey } from "../i18n/locales";
+import { TileController, type TilePlaybackPatch } from "../player/controller";
 
 export type View = "live" | "settings" | "about";
 
@@ -59,6 +63,20 @@ export interface TileState {
   attempt: number;
   failure: TileFailure;
   muted: boolean;
+  /** Transport actually serving this tile (C08; null until opened). */
+  transport: PlaybackTransport | null;
+  /** True once frames are being presented by the real player. */
+  playing: boolean;
+  /** Frames presented by `requestVideoFrameCallback` / WebRTC stats. */
+  frames: number;
+  /** First-frame latency, milliseconds. */
+  firstFrameMs: number | null;
+  /** Audio consumer state (muted by default). */
+  audioState: "muted" | "playing" | "unavailable";
+  /** Last typed player error code (fixed vocabulary, never a raw message). */
+  errorCode: string | null;
+  /** Transport fallbacks used by this tile (max 1). */
+  fallbackCount: number;
 }
 
 export type ToastKind = "info" | "success" | "warning" | "error";
@@ -99,6 +117,8 @@ export interface AppStoreState {
   toasts: ToastState[];
   transport: string;
   tauriShell: boolean;
+  /** Real playback is available (desktop shell + a real engine origin, not the mock). */
+  playbackEnabled: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -145,7 +165,21 @@ export function gridOrder(): GridSize[] {
 }
 
 function emptyTile(slot: number, muted: boolean): TileState {
-  return { slot, deviceId: null, phase: "idle", attempt: 0, failure: null, muted };
+  return {
+    slot,
+    deviceId: null,
+    phase: "idle",
+    attempt: 0,
+    failure: null,
+    muted,
+    transport: null,
+    playing: false,
+    frames: 0,
+    firstFrameMs: null,
+    audioState: "muted",
+    errorCode: null,
+    fallbackCount: 0,
+  };
 }
 
 function resizeTiles(tiles: TileState[], capacity: number, defaultMuted: boolean): TileState[] {
@@ -156,6 +190,8 @@ function resizeTiles(tiles: TileState[], capacity: number, defaultMuted: boolean
 
 export interface AppStore {
   state: AppStoreState;
+  /** The typed IPC client (used by the component-owned tile player controllers). */
+  ipc: IpcClient;
   slots: ComputedRef<(Device | null)[]>;
   occupiedCount: ComputedRef<number>;
   gridCapacity: ComputedRef<number>;
@@ -179,6 +215,13 @@ export interface AppStore {
   stopTile: (slot: number) => void;
   resumeTile: (slot: number) => void;
   toggleMute: (slot: number) => void;
+  /** C08: attaches/detaches a tile player controller (component-owned lifecycle). */
+  attachController: (slot: number, controller: TileController) => void;
+  detachController: (slot: number, controller: TileController) => void;
+  setTilePlayback: (slot: number, patch: TilePlaybackPatch) => void;
+  takeSnapshot: (slot: number) => Promise<void>;
+  ptzMove: (slot: number, pan: number, tilt: number, zoom: number) => Promise<void>;
+  dualLensSwitch: (slot: number, lens: number) => Promise<void>;
   deviceReconnect: (deviceId: string) => Promise<void>;
   switchAccount: (accountId: string) => Promise<void>;
   relogin: () => Promise<void>;
@@ -223,9 +266,15 @@ export function createAppStore(options: StoreOptions): AppStore {
     toasts: [],
     transport: ipc.transport,
     tauriShell: isTauriShell(),
+    // Real playback only exists in the desktop shell with a real engine origin. The
+    // synthetic mock engine port is documented as "never dialed", so mock builds keep
+    // the C07 placeholder states instead of trying to fetch from it.
+    playbackEnabled: false,
   });
 
   const tileTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  const controllers = new Map<number, TileController>();
+  let eventCursor = 0;
   const toastTimers = new Map<number, ReturnType<typeof setTimeout>>();
   let enginePoll: ReturnType<typeof setInterval> | null = null;
   let toastSeq = 1;
@@ -366,6 +415,11 @@ export function createAppStore(options: StoreOptions): AppStore {
     return state.tiles[slot]!;
   }
 
+  /** True when `slot` is inside the currently mounted grid (never create sparse arrays). */
+  function hasSlot(slot: number): boolean {
+    return Number.isInteger(slot) && slot >= 0 && slot < state.tiles.length;
+  }
+
   function scheduleTile(slot: number, delayMs: number, apply: () => void): void {
     clearTileTimer(slot);
     const timer = setTimeout(() => {
@@ -489,10 +543,70 @@ export function createAppStore(options: StoreOptions): AppStore {
     const response = await safeCall("engine_status", {});
     if (!response.ok) {
       state.engine = { state: "error", reason: "unreachable", port: null };
+      state.playbackEnabled = false;
       return;
     }
     state.engine = response.value;
+    const realEnginePort =
+      response.value.state === "ready" &&
+      typeof response.value.port === "number" &&
+      response.value.port > 0 &&
+      response.value.port !== 39201;
+    state.playbackEnabled = state.transport === "loopback" && realEnginePort && state.origin !== null;
     if (state.engine.state === "ready") state.engineBannerDismissed = false;
+  }
+
+  /** Polls the frozen core→renderer event channel and applies its directives. */
+  async function pollEvents(): Promise<void> {
+    const response = await safeCall("events_poll", { afterSeq: eventCursor });
+    if (!response.ok) return;
+    const poll: EventsPoll = response.value;
+    eventCursor = poll.nextSeq;
+    if (poll.resyncRequired) {
+      eventCursor = poll.oldestSeq ?? 0;
+      await refreshEngine();
+      await refreshDevices();
+      return;
+    }
+    for (const event of poll.events) applyEvent(event);
+  }
+
+  function applyEvent(event: PollEvent): void {
+    if (event.kind === "engine-status") {
+      void refreshEngine();
+      return;
+    }
+    if (event.kind === "session-revoked") {
+      void closeAllControllers();
+      if (state.account) {
+        state.account = { ...state.account, authState: "expired" };
+      }
+      return;
+    }
+    if (event.kind !== "player-directive" || event.tile === undefined) return;
+    const slot = event.tile;
+    const controller = controllers.get(slot);
+    switch (event.op) {
+      case "close":
+        void controller?.close();
+        controllers.delete(slot);
+        // The core closes the old consumer on an engine restart; reopen with a fresh
+        // capability once the engine is ready again (ADR-0004 §5.3).
+        if (state.playbackEnabled && deviceAtSlot(slot)) startTile(slot, "connecting");
+        break;
+      case "set_muted": {
+        const tile = tileAt(slot);
+        const muted = event.muted ?? true;
+        tile.muted = muted;
+        void controller?.setMuted(muted);
+        break;
+      }
+      case "refresh_capability":
+        void controller?.refreshCapability();
+        break;
+      default:
+        break;
+    }
   }
 
   async function persistSettings(patch: Partial<Settings>, notify: boolean): Promise<void> {
@@ -513,11 +627,25 @@ export function createAppStore(options: StoreOptions): AppStore {
     if (enginePollMs <= 0 || enginePoll) return;
     enginePoll = setInterval(() => {
       void refreshEngine();
+      void pollEvents();
     }, enginePollMs);
+  }
+
+  async function closeAllControllers(): Promise<void> {
+    const active = [...controllers.values()];
+    controllers.clear();
+    await Promise.all(active.map((controller) => controller.close().catch(() => undefined)));
+    for (const tile of state.tiles) {
+      tile.playing = false;
+      tile.transport = null;
+      tile.frames = 0;
+      tile.phase = tile.deviceId ? "stopped" : "idle";
+    }
   }
 
   const store: AppStore = {
     state,
+    ipc,
     slots,
     occupiedCount,
     gridCapacity,
@@ -697,6 +825,9 @@ export function createAppStore(options: StoreOptions): AppStore {
       if (!tile.deviceId) return;
       clearTileTimer(slot);
       tile.phase = "stopped";
+      const controller = controllers.get(slot);
+      controllers.delete(slot);
+      void controller?.close();
     },
     resumeTile(slot) {
       startTile(slot);
@@ -704,8 +835,69 @@ export function createAppStore(options: StoreOptions): AppStore {
     toggleMute(slot) {
       const tile = tileAt(slot);
       tile.muted = !tile.muted;
+      void controllers.get(slot)?.setMuted(tile.muted);
     },
-    async deviceReconnect(deviceId) {
+    attachController(slot, controller) {
+      controllers.set(slot, controller);
+    },
+    detachController(slot, controller) {
+      if (controllers.get(slot) === controller) controllers.delete(slot);
+    },
+    setTilePlayback(slot, patch) {
+      // A controller may report after its tile was unmounted by a grid change; never let
+      // that create a sparse array (the renderer would iterate holes).
+      if (!hasSlot(slot)) return;
+      const tile = tileAt(slot);
+      if (patch.phase !== undefined) tile.phase = patch.phase;
+      if (patch.transport !== undefined) tile.transport = patch.transport;
+      if (patch.playing !== undefined) tile.playing = patch.playing;
+      if (patch.frames !== undefined) tile.frames = patch.frames;
+      if (patch.firstFrameMs !== undefined) tile.firstFrameMs = patch.firstFrameMs;
+      if (patch.audioState !== undefined) tile.audioState = patch.audioState;
+      if (patch.errorCode !== undefined) tile.errorCode = patch.errorCode;
+      if (patch.fallbackCount !== undefined) tile.fallbackCount = patch.fallbackCount;
+    },
+    async takeSnapshot(slot) {
+      const device = deviceAtSlot(slot);
+      if (!device) return;
+      const response = await safeCall("snapshot_take", { streamId: device.id });
+      if (!response.ok) {
+        if (response.error.code === "not_picked") {
+          pushToast("info", t("toast.snapshotNeedsDir"));
+        } else {
+          pushToast("error", describeFailure(response.error));
+        }
+        return;
+      }
+      pushToast("success", t("toast.snapshotSaved", { path: response.value.path }));
+    },
+    async ptzMove(slot, pan, tilt, zoom) {
+      const device = deviceAtSlot(slot);
+      if (!device) return;
+      const response = await safeCall("ptz_move", { streamId: device.id, pan, tilt, zoom });
+      if (!response.ok) pushToast("error", describeFailure(response.error));
+    },
+    async dualLensSwitch(slot, lens) {
+      const device = deviceAtSlot(slot);
+      if (!device) return;
+      const response = await safeCall("dual_lens_switch", { streamId: device.id, lens });
+      if (!response.ok) {
+        pushToast("error", describeFailure(response.error));
+        return;
+      }
+      const tile = tileAt(slot);
+      state.layout = { ...state.layout };
+      if (tile.deviceId) {
+        // Reopen the tile on the selected lens stream with a fresh capability.
+        const controller = controllers.get(slot);
+        if (controller) {
+          void controller.close();
+          controllers.delete(slot);
+        }
+        startTile(slot, "connecting");
+      }
+    },
+    deviceReconnect: async (deviceId: string): Promise<void> => {
       const response = await safeCall("device_reconnect", { deviceId });
       if (!response.ok) {
         pushToast("error", describeFailure(response.error));
@@ -785,6 +977,8 @@ export function createAppStore(options: StoreOptions): AppStore {
     dismissToast,
     describeFailure,
     dispose() {
+      for (const controller of controllers.values()) void controller.close();
+      controllers.clear();
       for (const timer of tileTimers.values()) clearTimeout(timer);
       for (const timer of toastTimers.values()) clearTimeout(timer);
       tileTimers.clear();

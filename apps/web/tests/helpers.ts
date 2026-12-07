@@ -170,6 +170,57 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
       }
       case "report_player_stats":
         return { accepted: true };
+      case "engine_start":
+      case "engine_stop":
+        return clone(state.engine);
+      case "stream_open": {
+        const streamId = String(args.streamId);
+        const tile = Number(args.tile);
+        const transport = (args.transport as "mse" | "webrtc" | undefined) ?? "mse";
+        return { streamId, tile, transport, accepted: true };
+      }
+      case "stream_close":
+        return { tile: Number(args.tile), accepted: true };
+      case "stream_reconnect":
+        return {
+          tile: Number(args.tile),
+          attempt: 1,
+          delayMs: 500,
+          terminal: false,
+          accepted: true,
+        };
+      case "snapshot_take": {
+        const snapshotDir = state.settings.snapshotDir;
+        if (!snapshotDir) {
+          throw IpcFailure.fromUnknown({ code: "not_picked", detail: { kind: "snapshot" } });
+        }
+        const streamId = String(args.streamId);
+        return {
+          streamId,
+          path: `${snapshotDir}\\fixture-${streamId}.jpg`,
+          bytes: 2048,
+          takenAtMs: 1_765_000_000_000,
+        };
+      }
+      case "ptz_move":
+        return { streamId: String(args.streamId), accepted: true };
+      case "dual_lens_switch": {
+        const streamId = String(args.streamId);
+        const lens = Number(args.lens);
+        return {
+          streamId,
+          activeStreamId: lens === 1 ? `${streamId}-lens1` : streamId,
+          lens,
+          accepted: true,
+        };
+      }
+      case "events_poll":
+        return {
+          events: [],
+          nextSeq: Number(args.afterSeq ?? 0),
+          resyncRequired: false,
+          oldestSeq: null,
+        };
       default:
         throw IpcFailure.internal("unhandled_command");
     }

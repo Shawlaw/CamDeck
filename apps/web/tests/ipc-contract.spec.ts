@@ -50,10 +50,10 @@ const fixture = JSON.parse(
 };
 
 describe("Rust ↔ TypeScript IPC contract", () => {
-  it("exposes exactly the same 16 command names on both sides", () => {
+  it("exposes exactly the same 25 command names on both sides", () => {
     expect(fixture.schemaVersion).toBe(1);
     expect(fixture.commands).toEqual([...COMMAND_NAMES]);
-    expect(fixture.commands).toHaveLength(16);
+    expect(fixture.commands).toHaveLength(25);
   });
 
   it("validates every Rust-generated fixture with the TS schemas", () => {
@@ -123,6 +123,15 @@ describe("Rust ↔ TypeScript IPC contract", () => {
       shutdown: {},
       snapshot_dir_pick: { kind: "snapshot" },
       window_set_fullscreen: { enabled: true },
+      engine_start: {},
+      engine_stop: {},
+      stream_open: { streamId: "demo-cam-01", tile: 0, transport: "mse", muted: true },
+      stream_close: { tile: 0 },
+      stream_reconnect: { tile: 0 },
+      snapshot_take: { streamId: "demo-cam-01" },
+      ptz_move: { streamId: "demo-cam-01", pan: 0, tilt: 0, zoom: 0.2 },
+      dual_lens_switch: { streamId: "demo-cam-01", lens: 0 },
+      events_poll: { afterSeq: 0 },
     };
     for (const command of COMMAND_NAMES) {
       const envelope = (await backend.handle(command, args[command])) as {

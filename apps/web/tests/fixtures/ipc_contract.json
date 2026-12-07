@@ -6,15 +6,24 @@
     "about_info",
     "device_list",
     "device_reconnect",
+    "dual_lens_switch",
+    "engine_start",
     "engine_status",
+    "engine_stop",
+    "events_poll",
     "issue_capability",
     "layout_get",
     "layout_set",
+    "ptz_move",
     "report_player_stats",
     "settings_get",
     "settings_set",
     "shutdown",
     "snapshot_dir_pick",
+    "snapshot_take",
+    "stream_close",
+    "stream_open",
+    "stream_reconnect",
     "window_set_fullscreen"
   ],
   "generatedBy": "apps/desktop/src-tauri/tests/ipc_contract.rs",
@@ -129,6 +138,12 @@
       "fetchedAtMs": 1765000000000,
       "source": "mock"
     },
+    "dualLensSwitched": {
+      "accepted": true,
+      "activeStreamId": "demo-cam-01-lens1",
+      "lens": 1,
+      "streamId": "demo-cam-01"
+    },
     "engineStatus": {
       "port": null,
       "reason": "supervisor_not_integrated",
@@ -174,6 +189,30 @@
         }
       }
     ],
+    "eventsPoll": {
+      "events": [
+        {
+          "kind": "engine-status",
+          "seq": 1,
+          "state": "ready"
+        },
+        {
+          "kind": "player-directive",
+          "muted": true,
+          "op": "set_muted",
+          "seq": 2,
+          "tile": 0
+        },
+        {
+          "kind": "session-revoked",
+          "reason": "logout",
+          "seq": 3
+        }
+      ],
+      "nextSeq": 3,
+      "oldestSeq": 1,
+      "resyncRequired": false
+    },
     "layout": {
       "fullscreenSlot": 0,
       "grid": "nine",
@@ -206,6 +245,10 @@
       "transport": "mse",
       "width": 1920
     },
+    "ptzMoved": {
+      "accepted": true,
+      "streamId": "demo-cam-01"
+    },
     "settings": {
       "autoLayout": true,
       "defaultMuted": true,
@@ -219,8 +262,31 @@
     "shutdownState": {
       "accepted": true
     },
+    "snapshotTaken": {
+      "bytes": 24576,
+      "path": "C:\\\\CamDeckDemo\\\\snapshots\\\\camdeck-demo-cam-01-1.jpg",
+      "streamId": "demo-cam-01",
+      "takenAtMs": 1765000000000
+    },
     "statsAccepted": {
       "accepted": true
+    },
+    "streamClosed": {
+      "accepted": true,
+      "tile": 0
+    },
+    "streamOpened": {
+      "accepted": true,
+      "streamId": "demo-cam-01",
+      "tile": 0,
+      "transport": "mse"
+    },
+    "streamReconnect": {
+      "accepted": true,
+      "attempt": 1,
+      "delayMs": 500,
+      "terminal": false,
+      "tile": 0
     },
     "windowState": {
       "fullscreen": true

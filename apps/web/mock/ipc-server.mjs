@@ -316,12 +316,21 @@ export function createMockBackend(options = {}) {
     window_set_fullscreen: ["enabled"],
     issue_capability: ["streamId", "scope"],
     report_player_stats: ["stats"],
+    stream_open: ["streamId", "tile", "transport", "muted"],
+    stream_close: ["tile"],
+    stream_reconnect: ["tile"],
+    snapshot_take: ["streamId"],
+    ptz_move: ["streamId", "pan", "tilt", "zoom"],
+    dual_lens_switch: ["streamId", "lens"],
+    events_poll: ["afterSeq"],
   };
   const noArgCommands = new Set([
     "app_origin",
     "about_info",
     "account_logout",
     "engine_status",
+    "engine_start",
+    "engine_stop",
     "layout_get",
     "settings_get",
     "shutdown",
@@ -439,6 +448,86 @@ export function createMockBackend(options = {}) {
           },
         };
       }
+      case "engine_start":
+      case "engine_stop":
+        return { ok: true, data: engineStatus() };
+      case "stream_open": {
+        const failure = validateId("streamId", payload?.streamId);
+        if (failure) return failure;
+        if (!Number.isInteger(payload?.tile) || payload.tile < 0 || payload.tile > 15) {
+          return invalid("tile", "out_of_range");
+        }
+        const transport = payload?.transport ?? "mse";
+        if (!["mse", "webrtc"].includes(transport)) return invalid("transport", "unknown_variant");
+        return {
+          ok: true,
+          data: {
+            streamId: payload.streamId,
+            tile: payload.tile,
+            transport,
+            accepted: true,
+          },
+        };
+      }
+      case "stream_close":
+        if (!Number.isInteger(payload?.tile)) return invalid("tile", "expected_integer");
+        return { ok: true, data: { tile: payload.tile, accepted: true } };
+      case "stream_reconnect":
+        if (!Number.isInteger(payload?.tile)) return invalid("tile", "expected_integer");
+        return {
+          ok: true,
+          data: { tile: payload.tile, attempt: 1, delayMs: 500, terminal: false, accepted: true },
+        };
+      case "snapshot_take": {
+        const failure = validateId("streamId", payload?.streamId);
+        if (failure) return failure;
+        const dir =
+          state.settings.snapshotDir ??
+          [...state.pickedDirs].find((entry) => entry.toLowerCase().includes("snapshot")) ??
+          null;
+        if (!dir) return { ok: false, error: { code: "not_picked", detail: { kind: "snapshot" } } };
+        return {
+          ok: true,
+          data: {
+            streamId: payload.streamId,
+            path: `${dir}\\\\mock-${payload.streamId}.jpg`,
+            bytes: 24576,
+            takenAtMs: 1_765_000_000_000,
+          },
+        };
+      }
+      case "ptz_move": {
+        const failure = validateId("streamId", payload?.streamId);
+        if (failure) return failure;
+        for (const field of ["pan", "tilt", "zoom"]) {
+          if (typeof payload?.[field] !== "number" || payload[field] < -1 || payload[field] > 1) {
+            return invalid(field, "out_of_range");
+          }
+        }
+        return { ok: true, data: { streamId: payload.streamId, accepted: true } };
+      }
+      case "dual_lens_switch": {
+        const failure = validateId("streamId", payload?.streamId);
+        if (failure) return failure;
+        if (payload?.lens !== 0 && payload?.lens !== 1) return invalid("lens", "out_of_range");
+        return {
+          ok: true,
+          data: {
+            streamId: payload.streamId,
+            activeStreamId: payload.lens === 1 ? `${payload.streamId}-lens1` : payload.streamId,
+            lens: payload.lens,
+            accepted: true,
+          },
+        };
+      }
+      case "events_poll":
+        if (!Number.isInteger(payload?.afterSeq) || payload.afterSeq < 0) {
+          return invalid("afterSeq", "expected_integer");
+        }
+        return {
+          ok: true,
+          data: { events: [], nextSeq: payload.afterSeq, resyncRequired: false, oldestSeq: null },
+        };
       case "report_player_stats": {
         const stats = payload?.stats;
         if (!stats || typeof stats !== "object" || Array.isArray(stats)) {

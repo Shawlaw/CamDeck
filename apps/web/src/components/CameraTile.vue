@@ -7,16 +7,122 @@
  * rendered when the device advertises the capability (DEV-03/VID-11/13/16); the actions
  * themselves are deferred to C08 and say so.
  */
-import { computed } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import Icon from "./Icon.vue";
 import { useAppStore } from "../stores/context";
 import type { Device } from "../ipc/types";
 import type { TileState } from "../stores/app";
 import type { MessageKey } from "../i18n/locales";
+import { TileController } from "../player/controller";
 
 const props = defineProps<{ device: Device | null; tile: TileState; index: number }>();
 const store = useAppStore();
+
+// ---------------------------------------------------------------- C08 live player
+const videoEl = ref<HTMLVideoElement | null>(null);
+const audioEl = ref<HTMLAudioElement | null>(null);
+let controller: TileController | null = null;
+
+const engineOrigin = computed(() => {
+  const port = store.state.engine.port;
+  return typeof port === "number" && port > 0 ? `http://127.0.0.1:${port}` : null;
+});
+
+/** Diagnostics-only blocker trace for the C08 E2E driver (no secrets). */
+const blockers = (globalThis as unknown as { __CAMDECK_E2E_BLOCKERS__?: { calls: number; reasons: string[]; enabledTransitions?: number } })
+  .__CAMDECK_E2E_BLOCKERS__ ?? { calls: 0, reasons: [] };
+(
+  globalThis as unknown as { __CAMDECK_E2E_BLOCKERS__?: { calls: number; reasons: string[]; enabledTransitions?: number } }
+).__CAMDECK_E2E_BLOCKERS__ = blockers;
+
+function teardown(): void {
+  if (!controller) return;
+  store.detachController(props.index, controller);
+  void controller.close();
+  controller = null;
+}
+
+/**
+ * Creates the tile player only when the real engine origin exists. The controller is
+ * component-owned (open on mount/ready, close on unmount/layout change/stop), which is the
+ * ADR-0004 §5.1 per-tile lifecycle.
+ */
+function ensurePlayer(): void {
+  blockers.calls += 1;
+  const block = (reason: string): void => {
+    if (props.index === 0 && blockers.reasons.length < 40) blockers.reasons.push(reason);
+  };
+  if (!store.state.playbackEnabled) return block("playback_disabled");
+  const device = props.device;
+  if (!device) {
+    teardown();
+    return block("no_device");
+  }
+  if (controller && controller.diagnostics().streamId !== device.id) teardown();
+  if (props.tile.phase !== "ready" || controller) return block(`phase_${props.tile.phase}_controller_${Boolean(controller)}`);
+  const origin = engineOrigin.value;
+  if (!origin) return block("no_engine_origin");
+  if (!videoEl.value || !audioEl.value) return block(`no_media_elements_v${Boolean(videoEl.value)}_a${Boolean(audioEl.value)}`);
+  let created: TileController;
+  try {
+    created = new TileController({
+    ipc: store.ipc,
+    streamId: device.id,
+    tileIndex: props.index,
+    engineOrigin: () => engineOrigin.value,
+    muted: props.tile.muted,
+    video: videoEl.value,
+    audio: audioEl.value,
+    onUpdate: (patch) => store.setTilePlayback(props.index, patch),
+      onTerminal: (code) => store.setTilePlayback(props.index, { phase: "error", errorCode: code }),
+    });
+  } catch (error) {
+    return block(`create_fail:${String(error)}`);
+  }
+  try {
+    controller = created;
+    store.attachController(props.index, created);
+    void created.open();
+  } catch (error) {
+    return block(`start_fail:${String(error)}`);
+  }
+}
+
+watch(
+  () => store.state.playbackEnabled,
+  (enabled) => {
+    blockers.enabledTransitions = (blockers.enabledTransitions ?? 0) + 1;
+    if (enabled) ensurePlayer();
+  },
+);
+watch(() => props.tile.phase, ensurePlayer);
+watch(() => props.device?.id, ensurePlayer);
+watch(engineOrigin, ensurePlayer);
+watch(
+  () => props.tile.muted,
+  (muted) => {
+    void controller?.setMuted(muted);
+  },
+);
+onMounted(ensurePlayer);
+onBeforeUnmount(teardown);
+
+function runCapability(action: TileAction): void {
+  if (!store.state.playbackEnabled) {
+    store.deferredFeature(action.featureKey);
+    return;
+  }
+  if (action.key === "snapshot") {
+    void store.takeSnapshot(props.index);
+  } else if (action.key === "ptz") {
+    void store.ptzMove(props.index, 0, 0, 0.1);
+  } else if (action.key === "dual") {
+    void store.dualLensSwitch(props.index, 0);
+  } else {
+    store.deferredFeature(action.featureKey);
+  }
+}
 
 const PHASE_KEYS: Record<TileState["phase"], MessageKey> = {
   idle: "grid.emptySlot",
@@ -102,13 +208,24 @@ function remove(): void {
 <template>
   <article
     class="tile"
-    :class="[`tile--${tile.phase}`, { 'tile--empty': !device, 'tile--busy': busy }]"
+    :class="[`tile--${tile.phase}`, { 'tile--empty': !device, 'tile--busy': busy, 'tile--playing': tile.playing }]"
     :data-testid="`tile-${index}`"
     tabindex="0"
     role="group"
     :aria-label="ariaLabel"
     :aria-busy="busy ? 'true' : 'false'"
   >
+    <video
+      v-if="device"
+      ref="videoEl"
+      class="tile__video"
+      :class="{ 'tile__video--on': tile.playing }"
+      :data-testid="`tile-video-${index}`"
+      autoplay
+      muted
+      playsinline
+    />
+    <audio ref="audioEl" />
     <div class="tile__media" aria-hidden="true">
       <span class="tile__scanline" />
       <span class="tile__vignette" />
@@ -118,6 +235,12 @@ function remove(): void {
       <span class="tile__index" aria-hidden="true">{{ index + 1 }}</span>
       <span class="tile__name">{{ device?.name ?? store.t('grid.emptySlot') }}</span>
       <span v-if="device?.shared" class="badge badge--shared">{{ store.t('deviceList.shared') }}</span>
+      <span
+        v-if="tile.transport"
+        class="chip"
+        :data-testid="`tile-transport-${index}`"
+        :title="store.t('grid.tile.transport')"
+      >{{ tile.transport.toUpperCase() }}</span>
       <span v-if="device" class="state-chip" :class="`state-chip--${tile.phase}`" :data-testid="`tile-phase-${index}`">
         {{ phaseLabel }}
       </span>
@@ -185,7 +308,7 @@ function remove(): void {
           :data-testid="`tile-${action.key}-${index}`"
           :title="store.t(action.labelKey)"
           :aria-label="store.t(action.labelKey)"
-          @click="store.deferredFeature(action.featureKey)"
+          @click="runCapability(action)"
         >
           <Icon :name="action.icon" :size="14" />
         </button>

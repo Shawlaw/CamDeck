@@ -22,17 +22,25 @@ import {
   type CommandName,
   type Device,
   type DeviceList,
+  type DualLensSwitched,
+  type EventsPoll,
+  type PollEvent,
   type EnginePins,
   type EngineStatus,
   type FeatureSummary,
   type IpcErrorPayload,
   type Layout,
   type PickedDir,
+  type PtzMoved,
   type PlayerPolicy,
   type PlayerStats,
   type Settings,
   type ShutdownState,
+  type SnapshotTaken,
   type StatsAccepted,
+  type StreamClosed,
+  type StreamOpened,
+  type StreamReconnect,
   type UpstreamPins,
   type WindowState,
 } from "./types";
@@ -315,6 +323,88 @@ export const playerStatsSchema: Schema<PlayerStats> = (value, path) => {
 
 export const statsAcceptedSchema: Schema<StatsAccepted> = object({ accepted: boolean });
 
+// ---------------------------------------------- C08 player lifecycle extension schemas
+
+
+export const streamOpenedSchema: Schema<StreamOpened> = object({
+  streamId: opaqueId,
+  tile: nonNegativeInteger,
+  transport: playbackTransport,
+  accepted: boolean,
+});
+
+export const streamClosedSchema: Schema<StreamClosed> = object({
+  tile: nonNegativeInteger,
+  accepted: boolean,
+});
+
+export const streamReconnectSchema: Schema<StreamReconnect> = object({
+  tile: nonNegativeInteger,
+  attempt: nonNegativeInteger,
+  delayMs: nonNegativeInteger,
+  terminal: boolean,
+  accepted: boolean,
+});
+
+export const snapshotTakenSchema: Schema<SnapshotTaken> = object({
+  streamId: opaqueId,
+  path: string,
+  bytes: nonNegativeInteger,
+  takenAtMs: nonNegativeInteger,
+});
+
+export const ptzMovedSchema: Schema<PtzMoved> = object({
+  streamId: opaqueId,
+  accepted: boolean,
+});
+
+export const dualLensSwitchedSchema: Schema<DualLensSwitched> = object({
+  streamId: opaqueId,
+  activeStreamId: opaqueId,
+  lens: nonNegativeInteger,
+  accepted: boolean,
+});
+
+/**
+ * One flattened core→renderer event. The four event kinds are validated separately so a
+ * malformed payload cannot poison the tile/banner state.
+ */
+export const pollEventSchema: Schema<PollEvent> = (value, path) => {
+  const record = object({
+    seq: nonNegativeInteger,
+    kind: oneOf(["engine-status", "player-directive", "session-revoked"] as const),
+    state: optional(oneOf(["starting", "ready", "restarting", "failed"] as const), undefined as never),
+    reason: optional(string, undefined as never),
+    engineVersion: optional(string, undefined as never),
+    tile: optional(nonNegativeInteger, undefined as never),
+    op: optional(oneOf(["close", "set_muted", "refresh_capability"] as const), undefined as never),
+    muted: optional(boolean, undefined as never),
+  })(value, path);
+  const event = record as unknown as PollEvent;
+  if (event.kind === "engine-status" && event.state === undefined) {
+    fail(`${path}.state`, "engine-status needs a state");
+  }
+  if (event.kind === "player-directive" && (event.tile === undefined || event.op === undefined)) {
+    fail(`${path}.op`, "player-directive needs tile and op");
+  }
+  return event;
+};
+
+export const eventsPollSchema: Schema<EventsPoll> = (value, path) => {
+  const parsed = object({
+    events: arrayOf(pollEventSchema, 64),
+    nextSeq: nonNegativeInteger,
+    resyncRequired: boolean,
+    oldestSeq: nullable(nonNegativeInteger),
+  })(value, path);
+  for (let index = 1; index < parsed.events.length; index += 1) {
+    if (parsed.events[index].seq <= parsed.events[index - 1].seq) {
+      fail(`${path}.events[${index}].seq`, "events must be strictly ascending");
+    }
+  }
+  return parsed;
+};
+
 export const upstreamPinsSchema: Schema<UpstreamPins> = object({
   repository: string,
   tag: string,
@@ -396,6 +486,15 @@ export function ipcErrorSchema(value: unknown, path = "$error"): IpcErrorPayload
 }
 
 export const commandResultSchemas: Record<CommandName, Schema<unknown>> = {
+  engine_start: engineStatusSchema,
+  engine_stop: engineStatusSchema,
+  stream_open: streamOpenedSchema,
+  stream_close: streamClosedSchema,
+  stream_reconnect: streamReconnectSchema,
+  snapshot_take: snapshotTakenSchema,
+  ptz_move: ptzMovedSchema,
+  dual_lens_switch: dualLensSwitchedSchema,
+  events_poll: eventsPollSchema,
   app_origin: appOriginSchema,
   about_info: aboutInfoSchema,
   device_list: deviceListSchema,
@@ -417,6 +516,25 @@ export const commandResultSchemas: Record<CommandName, Schema<unknown>> = {
 export const emptyArgs = object({});
 
 export const commandArgSchemas: Record<CommandName, Schema<unknown>> = {
+  engine_start: emptyArgs,
+  engine_stop: emptyArgs,
+  stream_open: object({
+    streamId: opaqueId,
+    tile: nonNegativeInteger,
+    transport: optional(playbackTransport, "mse"),
+    muted: optional(boolean, true),
+  }),
+  stream_close: object({ tile: nonNegativeInteger }),
+  stream_reconnect: object({ tile: nonNegativeInteger }),
+  snapshot_take: object({ streamId: opaqueId }),
+  ptz_move: object({
+    streamId: opaqueId,
+    pan: finiteNumber,
+    tilt: finiteNumber,
+    zoom: finiteNumber,
+  }),
+  dual_lens_switch: object({ streamId: opaqueId, lens: nonNegativeInteger }),
+  events_poll: object({ afterSeq: nonNegativeInteger }),
   app_origin: emptyArgs,
   about_info: emptyArgs,
   device_list: object({ refresh: optional(boolean, false) }),

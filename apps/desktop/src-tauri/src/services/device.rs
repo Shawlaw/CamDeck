@@ -73,6 +73,8 @@ impl DeviceService for UnavailableDeviceService {
 pub enum MockScenario {
     /// Seven synthetic devices with mixed states/capabilities.
     Ready,
+    /// Nine online H.264 devices (the C08 live 1/4/9 E2E grid; synthetic only).
+    Nine,
     /// Account session expired: re-login required.
     AuthExpired,
     /// No devices returned (empty-state coverage).
@@ -85,6 +87,7 @@ impl MockScenario {
         match raw.map(str::trim) {
             Some("auth_expired") => MockScenario::AuthExpired,
             Some("empty") => MockScenario::Empty,
+            Some("nine") => MockScenario::Nine,
             _ => MockScenario::Ready,
         }
     }
@@ -106,7 +109,11 @@ struct MockState {
 impl MockDeviceService {
     /// Creates the mock service for one scenario.
     pub fn new(scenario: MockScenario) -> Self {
-        let devices = demo_devices();
+        let devices = if scenario == MockScenario::Nine {
+            demo_devices_nine()
+        } else {
+            demo_devices()
+        };
         let account = demo_account(AuthState::Valid);
         let account = if scenario == MockScenario::AuthExpired {
             demo_account(AuthState::Expired)
@@ -146,7 +153,6 @@ impl DeviceService for MockDeviceService {
             source: DataSource::Mock,
         })
     }
-
     fn reconnect(&self, device_id: &str) -> IpcResult<Device> {
         crate::ipc::types::validate_id("deviceId", device_id)?;
         let mut state = self.lock();
@@ -219,6 +225,30 @@ pub fn demo_account(auth_state: AuthState) -> Account {
         shared_device_count: 1,
         auth_state,
     }
+}
+
+/// Nine online H.264 devices for the C08 live 1/4/9 E2E (synthetic; data source = mock).
+///
+/// The ids match the engine stream ids the shell registers from
+/// `CAMDECK_E2E_STREAMS`, so the renderer opens a real loopback playback session per tile.
+/// This is a development/evidence scenario only; release builds never select it.
+pub fn demo_devices_nine() -> Vec<Device> {
+    let base = demo_devices()
+        .into_iter()
+        .find(|device| device.id == "demo-cam-01")
+        .expect("demo-cam-01 fixture exists");
+    (1..=9)
+        .map(|index| {
+            let mut device = base.clone();
+            device.id = format!("demo-cam-{index:02}");
+            device.name = format!("Demo camera {index:02}");
+            device.model = "demo.camera.h264".to_string();
+            device.state = CameraState::Online;
+            device.capabilities.h265 = false;
+            device.capabilities.dual_lens = false;
+            device
+        })
+        .collect()
 }
 
 /// Seven synthetic devices that cover the UI states and capability gates.

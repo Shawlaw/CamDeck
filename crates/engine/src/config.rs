@@ -14,6 +14,13 @@
 //!   opening a network surface.
 //! - The configuration contains no credential material. Account/stream secrets travel
 //!   separately (session key on the same pipe, capability tokens per request).
+//! - **C08 additive requirement (ADR-0004 §3.8.2, C10 §9.3):** the exact loopback app
+//!   origin is rendered as `api.origin`, the registered synthetic/real stream ids are
+//!   rendered under `streams:` and — only when a snapshot path is requested — an
+//!   **absolute** `ffmpeg.bin` is pinned. Without `api.origin` the C10 engine installs
+//!   no exact-origin CORS and the browser media requests fail closed; without an
+//!   absolute `ffmpeg.bin` the engine refuses snapshots. All three are optional so the
+//!   C05 lifecycle tests keep rendering the minimal config.
 
 use crate::client::LoopbackEndpoint;
 
@@ -41,12 +48,81 @@ pub enum ConfigError {
     /// No loopback API listener was found.
     #[error("engine config has no loopback API listener")]
     MissingLoopbackListener,
+    /// The app origin rendered as `api.origin` is not an exact loopback http origin.
+    #[error("engine config has an invalid or non-exact app origin")]
+    InvalidOrigin,
+    /// The app origin was provided but the rendered YAML does not contain it verbatim.
+    #[error("engine config is missing the exact app origin")]
+    MissingOrigin,
+    /// A stream id or its loopback source is invalid.
+    #[error("engine config has an invalid stream registration")]
+    InvalidStream,
+    /// A stream source is not a loopback RTSP source.
+    #[error("engine config stream source is not loopback RTSP")]
+    NonLoopbackStream,
+    /// `ffmpeg.bin` must be an absolute path.
+    #[error("engine config ffmpeg.bin must be absolute")]
+    RelativeFfmpeg,
+    /// The rendered YAML does not pin the requested absolute ffmpeg.bin.
+    #[error("engine config is missing the pinned ffmpeg.bin")]
+    MissingFfmpeg,
+}
+
+/// One stream the Rust core registers with the engine (ADR-0004 §3.8.4).
+///
+/// The renderer can never supply a source: `source` is built by the core from the
+/// device/session it owns. For the 1.0 loopback product (and the C08 synthetic E2E) it
+/// is a loopback RTSP pull URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamRegistration {
+    stream_id: String,
+    source: String,
+}
+
+impl StreamRegistration {
+    /// Registers one stream, validating the opaque id and the loopback RTSP source.
+    pub fn new(stream_id: impl Into<String>, source: impl Into<String>) -> Result<Self, ConfigError> {
+        let stream_id = stream_id.into();
+        let source = source.into();
+        // Same id rule as `camdeck_security::token::validate_stream_id`, without a
+        // dependency cycle: 1..=128 printable ASCII, no space/control.
+        if stream_id.is_empty()
+            || stream_id.len() > 128
+            || !stream_id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        {
+            return Err(ConfigError::InvalidStream);
+        }
+        let loopback_rtsp = source
+            .strip_prefix("rtsp://")
+            .and_then(|rest| rest.strip_prefix("127.0.0.1:"))
+            .is_some_and(|rest| {
+                let port: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                !port.is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0)
+            });
+        if !loopback_rtsp {
+            return Err(ConfigError::NonLoopbackStream);
+        }
+        Ok(Self { stream_id, source })
+    }
+
+    /// The opaque stream id the renderer sees.
+    pub fn stream_id(&self) -> &str {
+        &self.stream_id
+    }
+
+    /// The loopback RTSP source the core constructed.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
 }
 
 /// In-memory engine configuration (one loopback API listener).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
     api_port: u16,
+    app_origin: Option<String>,
+    streams: Vec<StreamRegistration>,
+    ffmpeg_bin: Option<String>,
 }
 
 impl EngineConfig {
@@ -55,12 +131,54 @@ impl EngineConfig {
         if api_port == 0 {
             return Err(ConfigError::InvalidPort);
         }
-        Ok(Self { api_port })
+        Ok(Self {
+            api_port,
+            app_origin: None,
+            streams: Vec::new(),
+            ffmpeg_bin: None,
+        })
+    }
+
+    /// Pins the exact loopback app origin as the engine's CORS `api.origin`.
+    ///
+    /// Accepts only a bare `http://127.0.0.1:<1..=65535>` origin: no wildcard, no path,
+    /// no credentials, no `localhost`, no `https` (there is no TLS listener).
+    pub fn with_app_origin(mut self, origin: impl Into<String>) -> Result<Self, ConfigError> {
+        let origin = origin.into();
+        validate_app_origin(&origin)?;
+        self.app_origin = Some(origin);
+        Ok(self)
+    }
+
+    /// Registers the streams the core owns. Replaces any previous list.
+    pub fn with_streams(mut self, streams: Vec<StreamRegistration>) -> Self {
+        self.streams = streams;
+        self
+    }
+
+    /// Pins an absolute ffmpeg binary for the engine snapshot helper.
+    pub fn with_ffmpeg_bin(mut self, path: impl Into<String>) -> Result<Self, ConfigError> {
+        let path = path.into();
+        if path.is_empty() || !std::path::Path::new(&path).is_absolute() {
+            return Err(ConfigError::RelativeFfmpeg);
+        }
+        self.ffmpeg_bin = Some(path);
+        Ok(self)
     }
 
     /// The configured API port.
     pub fn api_port(&self) -> u16 {
         self.api_port
+    }
+
+    /// The exact app origin pinned as `api.origin`, if any.
+    pub fn app_origin(&self) -> Option<&str> {
+        self.app_origin.as_deref()
+    }
+
+    /// Registered streams.
+    pub fn streams(&self) -> &[StreamRegistration] {
+        &self.streams
     }
 
     /// Loopback endpoint of the control API.
@@ -73,22 +191,50 @@ impl EngineConfig {
     /// Keep this function the single source of the engine config: the supervisor calls
     /// [`EngineConfig::validate`] on exactly these bytes before sending them.
     pub fn render_yaml(&self) -> String {
-        format!(
+        let mut yaml = String::new();
+        yaml.push_str(
             "# CamDeck Fork engine configuration.\n\
              # Generated in memory by the supervisor and delivered on the inherited pipe.\n\
-             # Loopback only: no wildcard bind, no external ICE server.\n\
-             api:\n  listen: \"{LOOPBACK_HOST}:{port}\"\n\
-             rtsp:\n  listen: \"\"\n\
-             webrtc:\n  listen: \"\"\n  candidates: []\n\
-             log:\n  level: warn\n",
-            port = self.api_port
-        )
+             # Loopback only: no wildcard bind, no external ICE server.\n",
+        );
+        yaml.push_str(&format!("api:\n  listen: \"{LOOPBACK_HOST}:{port}\"", port = self.api_port));
+        if let Some(origin) = &self.app_origin {
+            // `origin` is validated as a bare loopback http origin, so quoting is safe.
+            yaml.push_str(&format!("\n  origin: \"{origin}\""));
+        }
+        yaml.push_str("\nrtsp:\n  listen: \"\"\nwebrtc:\n  listen: \"\"\n  candidates: []\nlog:\n  level: warn\n");
+        if let Some(ffmpeg) = &self.ffmpeg_bin {
+            // YAML double-quoted strings interpret `\` escapes on Windows, so forward
+            // slashes are used (accepted by the engine's validator).
+            yaml.push_str(&format!("ffmpeg:\n  bin: \"{}\"\n", ffmpeg.replace('\\', "/")));
+        }
+        if !self.streams.is_empty() {
+            yaml.push_str("streams:\n");
+            for stream in &self.streams {
+                yaml.push_str(&format!(
+                    "  {}: \"{}\"\n",
+                    stream.stream_id(),
+                    stream.source().replace('"', "")
+                ));
+            }
+        }
+        yaml
     }
 
     /// Renders and validates, returning the YAML that may be sent to the child.
     pub fn render_validated_yaml(&self) -> Result<String, ConfigError> {
         let yaml = self.render_yaml();
         validate_yaml(&yaml)?;
+        if let Some(origin) = &self.app_origin {
+            if !yaml.contains(&format!("origin: \"{origin}\"")) {
+                return Err(ConfigError::MissingOrigin);
+            }
+        }
+        if let Some(ffmpeg) = &self.ffmpeg_bin {
+            if !yaml.contains(&ffmpeg.replace('\\', "/")) {
+                return Err(ConfigError::MissingFfmpeg);
+            }
+        }
         Ok(yaml)
     }
 
@@ -98,12 +244,15 @@ impl EngineConfig {
     }
 }
 
-/// Validates rendered engine YAML against the loopback-only invariant.
+/// Validates a rendered engine YAML against the loopback-only invariant.
 ///
 /// Rules:
 /// - every `listen:` value must be `""`, `127.0.0.1:<port>` or `[::1]:<port>`;
 /// - the string `0.0.0.0`, `::` or `[::]` anywhere is a wildcard violation;
 /// - `stun:`/`turn:` keys (external ICE servers) are rejected;
+/// - an `origin:` value must be the exact loopback http origin or absent (`*` and any
+///   non-loopback origin are rejected — C10 also refuses them, this is the app-side
+///   fail-closed gate);
 /// - at least one `127.0.0.1:<port>` API listener must be present.
 pub fn validate_yaml(yaml: &str) -> Result<(), ConfigError> {
     if yaml.contains("0.0.0.0") || yaml.contains("[::]") {
@@ -124,6 +273,10 @@ pub fn validate_yaml(yaml: &str) -> Result<(), ConfigError> {
                 return Err(ConfigError::NonLoopbackListener(value.to_string()));
             }
         }
+        if let Some(value) = trimmed.strip_prefix("origin:") {
+            let value = value.trim().trim_matches('"').trim();
+            validate_app_origin(value)?;
+        }
         let lowered = trimmed.to_ascii_lowercase();
         if lowered.starts_with("stun:")
             || lowered.starts_with("turn:")
@@ -134,6 +287,24 @@ pub fn validate_yaml(yaml: &str) -> Result<(), ConfigError> {
     }
     if !(yaml.contains(&format!("{LOOPBACK_HOST}:")) || yaml.contains("[::1]:")) {
         return Err(ConfigError::MissingLoopbackListener);
+    }
+    Ok(())
+}
+
+/// Validates that `origin` is a bare `http://127.0.0.1:<port>` origin.
+///
+/// This is the app-side half of the C04/C10 exact-origin contract: the engine refuses
+/// anything else at startup too, and no wildcard may ever reach the renderer path.
+pub fn validate_app_origin(origin: &str) -> Result<(), ConfigError> {
+    let Some(port_text) = origin.strip_prefix("http://127.0.0.1:") else {
+        return Err(ConfigError::InvalidOrigin);
+    };
+    if port_text.is_empty()
+        || !port_text.bytes().all(|b| b.is_ascii_digit())
+        || port_text.len() > 5
+        || port_text.parse::<u16>().map_or(true, |port| port == 0)
+    {
+        return Err(ConfigError::InvalidOrigin);
     }
     Ok(())
 }
@@ -157,6 +328,92 @@ mod tests {
         assert!(!yaml.to_ascii_lowercase().contains("stun"));
         assert!(!yaml.to_ascii_lowercase().contains("turn"));
         assert_eq!(config.endpoint().expect("endpoint").port(), 4711);
+    }
+
+    #[test]
+    fn api_origin_is_rendered_and_revalidated() {
+        let config = EngineConfig::new(4711)
+            .expect("valid port")
+            .with_app_origin("http://127.0.0.1:53001")
+            .expect("origin");
+        let yaml = config.render_validated_yaml().expect("valid config");
+        assert!(
+            yaml.contains("api:\n  listen: \"127.0.0.1:4711\"\n  origin: \"http://127.0.0.1:53001\""),
+            "{yaml}"
+        );
+        assert!(!yaml.contains("origin: \"*\""));
+    }
+
+    #[test]
+    fn api_origin_rejects_wildcards_and_non_loopback() {
+        for bad in [
+            "*",
+            "https://127.0.0.1:53001",
+            "http://localhost:53001",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:53001/path",
+            "http://127.0.0.1",
+            "http://0.0.0.0:53001",
+            "http://[::1]:53001",
+            "",
+        ] {
+            assert_eq!(
+                EngineConfig::new(4711)
+                    .expect("port")
+                    .with_app_origin(bad)
+                    .err(),
+                Some(ConfigError::InvalidOrigin),
+                "must reject origin {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn streams_are_rendered_for_loopback_rtsp_only() {
+        let stream = StreamRegistration::new("demo-cam-01", "rtsp://127.0.0.1:8554/h264")
+            .expect("valid stream");
+        let config = EngineConfig::new(4711)
+            .expect("port")
+            .with_streams(vec![stream]);
+        let yaml = config.render_validated_yaml().expect("valid config");
+        assert!(
+            yaml.contains("streams:\n  demo-cam-01: \"rtsp://127.0.0.1:8554/h264\""),
+            "{yaml}"
+        );
+        for bad in [
+            "rtsp://10.0.0.2:8554/h264",
+            "rtsp://localhost:8554/h264",
+            "http://127.0.0.1:8554/h264",
+            "rtsp://127.0.0.1:0/h264",
+            "rtsp://127.0.0.1:/h264",
+        ] {
+            assert_eq!(
+                StreamRegistration::new("demo-cam-01", bad).err(),
+                Some(ConfigError::NonLoopbackStream),
+                "must reject source {bad:?}"
+            );
+        }
+        for bad_id in ["", "has space", "new\nline", &"a".repeat(129)] {
+            assert_eq!(
+                StreamRegistration::new(bad_id, "rtsp://127.0.0.1:8554/h264").err(),
+                Some(ConfigError::InvalidStream)
+            );
+        }
+    }
+
+    #[test]
+    fn ffmpeg_bin_must_be_absolute_and_is_rendered_with_forward_slashes() {
+        let relative = EngineConfig::new(4711)
+            .expect("port")
+            .with_ffmpeg_bin("ffmpeg");
+        assert_eq!(relative.err(), Some(ConfigError::RelativeFfmpeg));
+        let config = EngineConfig::new(4711)
+            .expect("port")
+            .with_ffmpeg_bin(r"C:\tools\ffmpeg.exe")
+            .expect("absolute");
+        let yaml = config.render_validated_yaml().expect("valid config");
+        assert!(yaml.contains("ffmpeg:\n  bin: \"C:/tools/ffmpeg.exe\""), "{yaml}");
+        assert!(!yaml.contains(r"C:\tools"));
     }
 
     #[test]
@@ -196,6 +453,14 @@ mod tests {
             validate_yaml(ice).unwrap_err(),
             ConfigError::ExternalIceServer
         );
+    }
+
+    #[test]
+    fn validation_rejects_wildcard_origin_in_yaml() {
+        let wildcard = "api:\n  listen: \"127.0.0.1:4711\"\n  origin: \"*\"\n";
+        assert_eq!(validate_yaml(wildcard).unwrap_err(), ConfigError::InvalidOrigin);
+        let foreign = "api:\n  listen: \"127.0.0.1:4711\"\n  origin: \"http://evil.example\"\n";
+        assert_eq!(validate_yaml(foreign).unwrap_err(), ConfigError::InvalidOrigin);
     }
 
     #[test]

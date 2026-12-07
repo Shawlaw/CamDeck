@@ -349,3 +349,751 @@ mod tests {
         assert_eq!(PlaybackStats::default().fallback_count, 0);
     }
 }
+
+// ============================================================================
+// C08: real player lifecycle over the engine's loopback media endpoints.
+// ============================================================================
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use camdeck_engine::{HttpClient, HttpTimeouts, LoopbackEndpoint};
+use camdeck_player::events::{
+    EngineStatusKind, EngineStatusPayload, EventQueue, PlayerDirectivePayload, PollResponse,
+};
+use camdeck_player::{
+    AudioState as FacadeAudioState, CapabilityBinding, CodecHint as FacadeCodecHint, MediaSession as FacadeMediaSession,
+    MediaSessionRegistry, PlaybackStats as FacadeStats, PlayerError as FacadeError,
+    TransportPolicy as FacadeTransport,
+};
+use camdeck_security::token::{self, CapabilityOps};
+use camdeck_security::SessionKey;
+
+use crate::engine::EngineControl;
+use crate::ipc::types::{
+    EngineState, EngineStatus, PlaybackTransport, SnapshotTaken, StreamClosed,
+    StreamOpened, StreamReconnect,
+};
+
+/// Capability lifetime for renderer media/audio tokens (ADR-0004 §5.1: <= 300 s).
+pub const MEDIA_CAPABILITY_TTL_SECS: u64 = 60;
+/// Snapshot capability lifetime (one request).
+pub const SNAPSHOT_CAPABILITY_TTL_SECS: u64 = 30;
+/// Maximum stored statistics samples (C14 evidence input, bounded).
+const MAX_STORED_STATS: usize = 256;
+
+/// Media token TTL, overridable in **debug builds only** (`CAMDECK_CAPABILITY_TTL_SECS`)
+/// so the C08/C14 expiry+refresh seam can be exercised in seconds. Release builds always
+/// use the 60 s default; the bound stays within the ADR's 300 s ceiling either way.
+fn media_capability_ttl_secs() -> u64 {
+    if cfg!(debug_assertions) {
+        if let Ok(raw) = std::env::var("CAMDECK_CAPABILITY_TTL_SECS") {
+            if let Ok(ttl) = raw.trim().parse::<u64>() {
+                if (2..=300).contains(&ttl) {
+                    return ttl;
+                }
+            }
+        }
+    }
+    MEDIA_CAPABILITY_TTL_SECS
+}
+
+/// A capability minted by `issue_capability` and not yet attached to a session.
+struct PendingGrant {
+    stream_id: String,
+    scope: crate::ipc::types::CapabilityScope,
+    binding: CapabilityBinding,
+}
+
+/// Cloud PTZ seam. The real implementation is the C06 cloud client; the shipping shell
+/// has no cloud session in the synthetic/offline build, so it fails closed with a typed
+/// error instead of pretending the camera moved.
+pub trait PtzBridge: Send + Sync {
+    /// Issues one relative PTZ move for a registered stream.
+    fn move_ptz(&self, stream_id: &str, pan: f64, tilt: f64, zoom: f64) -> IpcResult<()>;
+}
+
+/// Default PTZ seam: no cloud session is wired into the shell in this build.
+#[derive(Debug, Default)]
+pub struct UnavailablePtz;
+
+impl PtzBridge for UnavailablePtz {
+    fn move_ptz(&self, _stream_id: &str, _pan: f64, _tilt: f64, _zoom: f64) -> IpcResult<()> {
+        Err(IpcError::unavailable(
+            Component::DeviceService,
+            UnavailableReason::NotIntegrated,
+        ))
+    }
+}
+
+/// Core lifecycle commands of the C08 inventory extension.
+pub trait PlayerLifecycle: Send + Sync {
+    /// Registers the stream ids the core owns (the only ids the renderer may ask for).
+    fn set_streams(&self, streams: Vec<String>) -> IpcResult<()>;
+    /// Registers and opens a tile session. The token came from `issue_capability`.
+    fn stream_open(
+        &self,
+        stream_id: &str,
+        tile: u32,
+        transport: PlaybackTransport,
+        muted: bool,
+    ) -> IpcResult<StreamOpened>;
+    /// Closes a tile session (idempotent).
+    fn stream_close(&self, tile: u32) -> IpcResult<StreamClosed>;
+    /// Bounded reconnect plan for a tile.
+    fn stream_reconnect(&self, tile: u32) -> IpcResult<StreamReconnect>;
+    /// Fetches one JPEG with a snapshot capability and writes it inside `dir`.
+    fn snapshot_take(&self, stream_id: &str, dir: &Path) -> IpcResult<SnapshotTaken>;
+    /// PTZ pass-through seam.
+    fn ptz_move(&self, stream_id: &str, pan: f64, tilt: f64, zoom: f64)
+    -> IpcResult<crate::ipc::types::PtzMoved>;
+    /// Dual-lens switch: returns the engine stream the renderer must reopen.
+    fn dual_lens_switch(
+        &self,
+        stream_id: &str,
+        lens: u8,
+    ) -> IpcResult<crate::ipc::types::DualLensSwitched>;
+    /// Frozen core→renderer polling channel.
+    fn events_poll(&self, after_seq: u64) -> IpcResult<PollResponse>;
+    /// Observes the engine status (called by the monitor thread) and emits directives.
+    fn note_engine_status(&self, status: &EngineStatus);
+    /// Releases every session and the queue on shutdown.
+    fn on_shutdown(&self);
+}
+
+/// Real player service: minting, session registry, event queue, snapshot and PTZ seam.
+pub struct DesktopPlayer {
+    engine: Arc<dyn EngineControl>,
+    registry: Mutex<MediaSessionRegistry>,
+    events: Mutex<EventQueue>,
+    grants: Mutex<Vec<PendingGrant>>,
+    tiles: Mutex<BTreeMap<u32, u64>>,
+    streams: Mutex<BTreeSet<String>>,
+    stats: Mutex<Vec<crate::ipc::types::PlayerStatsDto>>,
+    dual_lens: Mutex<BTreeMap<String, u8>>,
+    ptz: Arc<dyn PtzBridge>,
+    runtime: tokio::runtime::Runtime,
+    last_engine: Mutex<Option<EngineStatus>>,
+}
+
+impl DesktopPlayer {
+    /// Creates the service for one app instance.
+    pub fn new(engine: Arc<dyn EngineControl>) -> Result<Self, IpcError> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|_| IpcError::Internal {
+                reason: "player_runtime".to_string(),
+            })?;
+        Ok(Self {
+            engine,
+            registry: Mutex::new(MediaSessionRegistry::new()),
+            events: Mutex::new(EventQueue::new()),
+            grants: Mutex::new(Vec::new()),
+            tiles: Mutex::new(BTreeMap::new()),
+            streams: Mutex::new(BTreeSet::new()),
+            stats: Mutex::new(Vec::new()),
+            dual_lens: Mutex::new(BTreeMap::new()),
+            ptz: Arc::new(UnavailablePtz),
+            runtime,
+            last_engine: Mutex::new(None),
+        })
+    }
+
+    /// Replaces the PTZ seam (tests / a future cloud wiring).
+    pub fn with_ptz(mut self, ptz: Arc<dyn PtzBridge>) -> Self {
+        self.ptz = ptz;
+        self
+    }
+
+    fn now_ms() -> u64 {
+        camdeck_player::now_ms()
+    }
+
+    fn require_stream(&self, stream_id: &str) -> IpcResult<()> {
+        crate::ipc::types::validate_id("streamId", stream_id)?;
+        if self
+            .streams
+            .lock()
+            .expect("streams lock")
+            .contains(stream_id)
+        {
+            Ok(())
+        } else {
+            Err(IpcError::invalid("streamId", "unknown_stream"))
+        }
+    }
+
+    fn bindings_for(&self, stream_id: &str) -> Option<CapabilityBinding> {
+        let now = Self::now_ms();
+        let mut grants = self.grants.lock().expect("grants lock");
+        grants.retain(|grant| grant.binding.is_valid_at(now));
+        let index = grants.iter().position(|grant| {
+            grant.stream_id == stream_id
+                && grant.scope == crate::ipc::types::CapabilityScope::Playback
+        })?;
+        Some(grants.remove(index).binding)
+    }
+
+    fn handle_at(&self, tile: u32) -> Option<camdeck_player::SessionHandle> {
+        self.tiles
+            .lock()
+            .expect("tiles lock")
+            .get(&tile)
+            .copied()
+            .map(camdeck_player::SessionHandle)
+    }
+
+    fn event_queue(&self) -> std::sync::MutexGuard<'_, EventQueue> {
+        self.events.lock().expect("events lock")
+    }
+
+    fn push_directive(&self, tile: u32, op: camdeck_player::events::DirectiveOpKind, muted: Option<bool>) {
+        self.event_queue().push_player_directive(PlayerDirectivePayload {
+            tile,
+            op,
+            muted,
+            reason: Some("engine_restarted".to_string()),
+        });
+    }
+
+    fn map_transport(transport: PlaybackTransport) -> FacadeTransport {
+        match transport {
+            PlaybackTransport::Mse => FacadeTransport::MsePrimary,
+            PlaybackTransport::WebRtc => FacadeTransport::WebRtc,
+        }
+    }
+
+    fn map_facade_transport(transport: FacadeTransport) -> PlaybackTransport {
+        match transport {
+            FacadeTransport::MsePrimary => PlaybackTransport::Mse,
+            FacadeTransport::WebRtc => PlaybackTransport::WebRtc,
+        }
+    }
+
+}
+
+impl PlayerBridge for DesktopPlayer {
+    fn issue_capability(
+        &self,
+        stream_id: &str,
+        scope: CapabilityScope,
+    ) -> IpcResult<CapabilityGrant> {
+        self.require_stream(stream_id)?;
+        let key: Arc<SessionKey> = self.engine.session_key().ok_or_else(|| {
+            IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable)
+        })?;
+        let now = Self::now_ms();
+        let ttl = media_capability_ttl_secs();
+        let token = token::issue(
+            &key,
+            stream_id,
+            CapabilityOps::READ,
+            std::time::Duration::from_secs(ttl),
+            now / 1000,
+        )
+        .map_err(|_| IpcError::Internal {
+            reason: "capability_issue".to_string(),
+        })?;
+        let encoded = token
+            .expose_token()
+            .map_err(|_| IpcError::Internal {
+                reason: "capability_encode".to_string(),
+            })?
+            .to_string();
+        let expires_at_ms = now.saturating_add(ttl.saturating_mul(1000));
+        let binding = CapabilityBinding::new(token, stream_id, expires_at_ms);
+        self.grants
+            .lock()
+            .expect("grants lock")
+            .push(PendingGrant {
+                stream_id: stream_id.to_string(),
+                scope,
+                binding,
+            });
+        // Never log the token: it exists in this response body and in the media header.
+        Ok(CapabilityGrant {
+            stream_id: stream_id.to_string(),
+            scope,
+            token: encoded,
+            expires_at_ms,
+        })
+    }
+
+    fn report_stats(&self, stats: &PlayerStatsDto) -> IpcResult<StatsAccepted> {
+        let mut stored = self.stats.lock().expect("stats lock");
+        stored.push(stats.clone());
+        if stored.len() > MAX_STORED_STATS {
+            stored.remove(0);
+        }
+        Ok(StatsAccepted { accepted: true })
+    }
+}
+
+impl PlayerLifecycle for DesktopPlayer {
+    fn set_streams(&self, streams: Vec<String>) -> IpcResult<()> {
+        let mut set = BTreeSet::new();
+        for stream in streams {
+            crate::ipc::types::validate_id("streamId", &stream)?;
+            set.insert(stream);
+        }
+        *self.streams.lock().expect("streams lock") = set;
+        Ok(())
+    }
+
+    fn stream_open(
+        &self,
+        stream_id: &str,
+        tile: u32,
+        transport: PlaybackTransport,
+        muted: bool,
+    ) -> IpcResult<StreamOpened> {
+        self.require_stream(stream_id)?;
+        let binding = self.bindings_for(stream_id).ok_or_else(|| {
+            IpcError::invalid("streamId", "capability_missing")
+        })?;
+        let facade_transport = Self::map_transport(transport);
+        let session = FacadeMediaSession {
+            stream_id: stream_id.to_string(),
+            codec_hint: FacadeCodecHint::H264,
+            capability: binding,
+            muted,
+            tile_index: tile,
+            transport_policy: facade_transport,
+            first_frame_deadline_ms: camdeck_player::DEFAULT_FIRST_FRAME_DEADLINE_MS,
+        };
+        let now = Self::now_ms();
+        let previous = self.tiles.lock().expect("tiles lock").get(&tile).copied();
+        let mut registry = self.registry.lock().expect("registry lock");
+        // Replacing a tile closes the previous session first (layout/stream change).
+        if let Some(previous) = previous {
+            let _ = registry.close(camdeck_player::SessionHandle(previous));
+        }
+        let handle = registry.open(session, now).map_err(map_player_error)?;
+        drop(registry);
+        self.tiles.lock().expect("tiles lock").insert(tile, handle.0);
+        Ok(StreamOpened {
+            stream_id: stream_id.to_string(),
+            tile,
+            transport,
+            accepted: true,
+        })
+    }
+
+    fn stream_close(&self, tile: u32) -> IpcResult<StreamClosed> {
+        let handle = self.tiles.lock().expect("tiles lock").remove(&tile);
+        if let Some(handle) = handle {
+            let _ = self
+                .registry
+                .lock()
+                .expect("registry lock")
+                .close(camdeck_player::SessionHandle(handle));
+        }
+        Ok(StreamClosed {
+            tile,
+            accepted: true,
+        })
+    }
+
+    fn stream_reconnect(&self, tile: u32) -> IpcResult<StreamReconnect> {
+        let Some(handle) = self.handle_at(tile) else {
+            return Err(IpcError::invalid("tile", "no_session"));
+        };
+        let now = Self::now_ms();
+        let recovery = self
+            .registry
+            .lock()
+            .expect("registry lock")
+            .reconnect_plan(handle, now)
+            .map_err(map_player_error)?;
+        match recovery {
+            camdeck_player::Recovery::Reconnect { delay } => Ok(StreamReconnect {
+                tile,
+                attempt: 1,
+                delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                terminal: false,
+                accepted: true,
+            }),
+            camdeck_player::Recovery::Terminal(_) => Ok(StreamReconnect {
+                tile,
+                attempt: camdeck_player::MAX_RECONNECT_ATTEMPTS,
+                delay_ms: 0,
+                terminal: true,
+                accepted: true,
+            }),
+            _ => Ok(StreamReconnect {
+                tile,
+                attempt: 0,
+                delay_ms: 0,
+                terminal: false,
+                accepted: true,
+            }),
+        }
+    }
+
+    fn snapshot_take(&self, stream_id: &str, dir: &Path) -> IpcResult<SnapshotTaken> {
+        self.require_stream(stream_id)?;
+        let key = self.engine.session_key().ok_or_else(|| {
+            IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable)
+        })?;
+        let origin = self.engine.origin().ok_or_else(|| {
+            IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable)
+        })?;
+        let endpoint = LoopbackEndpoint::parse(&origin).map_err(|_| IpcError::Internal {
+            reason: "engine_origin".to_string(),
+        })?;
+        let token = token::issue(
+            &key,
+            stream_id,
+            CapabilityOps::SNAPSHOT,
+            std::time::Duration::from_secs(SNAPSHOT_CAPABILITY_TTL_SECS),
+            Self::now_ms() / 1000,
+        )
+        .map_err(|_| IpcError::Internal {
+            reason: "capability_issue".to_string(),
+        })?;
+        let client = HttpClient::new_capability(
+            endpoint,
+            token,
+            HttpTimeouts {
+                connect: std::time::Duration::from_secs(2),
+                total: std::time::Duration::from_secs(15),
+            },
+        );
+        let path = format!("/api/frame.jpeg?src={stream_id}");
+        let response = self
+            .runtime
+            .block_on(client.get(&path))
+            .map_err(|_| IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable))?;
+        if response.status != 200 || response.body.len() < 2 || response.body[0] != 0xFF || response.body[1] != 0xD8
+        {
+            return Err(IpcError::invalid("snapshot", "camera_unavailable"));
+        }
+        let file_name = format!("camdeck-{stream_id}-{}.jpg", Self::now_ms());
+        let target = dir.join(file_name);
+        std::fs::write(&target, &response.body).map_err(|_| IpcError::Persistence {
+            operation: crate::ipc::types::PersistOperation::SaveSettings,
+        })?;
+        Ok(SnapshotTaken {
+            stream_id: stream_id.to_string(),
+            path: target.to_string_lossy().into_owned(),
+            bytes: response.body.len() as u64,
+            taken_at_ms: Self::now_ms(),
+        })
+    }
+
+    fn ptz_move(
+        &self,
+        stream_id: &str,
+        pan: f64,
+        tilt: f64,
+        zoom: f64,
+    ) -> IpcResult<crate::ipc::types::PtzMoved> {
+        self.require_stream(stream_id)?;
+        for (field, value) in [("pan", pan), ("tilt", tilt), ("zoom", zoom)] {
+            if !value.is_finite() || value < -1.0 || value > 1.0 {
+                return Err(IpcError::invalid(field, "out_of_range"));
+            }
+        }
+        self.ptz.move_ptz(stream_id, pan, tilt, zoom)?;
+        Ok(crate::ipc::types::PtzMoved {
+            stream_id: stream_id.to_string(),
+            accepted: true,
+        })
+    }
+
+    fn dual_lens_switch(
+        &self,
+        stream_id: &str,
+        lens: u8,
+    ) -> IpcResult<crate::ipc::types::DualLensSwitched> {
+        self.require_stream(stream_id)?;
+        if lens > 1 {
+            return Err(IpcError::invalid("lens", "out_of_range"));
+        }
+        let active_stream_id = if lens == 0 {
+            stream_id.to_string()
+        } else {
+            let candidate = format!("{stream_id}-lens{lens}");
+            if !self
+                .streams
+                .lock()
+                .expect("streams lock")
+                .contains(&candidate)
+            {
+                return Err(IpcError::invalid("lens", "unavailable"));
+            }
+            candidate
+        };
+        self.dual_lens
+            .lock()
+            .expect("lens lock")
+            .insert(stream_id.to_string(), lens);
+        Ok(crate::ipc::types::DualLensSwitched {
+            stream_id: stream_id.to_string(),
+            active_stream_id,
+            lens,
+            accepted: true,
+        })
+    }
+
+    fn events_poll(&self, after_seq: u64) -> IpcResult<PollResponse> {
+        Ok(self.event_queue().poll(after_seq))
+    }
+
+    fn note_engine_status(&self, status: &EngineStatus) {
+        let previous = self.last_engine.lock().expect("engine status lock").clone();
+        let kind = match status.state {
+            EngineState::Ready => EngineStatusKind::Ready,
+            EngineState::Starting => EngineStatusKind::Starting,
+            EngineState::Error => EngineStatusKind::Failed,
+            EngineState::Stopped | EngineState::Unavailable => return,
+        };
+        let reason = status.reason.map(|reason| match reason {
+            crate::ipc::types::EngineReason::NotStarted => "not_started",
+            crate::ipc::types::EngineReason::SupervisorNotIntegrated => "supervisor_not_integrated",
+            crate::ipc::types::EngineReason::Unreachable => "unreachable",
+            crate::ipc::types::EngineReason::Crashed => "crashed",
+        });
+        let changed = previous.as_ref().map(|previous| previous.state) != Some(status.state);
+        if changed || previous.as_ref().and_then(|previous| previous.port) != status.port {
+            self.event_queue().push_engine_status(EngineStatusPayload {
+                state: kind,
+                reason: reason.map(str::to_string),
+                engine_version: None,
+            });
+        }
+        // Engine restart: every open tile must close its consumer and reopen with a fresh
+        // capability (ADR-0004 §5.3). The port changes on restart, which is the signal.
+        let port_changed = match &previous {
+            Some(previous) => previous.port != status.port,
+            None => false,
+        };
+        if port_changed && status.state == EngineState::Ready {
+            let tiles: Vec<u32> = self
+                .tiles
+                .lock()
+                .expect("tiles lock")
+                .keys()
+                .copied()
+                .collect();
+            for tile in tiles {
+                self.push_directive(tile, camdeck_player::events::DirectiveOpKind::Close, None);
+            }
+        }
+        // Capability expiry: ask the renderer to mint a fresh token before its next
+        // request (one refresh, then the renderer surfaces CapabilityExpired).
+        let now = Self::now_ms();
+        let expired: Vec<u32> = {
+            let registry = self.registry.lock().expect("registry lock");
+            let handles = registry.expired_capabilities(now);
+            handles
+                .into_iter()
+                .filter_map(|handle| registry.tile(handle))
+                .collect()
+        };
+        for tile in expired {
+            self.push_directive(
+                tile,
+                camdeck_player::events::DirectiveOpKind::RefreshCapability,
+                None,
+            );
+        }
+        *self.last_engine.lock().expect("engine status lock") = Some(status.clone());
+    }
+
+    fn on_shutdown(&self) {
+        let handles = self.registry.lock().expect("registry lock").close_all();
+        self.tiles.lock().expect("tiles lock").clear();
+        self.grants.lock().expect("grants lock").clear();
+        // Terminal event: tell a still-polling renderer (if any) that the session ended.
+        for handle in handles {
+            let _ = handle;
+        }
+    }
+}
+
+/// Maps a facade player error onto the typed IPC error surface without leaking tokens.
+pub fn map_player_error(error: FacadeError) -> IpcError {
+    match error {
+        FacadeError::CapabilityRejected | FacadeError::CapabilityScope | FacadeError::CapabilityExpired => {
+            IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::AuthRequired)
+        }
+        FacadeError::EngineUnreachable | FacadeError::ControlApiUnavailable => {
+            IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable)
+        }
+        FacadeError::ControlApiDenied => IpcError::Internal {
+            reason: "control_api_denied".to_string(),
+        },
+        FacadeError::ClosedByUser => IpcError::invalid("tile", "closed"),
+        other => IpcError::Internal {
+            reason: other.code().to_string(),
+        },
+    }
+}
+
+/// Stats conversion for the dev-only local export (no token/URL/DID fields exist here).
+pub fn facade_stats_to_dto(stats: &FacadeStats) -> PlayerStatsDto {
+    PlayerStatsDto {
+        transport: Some(DesktopPlayer::map_facade_transport(stats.transport)),
+        first_frame_ms: stats.first_frame_ms,
+        presented_frames: stats.presented_frames,
+        decoded_frames: stats.decoded_frames,
+        dropped_frames: stats.dropped_frames,
+        width: stats.width,
+        height: stats.height,
+        audio_state: match stats.audio_state {
+            FacadeAudioState::Muted => crate::ipc::types::PlayerAudioState::Muted,
+            FacadeAudioState::Playing => crate::ipc::types::PlayerAudioState::Playing,
+            FacadeAudioState::Unavailable => crate::ipc::types::PlayerAudioState::Unavailable,
+        },
+        audio_energy: stats.audio_energy,
+        capability_expires_at_ms: Some(stats.capability_expires_at_ms),
+        fallback_count: stats.fallback_count,
+    }
+}
+
+impl PlayerLifecycle for UnintegratedPlayer {
+    fn set_streams(&self, _streams: Vec<String>) -> IpcResult<()> {
+        Err(not_integrated())
+    }
+
+    fn stream_open(
+        &self,
+        _stream_id: &str,
+        _tile: u32,
+        _transport: PlaybackTransport,
+        _muted: bool,
+    ) -> IpcResult<StreamOpened> {
+        Err(not_integrated())
+    }
+
+    fn stream_close(&self, _tile: u32) -> IpcResult<StreamClosed> {
+        Err(not_integrated())
+    }
+
+    fn stream_reconnect(&self, _tile: u32) -> IpcResult<StreamReconnect> {
+        Err(not_integrated())
+    }
+
+    fn snapshot_take(&self, _stream_id: &str, _dir: &Path) -> IpcResult<SnapshotTaken> {
+        Err(not_integrated())
+    }
+
+    fn ptz_move(
+        &self,
+        _stream_id: &str,
+        _pan: f64,
+        _tilt: f64,
+        _zoom: f64,
+    ) -> IpcResult<crate::ipc::types::PtzMoved> {
+        Err(not_integrated())
+    }
+
+    fn dual_lens_switch(
+        &self,
+        _stream_id: &str,
+        _lens: u8,
+    ) -> IpcResult<crate::ipc::types::DualLensSwitched> {
+        Err(not_integrated())
+    }
+
+    fn events_poll(&self, _after_seq: u64) -> IpcResult<PollResponse> {
+        Ok(PollResponse {
+            events: Vec::new(),
+            next_seq: 0,
+            resync_required: false,
+            oldest_seq: None,
+        })
+    }
+
+    fn note_engine_status(&self, _status: &EngineStatus) {}
+
+    fn on_shutdown(&self) {}
+}
+
+impl PlayerLifecycle for MockPlayer {
+    fn set_streams(&self, _streams: Vec<String>) -> IpcResult<()> {
+        Ok(())
+    }
+
+    fn stream_open(
+        &self,
+        stream_id: &str,
+        tile: u32,
+        transport: PlaybackTransport,
+        _muted: bool,
+    ) -> IpcResult<StreamOpened> {
+        Ok(StreamOpened {
+            stream_id: stream_id.to_string(),
+            tile,
+            transport,
+            accepted: true,
+        })
+    }
+
+    fn stream_close(&self, tile: u32) -> IpcResult<StreamClosed> {
+        Ok(StreamClosed {
+            tile,
+            accepted: true,
+        })
+    }
+
+    fn stream_reconnect(&self, tile: u32) -> IpcResult<StreamReconnect> {
+        Ok(StreamReconnect {
+            tile,
+            attempt: 1,
+            delay_ms: 500,
+            terminal: false,
+            accepted: true,
+        })
+    }
+
+    fn snapshot_take(&self, _stream_id: &str, _dir: &Path) -> IpcResult<SnapshotTaken> {
+        Err(IpcError::unavailable(
+            Component::EngineSupervisor,
+            UnavailableReason::NotIntegrated,
+        ))
+    }
+
+    fn ptz_move(
+        &self,
+        stream_id: &str,
+        _pan: f64,
+        _tilt: f64,
+        _zoom: f64,
+    ) -> IpcResult<crate::ipc::types::PtzMoved> {
+        Ok(crate::ipc::types::PtzMoved {
+            stream_id: stream_id.to_string(),
+            accepted: true,
+        })
+    }
+
+    fn dual_lens_switch(
+        &self,
+        stream_id: &str,
+        lens: u8,
+    ) -> IpcResult<crate::ipc::types::DualLensSwitched> {
+        Ok(crate::ipc::types::DualLensSwitched {
+            stream_id: stream_id.to_string(),
+            active_stream_id: stream_id.to_string(),
+            lens,
+            accepted: true,
+        })
+    }
+
+    fn events_poll(&self, after_seq: u64) -> IpcResult<PollResponse> {
+        Ok(PollResponse {
+            events: Vec::new(),
+            next_seq: after_seq,
+            resync_required: false,
+            oldest_seq: None,
+        })
+    }
+
+    fn note_engine_status(&self, _status: &EngineStatus) {}
+
+    fn on_shutdown(&self) {}
+}

@@ -1,0 +1,1027 @@
+#!/usr/bin/env node
+/**
+ * C08 end-to-end driver: real engine, real WebView2, synthetic loopback media.
+ *
+ * Topology (loopback only, synthetic media only):
+ *
+ *   ffmpeg --RTSP ANNOUNCE--> camera instance (minimal engine, 127.0.0.1)
+ *       --RTSP pull--> engine under test (started by the desktop supervisor)
+ *       --fMP4 / WebRTC--> desktop WebView2 UI (MSE primary, one WebRTC fallback)
+ *
+ * The desktop shell is started exactly like a shipped app: it binds the loopback UI origin,
+ * starts the engine with `api.origin` = that origin, serves the UI + control API with the
+ * frozen CSP, and creates the window. The only test-only inputs are the synthetic device
+ * list (`CAMDECK_E2E=1`), the synthetic stream map (`CAMDECK_E2E_STREAMS`), the engine and
+ * ffmpeg absolute paths, and a 2 s capability TTL so expiry/refresh is observable.
+ *
+ * What is proven (each recorded as a pass/fail assertion + evidence files):
+ *  - 1/4/9 live grids with real decoded frames (`requestVideoFrameCallback` counts),
+ *  - per-tile mute (audio consumer opened/closed) and JPEG snapshot (file exists, > 0),
+ *  - CSP source list exactly the frozen ADR-0004 list (exact app + engine origins, no
+ *    wildcard, no `ipc.localhost`, no `data:`) and a cross-port fetch blocked by CSP,
+ *  - engine exact-origin CORS + OPTIONS 204 preflight carrying `X-CamDeck-Capability`,
+ *    a foreign Origin refused, 401 for an expired capability, 403 for a wrong stream,
+ *  - the single bounded MSE→WebRTC fallback (fault-injection seam),
+ *  - engine crash → supervisor restart → new engine origin in the CSP → tiles recover,
+ *  - teardown leaves no camdeck/go2rtc/ffmpeg process and no listening port,
+ *  - no capability token outside the `issue_capability` response/header and no token or
+ *    pipe handshake text in any captured log/response/URL.
+ *
+ * Usage:
+ *   node scripts/integration/c08_e2e.mjs [--engine <exe>] [--exe <camdeck-desktop.exe>]
+ *        [--ffmpeg <ffmpeg.exe>] [--outdir <dir>] [--debug-port 9734] [--keep-work]
+ *
+ * Exit codes: 0 all assertions passed, 1 assertion failure, 2 setup/environment failure,
+ * 3 cleanup failure.
+ */
+
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { createServer } from "node:http";
+import { connect } from "node:net";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(HERE, "..", "..");
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+const args = {
+  engine: resolve(REPO_ROOT, "..", "..", "build", "c08", "bin", "go2rtc-min.exe"),
+  exe: resolve(REPO_ROOT, "apps", "desktop", "src-tauri", "target", "debug", "camdeck-desktop.exe"),
+  ffmpeg:
+    process.env.CAMDECK_FFMPEG_BIN ??
+    (existsSync("C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe")
+      ? "C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe"
+      : "ffmpeg"),
+  outdir: resolve(REPO_ROOT, "..", "..", "evidence", "C08", "e2e"),
+  workdir: resolve(REPO_ROOT, "..", "..", "build", "c08", "e2e-work"),
+  debugPort: 9734,
+  keepWork: false,
+};
+for (let index = 2; index < process.argv.length; index += 1) {
+  const flag = process.argv[index];
+  if (!flag.startsWith("--")) throw new Error(`unexpected argument ${flag}`);
+  const name = flag.slice(2);
+  if (name === "keep-work") {
+    args.keepWork = true;
+    continue;
+  }
+  if (!(name in args)) throw new Error(`unknown argument ${flag}`);
+  args[name] = name === "debugPort" ? Number(process.argv[++index]) : process.argv[++index];
+}
+
+const evidence = {
+  startedAt: new Date().toISOString(),
+  engine: args.engine,
+  exe: args.exe,
+  assertions: [],
+  matrix: {},
+  csp: {},
+  cors: {},
+  cleanup: {},
+  secrets: {},
+  stderr: [],
+  pageErrors: [],
+  cspViolations: [],
+};
+let exitCode = 2;
+let stderrPartial = "";
+const children = [];
+const publishers = [];
+
+/** Appends a stderr chunk, keeping partial lines so a split log line is not truncated. */
+function appendStderr(prefix, chunk) {
+  stderrPartial += String(chunk);
+  const lines = stderrPartial.split(/\r?\n/);
+  stderrPartial = lines.pop() ?? "";
+  for (const line of lines) {
+    if (line.trim()) evidence.stderr.push(prefix ? `${prefix} ${line.trim()}` : line.trim());
+  }
+}
+
+function check(name, passed, detail) {
+  evidence.assertions.push({ name, passed: Boolean(passed), detail });
+  process.stdout.write(`[c08-e2e] ${passed ? "PASS" : "FAIL"} ${name}${detail ? ` — ${detail}` : ""}\n`);
+  return Boolean(passed);
+}
+
+function writeEvidence(name, value) {
+  const path = resolve(args.outdir, name);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, typeof value === "string" ? value : JSON.stringify(value, null, 2));
+  return path;
+}
+
+// --------------------------------------------------------------- engine handshake
+
+function handshakeFrame(key, config) {
+  const keyB64 = key.toString("base64url");
+  const digest = createHash("sha256").update(config).digest("hex");
+  const line = `CAMDECK-PIPE/1 ${keyB64} ${config.length} ${digest}\n`;
+  return Buffer.concat([Buffer.from(line, "utf8"), config]);
+}
+
+function freePort() {
+  return new Promise((done, fail) => {
+    const server = createServer();
+    server.once("error", fail);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      server.close(() => done(port));
+    });
+  });
+}
+
+async function waitPort(port, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ok = await new Promise((done) => {
+      const socket = connect({ host: "127.0.0.1", port });
+      socket.once("connect", () => {
+        socket.destroy();
+        done(true);
+      });
+      socket.once("error", () => done(false));
+      socket.setTimeout(500, () => {
+        socket.destroy();
+        done(false);
+      });
+    });
+    if (ok) return true;
+    await sleep(100);
+  }
+  return false;
+}
+
+async function startCameraEngine(camApiPort, camPort) {
+  const key = randomBytes(32);
+  const config = Buffer.from(
+    `api:\n  listen: "127.0.0.1:${camApiPort}"\nrtsp:\n  listen: "127.0.0.1:${camPort}"\nlog:\n  level: warn\nstreams:\n  s1:\n  s2:\n  s3:\n`,
+    "utf8",
+  );
+  const child = spawn(args.engine, [], { windowsHide: true, stdio: ["pipe", "ignore", "pipe"] });
+  children.push(child);
+  child.stderr.on("data", (chunk) => appendStderr("[camera]", chunk));
+  child.stdin.end(handshakeFrame(key, config));
+  if (!(await waitPort(camPort, 10000)) || !(await waitPort(camApiPort, 10000))) {
+    throw new Error("camera engine did not start");
+  }
+  return { child, key };
+}
+
+function startPublisher(name, inputArgs, camPort) {
+  const child = spawn(
+    args.ffmpeg,
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      ...inputArgs,
+      "-c",
+      "copy",
+      "-f",
+      "rtsp",
+      "-rtsp_transport",
+      "tcp",
+      `rtsp://127.0.0.1:${camPort}/${name}`,
+    ],
+    { windowsHide: true, stdio: ["ignore", "ignore", "ignore"] },
+  );
+  publishers.push(child);
+  return child;
+}
+
+// --------------------------------------------------------------- app / CDP
+
+class CdpSession {
+  constructor(ws) {
+    this.ws = ws;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.handlers = new Map();
+    ws.addEventListener("message", (event) => {
+      const message = JSON.parse(String(event.data));
+      if (message.id) {
+        const entry = this.pending.get(message.id);
+        if (!entry) return;
+        this.pending.delete(message.id);
+        clearTimeout(entry.timer);
+        if (message.error) entry.reject(new Error(message.error.message));
+        else entry.resolve(message.result);
+        return;
+      }
+      for (const handler of this.handlers.get(message.method) ?? []) handler(message.params);
+    });
+  }
+  on(method, handler) {
+    if (!this.handlers.has(method)) this.handlers.set(method, []);
+    this.handlers.get(method).push(handler);
+  }
+  static async connect(url, timeoutMs = 15000) {
+    const ws = new WebSocket(url);
+    await new Promise((done, fail) => {
+      const timer = setTimeout(() => fail(new Error("CDP connect timeout")), timeoutMs);
+      ws.addEventListener("open", () => {
+        clearTimeout(timer);
+        done();
+      });
+      ws.addEventListener("error", () => {
+        clearTimeout(timer);
+        fail(new Error("CDP connect error"));
+      });
+    });
+    return new CdpSession(ws);
+  }
+  send(method, params = {}, timeoutMs = 30000) {
+    const id = this.nextId++;
+    return new Promise((done, fail) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        fail(new Error(`${method}: timeout`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve: done, reject: fail, timer });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async evaluate(expression, timeoutMs = 20000) {
+    const result = await this.send(
+      "Runtime.evaluate",
+      { expression, awaitPromise: true, returnByValue: true, userGesture: true },
+      timeoutMs + 5000,
+    );
+    if (result.exceptionDetails) {
+      throw new Error(
+        `page exception: ${result.exceptionDetails.exception?.description ?? result.exceptionDetails.text}`,
+      );
+    }
+    return result.result?.value;
+  }
+  close() {
+    try {
+      this.ws.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+async function waitCdp(port, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/json/list`, { cache: "no-store" });
+      const targets = await response.json();
+      const page = targets.find((target) => target.type === "page" && target.webSocketDebuggerUrl);
+      if (page) return page;
+    } catch {
+      /* not ready */
+    }
+    await sleep(250);
+  }
+  throw new Error("WebView2 CDP target not available");
+}
+
+async function fetchRetry(url, options = {}, attempts = 4) {
+  let lastError = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      return await fetch(url, options);
+    } catch (error) {
+      lastError = error;
+      await sleep(250);
+    }
+  }
+  throw lastError;
+}
+
+async function postControl(origin, command, payload = {}) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      const response = await fetch(`${origin}/api/ipc`, {
+        method: "POST",
+        // The loopback server answers `Connection: close`; ask the client to do the same so
+        // a pooled socket cannot race the server's close and corrupt the next request.
+        headers: { "Content-Type": "application/json", Connection: "close" },
+        body: JSON.stringify({ command, payload }),
+      });
+      const text = await response.text();
+      return JSON.parse(text);
+    } catch (error) {
+      lastError = error;
+      await sleep(200);
+    }
+  }
+  throw lastError;
+}
+
+// --------------------------------------------------------------- raw HTTP to the engine
+
+function rawEngineRequest(port, requestText) {
+  return new Promise((done, fail) => {
+    const socket = connect({ host: "127.0.0.1", port }, () => socket.write(requestText));
+    socket.setTimeout(20000);
+    let data = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      data = Buffer.concat([data, chunk]);
+    });
+    socket.on("end", () => done(data));
+    socket.on("timeout", () => {
+      socket.destroy();
+      done(data);
+    });
+    socket.on("error", fail);
+  });
+}
+
+function parseHead(buffer) {
+  const text = buffer.toString("latin1");
+  const index = text.indexOf("\r\n\r\n");
+  if (index < 0) return { status: 0, headers: {}, body: buffer };
+  const head = text.slice(0, index).split("\r\n");
+  const status = Number(head[0].split(" ")[1] ?? 0);
+  const headers = {};
+  for (const line of head.slice(1)) {
+    const at = line.indexOf(":");
+    if (at > 0) headers[line.slice(0, at).trim().toLowerCase()] = line.slice(at + 1).trim();
+  }
+  return { status, headers, body: buffer.subarray(index + 4) };
+}
+
+// --------------------------------------------------------------- snapshots / processes
+
+function appConfigDir() {
+  return join(process.env.APPDATA ?? "", "io.camdeckfork.desktop");
+}
+
+function seedSettings(snapshotDir) {
+  const dir = appConfigDir();
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "settings.json"),
+    JSON.stringify(
+      {
+        locale: "zh_cn",
+        theme: "dark",
+        defaultMuted: true,
+        rememberLayout: false,
+        autoLayout: true,
+        zoomPercent: 100,
+        snapshotDir,
+        recordingDir: null,
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+function psJson(script) {
+  const result = spawnSync(
+    "pwsh",
+    ["-NoProfile", "-Command", `$ErrorActionPreference='SilentlyContinue'; ${script} | ConvertTo-Json -Compress`],
+    { windowsHide: true, encoding: "utf8" },
+  );
+  const text = (result.stdout ?? "").trim();
+  if (!text) return [];
+  try {
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } catch {
+    return [];
+  }
+}
+
+function processRows() {
+  return psJson(
+    "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine",
+  );
+}
+
+function listenerRows() {
+  return psJson(
+    "Get-NetTCPConnection -State Listen | Select-Object LocalAddress,LocalPort,OwningProcess",
+  );
+}
+
+function findProcesses(rows, predicate) {
+  return rows.filter(predicate);
+}
+
+function killPid(pid) {
+  spawnSync("taskkill", ["/PID", String(pid), "/F"], { windowsHide: true, stdio: "ignore" });
+}
+
+// --------------------------------------------------------------- main
+
+async function main() {
+  if (!existsSync(args.engine)) {
+    process.stdout.write(`[c08-e2e] missing engine ${args.engine}; build it first\n`);
+    return 2;
+  }
+  if (!existsSync(args.exe)) {
+    process.stdout.write(`[c08-e2e] missing app ${args.exe}; run cargo build\n`);
+    return 2;
+  }
+  mkdirSync(args.outdir, { recursive: true });
+  rmSync(args.workdir, { recursive: true, force: true });
+  mkdirSync(args.workdir, { recursive: true });
+  const snapshotDir = join(args.outdir, "snapshots");
+  mkdirSync(snapshotDir, { recursive: true });
+
+  // Synthetic media: a 20 s H.264 testsrc2 loop (no real camera/account/device).
+  const media = join(args.workdir, "h264.mp4");
+  const gen = spawnSync(
+    args.ffmpeg,
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=size=640x360:rate=30",
+      "-t",
+      "20",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-pix_fmt",
+      "yuv420p",
+      media,
+    ],
+    { windowsHide: true, encoding: "utf8" },
+  );
+  if (gen.status !== 0 || !existsSync(media)) {
+    writeEvidence("00_setup_failure.json", { gen });
+    return 2;
+  }
+
+  const camApiPort = await freePort();
+  const camPort = await freePort();
+  const { child: camera } = await startCameraEngine(camApiPort, camPort);
+  for (const name of ["s1", "s2", "s3"]) {
+    startPublisher(name, ["-re", "-stream_loop", "-1", "-i", media], camPort);
+  }
+  await sleep(1500);
+
+  const streams = {};
+  for (let index = 1; index <= 9; index += 1) {
+    streams[`demo-cam-${String(index).padStart(2, "0")}`] = `rtsp://127.0.0.1:${camPort}/s${((index - 1) % 3) + 1}`;
+  }
+  seedSettings(snapshotDir);
+
+  const app = spawn(args.exe, [], {
+    windowsHide: true,
+    env: {
+      ...process.env,
+      CAMDECK_E2E: "1",
+      CAMDECK_MOCK_SCENARIO: "nine",
+      CAMDECK_ENGINE_BIN: args.engine,
+      CAMDECK_FFMPEG_BIN: args.ffmpeg,
+      CAMDECK_E2E_STREAMS: JSON.stringify(streams),
+      CAMDECK_CAPABILITY_TTL_SECS: "5",
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${args.debugPort} --disable-features=msWebOOUI,msPdfOOUI`,
+    },
+  });
+  children.push(app);
+  app.stderr.on("data", (chunk) => appendStderr("", chunk));
+
+  const deadline = Date.now() + 40000;
+  while (Date.now() < deadline && !(evidence.appOrigin && evidence.engineOrigin)) {
+    const originLine = evidence.stderr.find((entry) => entry.includes("ui origin="));
+    if (originLine) evidence.appOrigin = originLine.split("ui origin=")[1].split(" ")[0];
+    const engineLine = evidence.stderr.find((entry) => entry.includes("engine origin="));
+    if (engineLine) evidence.engineOrigin = engineLine.split("engine origin=")[1].split(" ")[0];
+    if (!(evidence.appOrigin && evidence.engineOrigin)) await sleep(150);
+  }
+  if (!check("shell logs a loopback UI origin", Boolean(evidence.appOrigin), evidence.appOrigin)) return 2;
+  if (!check("supervisor started the real engine", Boolean(evidence.engineOrigin), evidence.engineOrigin)) return 2;
+
+  const origin = evidence.appOrigin;
+  const appPort = Number(new URL(origin).port);
+  const enginePort = Number(new URL(evidence.engineOrigin).port);
+
+  const target = await waitCdp(args.debugPort, 30000);
+  const cdp = await CdpSession.connect(target.webSocketDebuggerUrl);
+  const bodies = [];
+  const urls = [];
+  await cdp.send("Page.enable");
+  await cdp.send("Runtime.enable");
+  await cdp.send("Log.enable");
+  await cdp.send("Network.enable");
+  const recordViolation = (text) => {
+    if (/content security policy/i.test(text) || /refused to (connect|load|execute)/i.test(text)) {
+      evidence.cspViolations.push(text);
+    }
+  };
+  cdp.on("Log.entryAdded", (params) => recordViolation(params.entry?.text ?? ""));
+  cdp.on("Runtime.exceptionThrown", (params) => {
+    evidence.pageErrors.push(
+      String(params.exceptionDetails?.exception?.description ?? params.exceptionDetails?.text ?? ""),
+    );
+  });
+  cdp.on("Runtime.consoleAPICalled", (params) => {
+    for (const arg of params.args ?? []) {
+      const text = String(arg.value ?? arg.description ?? "");
+      recordViolation(text);
+      if (text) {
+        evidence.pageConsole = [...(evidence.pageConsole ?? []), `${params.type}: ${text}`];
+      }
+    }
+  });
+  cdp.on("Network.requestWillBeSent", (params) => {
+    urls.push(params.request.url);
+    if (/\/api\/ipc$/.test(new URL(params.request.url).pathname)) {
+      bodies.push({ requestId: params.requestId, url: params.request.url, post: params.request.postData });
+    }
+  });
+  cdp.on("Network.responseReceived", (params) => {
+    const entry = bodies.find((item) => item.requestId === params.requestId);
+    if (entry) entry.status = params.response.status;
+  });
+  cdp.on("Network.loadingFinished", async (params) => {
+    const entry = bodies.find((item) => item.requestId === params.requestId);
+    if (!entry || entry.body !== undefined) return;
+    try {
+      const body = await cdp.send("Network.getResponseBody", { requestId: params.requestId });
+      entry.body = body.base64Encoded ? Buffer.from(body.body, "base64").toString("utf8") : body.body;
+      entry.command = JSON.parse(entry.post ?? "{}").command;
+    } catch {
+      entry.body = "";
+    }
+  });
+
+  await sleep(800);
+  const pageOrigin = await cdp.evaluate("location.origin");
+  check("WebView2 page runs on the loopback origin", pageOrigin === origin, pageOrigin);
+
+  // ---- CSP source list (frozen ADR-0004 §3.8.1) --------------------------------
+  const indexResponse = await fetchRetry(`${origin}/`, { cache: "no-store" });
+  const html = await indexResponse.text();
+  const csp = indexResponse.headers.get("content-security-policy");
+  const expectedCsp =
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+    "img-src 'self'; " +
+    `media-src 'self' blob: ${origin} ${evidence.engineOrigin}; ` +
+    `connect-src 'self' ${origin} ${evidence.engineOrigin}; ` +
+    "font-src 'self'; worker-src 'self'; object-src 'none'; " +
+    "base-uri 'none'; frame-src 'none'; form-action 'none'";
+  evidence.csp = { served: csp, expected: expectedCsp, appOrigin: origin, engineOrigin: evidence.engineOrigin };
+  writeEvidence("10_csp.json", evidence.csp);
+  check("CSP equals the frozen ADR-0004 source list", csp === expectedCsp, csp ?? "missing CSP");
+  check(
+    "CSP has no data:, loopback wildcard or Tauri IPC source",
+    Boolean(csp) && !csp.includes("data:") && !csp.includes("127.0.0.1:*") && !csp.includes("ipc.localhost"),
+  );
+  check("HTML carries the <meta> CSP copy", html.includes('http-equiv="Content-Security-Policy"') && html.includes(expectedCsp));
+
+  // Cross-port CSP block: another loopback port is not in the source list.
+  const foreign = createServer((_request, response) => {
+    response.writeHead(200, { "Content-Type": "text/plain" });
+    response.end("foreign loopback service");
+  });
+  await new Promise((done) => foreign.listen(0, "127.0.0.1", done));
+  const foreignPort = foreign.address().port;
+  try {
+    const before = evidence.cspViolations.length;
+    await cdp.evaluate(
+      `fetch('http://127.0.0.1:${foreignPort}/').then(() => 'resolved', (error) => 'rejected:' + error)`,
+    );
+    await sleep(500);
+    const violations = evidence.cspViolations.slice(before);
+    evidence.csp.crossPortProbe = { port: foreignPort, violations };
+    check(
+      "CSP blocks a fetch to a different loopback port",
+      violations.some((text) => text.includes(`127.0.0.1:${foreignPort}`)),
+      violations.join(" | ") || "no CSP violation recorded",
+    );
+  } finally {
+    await new Promise((done) => foreign.close(done));
+  }
+
+  // ---- Engine CORS / preflight / token status contract --------------------------
+  const engineAuthority = `127.0.0.1:${enginePort}`;
+  const preflight = parseHead(
+    await rawEngineRequest(
+      enginePort,
+      `OPTIONS /api/stream.mp4?src=demo-cam-01 HTTP/1.1\r\nHost: ${engineAuthority}\r\nOrigin: ${origin}\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: x-camdeck-capability\r\nConnection: close\r\n\r\n`,
+    ),
+  );
+  evidence.cors.preflight = { status: preflight.status, headers: preflight.headers };
+  check(
+    "engine preflight OPTIONS /api/stream.mp4 -> 204 before the handler",
+    preflight.status === 204,
+    String(preflight.status),
+  );
+  check(
+    "preflight ACAO is the exact app origin (never *)",
+    preflight.headers["access-control-allow-origin"] === origin &&
+      preflight.headers["access-control-allow-origin"] !== "*",
+    preflight.headers["access-control-allow-origin"],
+  );
+  check("preflight sets Vary: Origin", (preflight.headers["vary"] ?? "").toLowerCase() === "origin", preflight.headers["vary"]);
+  const acah = (preflight.headers["access-control-allow-headers"] ?? "").toLowerCase();
+  check(
+    "preflight allows Content-Type and X-CamDeck-Capability",
+    acah.includes("content-type") && acah.includes("x-camdeck-capability"),
+    acah,
+  );
+  const webrtcPreflight = parseHead(
+    await rawEngineRequest(
+      enginePort,
+      `OPTIONS /api/webrtc?src=demo-cam-01 HTTP/1.1\r\nHost: ${engineAuthority}\r\nOrigin: ${origin}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type,x-camdeck-capability\r\nConnection: close\r\n\r\n`,
+    ),
+  );
+  evidence.cors.webrtcPreflight = { status: webrtcPreflight.status, headers: webrtcPreflight.headers };
+  check("engine preflight OPTIONS /api/webrtc -> 204", webrtcPreflight.status === 204, String(webrtcPreflight.status));
+  const foreignPreflight = parseHead(
+    await rawEngineRequest(
+      enginePort,
+      `OPTIONS /api/stream.mp4?src=demo-cam-01 HTTP/1.1\r\nHost: ${engineAuthority}\r\nOrigin: http://127.0.0.1:${foreignPort}\r\nAccess-Control-Request-Method: GET\r\nConnection: close\r\n\r\n`,
+    ),
+  );
+  evidence.cors.foreignPreflight = { status: foreignPreflight.status };
+  check("engine refuses a foreign Origin", foreignPreflight.status === 403, String(foreignPreflight.status));
+
+  // Capability contract through the real control API + real engine.
+  const grantResponse = await postControl(origin, "issue_capability", {
+    streamId: "demo-cam-01",
+    scope: "playback",
+  });
+  const grant = grantResponse.data;
+  check(
+    "issue_capability mints a real c1 token via the control API",
+    grantResponse.ok === true && typeof grant?.token === "string" && grant.token.startsWith("c1."),
+    grant ? `${grant.streamId} ttl=${grant.expiresAtMs - Date.now()}ms` : JSON.stringify(grantResponse),
+  );
+  let mediaWithToken = { status: 0, headers: {}, body: Buffer.alloc(0) };
+  for (let attempt = 0; attempt < 15; attempt += 1) {
+    // Re-mint for every attempt: the short TTL is deliberate (expiry seam), and a media
+    // request must always use a currently valid token.
+    const current = await postControl(origin, "issue_capability", {
+      streamId: "demo-cam-01",
+      scope: "playback",
+    });
+    mediaWithToken = parseHead(
+      await rawEngineRequest(
+        enginePort,
+        `GET /api/stream.mp4?src=demo-cam-01&duration=2 HTTP/1.1\r\nHost: ${engineAuthority}\r\nOrigin: ${origin}\r\nX-CamDeck-Capability: ${current.data.token}\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    if (mediaWithToken.status === 200 && mediaWithToken.body.length > 10000) break;
+    await sleep(500);
+  }
+  evidence.cors.mediaStatus = mediaWithToken.status;
+  check(
+    "media GET with the capability succeeds (fMP4 bytes)",
+    mediaWithToken.status === 200 && mediaWithToken.body.length > 1000,
+    `${mediaWithToken.status}, ${mediaWithToken.body.length} B`,
+  );
+  const noToken = parseHead(
+    await rawEngineRequest(
+      enginePort,
+      `GET /api/stream.mp4?src=demo-cam-01 HTTP/1.1\r\nHost: ${engineAuthority}\r\nOrigin: ${origin}\r\nConnection: close\r\n\r\n`,
+    ),
+  );
+  check("media without a capability -> 401", noToken.status === 401, String(noToken.status));
+  const otherGrant = await postControl(origin, "issue_capability", {
+    streamId: "demo-cam-02",
+    scope: "playback",
+  });
+  const wrongStream = parseHead(
+    await rawEngineRequest(
+      enginePort,
+      `GET /api/stream.mp4?src=demo-cam-01 HTTP/1.1\r\nHost: ${engineAuthority}\r\nOrigin: ${origin}\r\nX-CamDeck-Capability: ${otherGrant.data.token}\r\nConnection: close\r\n\r\n`,
+    ),
+  );
+  check("valid token for another stream -> 403", wrongStream.status === 403, String(wrongStream.status));
+  await sleep(6000); // TTL is 5 s in this E2E run
+  const expired = parseHead(
+    await rawEngineRequest(
+      enginePort,
+      `GET /api/stream.mp4?src=demo-cam-01 HTTP/1.1\r\nHost: ${engineAuthority}\r\nOrigin: ${origin}\r\nX-CamDeck-Capability: ${grant.token}\r\nConnection: close\r\n\r\n`,
+    ),
+  );
+  check("expired capability -> 401", expired.status === 401, String(expired.status));
+  writeEvidence("11_engine_cors_and_tokens.json", evidence.cors);
+
+  // ---- 1 / 4 / 9 grids with real frames ---------------------------------------
+  const diagnostics = async () =>
+    cdp.evaluate("window.__CAMDECK_E2E__ ? Object.values(window.__CAMDECK_E2E__) : []");
+  const tileCount = async () => cdp.evaluate("document.querySelectorAll('.tile').length");
+  const waitFor = async (expression, timeoutMs = 30000) => {
+    const stop = Date.now() + timeoutMs;
+    while (Date.now() < stop) {
+      if (await cdp.evaluate(expression)) return true;
+      await sleep(250);
+    }
+    return false;
+  };
+
+  check("16-up is not exposed by the default build", (await cdp.evaluate("!!document.querySelector('[data-testid=\"grid-size-sixteen\"]')")) === false);
+
+  for (const [grid, expectedTiles, minFrames] of [
+    ["one", 1, 8],
+    ["four", 4, 8],
+    ["nine", 9, 8],
+  ]) {
+    await cdp.evaluate(`document.querySelector('[data-testid="grid-size-${grid}"]')?.click()`);
+    const tiles = await tileCount();
+    check(`grid ${grid}: ${expectedTiles} tile(s) mounted`, tiles === expectedTiles, String(tiles));
+    const playing = await waitFor(
+      `(() => { const d = window.__CAMDECK_E2E__ ?? {}; const active = Object.values(d).filter(t => t.tile < ${expectedTiles}); return active.length === ${expectedTiles} && active.every(t => t.frames >= ${minFrames} && t.videoWidth > 0); })()`,
+      45000,
+    );
+    const samples = await diagnostics();
+    const active = samples.filter((tile) => tile.tile < expectedTiles);
+    evidence.matrix[grid] = {
+      tiles,
+      playing,
+      perTile: active.map((tile) => ({
+        tile: tile.tile,
+        streamId: tile.streamId,
+        transport: tile.transport,
+        frames: tile.frames,
+        firstFrameMs: tile.firstFrameMs,
+        video: `${tile.videoWidth}x${tile.videoHeight}`,
+        muted: tile.muted,
+        audioState: tile.audioState,
+        fallbackCount: tile.fallbackCount,
+      })),
+    };
+    if (!playing)
+      evidence.diagnosticsTrace = await cdp.evaluate(
+        "({ state: window.__CAMDECK_E2E_STATE__ ? window.__CAMDECK_E2E_STATE__() : null, blockers: window.__CAMDECK_E2E_BLOCKERS__ ?? null, openLog: window.__CAMDECK_OPEN_LOG__ ?? null, videos: document.querySelectorAll('video').length, audios: document.querySelectorAll('audio').length })",
+      );
+    check(
+      `grid ${grid}: every tile decodes real frames`,
+      playing,
+      JSON.stringify(evidence.matrix[grid].perTile.map((tile) => `${tile.streamId}:${tile.transport}:${tile.frames}f:${tile.video}`)),
+    );
+  }
+  writeEvidence("20_grids.json", evidence.matrix);
+
+  // ---- mute (per tile, default muted) -----------------------------------------
+  const beforeMute = (await diagnostics()).find((tile) => tile.tile === 0);
+  await cdp.evaluate("document.querySelector('[data-testid=\"tile-mute-0\"]')?.click()");
+  await sleep(1800);
+  const afterUnmute = (await diagnostics()).find((tile) => tile.tile === 0);
+  check(
+    "tile 0 starts muted and unmute opens the audio consumer path",
+    beforeMute?.muted === true && afterUnmute?.muted === false,
+    `before=${beforeMute?.muted} after=${afterUnmute?.muted} audio=${afterUnmute?.audioState}`,
+  );
+  await sleep(2500);
+  const afterAudio = (await diagnostics()).find((tile) => tile.tile === 0);
+  check(
+    "unmuted tile either plays audio or reports it unavailable (no fake audio claim)",
+    afterAudio?.audioState === "playing" || afterAudio?.audioState === "unavailable",
+    String(afterAudio?.audioState),
+  );
+  await cdp.evaluate("document.querySelector('[data-testid=\"tile-mute-0\"]')?.click()");
+  await sleep(600);
+  const remuted = (await diagnostics()).find((tile) => tile.tile === 0);
+  check("mute closes the audio consumer again", remuted?.muted === true && remuted?.audioState === "muted", JSON.stringify(remuted));
+
+  // ---- snapshot ----------------------------------------------------------------
+  await cdp.evaluate("document.querySelector('[data-testid=\"tile-snapshot-0\"]')?.click()");
+  await sleep(3000);
+  const snapshots = readdirSync(snapshotDir).filter((name) => name.endsWith(".jpg"));
+  const snapshotFile = snapshots.length ? join(snapshotDir, snapshots[0]) : null;
+  let snapshotInfo = null;
+  if (snapshotFile) {
+    const bytes = readFileSync(snapshotFile);
+    snapshotInfo = {
+      file: snapshotFile,
+      bytes: bytes.length,
+      jpeg: bytes[0] === 0xff && bytes[1] === 0xd8,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+    };
+  }
+  evidence.snapshot = snapshotInfo;
+  writeEvidence("30_snapshot.json", snapshotInfo ?? { error: "no snapshot file" });
+  check(
+    "snapshot file exists, is a JPEG and sized > 0",
+    Boolean(snapshotInfo && snapshotInfo.jpeg && snapshotInfo.bytes > 1000),
+    snapshotInfo ? `${snapshotInfo.bytes} B` : "no file",
+  );
+
+  // ---- the single bounded MSE→WebRTC fallback (fault injection) ----------------
+  await cdp.evaluate("localStorage.setItem('__camdeck_force_mse_fail','1')");
+  await cdp.evaluate("location.reload()");
+  await sleep(4000);
+  const fallbackPlaying = await waitFor(
+    "(() => { const t = (window.__CAMDECK_E2E__ ?? {})[0]; return !!t && t.transport === 'webrtc' && t.frames >= 5; })()",
+    45000,
+  );
+  const fallbackTile = (await diagnostics()).find((tile) => tile.tile === 0);
+  evidence.matrix.fallback = fallbackTile ?? null;
+  writeEvidence("40_fallback.json", fallbackTile ?? {});
+  check(
+    "fault-injected MSE failure uses the single bounded WebRTC fallback and decodes frames",
+    fallbackPlaying && fallbackTile?.fallbackCount === 1,
+    JSON.stringify(fallbackTile ?? null),
+  );
+  await cdp.evaluate("localStorage.removeItem('__camdeck_force_mse_fail')");
+
+  // ---- engine crash → supervisor restart → CSP updated → tiles recover ---------
+  const enginePidBefore = processRows().find(
+    (row) => row.ExecutablePath === args.engine && row.ParentProcessId === app.pid,
+  )?.ProcessId;
+  const enginePortBefore = Number(new URL(evidence.engineOrigin).port);
+  const framesBefore = (await diagnostics()).filter((tile) => tile.tile < 9).reduce((sum, tile) => sum + tile.frames, 0);
+  if (enginePidBefore) killPid(enginePidBefore);
+  const restarted = await waitFor(
+    `(async () => {
+      const response = await fetch('/api/ipc', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ command: 'engine_status', payload: {} }) });
+      const body = await response.json();
+      return body.ok === true && body.data.state === 'ready' && body.data.port && body.data.port !== ${enginePortBefore};
+    })()`,
+    45000,
+  );
+  const statusAfter = await postControl(origin, "engine_status", {});
+  evidence.engineRestart = {
+    enginePidBefore,
+    enginePortBefore,
+    statusAfter: statusAfter.data,
+  };
+  await sleep(1500);
+  const refreshedCsp = (await fetchRetry(`${origin}/`, { cache: "no-store" })).headers.get("content-security-policy");
+  evidence.csp.afterRestart = refreshedCsp;
+  const framesAfter = await waitFor(
+    `(() => { const d = window.__CAMDECK_E2E__ ?? {}; const active = Object.values(d).filter(t => t.tile < 9); return active.length >= 9 && active.every(t => t.frames >= 8 && t.videoWidth > 0); })()`,
+    60000,
+  );
+  evidence.matrix.reconnect = {
+    restarted,
+    framesBefore,
+    framesAfter: (await diagnostics()).filter((tile) => tile.tile < 9).reduce((sum, tile) => sum + tile.frames, 0),
+    newPort: statusAfter.data?.port,
+    cspContainsNewOrigin:
+      refreshedCsp?.includes(`http://127.0.0.1:${statusAfter.data?.port}`) ?? false,
+  };
+  writeEvidence("50_reconnect.json", evidence.matrix.reconnect);
+  check("engine crash is detected and the supervisor restarts it on a new port", restarted && Boolean(statusAfter.data?.port), JSON.stringify(statusAfter.data));
+  check(
+    "asset-server CSP is regenerated with the new exact engine origin",
+    Boolean(refreshedCsp) &&
+      refreshedCsp.includes(`http://127.0.0.1:${statusAfter.data?.port}`) &&
+      !refreshedCsp.includes("127.0.0.1:*"),
+    refreshedCsp ?? "missing",
+  );
+  check("tiles reopen and resume decoding after the engine restart", framesAfter, `before=${framesBefore} after=${evidence.matrix.reconnect.framesAfter}`);
+
+  // ---- capability expiry/refresh seam -----------------------------------------
+  const expiryBefore = (await diagnostics()).find((tile) => tile.tile === 0)?.capabilityExpiresAtMs ?? 0;
+  await sleep(5000);
+  const expiryAfter = (await diagnostics()).find((tile) => tile.tile === 0)?.capabilityExpiresAtMs ?? 0;
+  const framesContinued = (await diagnostics()).find((tile) => tile.tile === 0)?.frames ?? 0;
+  evidence.matrix.capabilityRefresh = { expiryBefore, expiryAfter, framesContinued };
+  writeEvidence("51_capability_refresh.json", evidence.matrix.capabilityRefresh);
+  check(
+    "short-TTL tokens are refreshed before/at expiry (new expiry, playback continues)",
+    expiryAfter > expiryBefore && framesContinued > 0,
+    JSON.stringify(evidence.matrix.capabilityRefresh),
+  );
+
+  // ---- secret scan ------------------------------------------------------------
+  const tokenPattern = /c1\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g;
+  const tokenInUrls = urls.filter((url) => (url.match(tokenPattern) ?? []).length > 0);
+  const tokenBodies = bodies.filter((entry) => (String(entry.body ?? "").match(tokenPattern) ?? []).length > 0);
+  const nonGrantTokenBodies = tokenBodies.filter((entry) => entry.command !== "issue_capability");
+  const logText = evidence.stderr.join("\n");
+  const tokenInLogs = (logText.match(tokenPattern) ?? []).length;
+  evidence.secrets = {
+    tokenInUrls,
+    tokenResponseCommands: tokenBodies.map((entry) => ({ command: entry.command, status: entry.status })),
+    nonGrantTokenBodies: nonGrantTokenBodies.map((entry) => entry.command),
+    tokenInLogs,
+    pipeHandshakeInLogs: logText.includes("CAMDECK-PIPE"),
+    capturedIpcBodies: bodies.length,
+    capturedUrls: urls.length,
+  };
+  writeEvidence("60_secret_scan.json", evidence.secrets);
+  check("capability token never appears in any request URL", tokenInUrls.length === 0, JSON.stringify(tokenInUrls));
+  check(
+    "capability token appears only in issue_capability responses (the frozen token source)",
+    nonGrantTokenBodies.length === 0,
+    JSON.stringify(evidence.secrets.nonGrantTokenBodies),
+  );
+  check("no capability token or pipe handshake in any captured log", tokenInLogs === 0 && !evidence.secrets.pipeHandshakeInLogs, `tokens=${tokenInLogs} handshake=${evidence.secrets.pipeHandshakeInLogs}`);
+
+  // ---- screenshots (evidence only) -------------------------------------------
+  const shot = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true }, 20000);
+  const screenshot = Buffer.from(shot.data, "base64");
+  const shotPath = resolve(args.outdir, "70_grid_nine_live.png");
+  writeFileSync(shotPath, screenshot);
+  evidence.screenshot = { file: shotPath, bytes: screenshot.length, sha256: createHash("sha256").update(screenshot).digest("hex") };
+  check("captured a real WebView2 screenshot of the live grid", screenshot.length > 1000, `${screenshot.length} B`);
+
+  // ---- teardown ----------------------------------------------------------------
+  cdp.close();
+  spawn("taskkill", ["/PID", String(app.pid)], { windowsHide: true, stdio: "ignore" });
+  const exitDeadline = Date.now() + 15000;
+  while (Date.now() < exitDeadline && app.exitCode === null) await sleep(200);
+  evidence.cleanup.appExited = app.exitCode !== null;
+  evidence.cleanup.appExitCode = app.exitCode;
+  evidence.cleanup.shutdownLogged = evidence.stderr.some((line) => line.includes("loopback UI server stopped"));
+  // The harness-owned camera/publishers are test equipment, not app children: stop them
+  // before the orphan assertion so only processes the app was responsible for remain.
+  for (const child of publishers) if (child.exitCode === null) child.kill();
+  if (camera.exitCode === null) camera.kill();
+  await sleep(1500);
+
+  const rows = processRows();
+  const engineProcesses = findProcesses(
+    rows,
+    (row) => row.ExecutablePath === args.engine && row.ProcessId !== camera.pid,
+  );
+  const appProcesses = findProcesses(rows, (row) => row.ExecutablePath === args.exe);
+  const ffmpegProcesses = findProcesses(rows, (row) => /ffmpeg\.exe$/i.test(row.ExecutablePath ?? ""));
+  const listeners = listenerRows();
+  const portsToCheck = [
+    appPort,
+    camApiPort,
+    camPort,
+    Number(new URL(evidence.engineOrigin).port),
+    Number(statusAfter.data?.port ?? 0),
+  ].filter((port) => port > 0);
+  const stillListening = [];
+  for (const port of portsToCheck) {
+    const reachable = await new Promise((done) => {
+      const socket = connect({ host: "127.0.0.1", port });
+      socket.once("connect", () => {
+        socket.destroy();
+        done(true);
+      });
+      socket.once("error", () => done(false));
+      socket.setTimeout(400, () => {
+        socket.destroy();
+        done(false);
+      });
+    });
+    if (reachable) stillListening.push(port);
+  }
+  const ourListeners = listeners.filter(
+    (row) => row.OwningProcess > 0 && portsToCheck.includes(row.LocalPort),
+  );
+  evidence.cleanup.stillListening = stillListening;
+  evidence.cleanup.engineProcesses = engineProcesses.map((row) => row.ProcessId);
+  evidence.cleanup.appProcesses = appProcesses.map((row) => row.ProcessId);
+  evidence.cleanup.ffmpegProcesses = ffmpegProcesses.map((row) => row.ProcessId);
+  evidence.cleanup.ourListeners = ourListeners;
+  writeEvidence("70_cleanup.json", evidence.cleanup);
+
+  check("app window close exits the process", evidence.cleanup.appExited === true, `exitCode=${evidence.cleanup.appExitCode}`);
+  check("no app/engine process remains", appProcesses.length === 0 && engineProcesses.length === 0);
+  check("no ffmpeg publisher remains", ffmpegProcesses.length === 0, JSON.stringify(evidence.cleanup.ffmpegProcesses));
+  check(
+    "no listening port from this run remains",
+    stillListening.length === 0 && ourListeners.length === 0,
+    JSON.stringify({ stillListening, rows: ourListeners }),
+  );
+
+  // force-stop anything left so the host stays clean even on a failed assertion
+  for (const row of [...engineProcesses, ...appProcesses]) killPid(row.ProcessId);
+  for (const child of publishers) if (child.exitCode === null) child.kill();
+  if (camera.exitCode === null) camera.kill();
+  if (app.exitCode === null) killPid(app.pid);
+  if (!args.keepWork) {
+    /* workdir is under .agent-local/build and is intentionally kept for inspection */
+  }
+
+  const failed = evidence.assertions.filter((entry) => !entry.passed);
+  exitCode = failed.length === 0 ? 0 : 1;
+  evidence.finishedAt = new Date().toISOString();
+  evidence.exitCode = exitCode;
+  evidence.passed = evidence.assertions.length - failed.length;
+  evidence.failed = failed.length;
+  evidence.failedAssertions = failed;
+  writeEvidence("99_summary.json", evidence);
+  process.stdout.write(`[c08-e2e] ${evidence.passed}/${evidence.assertions.length} assertions passed\n`);
+  process.stdout.write(`[c08-e2e] evidence: ${args.outdir}\n`);
+  return exitCode;
+}
+
+try {
+  exitCode = await main();
+} catch (error) {
+  evidence.error = String(error?.stack ?? error);
+  process.stdout.write(`[c08-e2e] error: ${evidence.error}\n`);
+  exitCode = 2;
+} finally {
+  for (const child of publishers) if (child.exitCode === null) child.kill();
+  for (const child of children) if (child.exitCode === null) child.kill();
+  try {
+    writeEvidence("99_summary.json", evidence);
+  } catch {
+    /* ignore */
+  }
+  process.stdout.write(`[c08-e2e] exit ${exitCode}\n`);
+  process.exit(exitCode);
+}

@@ -140,6 +140,75 @@ export interface StatsAccepted {
   accepted: boolean;
 }
 
+// -------------------------------------------------- C08 player lifecycle extension
+
+/** Result of `stream_open`: the core registered the tile session. */
+export interface StreamOpened {
+  streamId: string;
+  tile: number;
+  transport: PlaybackTransport;
+  accepted: boolean;
+}
+
+/** Result of `stream_close`. */
+export interface StreamClosed {
+  tile: number;
+  accepted: boolean;
+}
+
+/** Result of `stream_reconnect`: the core's bounded backoff plan. */
+export interface StreamReconnect {
+  tile: number;
+  attempt: number;
+  delayMs: number;
+  terminal: boolean;
+  accepted: boolean;
+}
+
+/** Result of `snapshot_take` (file written inside the picked snapshot directory). */
+export interface SnapshotTaken {
+  streamId: string;
+  path: string;
+  bytes: number;
+  takenAtMs: number;
+}
+
+/** Result of `ptz_move`. */
+export interface PtzMoved {
+  streamId: string;
+  accepted: boolean;
+}
+
+/** Result of `dual_lens_switch`. */
+export interface DualLensSwitched {
+  streamId: string;
+  activeStreamId: string;
+  lens: number;
+  accepted: boolean;
+}
+
+export type EventKind = "engine-status" | "player-directive" | "session-revoked";
+
+/** One core→renderer event (flattened payload, frozen ADR-0004 §5.1 schema). */
+export interface PollEvent {
+  seq: number;
+  kind: EventKind;
+  state?: "starting" | "ready" | "restarting" | "failed";
+  reason?: string;
+  engineVersion?: string;
+  tile?: number;
+  op?: "close" | "set_muted" | "refresh_capability";
+  muted?: boolean;
+}
+
+/** `events_poll` response (the only core→renderer directive channel). */
+export interface EventsPoll {
+  events: PollEvent[];
+  nextSeq: number;
+  resyncRequired: boolean;
+  oldestSeq: number | null;
+}
+
 export interface UpstreamPins {
   repository: string;
   tag: string;
@@ -236,6 +305,19 @@ export interface IpcCommands {
     result: CapabilityGrant;
   };
   report_player_stats: { args: { stats: PlayerStats }; result: StatsAccepted };
+  // C08 recorded inventory extension (same control API, same envelope).
+  engine_start: { args: Record<string, never>; result: EngineStatus };
+  engine_stop: { args: Record<string, never>; result: EngineStatus };
+  stream_open: {
+    args: { streamId: string; tile: number; transport?: PlaybackTransport; muted?: boolean };
+    result: StreamOpened;
+  };
+  stream_close: { args: { tile: number }; result: StreamClosed };
+  stream_reconnect: { args: { tile: number }; result: StreamReconnect };
+  snapshot_take: { args: { streamId: string }; result: SnapshotTaken };
+  ptz_move: { args: { streamId: string; pan: number; tilt: number; zoom: number }; result: PtzMoved };
+  dual_lens_switch: { args: { streamId: string; lens: number }; result: DualLensSwitched };
+  events_poll: { args: { afterSeq: number }; result: EventsPoll };
 }
 
 export type CommandName = keyof IpcCommands;
@@ -250,15 +332,24 @@ export const COMMAND_NAMES: readonly CommandName[] = [
   "about_info",
   "device_list",
   "device_reconnect",
+  "dual_lens_switch",
+  "engine_start",
   "engine_status",
+  "engine_stop",
+  "events_poll",
   "issue_capability",
   "layout_get",
   "layout_set",
+  "ptz_move",
   "report_player_stats",
   "settings_get",
   "settings_set",
   "shutdown",
   "snapshot_dir_pick",
+  "snapshot_take",
+  "stream_close",
+  "stream_open",
+  "stream_reconnect",
   "window_set_fullscreen",
 ] as const;
 

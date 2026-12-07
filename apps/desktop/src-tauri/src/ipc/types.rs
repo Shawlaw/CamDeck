@@ -27,8 +27,14 @@ const MAX_PATH_LEN: usize = 1024;
 
 // --------------------------------------------------------------------------- commands
 
-/// IPC command names. Kept in one list so the Rust handler registration, the ACL
-/// manifest in `build.rs` and the TS command map can be compared mechanically.
+/// IPC command names. Kept in one list so the Rust handler registration, the TS command
+/// map and the control-API fixture can be compared mechanically.
+///
+/// The first 16 are the frozen C07 inventory (ADR-0004 §5.1). The C08 extension below is
+/// the **recorded inventory extension** on the same control API (ADR-0004 §5.1, C08
+/// TASKS): `engine_start`, `engine_stop`, stream open/close/reconnect, `snapshot_take`,
+/// `ptz_move`, `dual_lens_switch` and `events_poll`. There is no second channel, and
+/// `issue_capability` remains the only per-stream token source.
 pub const COMMANDS: &[&str] = &[
     "account_logout",
     "account_switch",
@@ -36,15 +42,24 @@ pub const COMMANDS: &[&str] = &[
     "about_info",
     "device_list",
     "device_reconnect",
+    "dual_lens_switch",
+    "engine_start",
     "engine_status",
+    "engine_stop",
+    "events_poll",
     "issue_capability",
     "layout_get",
     "layout_set",
+    "ptz_move",
     "report_player_stats",
     "settings_get",
     "settings_set",
     "shutdown",
     "snapshot_dir_pick",
+    "snapshot_take",
+    "stream_close",
+    "stream_open",
+    "stream_reconnect",
     "window_set_fullscreen",
 ];
 
@@ -497,6 +512,94 @@ pub struct StatsAccepted {
     pub accepted: bool,
 }
 
+// -------------------------------------------------- C08 player lifecycle extension
+
+/// Result of `stream_open`: the core registered the tile session and the engine consumer
+/// is expected from the renderer's next media request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamOpened {
+    /// Engine stream id.
+    pub stream_id: String,
+    /// Grid tile index.
+    pub tile: u32,
+    /// Transport the session starts on.
+    pub transport: PlaybackTransport,
+    /// Accepted by the core.
+    pub accepted: bool,
+}
+
+/// Result of `stream_close`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamClosed {
+    /// Grid tile index.
+    pub tile: u32,
+    /// Always true (idempotent close).
+    pub accepted: bool,
+}
+
+/// Result of `stream_reconnect`: the bounded backoff plan for the tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamReconnect {
+    /// Grid tile index.
+    pub tile: u32,
+    /// Reconnect attempt number (1..=5).
+    pub attempt: u32,
+    /// Delay before the next attempt, milliseconds.
+    pub delay_ms: u64,
+    /// The reconnect budget is exhausted; the tile is terminal.
+    pub terminal: bool,
+    /// The command was accepted (false when the tile has no session).
+    pub accepted: bool,
+}
+
+/// Result of `snapshot_take`: the core fetched the JPEG with a snapshot capability and
+/// wrote it inside the picked snapshot directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotTaken {
+    /// Engine stream id.
+    pub stream_id: String,
+    /// Absolute path of the written file.
+    pub path: String,
+    /// File size in bytes.
+    pub bytes: u64,
+    /// Unix milliseconds when the snapshot was taken.
+    pub taken_at_ms: u64,
+}
+
+/// Result of `ptz_move`. The cloud PTZ path is a core-owned seam (ADR-0004 §3.8.4): the
+/// renderer only asks, the core issues the signed cloud request. Synthetic/offline
+/// devices surface a typed unavailable error instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PtzMoved {
+    /// Engine stream id.
+    pub stream_id: String,
+    /// Accepted by the core PTZ seam.
+    pub accepted: bool,
+}
+
+/// Result of `dual_lens_switch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DualLensSwitched {
+    /// Requested stream id.
+    pub stream_id: String,
+    /// Stream id the renderer must reopen (lens-suffixed engine stream).
+    pub active_stream_id: String,
+    /// Selected lens index.
+    pub lens: u8,
+    /// Accepted by the core.
+    pub accepted: bool,
+}
+
+/// One `events_poll` response: the frozen core→renderer schema (ADR-0004 §5.1).
+pub type EventsPoll = camdeck_player::events::PollResponse;
+
+
 /// Upstream pins displayed on the About page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -920,7 +1023,7 @@ mod tests {
                 "command {command} is not snake_case"
             );
         }
-        assert_eq!(COMMANDS.len(), 16);
+        assert_eq!(COMMANDS.len(), 25);
     }
 
     #[test]

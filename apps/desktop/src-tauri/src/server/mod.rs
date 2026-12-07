@@ -32,7 +32,7 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -100,6 +100,47 @@ fn inject_meta_csp(html: &[u8], csp: &str) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Shared, mutable current-engine-origin holder.
+///
+/// The engine port changes when the supervisor restarts the engine (ADR-0004 §5.3), so the
+/// CSP cannot be a value computed once at `serve`: every response is built from the origin
+/// that is current at that moment. The engine monitor thread updates this holder; the
+/// control and asset responses read it. It only ever holds a normalized exact loopback
+/// origin (never a wildcard).
+#[derive(Clone, Default)]
+pub struct SharedEngineOrigin {
+    inner: Arc<Mutex<Option<String>,>>,
+}
+
+impl SharedEngineOrigin {
+    /// Creates the holder with an optional initial origin (normalized).
+    pub fn new(origin: Option<String>,) -> Self {
+        let inner = Arc::new(Mutex::new(None));
+        let holder = Self { inner };
+        holder.set(origin);
+        holder
+    }
+
+    /// Replaces the current engine origin; an invalid value clears it (fail closed).
+    pub fn set(&self, origin: Option<String>,) {
+        let normalized = origin.as_deref().and_then(normalize_engine_origin);
+        *self.inner.lock().expect("engine origin lock") = normalized;
+    }
+
+    /// The current exact engine origin, if one is running.
+    pub fn get(&self) -> Option<String> {
+        self.inner.lock().expect("engine origin lock").clone()
+    }
+}
+
+impl std::fmt::Debug for SharedEngineOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedEngineOrigin")
+            .field("origin", &self.get())
+            .finish()
+    }
+}
+
 /// Normalizes a loopback engine origin (`http://127.0.0.1:<port>`) or rejects it.
 ///
 /// C08 supplies this at supervisor start; C07's mock build uses the exact synthetic mock
@@ -157,7 +198,7 @@ pub struct UiServer {
     origin: String,
     port: u16,
     allocation: OriginAllocation,
-    csp: String,
+    engine_origin: SharedEngineOrigin,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -219,7 +260,7 @@ impl BoundUiServer {
         self,
         source: Arc<dyn AssetSource>,
         control: Arc<dyn ControlHandler>,
-        engine_origin: Option<String>,
+        engine_origin: SharedEngineOrigin,
     ) -> io::Result<UiServer> {
         let Self {
             listener,
@@ -227,8 +268,7 @@ impl BoundUiServer {
             port,
             allocation,
         } = self;
-        let csp = build_csp(&origin, engine_origin.as_deref());
-        let csp_for_server = csp.clone();
+        let engine_origin_for_server = engine_origin.clone();
         let expected_host = format!("127.0.0.1:{port}");
         let expected_origin = origin.clone();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -243,12 +283,13 @@ impl BoundUiServer {
                             let control = Arc::clone(&control);
                             let host = expected_host.clone();
                             let origin = expected_origin.clone();
-                            let csp = csp.clone();
+                            let engine_origin = engine_origin.clone();
                             let _ = thread::Builder::new()
                                 .name("camdeck-ui-conn".to_string())
                                 .spawn(move || {
                                     let _ = serve_connection(
-                                        stream, source, control, &host, &origin, &csp,
+                                        stream, source, control, &host, &origin,
+                                        &engine_origin,
                                     );
                                 });
                         }
@@ -263,7 +304,7 @@ impl BoundUiServer {
             origin,
             port,
             allocation,
-            csp: csp_for_server,
+            engine_origin: engine_origin_for_server,
             shutdown,
             accept_thread: Some(accept_thread),
         })
@@ -276,14 +317,14 @@ impl UiServer {
         source: Arc<dyn AssetSource>,
         control: Arc<dyn ControlHandler>,
         preferred_port: Option<u16>,
-        engine_origin: Option<String>,
+        engine_origin: SharedEngineOrigin,
     ) -> io::Result<Self> {
         BoundUiServer::bind(preferred_port)?.serve(source, control, engine_origin)
     }
 
-    /// The CSP served with every response for this launch.
-    pub fn csp(&self) -> &str {
-        &self.csp
+    /// The CSP that would be served right now (rebuilt from the current engine origin).
+    pub fn csp(&self) -> String {
+        build_csp(&self.origin, self.engine_origin.get().as_deref())
     }
 
     /// Full origin, e.g. `http://127.0.0.1:53412`.
@@ -378,8 +419,13 @@ fn serve_connection(
     control: Arc<dyn ControlHandler>,
     expected_host: &str,
     expected_origin: &str,
-    csp: &str,
+    engine_origin: &SharedEngineOrigin,
 ) -> io::Result<()> {
+    // The CSP is rebuilt per request so an engine restart (new port) is reflected without
+    // restarting the app. It always contains the exact app origin and at most one exact
+    // engine origin; never a wildcard.
+    let csp = build_csp(expected_origin, engine_origin.get().as_deref());
+    let csp = csp.as_str();
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -827,7 +873,7 @@ mod tests {
             Arc::new(FixtureAssets::new()),
             control.clone() as Arc<dyn ControlHandler>,
             None,
-            Some("http://127.0.0.1:39201".to_string()),
+            SharedEngineOrigin::new(Some("http://127.0.0.1:39201".to_string())),
         )
         .expect("start server");
         (server, control)

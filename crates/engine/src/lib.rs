@@ -52,7 +52,10 @@ pub use client::{
     MAX_RESPONSE_BODY_BYTES, MAX_RESPONSE_HEAD_BYTES, ResponseHead, parse_response_head,
     validate_request_path,
 };
-pub use config::{ConfigError, EngineConfig, LOOPBACK_HOST, validate_yaml};
+pub use config::{
+    ConfigError, EngineConfig, LOOPBACK_HOST, StreamRegistration, validate_app_origin,
+    validate_yaml,
+};
 #[cfg(windows)]
 pub use job::process_alive;
 pub use job::{CHILD_CREATION_FLAGS, JobError};
