@@ -7,7 +7,7 @@ checked 2026-12-07). This document is the enablement plan plus the evidence that
 commands in the workflows are the commands that were actually run locally.
 
 Nothing here pushes, tags, publishes or signs anything. Until the owner follows
-[Enable Actions](#enable-actions-owner-step), any statement about a GitHub-side run is
+[Enable Actions](#8-enable-actions-owner-step), any statement about a GitHub-side run is
 **BLOCKED**, not "verified".
 
 ---
@@ -35,27 +35,30 @@ documentation stays true instead of citing deleted paths.
 
 The inherited files are **deleted, not disabled**: leaving a mutable-tag workflow in the
 tree would be re-enabled the moment Actions is enabled. `scripts/ci/validate_workflows.py`
-now fails if any workflow outside the reviewed allowlist
-(`ci.yml`, `package.yml`, `verify-artifacts.yml`) appears.
+now fails if any workflow outside the reviewed allowlist (`ci.yml`, `package.yml`,
+`verify-artifacts.yml`) appears.
 
 ---
 
-## 2. Workflows at a glanceAll three files share the same policy: `permissions: contents: read` (the only exception
+## 2. Workflows at a glance
+
+All three files share the same policy: `permissions: contents: read` (the only exception
 is the verifier's `actions: read`, needed to fetch an artifact from another run),
 SHA-pinned actions, `timeout-minutes` on every job, no `secrets` context anywhere, no
-`pull_request_target`, no self-hosted runners, no `continue-on-error`.
+`pull_request_target`, no self-hosted runners, no `continue-on-error`, and an exact
+tool-version assertion in every tool job.
 
 ### `ci.yml` — pull_request + push to main
 
 | Job | Runner | Timeout | Commands |
 |---|---|---|---|
-| `policy` | ubuntu-latest | 10 | `validate_workflows.py`, `verify_action_pins.py --workflows-only`, hash-locked pip install |
-| `rust` (matrix) | ubuntu-latest, windows-latest | 40 | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`; Windows-only step runs the `camdeck-security` suite (Credential Manager backend) |
+| `policy` | ubuntu-latest | 10 | `check_tool_pins.py --tool python`, `validate_workflows.py`, `verify_action_pins.py --workflows-only`, `unittest discover -s scripts/ci/tests`, hash-locked pip install |
+| `rust` (matrix) | ubuntu-latest, windows-latest | 40 | `check_tool_pins.py --tool rust`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`; Windows-only step runs the `camdeck-security` suite (Credential Manager backend) |
 | `docs` | ubuntu-latest | 10 | `python scripts/analysis/check_upstream_docs.py` |
 | `contract` | ubuntu-latest | 10 | `contracts/issue-task/verify_vendored.py` **and** `contracts/issue-task/v1/verify_contract.py` (two independent implementations) |
 | `upstream-sync` | ubuntu-latest | 20 | `python -m unittest discover -s tools/upstream-sync/tests -v` |
-| `web` | ubuntu-latest | 20 | `npm ci`, `npm run typecheck` (`vue-tsc --noEmit`), `npm test` (vitest), `npm run build` |
-| `go-engine` | ubuntu-latest | 40 | layered `scripts/engine/build_engine.py --target linux/amd64`, second independent build + byte-identical comparison, `go test -race -count=1 ./internal/... ./pkg/...`, SHA-256 manifest, artifact upload |
+| `web` | ubuntu-latest | 20 | `check_tool_pins.py --tool node`, `npm ci`, `npm run typecheck` (`vue-tsc --noEmit`), `npm test` (vitest), `npm run build` |
+| `go-engine` | ubuntu-latest | 40 | `check_tool_pins.py --tool go`, layered `scripts/engine/build_engine.py --target linux/amd64`, second independent build + byte-identical comparison, `go test -race -count=1 ./internal/... ./pkg/...`, SHA-256 manifest, artifact upload |
 | `sbom` (`needs: go-engine`) | ubuntu-latest | 20 | `scripts/ci/generate_sbom.py` (CycloneDX 1.6) + `--verify`, manifest, artifact upload |
 
 `web` deliberately does **not** run `npm run build:flag16`: that script exists only to
@@ -71,7 +74,7 @@ produce dev evidence for a UI experiment and is not a shipping configuration.
 Phase-1 packaging is **unsigned and unreleased**: no `contents: write`, no `gh release`,
 no tag creation, no artifact attestation. Every bundle directory carries a `BUILD-INFO.txt`
 that states `UNSIGNED`, and the artifacts are retained for 7 days only. Signing and
-release publishing are a separate, owner-authorized change (section 8).
+release publishing are a separate, owner-authorized change (section 9).
 
 ### `verify-artifacts.yml` — `workflow_dispatch` only
 
@@ -84,7 +87,7 @@ Inputs: `artifact` (default `engine-linux-amd64`), `run_id` (the producing run),
    manifest entry must exist, every hash must match, **extra files are rejected**, path
    traversal is rejected, and a file-count ceiling guards against a surprise payload;
 4. for `engine-binary`: `scripts/ci/engine_smoke.py` starts the binary and probes it
-   (section 5) before exiting;
+   (section 6) before exiting;
 5. the unsigned/un-attested status of the artifact is printed.
 
 Note on the brief's "query `/api/streams`" smoke test: the minimised engine (C10) **removed**
@@ -102,16 +105,17 @@ assertion is written that way.
 | Mutable action tags (`uses: actions/checkout@v4`) | Every `uses:` must be `owner/repo@<40-hex>`; `validate_workflows.py` and `verify_action_pins.py` both fail otherwise, and the verifier re-resolves the tag upstream. |
 | `pull_request_target` / `workflow_run` privilege escalation (pwn-request) | Forbidden triggers; the validator rejects them. PR code only ever runs with a read-only token and no secrets. |
 | Secrets exposed to fork PRs | No `secrets.*` context exists in any workflow (validator rule); jobs install from lockfiles, not from authenticated registries. |
-| Write tokens on PR jobs | Workflow permissions are exactly `contents: read`; a release scope would live only in a separate, environment-protected release workflow (section 8). |
+| Write tokens on PR jobs | Workflow permissions are exactly `contents: read`; a release scope would live only in a separate, environment-protected release workflow (section 9). |
 | CI publishing releases without authorization | `package.yml` has no `contents: write`, no `gh release`, no tag creation; release publishing is a separate owner-authorized change. |
 | Unsigned artifacts described as signed | `BUILD-INFO.txt` states `UNSIGNED`; the verifier warns for bundles; the SBOM records `camdeck:unsigned=true`; no attestation is claimed. |
 | Artifact poisoning / swapped uploads | `verify-artifacts.yml` is a separate workflow, fresh checkout, downloads from the producing run, requires the SHA-256 manifest to cover **exactly** the files present, rejects extra files and path traversal. |
-| Floating installers | `npm ci` against committed `package-lock.json`, `pip --require-hashes`, `cargo install --locked`, pinned Go/Rust/Node, and `check_tool_pins.py` assertions in every tool job. |
+| Floating installers | `npm ci` against committed `package-lock.json`, `pip --require-hashes`, `cargo install --locked`, exact Node/Go/Rust pins, and `check_tool_pins.py` assertions in every tool job. |
 | Cache poisoning | pip caches are hash-verified, npm caches are keyed by the committed lockfile, Rust/Go caches are not used, and PR caches cannot write the main-branch cache. |
 | Silent failures | No `continue-on-error`; the validator asserts the required commands are present in each job; artifacts use `if-no-files-found: error`. |
 | Shell injection from workflow inputs | Event inputs are passed through `env:` and referenced as shell variables in `run:` blocks rather than interpolated into the script text. |
 | Green run on the wrong commit | Every job checks out `github.event.pull_request.head.sha` (or the dispatched ref), `persist-credentials: false`, and prints `git rev-parse HEAD` so the log names the tested commit. |
 | Self-hosted runner exposure | `runs-on` must be a GitHub-hosted label; the validator rejects `self-hosted`. |
+| A pin that can never match (e.g. `node = "24"` vs `node --version` = `24.23.0`) | Tool pins are exact `x.y.z` for node/go/rust and compared for equality; `scripts/ci/tests` contains a regression test that a major-only pin must fail (review finding C11-R01). |
 
 ---
 
@@ -169,7 +173,7 @@ $ gh api repos/actions/checkout/commits/3d3c42e5aac5ba805825da76410c181273ba90b1
 
 * Only **first-party `actions/*`** actions are used. There is no third-party action, no
   Docker action and no `./` composite action in the tree, so the repository's action
-  allowlist can be set to "GitHub-owned only" (section 7).
+  allowlist can be set to "GitHub-owned only" (section 8).
 * The majors above are the current stable lines. Candidate pins offered during review
   (`actions/checkout@v4.3.1 = 34e114876b0b11c390a56381ad16ebd13914f8d5`,
   `actions/setup-python@v6.2.0 = a309ff8b426b58ec0e2a45f0f869d46889d02405`) were resolved
@@ -177,23 +181,30 @@ $ gh api repos/actions/checkout/commits/3d3c42e5aac5ba805825da76410c181273ba90b1
   v4/v5/v6 are older majors (v6 changed credential persistence, v7 blocks fork checkouts
   under `pull_request_target`/`workflow_run`, which this repository never uses) and
   `setup-python` v7 removed the unused `pip-install` input and migrated to ESM. Using the
-  newest verified patch keeps the runtime current (Node 24) while every pin stays
+  newest verified patch keeps the runtime current (Node 24 LTS) while every pin stays
   explicit and re-verifiable.
 * `tools.lock.toml` `[github_actions]` is the single source of truth; the workflows, the
   lock and the verifier are updated in the same PR that bumps a pin.
 
 ### Runtime pins (`tools.lock.toml` `[ci]`)
 
-| Tool | CI pin | Local toolcache pin | Why the difference |
-|---|---|---|---|
-| Python | `3.14` | `3.14.3` | same minor line; `setup-python` installs the latest 3.14 patch |
-| Node.js | `24` (LTS) | `25.8.1` | CI uses the current LTS; `apps/web/package.json` requires `>=22.6`, both satisfy it |
-| Go | `1.27.4` | `1.27.4` | identical |
-| Rust | `1.95.0` | `1.95.0` | identical, also enforced by `rust-toolchain.toml` |
+| Tool | CI pin | Comparison | Local toolcache pin | Why the difference |
+|---|---|---|---|---|
+| Python | `3.14` | minor-line prefix (`3.14.x`) | `3.14.3` | `setup-python` chooses the patch level, so a prefix match is the sound comparison |
+| Node.js | `24.23.0` | **exact** | `25.8.1` | CI uses the current Node 24 LTS patch; the local helper needs `-NodePath`/`NODE_DIR` pointing at a 24.23.0 build (see section 7) |
+| Go | `1.27.4` | **exact** | `1.27.4` | identical |
+| Rust | `1.95.0` | **exact** | `1.95.0` | identical, also enforced by `rust-toolchain.toml` |
+
+The node/go/rust pins are exact `x.y.z` values and `check_tool_pins.py` compares them for
+**equality**: a major-only pin such as `node = "24"` can never equal `node --version`
+(`24.23.0`) and would have made the web job red by construction (review finding
+C11-R01). `scripts/ci/tests/test_helpers.py` locks that behaviour in: a `"24"` pin must
+fail, `24.23.0` must pass.
 
 Each tool job runs `scripts/ci/check_tool_pins.py --tool <name>`, so a runner image change
 or an action default that silently installs another version fails the job instead of
-producing a green run on an unpinned toolchain.
+producing a green run on an unpinned toolchain. The pin checker's own logic is tested in
+the same pipeline (`policy` job) rather than trusted.
 
 Python packages are hash-locked in `requirements-ci.txt` and installed with
 `pip install --require-hashes`: `jsonschema 4.26.0` (contract + upstream-sync tests) and
@@ -202,7 +213,7 @@ dependencies. Everything else in CI is stdlib-only by design.
 
 ---
 
-## 4. Cache strategy
+## 5. Cache strategy
 
 | Ecosystem | Cache | Key | Rationale |
 |---|---|---|---|
@@ -214,7 +225,7 @@ dependencies. Everything else in CI is stdlib-only by design.
 
 ---
 
-## 5. Artifact, SBOM and unsigned-build policy
+## 6. Artifact, SBOM and unsigned-build policy
 
 * Every uploaded artifact directory contains a `SHA256SUMS` manifest written by
   `scripts/ci/build_manifest.py` (GNU coreutils format, sorted, POSIX paths) and is
@@ -226,10 +237,27 @@ dependencies. Everything else in CI is stdlib-only by design.
 * SBOM: `scripts/ci/generate_sbom.py` emits CycloneDX **1.6** JSON from the committed
   lockfiles (`Cargo.lock`, `apps/web/package-lock.json`, `requirements-ci.txt`), the
   engine's `go.sum` (from the same materialised tree that produced the binary), and the
-  pinned GitHub Actions in `tools.lock.toml`. It is deterministic: components sorted by
-  `bom-ref`, timestamp from `--source-date-epoch` (the commit time), serial number a
-  UUIDv5 over the content — two runs over one commit produce byte-identical SBOMs.
-  No third-party SBOM action and no network are involved in generation.
+  pinned GitHub Actions in `tools.lock.toml`. It is fully determined by its two inputs —
+  the commit SHA and the timestamp:
+
+  ```console
+  $ python scripts/ci/generate_sbom.py --output sbom/cdx.json \
+      --commit 2552d587770aac84dead82445080c9aca555da16 \
+      --source-date-epoch 1796652490 --go-sum <engine>/go.sum
+  wrote sbom/cdx.json (434 components, sha256 a3bb8c63be7a8f0d9e61e589408481cccfb79237583906d2da0cf14b2b26aec5,
+                        serial urn:uuid:71de6959-66b9-5768-993d-167c38810e31)
+  # second run with the same arguments: identical payload hash and serial
+  # (on-disk file SHA-256 on Windows, where write_text emits CRLF: 369d6ba5…)
+  ```
+
+  Components are sorted by `bom-ref`, the serial number is a UUIDv5 over the content, and
+  the output is fully determined by the two literal arguments above (`--commit` and
+  `--source-date-epoch`) plus the committed lockfiles/go.sum, so the values are
+  reproducible on any machine. A different commit or commit time produces a different
+  serial by design, so the SBOM of the final repair head has a different serial than the
+  reviewed-base example above — quote the command with its arguments rather than the bare
+  hash, and the reproduction is exact. No third-party SBOM action and no network are
+  involved.
 * **Unsigned is disclosed, never claimed otherwise.** Binaries and installers carry no
   code signature. Windows bundles have no Authenticode/MSI signature, the macOS DMG has no
   Developer ID signature and is not notarized, and **no GitHub artifact attestation is
@@ -243,51 +271,62 @@ dependencies. Everything else in CI is stdlib-only by design.
 
 ---
 
-## 6. Local reproduction and results
+## 7. Local reproduction and results
 
 Local reproduction is the only executable evidence available while Actions is disabled.
-Two helpers mirror the jobs:
+Two helpers mirror the jobs, including the tool-pin assertions:
 
 ```console
-# Windows
-pwsh scripts/ci/local_ci.ps1 -Python .agent-local\venv-ci\Scripts\python.exe
+# Windows (the pin checks need the exact CI tool versions)
+pwsh scripts/ci/local_ci.ps1 -Python .agent-local\venv-ci\Scripts\python.exe `
+  -NodePath .agent-local\toolcache\node\node-v24.23.0-win-x64
+
 # same, using an existing pinned go2rtc clone when the local network cannot clone GitHub
-pwsh scripts/ci/local_ci.ps1 -SkipRust -EngineClone <pinned-clone>
+pwsh scripts/ci/local_ci.ps1 -SkipRust -EngineClone <pinned-clone> -NodePath <node-24>
 
 # Linux/macOS
-bash scripts/ci/local_ci.sh
+NODE_DIR=/opt/node-v24.23.0 bash scripts/ci/local_ci.sh
 ```
 
-Both run the same commands as the workflows and print one line per step with its exit
-code. Results recorded on 2026-12-07 in worktree `task/c11-ci` at base commit
-`c5f52812ac1543c2cc82cf9ef5c2a3cde8a52b63`:
+Both run the same commands as the workflows (including `check_tool_pins.py` for
+python/rust/node/go and the `scripts/ci/tests` suite) and print one line per step with its
+exit code. `-SkipToolPins` / `--skip-tool-pins` exists only for a machine that cannot
+install the pinned versions; it is printed as skipped, never as a pass. Results recorded
+on 2026-12-07 in worktree `task/c11-ci` at reviewed base commit
+`2552d587770aac84dead82445080c9aca555da16`:
 
 | Job | Command | Exit | Note |
 |---|---|---|---|
-| `policy` | `python scripts/ci/validate_workflows.py` | 0 | `RESULT PASS: 3 workflows, 11 jobs, 79 steps, 28 pinned action references, 6 pins` |
+| `policy` | `check_tool_pins.py --tool python` | 0 | `expected 3.14, found 3.14` |
+| `policy` | `python scripts/ci/validate_workflows.py` | 0 | `RESULT PASS: 3 workflows, 11 jobs, 80 steps, 28 pinned action references, 6 pins` |
 | `policy` | `python scripts/ci/verify_action_pins.py --workflows-only` | 0 | lock ↔ workflow consistency (offline) |
 | `policy` | `python scripts/ci/verify_action_pins.py` | 0 | `RESULT PASS: 6 action pins independently verified against their tags` |
-| `rust` | `cargo fmt --all --check` | **1** | **pre-existing failure**, see below |
-| `rust` | `cargo clippy --workspace --all-targets -- -D warnings` | **101** | **pre-existing failure**, see below |
-| `rust` | `cargo test --workspace` | 0 | 22 test binaries, 0 failed |
+| `policy` | `python -m unittest discover -s scripts/ci/tests` | 0 | 7 tests, `OK` (includes the C11-R01 pin-comparison regression) |
+| `rust` | `check_tool_pins.py --tool rust` | 0 | `expected 1.95.0, found 1.95.0` |
+| `rust` | `cargo fmt --all --check` | 0 | green since the integrator commit (see history note) |
+| `rust` | `cargo clippy --workspace --all-targets -- -D warnings` | 0 | green since the integrator commit (checks were **not** loosened) |
+| `rust` | `cargo test --workspace` | 0 | 22 test binaries, 0 failed — but see the known flaky test below |
 | `docs` | `python scripts/analysis/check_upstream_docs.py` | 0 | `RESULT PASS — 512 check(s) passed` (one citation removed with the two deleted workflows) |
 | `contract` | `python contracts/issue-task/verify_vendored.py` | 0 | 13 files, `SHA256SUMS` pinned digest, byte-identical to task-pack copy |
 | `contract` | `python contracts/issue-task/v1/verify_contract.py` | 0 | `contract hashes, fixtures and task_id OK` |
 | `upstream-sync` | `python -m unittest discover -s tools/upstream-sync/tests` | 0 | 109 tests, `OK` |
+| `web` | `check_tool_pins.py --tool node` | 0 | `expected 24.23.0, found 24.23.0` |
 | `web` | `npm ci` / `npm run typecheck` / `npm test` / `npm run build` | 0 | typecheck clean, 82 tests passed, `vite build` produced `dist/` |
+| `go-engine` | `check_tool_pins.py --tool go` | 0 | `expected 1.27.4, found 1.27.4` |
 | `go-engine` | `python scripts/engine/build_engine.py --target linux/amd64 …` | 0 | pinned layers applied; linux/amd64 `sha256=a37ed5f1…`, `size=13623456`; windows/amd64 `sha256=1e9bc42f…`, `size=13965312` (identical to the C10 builds) |
 | `go-engine` | `python scripts/ci/engine_smoke.py --binary …` | 0 | engine started; 401 / 200+proof / 404 / 401 / 500 / 403 exactly as asserted |
 | `go-engine` | `python scripts/ci/build_manifest.py` + `verify_artifact.py` | 0 | files hashed and re-verified |
-| `sbom` | `python scripts/ci/generate_sbom.py … && --verify` | 0 | 434 components; two runs over the same commit + `SOURCE_DATE_EPOCH` are byte-identical (SBOM SHA-256 `931e3dd8…`, serial `urn:uuid:8ac37cec…`) |
+| `sbom` | `python scripts/ci/generate_sbom.py … && --verify` | 0 | 434 components; deterministic (section 6) |
 
-The combined run `local_ci.ps1 -SkipRust -EngineClone <pinned clone>` finished with
-`14 step(s) run, 0 failed`, exit 0 (`local-ci-engine.log`).
+The full runs finished with `21 step(s) run, 0 failed` (SBOM skipped via `-SkipSbom`) and
+`22 step(s) run, 0 failed` (including the SBOM); one earlier run hit the known flaky test
+below.
 
 **Static workflow lint (independent of the policy validator):** `actionlint` v1.7.12 was
 downloaded from its release page, its SHA-256 was checked against the published
 `actionlint_1.7.12_checksums.txt`
-(`6e7241b51e6817ea6a047693d8e6fed13b31819c9a0dd6c5a726e1592d22f6e9`,
-match), and it was run over all three workflows:
+(`6e7241b51e6817ea6a047693d8e6fed13b31819c9a0dd6c5a726e1592d22f6e9`, match), and it was
+run over all three workflows:
 
 ```console
 $ actionlint -no-color .github/workflows/ci.yml .github/workflows/package.yml .github/workflows/verify-artifacts.yml
@@ -307,35 +346,52 @@ was smoke-tested and hashed. GitHub-hosted runners have reliable egress, so `ci.
 keeps the fresh-clone behaviour (it is the stronger property: the build does not depend on
 a local cache).
 
-### Two genuine pre-existing failures (not fixed here)
+### History: the C00 skeleton's fmt/clippy failures (fixed upstream of this PR)
 
-The brief forbids modifying product source to make CI pass, so these are reported instead
-of being silenced. Both exist on `main` at `c5f5281`, in files added by the C00 bootstrap
-commit — they are not introduced by this PR, and CI **must** be red until they are fixed:
+At the original C11 head `4976dc8`, `cargo fmt --all --check` exited 1
+(`crates/core/src/layout.rs:205`) and `cargo clippy --workspace --all-targets -- -D
+warnings` exited 101 (`crates/core/src/layout.rs:113`, `clippy::collapsible_if`). Both
+were pre-existing C00 skeleton defects; this PR reported them instead of weakening the
+checks. They were fixed by the integrator commit `2552d58` ("fix(core): make fmt/clippy
+green"), and at `2552d58` both commands exit 0 with the **unchanged** `-D warnings` and
+`--all-targets` flags. The history is kept here so the green state is not mistaken for
+"the checks were relaxed".
 
-1. `cargo fmt --all --check` — `crates/core/src/layout.rs:205` (rustfmt wants the
-   `assert_eq!` call split across lines).
-2. `cargo clippy --workspace --all-targets -- -D warnings` — `crates/core/src/layout.rs:113`
-   `clippy::collapsible_if` (`if let Some(slot) = self.fullscreen_slot { if … }` should be
-   collapsed).
+### Known flaky test (pre-existing, not introduced here)
 
-A one-line formatting/clippy fix belongs in a separate PR (or in the owning crate's task);
-`CI must run on the exact commit under review`, so a green run cannot be faked by
-loosening these checks.
+`cargo test --workspace` fails intermittently (~5 %, measured 5/100 runs) in
+`crates/security/src/token.rs::tests::tampering_is_rejected`:
+
+```text
+thread 'token::tests::tampering_is_rejected' panicked at crates\security\src\token.rs:474:9:
+assertion `left == right` failed
+  left: Malformed
+ right: InvalidMac
+```
+
+Root cause: the test flips the **last** base64url character of a 32-byte MAC. 256 bits
+encode to 43 characters, so the last character has only 4 significant bits; when it is
+`A`, flipping it to `B` changes only non-canonical trailing bits, the strict decoder
+rejects the encoding as `Malformed`, and the test's `assert_eq!(…, InvalidMac)` fails.
+The token is still **rejected** in both paths, so this is a test defect, not an
+authentication bypass. It is not silenced with retries; the follow-up (in the crate's own
+task) is to mutate a character in the middle of the MAC, or to accept
+`Malformed | InvalidMac` and add a separate test that non-canonical encodings are
+rejected. Until then the `rust` job has a ~5 % flake rate.
 
 ### What is BLOCKED here
 
 | Blocked item | Why |
 |---|---|
-| Any GitHub-side run of `ci.yml`, `package.yml`, `verify-artifacts.yml` | Actions is disabled on the fork by design; the owner must enable it (section 7). |
-| `windows-bundle` / `macos-bundle` build validation | Actions is disabled, and no Windows/macOS runner or signing material is available locally; the Tauri CLI invocation and bundler output are unproven until the first owner-dispatched run. See known gaps in section 9. |
-| Artifact attestations (`gh attestation verify`) | No attestation is produced while Actions is disabled; adding an attestation action requires a new verified pin and `id-token: write`, which is a release-phase decision (section 8). |
+| Any GitHub-side run of `ci.yml`, `package.yml`, `verify-artifacts.yml` | Actions is disabled on the fork by design; the owner must enable it (section 8). |
+| `windows-bundle` / `macos-bundle` build validation | Actions is disabled, and no Windows/macOS runner or signing material is available locally; the Tauri CLI invocation and bundler output are unproven until the first owner-dispatched run. See known gaps in section 10. |
+| Artifact attestations (`gh attestation verify`) | No attestation is produced while Actions is disabled; adding an attestation action requires a new verified pin and `id-token: write`, which is a release-phase decision (section 9). |
 | Cross-repo reusable-workflow callers (C13) | `Shawlaw/UpstreamSync` publishes no tags/releases and no `workflow_call` reusable workflow; `Shawlaw/AgentLoop` publishes only its own `tests.yml`/`contract.yml` (`f574b1f`), no reusable workflow. C13 stays `BLOCKED_DEPENDENCY` until those repos publish pinned, reusable workflows; this PR does not depend on either. |
 | GitHub-hosted macOS/Windows engine binaries | The engine job builds and tests linux/amd64 only (the C10 target); cross-platform engine builds belong to the platform packaging phase. |
 
 ---
 
-## 7. Enable Actions (owner step)
+## 8. Enable Actions (owner step)
 
 Actions must stay **disabled** until the owner reviews and merges this PR. The exact
 steps, in order:
@@ -343,11 +399,11 @@ steps, in order:
 ```console
 # 0. Preconditions
 #    - the PR is merged to main and the three workflow files are on the default branch
-#    - a recent local reproduction exists (section 6); fmt/clippy failures are fixed first
+#    - a recent local reproduction is green (section 7)
 gh auth status
 
 # 1. Enable Actions with the default token read-only
-gh api -X PUT repos/Shawlaw/CamDeck/actions/permissions -f enabled=true
+gh api -X PUT repos/Shawlaw/CamDeck/actions/permissions -F enabled=true
 gh api -X PUT repos/Shawlaw/CamDeck/actions/permissions/workflow \
   -f default_workflow_permissions=read -F can_approve_pull_request_reviews=false
 
@@ -360,6 +416,9 @@ gh api -X PUT repos/Shawlaw/CamDeck/actions/permissions/selected-actions \
 gh api repos/Shawlaw/CamDeck/actions/permissions
 gh api repos/Shawlaw/CamDeck/actions/permissions/workflow
 ```
+
+(`-F` sends a JSON boolean/typed field; `-f` would send the string `"true"` and the
+repository-permissions endpoint expects a boolean.)
 
 Then:
 
@@ -385,11 +444,11 @@ Then:
 8. Keep `AGENTS.md` rule in force: no auto-merge, releases only with explicit owner
    authorization. Enabling Actions does **not** authorize publishing anything.
 
-To disable again: `gh api -X PUT repos/Shawlaw/CamDeck/actions/permissions -f enabled=false`.
+To disable again: `gh api -X PUT repos/Shawlaw/CamDeck/actions/permissions -F enabled=false`.
 
 ---
 
-## 8. Publishing a release later (C15 steps)
+## 9. Publishing a release later (C15 steps)
 
 Nothing in this PR can publish. When the owner authorizes a release, the change is a
 **separate reviewed PR** that adds `.github/workflows/release.yml` plus signing, and it
@@ -427,19 +486,23 @@ must satisfy:
 
 ---
 
-## 9. Known gaps and follow-ups
+## 10. Known gaps and follow-ups
 
-* `crates/core/src/layout.rs` fmt/clippy failures above must be fixed before Actions is
-  enabled, otherwise `ci.yml` is red by design.
+* `token::tests::tampering_is_rejected` is flaky (~5 %); see section 7. It must be fixed in
+  the crate's own task — the fix is a test change, not a CI retry, because retries would
+  hide it.
 * `package.yml` has never run: the `tauri-cli 2.13.0` invocation, NSIS/MSI output and the
   macOS DMG step (which needs an `.icns`; only `icon.ico` is generated today) are unproven
   until the first owner-dispatched run. Fix the macOS icon in the packaging task rather
   than weakening the job.
 * `cargo install tauri-cli --locked` compiles from crates.io; a future improvement is a
   prebuilt CLI download with a `tools.lock.toml` SHA-256 pin (like the Go toolchain pin).
-* Artifact attestations and signing are deferred to the release phase (section 8).
+* Artifact attestations and signing are deferred to the release phase (section 9).
 * `tools.lock.toml` `[ci]` and `requirements-ci.txt` must be updated together whenever a
-  version moves; the pin-check job and the hash lock make a silent drift fail loudly.
+  version moves; the pin-check job and the hash lock make a silent drift fail loudly. The
+  local `[toolchains]` node pin (`25.8.1`) intentionally differs from the CI pin
+  (`24.23.0`): local reproduction of the web job needs `-NodePath`/`NODE_DIR`, and the
+  helper prints the pin check result instead of silently using the local Node.
 * C13 (caller integration with UpstreamSync/AgentLoop reusable workflows) remains
   `BLOCKED_DEPENDENCY`: neither sibling repository publishes a pinned `workflow_call`
   reusable workflow yet. This CI does not depend on them.

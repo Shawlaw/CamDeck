@@ -79,6 +79,9 @@ def _rust_version() -> str:
 
 TOOLS: dict[str, dict[str, object]] = {
     # name: how to obtain the version, whether a prefix match is enough, the command
+    # node/go/rust are exact x.y.z pins: a major-only pin such as "24" can never equal
+    # `node --version` (e.g. 24.23.0), so equality is the only sound comparison there.
+    # python matches the minor line because setup-python chooses the patch level.
     "python": {"version": _python_version, "prefix": True, "command": (sys.executable, "--version")},
     "node": {"version": _node_version, "prefix": False, "command": ("node", "--version")},
     "go": {"version": _go_version, "prefix": False, "command": ("go", "version")},

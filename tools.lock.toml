@@ -89,8 +89,13 @@ engine_build_flags = "CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -buildv
 # require.  Local development uses the portable toolcache pins in [toolchains]; the two
 # differ only where a GitHub runner image cannot carry the local pin (see docs/ci/README.md
 # "Runtime pins").  Update here + in the workflow in the same PR.
+#
+# node/go/rust are **exact** x.y.z pins and `scripts/ci/check_tool_pins.py` compares them
+# for equality: a major-only pin such as "24" can never equal `node --version` (which
+# prints e.g. 24.23.0) and would make the job red by construction (C11-R01).  python is a
+# minor-line prefix pin because the interpreter patch level is chosen by setup-python.
 python = "3.14"
-node = "24"
+node = "24.23.0"
 go = "1.27.4"
 rust = "1.95.0"
 python_requirements = "requirements-ci.txt"

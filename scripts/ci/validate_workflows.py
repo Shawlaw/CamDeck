@@ -74,11 +74,16 @@ FORBIDDEN_TRIGGERS = {
 # removing a verification step turns into a policy failure instead of a silent gap.
 REQUIRED_JOBS: dict[str, dict[str, tuple[str, ...]]] = {
     "ci.yml": {
-        "policy": ("scripts/ci/validate_workflows.py", "scripts/ci/verify_action_pins.py"),
+        "policy": (
+            "scripts/ci/validate_workflows.py",
+            "scripts/ci/verify_action_pins.py",
+            "unittest discover -s scripts/ci/tests",
+        ),
         "rust": (
             "cargo fmt --all --check",
             "cargo clippy --workspace --all-targets -- -D warnings",
             "cargo test --workspace",
+            "scripts/ci/check_tool_pins.py",
         ),
         "docs": ("scripts/analysis/check_upstream_docs.py",),
         "contract": (
@@ -86,11 +91,18 @@ REQUIRED_JOBS: dict[str, dict[str, tuple[str, ...]]] = {
             "contracts/issue-task/v1/verify_contract.py",
         ),
         "upstream-sync": ("-m unittest discover -s tools/upstream-sync/tests",),
-        "web": ("npm ci", "npm run typecheck", "npm test", "npm run build"),
+        "web": (
+            "npm ci",
+            "npm run typecheck",
+            "npm test",
+            "npm run build",
+            "scripts/ci/check_tool_pins.py",
+        ),
         "go-engine": (
             "scripts/engine/build_engine.py",
             "go test -race",
             "scripts/ci/verify_artifact.py",
+            "scripts/ci/check_tool_pins.py",
         ),
         "sbom": ("scripts/ci/generate_sbom.py",),
     },

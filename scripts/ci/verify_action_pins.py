@@ -34,6 +34,7 @@ Exit codes: 0 = every pin verified, 1 = mismatch/unpinned reference, 2 = usage e
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -135,6 +136,10 @@ def _request(url: str, token: str | None) -> dict:
         raise VerifyError(f"GET {url} -> HTTP {exc.code}: {body}") from exc
     except urllib.error.URLError as exc:  # pragma: no cover - network dependent
         raise VerifyError(f"GET {url} failed: {exc.reason}") from exc
+    except (OSError, http.client.HTTPException) as exc:  # pragma: no cover - network dependent
+        # RemoteDisconnected/ConnectionReset are not URLError subclasses; report them as a
+        # transport failure instead of crashing with a traceback.
+        raise VerifyError(f"GET {url} failed: {type(exc).__name__}: {exc}") from exc
 
 
 def api_commit_for_tag(slug: str, tag: str, token: str | None) -> tuple[str, str]:

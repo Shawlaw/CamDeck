@@ -27,9 +27,19 @@
     build_engine.py as --clone. CI clones fresh from GitHub; use this only when the local
     network cannot reach github.com (build_engine.py still verifies the pinned commit).
 
+.PARAMETER NodePath
+    Directory (or node.exe) of the CI-pinned Node.js, prepended to PATH. The tool-pin
+    checks compare against tools.lock.toml [ci] exactly, so a dev machine on another Node
+    version fails the web job unless this is provided (or -SkipToolPins is used).
+
+.PARAMETER SkipToolPins
+    Skip the check_tool_pins.py assertions. Only for a machine that cannot install the
+    pinned tool versions; it weakens the reproduction and is reported as skipped.
+
 .EXAMPLE
     pwsh scripts/ci/local_ci.ps1
     pwsh scripts/ci/local_ci.ps1 -SkipEngine -Python .agent-local\venv-ci\Scripts\python.exe
+    pwsh scripts/ci/local_ci.ps1 -NodePath .agent-local\toolcache\node\node-v24.23.0-win-x64
 #>
 [CmdletBinding()]
 param(
@@ -37,10 +47,12 @@ param(
     [string]$GoPath = '',
     [string]$Scratch = '',
     [string]$EngineClone = '',
+    [string]$NodePath = '',
     [switch]$SkipRust,
     [switch]$SkipWeb,
     [switch]$SkipEngine,
-    [switch]$SkipSbom
+    [switch]$SkipSbom,
+    [switch]$SkipToolPins
 )
 
 $ErrorActionPreference = 'Stop'
@@ -48,12 +60,27 @@ $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location $repo
 if (-not $Scratch) { $Scratch = Join-Path $repo '.agent-local\build\local-ci' }
 New-Item -ItemType Directory -Force $Scratch | Out-Null
+if ($NodePath) {
+    $nodeDir = if (Test-Path $NodePath -PathType Container) { $NodePath } else { Split-Path -Parent $NodePath }
+    $env:PATH = "$nodeDir;$env:PATH"
+}
 
 $pythonArgs = @()
 if ($Python -match '\s') {
     $parts = $Python -split '\s+'
     $Python = $parts[0]
     $pythonArgs = $parts[1..($parts.Length - 1)]
+}
+
+function PinCheck([string]$job, [string]$tool) {
+    if ($SkipToolPins) {
+        Write-Host "skipped check_tool_pins.py --tool $tool (-SkipToolPins)" -ForegroundColor Yellow
+        return
+    }
+    Step $job "check_tool_pins.py --tool $tool" {
+        & $Python @pythonArgs 'scripts/ci/check_tool_pins.py' '--tool' $tool
+        if ($LASTEXITCODE -ne 0) { throw "tool pin check failed: $tool" }
+    }
 }
 
 $results = [System.Collections.Generic.List[object]]::new()
@@ -74,14 +101,19 @@ function Step([string]$job, [string]$name, [scriptblock]$action) {
     if ($code -ne 0) { Write-Host "FAILED ($code)" -ForegroundColor Red } else { Write-Host "ok" -ForegroundColor Green }
 }
 
+PinCheck 'policy' 'python'
 Step 'policy' 'validate_workflows.py' {
     & $Python @pythonArgs 'scripts/ci/validate_workflows.py'
 }
 Step 'policy' 'verify_action_pins.py --workflows-only' {
     & $Python @pythonArgs 'scripts/ci/verify_action_pins.py' '--workflows-only'
 }
+Step 'policy' 'unittest discover -s scripts/ci/tests' {
+    & $Python @pythonArgs '-m' 'unittest' 'discover' '-s' 'scripts/ci/tests'
+}
 
 if (-not $SkipRust) {
+    PinCheck 'rust' 'rust'
     Step 'rust' 'cargo fmt --all --check' { cargo fmt --all --check }
     Step 'rust' 'cargo clippy --workspace --all-targets -- -D warnings' {
         cargo clippy --workspace --all-targets -- -D warnings
@@ -103,6 +135,7 @@ Step 'upstream-sync' 'unittest discover -s tools/upstream-sync/tests' {
 }
 
 if (-not $SkipWeb) {
+    PinCheck 'web' 'node'
     Push-Location (Join-Path $repo 'apps/web')
     try {
         Step 'web' 'npm ci' { npm ci --no-audit --no-fund }
@@ -123,6 +156,7 @@ if (-not $SkipEngine) {
         $work = Join-Path $Scratch 'engine-work'
         $binary = Join-Path $Scratch 'engine\go2rtc.exe'
         $provenance = Join-Path $Scratch 'engine\provenance.json'
+        PinCheck 'go-engine' 'go'
         Step 'go-engine' 'build_engine.py (host target)' {
             $buildArgs = @('scripts/engine/build_engine.py', '--target', 'windows/amd64',
                 '--work', $work, '--output', $binary, '--provenance', $provenance, '--go', $go)

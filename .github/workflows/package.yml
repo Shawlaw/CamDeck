@@ -64,7 +64,7 @@ jobs:
       - name: Set up the pinned Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "24"
+          node-version: "24.23.0"
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
       - name: Build the web UI (tauri.conf.json frontendDist = ../../web/dist)
@@ -148,7 +148,7 @@ jobs:
       - name: Set up the pinned Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "24"
+          node-version: "24.23.0"
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
       - name: Build the web UI
