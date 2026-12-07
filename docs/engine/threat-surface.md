@@ -3,12 +3,17 @@
 - Task: C10, branch `task/c10-engine-min`, engine base `e220416` (go2rtc v1.10.0);
   C10b hardening follow-up on branch `task/c10b-engine-hardening` (preflight order,
   `rtsps:`/`rtspx:` removal, RTSP `#transport=` restriction and removal of the
-  upstream insecure-TLS HTTP client)
+  upstream insecure-TLS HTTP client); C10c follow-up on branch
+  `task/c10c-multi-consumer` (race-free multi-consumer fan-out and a per-stream
+  consumer cap; the C08 single-consumer engine hypothesis is refuted — see the
+  kept-surface table and `docs/engine/minimisation.md` §7.4).
 - Input list: `docs/upstream/protocol-endpoints.md` §3 (C01 danger list D1–D15)
-- Evidence: `<repo>/.agent-local/evidence/C10/` and `.../C10b/` (gitignored); every
-  removal is backed by a check in `engine/tests/negative_matrix.py` (106 checks, exit 0)
-  and every kept surface by `engine/tests/media_matrix.py` (9 checks, exit 0) or a Go
-  test in `engine/patches/03-security.patch` / `05-integration.patch`.
+- Evidence: `<repo>/.agent-local/evidence/C10/`, `.../C10b/` and `.../C10c/`
+  (gitignored); every removal is backed by a check in
+  `engine/tests/negative_matrix.py` (112 checks, exit 0), every kept surface by
+  `engine/tests/media_matrix.py` (9 checks, exit 0) and the multi-consumer fan-out by
+  `engine/tests/multi_consumer.py` (23 checks, exit 0), or a Go test in
+  `engine/patches/03-security.patch` / `04-minimal.patch` / `05-integration.patch`.
 - Scope statement: C10 minimises the **Go engine**. Several D-items are Python/desktop
   server-scope (`server.py`, `docker-compose.yml`) and are **not** claimed as fixed here;
   they stay open for the tasks that port or retire that surface. They are marked
@@ -89,6 +94,7 @@ Every row below fails if reintroduced; the check id is in
 | Wildcard CORS/preflight; foreign-Host or cross-site preflight | `cors.*` (valid preflight 204; `cors.preflight-foreign-host`, `cors.preflight-cross-site`, `cors.preflight-foreign-origin` → 403) |
 | Config written to disk | `config.not-written` |
 | Wildcard sockets / RTSP default | `sockets.idle-loopback`, `sockets.no-wildcard` |
+| Consumer beyond the per-stream cap (resource-exhaustion path) | `consumer-cap.oversubscribed` → 503 + `Retry-After: 1`; `consumer-cap.replay-at-cap` → 503; `consumer-cap.released-slot` → 200 |
 
 ## Kept surface (positive-test index)
 
@@ -103,4 +109,5 @@ Every row below fails if reintroduced; the check id is in
 | Xiaomi timeline/playback/PTZ capability gates | `kept-gate.timeline`, `scope.*` |
 | Exact-origin CORS + preflight | `cors.preflight`, media matrix `preflight 204` |
 | CAMDECK-PIPE/1 bootstrap | Go `pipe_test.go` / `app_test.go`, `control.health` in media matrix |
+| Multi-consumer fan-out (N MSE + WebRTC consumers on one camera/stream) | `multi_consumer.py`: 12 MSE (`mse.*`) + 4 real WebRTC (`webrtc.*`) consumers all receive media; C08's grid trace (`videos: 1`) shows the renderer never opened tiles 1–8 |
 

@@ -234,9 +234,9 @@ concern = "C05 token/HMAC/PIPE-side crypto, C04 exact-origin CORS+preflight with
 
 [engine.patch.layers.files."04-minimal"]
 path = "engine/patches/04-minimal.patch"
-sha256 = "6a4bd0ef28d1e9a5371db5f45789a3a0d9e8ceb3a0f6cef20ebc38329c212275"
-bytes = 99413
-concern = "build only app/api/streams/rtsp/webrtc/mp4/mjpeg/xiaomi/ffmpeg; drop HLS, WebSocket API, hardware/device sources, third-party camera modules, tunnels; trim ffmpeg helper and MJPEG surface"
+sha256 = "916304d5ab5359da8c1bb28baff802d16b771fe0d26eb5e59e2b8cc1e9c65f2f"
+bytes = 113121
+concern = "build only app/api/streams/rtsp/webrtc/mp4/mjpeg/xiaomi/ffmpeg; drop HLS, WebSocket API, hardware/device sources, third-party camera modules, tunnels; trim ffmpeg helper and MJPEG surface; C10c multi-consumer fan-out hardening (lock-free child snapshots in pkg/core, bounded per-stream consumer cap 16 with explicit 503/RTSP refusal, concurrent-attach tests)"
 
 [engine.patch.layers.files."05-integration"]
 path = "engine/patches/05-integration.patch"
@@ -249,9 +249,10 @@ builder = "scripts/engine/build_engine.py (layered mode, default)"
 toolchain = "go1.27.4"
 env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
 flags = "go build -trimpath -buildvcs=false -ldflags=-s -w"
-# Filled by the C10 run and re-measured by C10b after the hardening fixes (the C10b
-# binary hash differs from C10 by design: the insecure TLS-dial branch was removed).
-reproducible_builds = 2
+# Filled by the C10 run, re-measured by C10b after the hardening fixes and by C10c
+# after the fan-out fix. C10c built four independent clean trees (A/B/C + the
+# committed-state final build) and all four hashes were identical.
+reproducible_builds = 4
 reproducible_identical = true
 reference_build_size_bytes = 21406720
 reference_build_sha256 = "9baef1a3cd4754f0d09c54c5a0fa0cb552802a22d2c0121b5834f17bb1b0ecc0"
@@ -265,12 +266,12 @@ c10b_evidence = ".agent-local/evidence/C10b/ (gitignored; build/negative/media/v
 [build.minimal.targets."windows/amd64"]
 goos = "windows"
 goarch = "amd64"
-size_bytes = 13947904
-sha256 = "6542d25ba70350e53ab2e6a8954da056c43b93862f19fe22c051552434bf650e"
-size_delta_bytes = -7458816
-size_delta_percent = -34.84
+size_bytes = 13954048
+sha256 = "0f5cc28d3ba48306586fa81647ed75c0662ee0e3ce7a660536f204497c7dab81"
+size_delta_bytes = -7452672
+size_delta_percent = -34.81
 runtime_verified = true
-runtime_note = "C10b re-ran the negative matrix (preflight negatives, rtsps/rtspx and non-tcp/udp #transport= refusals) and the synthetic media matrix on this build (loopback only)"
+runtime_note = "C10c re-ran the negative matrix (with the consumer-cap cases), the 9/9 media matrix, and the multi-consumer probe (12 MSE + 4 WebRTC consumers on the same camera) on this build (loopback only)"
 
 [test.minimal]
 test_command = "CGO_ENABLED=0 GOTOOLCHAIN=local go test -count=1 ./internal/camdeck/... ./internal/api/... ./internal/streams/... ./internal/mp4/... ./internal/mjpeg/... ./internal/webrtc/... ./internal/ffmpeg/... ./internal/rtsp/... ./internal/xiaomi/... ./internal/app/... ./pkg/webrtc/... ./pkg/tcp/... ./pkg/rtsp/..."
@@ -283,8 +284,9 @@ race_exit_code = 2
 race_result = "BLOCKED: -race requires cgo, CGO_ENABLED=0 on this host; CI must run -race on Linux"
 
 [c10.observations]
-negative_matrix = "C10b repair r1 re-run: 106 checks, 0 failed, exit 0 (engine/tests/negative_matrix.py)"
-media_matrix = "9 checks, 0 failed, exit 0 (engine/tests/media_matrix.py): h264/h265 MSE PASS, h264/h265/g711 WebRTC PASS, g711 MSE UNSUPPORTED (unchanged), JPEG snapshot PASS"
+negative_matrix = "C10c re-run: 112 checks, 0 failed, exit 0 (engine/tests/negative_matrix.py); adds the live multi-consumer auth + consumer-cap cases (14_consumer_cap.json)"
+media_matrix = "C10c re-run: 9 checks, 0 failed, exit 0 (engine/tests/media_matrix.py): h264/h265 MSE PASS, h264/h265/g711 WebRTC PASS, g711 MSE UNSUPPORTED (unchanged), JPEG snapshot PASS"
+multi_consumer = "C10c: 23 checks, 0 failed, exit 0 (engine/tests/multi_consumer.py): 12 concurrent MSE consumers (each moov>=1, moof/mdat>=248, ~2.1 MB) + 4 concurrent real ICE/DTLS/SRTP WebRTC consumers (each 201, 1 loopback candidate, ~2060 RTP packets) on one synthetic camera, plus the per-stream cap (17th -> 503 + Retry-After: 1, released slot -> 200)"
 sockets = "no wildcard UDP/TCP endpoint while idle or during MSE/WebRTC; 1 loopback host ICE candidate per WebRTC answer"
 pipe_control_token_contract = "CAMDECK-PIPE/1 stdin bootstrap, HMAC-signed /control/health with server proof, c1 capability tokens (401 invalid/expired, 403 scope) implemented and exercised end-to-end"
 cors_contract = "exact-origin ACAO (never *), Vary: Origin, loopback Host/Origin/Sec-Fetch-Site checks run BEFORE the OPTIONS->204 preflight short-circuit (foreign Host/cross-site preflight 403), ACAH Content-Type + X-CamDeck-Capability, ACA-Methods GET, POST, OPTIONS, max-age 600"
@@ -310,3 +312,24 @@ reference_patch_still_reproduces = "21406720 B / 9baef1a3cd4754f0d09c54c5a0fa0cb
 
 
 
+
+[c10c.multi_consumer]
+task = "C10c follow-up to C08's single-tile grid finding (branch task/c10c-multi-consumer, base 3a68368)"
+recorded_at = "2026-12-08T00:50:00Z"
+finding = "C08's engine hypothesis is REFUTED: the C10b engine already fans out (12 MSE + 4 real WebRTC consumers all receive media from one camera). C08's 20_grids/99_summary trace shows videos:1 and slots 1-8 deviceId:null, i.e. the renderer only ever opened slot 0; C08 must fix its layout/slot assignment (persisted layout + rememberLayout) and re-run."
+fixes = [
+  "pkg/core/track.go: Receiver.Input snapshots r.childs under Node.mu; Receiver.Senders/MarshalJSON also lock. Consumers attach/detach while a producer is delivering, so the unsynchronised range was a data race and could leave a newly attached consumer with only the fMP4 init segment.",
+  "pkg/core/node.go: Node.Close snapshots childs and checks parent emptiness under Node.mu; closing a sender while teardown iterates siblings could skip a sibling.",
+  "internal/streams: MaxConsumersPerStream=16 with an ErrTooManyConsumers reservation counter (pendingConsumers + consumerSet) so concurrent attaches cannot race past the cap; RemoveConsumer releases the slot idempotently.",
+  "internal/mp4, internal/mjpeg, internal/webrtc: map the cap to HTTP 503 + Retry-After: 1 (api.ErrorTooManyConsumers); internal/rtsp closes the RTSP session. No new route, no dynamic registration, no token/stream echo.",
+  "Go tests internal/streams/multi_consumer_test.go: sequential cap (17th refused, released slot reusable) and concurrent attach (exactly 16 accepted, 8 refused).",
+]
+verification = [
+  "multi_consumer.py: 12 MSE consumers on 12 distinct stream ids/tokens (each moov=1, moof/mdat>=248, ~2.1 MB) + 4 real WebRTC consumers (201, 1 loopback candidate, ~2060 RTP packets each) on one camera; cap 17th -> 503 + Retry-After:1, replay-at-cap -> 503, released slot -> 200; 23/23 checks, exit 0",
+  "negative_matrix.py: 112/112 checks, exit 0 (adds multi.unauthenticated/wrong-stream-token/expired-token and consumer-cap.oversubscribed/replay-at-cap/released-slot)",
+  "media_matrix.py: 9/9 checks, exit 0; G.711 over MSE still UNSUPPORTED",
+  "go test (lock package set): exit 0; go vet ./...: exit 1 with the same 8 pre-existing upstream findings",
+  "two clean builds: 13954048 B / 0f5cc28d3ba48306586fa81647ed75c0662ee0e3ce7a660536f204497c7dab81 (identical)",
+  "--reference-patch still reproduces 21406720 B / 9baef1a3cd4754f0d09c54c5a0fa0cb552802a22d2c0121b5834f17bb1b0ecc0",
+]
+c08_rerun = "C08 must (a) fix the renderer slot assignment so 4-up/9-up assign/open all slots, (b) rebuild against 0f5cc28d..., and (c) re-run the E2E; the engine cap (16/stream) is above the 9-up grid."
