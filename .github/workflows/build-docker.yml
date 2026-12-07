@@ -1,0 +1,145 @@
+name: Build & Publish NAS Docker Image
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Extra image tag to publish (e.g. v0.4.4)"
+        required: false
+        type: string
+        default: ""
+      push_latest:
+        description: "Also update :latest tag"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  smoke-test-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build linux/amd64 image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: camdeck:smoke-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test live NAS container (health, auth, go2rtc proxy, security)
+        run: |
+          set -euo pipefail
+          DATA_DIR="$(mktemp -d)"
+          docker run -d --name camdeck-smoke \
+            -p 18787:8787 \
+            -v "${DATA_DIR}:/data" \
+            -e CAMDECK_USER=admin \
+            -e CAMDECK_PASSWORD=ci-smoke-secret \
+            -e CAMDECK_ALLOWED_HOSTS=cam.ci.example \
+            camdeck:smoke-test
+          trap 'docker logs camdeck-smoke || true; docker rm -f camdeck-smoke || true; rm -rf "${DATA_DIR}"' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18787/api/health | grep -q '"go2rtc_ready": true'; then
+              echo "Container healthy on attempt ${i}"
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18787/api/health
+
+          # Unauthenticated /api/status must return 401
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18787/api/status)
+          test "${CODE}" = "401"
+
+          # Login sets HttpOnly session cookie
+          COOKIE_JAR="$(mktemp)"
+          curl -fsS -c "${COOKIE_JAR}" \
+            -H 'Content-Type: application/json' \
+            -H 'Origin: http://127.0.0.1:18787' \
+            -d '{"username":"admin","password":"ci-smoke-secret"}' \
+            http://127.0.0.1:18787/api/auth/login | grep -q '"authenticated": true'
+
+          # Authenticated /api/status reports docker_mode=true & ffmpeg_available=true
+          STATUS_JSON=$(curl -fsS -b "${COOKIE_JAR}" http://127.0.0.1:18787/api/status)
+          echo "${STATUS_JSON}"
+          echo "${STATUS_JSON}" | grep -q '"docker_mode": true'
+          echo "${STATUS_JSON}" | grep -q '"ffmpeg_available": true'
+
+          # Allowed go2rtc JS proxy works; sensitive /go2rtc/api/config is strictly blocked (403)
+          JS_CODE=$(curl -s -b "${COOKIE_JAR}" -o /dev/null -w '%{http_code}' http://127.0.0.1:18787/go2rtc/video-stream.js)
+          test "${JS_CODE}" = "200"
+          CFG_CODE=$(curl -s -b "${COOKIE_JAR}" -o /dev/null -w '%{http_code}' http://127.0.0.1:18787/go2rtc/api/config)
+          test "${CFG_CODE}" = "403"
+
+          # Custom allowed domain works; unknown DNS rebinding host is blocked (403)
+          DOM_CODE=$(curl -s -H 'Host: cam.ci.example' -o /dev/null -w '%{http_code}' http://127.0.0.1:18787/api/health)
+          test "${DOM_CODE}" = "200"
+          BAD_CODE=$(curl -s -H 'Host: evil.rebind.test' -o /dev/null -w '%{http_code}' http://127.0.0.1:18787/api/health)
+          test "${BAD_CODE}" = "403"
+
+          rm -f "${COOKIE_JAR}"
+          echo "ALL DOCKER SMOKE TESTS PASSED!"
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: meta
+        shell: bash
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          TAGS=()
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RAW="${GITHUB_REF_NAME#v}"
+            TAGS+=("${IMAGE}:${GITHUB_REF_NAME}" "${IMAGE}:${RAW}" "${IMAGE}:latest")
+          else
+            if [[ -n "${{ inputs.tag }}" ]]; then
+              T="${{ inputs.tag }}"
+              RAW="${T#v}"
+              TAGS+=("${IMAGE}:${T}" "${IMAGE}:${RAW}")
+            fi
+            if [[ "${{ inputs.push_latest }}" == "true" ]]; then
+              TAGS+=("${IMAGE}:latest")
+            fi
+            TAGS+=("${IMAGE}:sha-${GITHUB_SHA::7}")
+          fi
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "${TAGS[@]}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build and push multi-arch image (linux/amd64, linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

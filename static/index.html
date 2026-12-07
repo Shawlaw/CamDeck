@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ImiCamera Viewer 64-bit · 创米/米家多路监控台</title>
+  <title>CamDeck · 多路监控台</title>
   <style>
     :root {
       --bg: #080b10;
@@ -454,16 +454,78 @@
       opacity: 0; transform: translateY(10px); pointer-events: none; transition: all 0.18s; z-index: 200;
     }
     .toast.show { opacity: 1; transform: translateY(0); }
+
+    /* Auth Gate */
+    .auth-gate {
+      position: fixed; inset: 0; background: radial-gradient(circle at top, #151c2c 0%, #080b10 70%);
+      display: none; align-items: center; justify-content: center; z-index: 300;
+    }
+    .auth-gate.open { display: flex; }
+    .auth-card {
+      width: 360px; max-width: 92vw; background: var(--panel); border: 1px solid var(--border);
+      border-radius: 14px; padding: 24px 22px; box-shadow: 0 24px 64px rgba(0,0,0,0.65);
+      display: flex; flex-direction: column; gap: 14px;
+    }
+
+    /* SD Playback Modal */
+    .sd-modal {
+      width: 960px; max-width: 96vw; max-height: 92vh; background: var(--panel);
+      border: 1px solid var(--border); border-radius: 14px; overflow: hidden;
+      display: flex; flex-direction: column; box-shadow: 0 28px 70px rgba(0,0,0,0.75);
+    }
+    .sd-stage {
+      width: 100%; aspect-ratio: 16 / 9; max-height: 56vh; background: #000;
+      position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center;
+    }
+    .sd-stage video-stream, .sd-stage video, .sd-stage iframe {
+      width: 100%; height: 100%; object-fit: contain; display: block;
+    }
+    .sd-overlay-msg {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      color: var(--muted); font-size: 13px; background: rgba(0,0,0,0.45); pointer-events: none;
+    }
+    .sd-controls {
+      padding: 12px 16px 14px; display: flex; flex-direction: column; gap: 10px;
+      background: var(--panel); border-top: 1px solid var(--border);
+    }
+    .sd-days { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+    .sd-timeline-wrap { position: relative; padding: 10px 0 18px; cursor: pointer; }
+    .sd-timeline-bar {
+      position: relative; height: 26px; border-radius: 7px; background: #0a0f18;
+      border: 1px solid var(--border); overflow: hidden;
+    }
+    .sd-seg {
+      position: absolute; top: 3px; bottom: 3px; background: rgba(34,197,94,0.62);
+      border-radius: 3px; min-width: 2px;
+    }
+    .sd-cursor {
+      position: absolute; top: 0; bottom: 0; width: 2px; background: #ff6900;
+      box-shadow: 0 0 8px #ff6900; pointer-events: none; z-index: 3;
+    }
+    .sd-ticks {
+      display: flex; justify-content: space-between; font-size: 10px; color: var(--muted);
+      margin-top: 4px; font-family: monospace;
+    }
+    .rtsp-modal { width: 700px; max-width: 95vw; max-height: 88vh; display: flex; flex-direction: column; }
+    .rtsp-list { overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; max-height: 56vh; }
+    .rtsp-row {
+      display: flex; align-items: center; gap: 8px; background: var(--panel-2);
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+    }
+    .rtsp-row code {
+      flex: 1; font-size: 11.5px; color: #ffb580; overflow-x: auto; user-select: text; white-space: nowrap;
+    }
+    .badge.lens { background: rgba(59,130,246,0.22); color: #93c5fd; }
   </style>
 </head>
 <body>
   <div class="app" id="appRoot">
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-dot">64b</div>
+        <div class="brand-dot">CD</div>
         <div>
-          <h1>创米 / 米家监控台</h1>
-          <p id="archSubtitle">原生 64 位 · 硬件加速</p>
+          <h1>CamDeck 监控台</h1>
+          <p id="archSubtitle">多路实时 · SD 回放 · RTSP 转发</p>
         </div>
       </div>
 
@@ -495,6 +557,7 @@
         <span id="engineStatus">流引擎检查中...</span>
         <span style="display:flex;gap:10px;align-items:center;">
           <a id="go2rtcLink" href="http://127.0.0.1:1984" target="_blank" style="color:var(--accent);text-decoration:none;">go2rtc</a>
+          <a href="#" id="logoutBtn" style="display:none;color:var(--muted);text-decoration:none;" title="退出 Web 登录">退出登录</a>
           <a href="#" id="shutdownBtn" title="停止本机后台监控服务与流引擎" style="color:#f87171;text-decoration:none;">退出服务</a>
         </span>
       </div>
@@ -520,6 +583,7 @@
           <div class="toggle-chip on" id="smartQualityBtn" title="开启后：3/4 主屏自动用 HD 高清，1/4 副屏自动用 SD 标清">⚡ 主HD/副SD</div>
           <button id="snapAllBtn" title="一键截取当前所有画面并保存到本地">📷 全部截图</button>
           <button id="recAllBtn" title="一键开始/停止全部画面录像">⏺ 全部录像</button>
+          <button id="openRtspBtn" title="查看所有摄像机 RTSP 转发地址（支持 Home Assistant / Frigate / 群晖监控）">📡 RTSP</button>
           <button id="openMediaBtn" title="查看本地保存的截图和录像">🗂 媒体库 <span class="count-pill" id="mediaCountPill">0</span></button>
           <button id="fullscreenBtn" title="整个桌面全屏监控">⛶ 全屏</button>
         </div>
@@ -546,10 +610,11 @@
         <input id="mediaDirInput" style="flex:1" placeholder="例如 /Users/你/Desktop/监控存档 或 D:\监控存档" />
         <button class="primary" onclick="saveMediaDir()">保存路径</button>
       </div>
-      <div class="row">
+      <div class="row" id="mediaOpenFolderRow">
         <button style="flex:1" onclick="openFolder('recordings')">📂 打开录像文件夹</button>
         <button style="flex:1" onclick="openFolder('snapshots')">📂 打开截图文件夹</button>
       </div>
+      <div class="hint" id="mediaDockerHint" style="display:none;">NAS 容器模式：文件持久化在挂载卷 <code>/data/recordings</code> 与 <code>/data/snapshots</code>，可直接点击卡片「下载」。</div>
       <div class="save-dir-paths" id="mediaDirPaths"></div>
     </div>
 
@@ -637,6 +702,79 @@
     </div>
   </div>
 
+  <!-- NAS Auth Gate -->
+  <div class="auth-gate" id="authGate">
+    <form class="auth-card" id="authLoginForm">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <div class="brand-dot">CD</div>
+        <div>
+          <h3 style="font-size:16px;">CamDeck NAS 监控台</h3>
+          <div class="hint" id="authSubtitle">请输入访问密码解锁监控台</div>
+        </div>
+      </div>
+      <div class="field">
+        <label>用户名</label>
+        <input id="authUser" name="username" autocomplete="username" value="admin" required />
+      </div>
+      <div class="field">
+        <label>密码</label>
+        <input id="authPass" name="password" type="password" autocomplete="current-password" placeholder="CAMDECK_PASSWORD" required />
+      </div>
+      <button class="primary" type="submit" style="padding:9px 12px;">解锁进入</button>
+      <div class="msg" id="authMsg"></div>
+    </form>
+  </div>
+
+  <!-- SD Card Playback Modal -->
+  <div class="modal-backdrop" id="sdModal" onclick="if(event.target===this) closeSdModal()">
+    <div class="sd-modal">
+      <div class="modal-head">
+        <h3 id="sdModalTitle">📼 SD 卡录像回看</h3>
+        <div class="row">
+          <button class="tile-btn sd-spd-btn" data-spd="1" onclick="setSdSpeed(1)">1×</button>
+          <button class="tile-btn sd-spd-btn" data-spd="4" onclick="setSdSpeed(4)">4×</button>
+          <button class="tile-btn sd-spd-btn" data-spd="16" onclick="setSdSpeed(16)">16×</button>
+          <button onclick="closeSdModal()">返回实时 ✕</button>
+        </div>
+      </div>
+      <div class="sd-stage" id="sdVideoHost">
+        <div class="sd-overlay-msg" id="sdStageMsg">正在读取 SD 卡时间轴…</div>
+      </div>
+      <div class="sd-controls">
+        <div class="row" style="justify-content:space-between;flex-wrap:wrap;">
+          <div class="sd-days" id="sdDays"></div>
+          <div style="font-size:12px;font-family:monospace;color:#ffb580;" id="sdClock">--:--:--</div>
+        </div>
+        <div class="sd-timeline-wrap" id="sdTimelineWrap" title="点击时间轴任意有录像（绿色）位置即可跳转播放">
+          <div class="sd-timeline-bar" id="sdTimelineBar">
+            <div class="sd-cursor" id="sdCursor" style="display:none;"></div>
+          </div>
+          <div class="sd-ticks">
+            <span>00:00</span><span>04:00</span><span>08:00</span><span>12:00</span><span>16:00</span><span>20:00</span><span>24:00</span>
+          </div>
+        </div>
+        <div class="hint" id="sdHint">提示：绿色区间表示 SD 卡存有录像，点击即可秒寻回放；支持 1×（带声音）、4× 与 16× 倍速。</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- NAS RTSP Export Modal -->
+  <div class="modal-backdrop" id="rtspModal" onclick="if(event.target===this) closeRtspModal()">
+    <div class="modal rtsp-modal">
+      <div class="modal-head">
+        <h3>📡 RTSP 转发地址清单（HA / Frigate / NVR）</h3>
+        <div class="row">
+          <button class="primary" onclick="copyAllRtspYaml()">复制 YAML</button>
+          <button onclick="closeRtspModal()">✕</button>
+        </div>
+      </div>
+      <div class="rtsp-list" id="rtspList"></div>
+      <div style="padding:10px 16px 14px;border-top:1px solid var(--border);">
+        <div class="hint" id="rtspHint">所有流均为按需拉流（无人连接时不占带宽与 CPU）；可直接填入 Home Assistant、Frigate、群晖 Surveillance Station、VLC 或 IINA。</div>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
 
   <script>
@@ -650,7 +788,12 @@
     const savedPrefs = loadPrefs();
 
     const state = {
-      go2rtcUrl: 'http://127.0.0.1:1984',
+      go2rtcUrl: new URL('/go2rtc/', window.location.origin).href,
+      go2rtcDirectUrl: 'http://127.0.0.1:1984',
+      dockerMode: false,
+      authEnabled: false,
+      rtspPort: 8554,
+      rtspAuthRequired: false,
       accounts: [],
       region: 'cn',
       cameras: [],
@@ -668,6 +811,7 @@
       mediaTab: 'recordings',
       videoStreamLoaded: false,
       qrPollTimer: null,
+      sd: { streamId: '', segments: [], days: [], selectedDay: '', speed: 1, currentTs: 0, pollTimer: null },
     };
 
     const $ = id => document.getElementById(id);
@@ -765,7 +909,7 @@
       await new Promise((resolve, reject) => {
         const s = document.createElement('script');
         s.type = 'module';
-        s.src = `${state.go2rtcUrl}/video-stream.js`;
+        s.src = new URL('video-stream.js', state.go2rtcUrl).href;
         s.onload = () => { state.videoStreamLoaded = true; resolve(); };
         s.onerror = () => reject(new Error('无法加载 go2rtc video-stream.js'));
         document.head.appendChild(s);
@@ -774,8 +918,17 @@
 
     async function loadStatus() {
       const r = await fetch('/api/status');
+      if (r.status === 401) {
+        $('authGate').classList.add('open');
+        return;
+      }
       const d = await r.json();
-      state.go2rtcUrl = d.go2rtc_url || 'http://127.0.0.1:1984';
+      state.go2rtcUrl = new URL((d.go2rtc_proxy_url || '/go2rtc').replace(/\/?$/, '/'), window.location.origin).href;
+      state.go2rtcDirectUrl = d.go2rtc_url || 'http://127.0.0.1:1984';
+      state.dockerMode = !!d.docker_mode;
+      state.authEnabled = !!d.auth_enabled;
+      state.rtspPort = Number(d.rtsp_port || 8554);
+      state.rtspAuthRequired = !!d.rtsp_auth_required;
       state.accounts = d.accounts || [];
       state.region = d.region || 'cn';
       state.ffmpegAvailable = !!d.ffmpeg_available;
@@ -783,11 +936,19 @@
         if (!state.recordings.has(sid)) state.recordings.set(sid, { mode: 'ffmpeg', startedAt: Date.now() });
       });
 
-      $('go2rtcLink').href = state.go2rtcUrl;
+      const isLoopbackPage = ['127.0.0.1', 'localhost', '::1'].includes(window.location.hostname);
+      $('go2rtcLink').href = state.go2rtcDirectUrl;
+      $('go2rtcLink').style.display = (state.dockerMode || !isLoopbackPage) ? 'none' : '';
+      $('shutdownBtn').style.display = (state.dockerMode || !isLoopbackPage) ? 'none' : '';
+      $('logoutBtn').style.display = state.authEnabled ? '' : 'none';
+      $('mediaOpenFolderRow').style.display = state.dockerMode ? 'none' : 'flex';
+      $('mediaDockerHint').style.display = state.dockerMode ? 'block' : 'none';
+
       state.hevcSupported = detectBrowserHevc();
-      $('archSubtitle').textContent = `${d.platform || ''} ${d.arch || '64-bit'} · ${state.hevcSupported ? 'H.265硬解' : '仅H.264'} · ${state.ffmpegAvailable ? 'FFmpeg' : '原生录像'}`;
+      const modeTag = state.dockerMode ? 'NAS Docker' : `${d.platform || ''} ${d.arch || '64-bit'}`;
+      $('archSubtitle').textContent = `v${d.version || '0.4.4'} · ${modeTag} · ${state.hevcSupported ? 'H.265硬解' : 'H.264'}`;
       $('engineStatus').innerHTML = d.go2rtc_ready
-        ? '<span style="color:var(--ok)">● go2rtc 64位运行中</span>'
+        ? '<span style="color:var(--ok)">● go2rtc 运行中</span>'
         : '<span style="color:var(--danger)">● go2rtc 未就绪</span>';
       $('regionSelect').value = state.region;
 
@@ -828,10 +989,10 @@
 
     function initDemoCameras() {
       state.cameras = [
-        { stream_id: 'demo_living', name: '客厅云台 2K Pro', did: '10001', model: 'chuangmi.camera.021a04', local_ip: '192.168.1.101', online: true, base_url: '', subtype: 'hd', codec: 'H.265', ptz: true, rtsp_url: 'rtsp://127.0.0.1:8554/demo_living', demoTheme: ['#10203a', '#1b3556', '客厅全景 · 2304×1296 · 20fps · 1.8 Mbps'] },
-        { stream_id: 'demo_door', name: '入户门广角', did: '10002', model: 'chuangmi.camera.ipc019', local_ip: '192.168.1.102', online: true, base_url: '', subtype: 'sd', codec: 'H.265', ptz: true, rtsp_url: 'rtsp://127.0.0.1:8554/demo_door', demoTheme: ['#1a2520', '#233b30', '玄关门口 · 640×360 · 15fps · 380 Kbps'] },
-        { stream_id: 'demo_study', name: '书房小白摄像机', did: '10003', model: 'chuangmi.camera.026c02', local_ip: '192.168.1.103', online: true, base_url: '', subtype: 'sd', codec: 'H.265', ptz: true, rtsp_url: 'rtsp://127.0.0.1:8554/demo_study', demoTheme: ['#231a2e', '#38254a', '书房监控 · 640×360 · 15fps · 340 Kbps'] },
-        { stream_id: 'demo_balcony', name: '阳台看护', did: '10004', model: 'chuangmi.camera.039a01', local_ip: '192.168.1.104', online: true, base_url: '', subtype: 'sd', codec: 'H.265', ptz: false, rtsp_url: 'rtsp://127.0.0.1:8554/demo_balcony', demoTheme: ['#241f14', '#3d3320', '南阳台 · 640×360 · 15fps · 410 Kbps'] },
+        { stream_id: 'demo_living', name: '客厅云台 2K Pro', did: '10001', model: 'chuangmi.camera.021a04', local_ip: '192.168.31.101', online: true, base_url: '', subtype: 'hd', codec: 'H.265', ptz: true, rtsp_url: 'rtsp://127.0.0.1:8554/demo_living', demoTheme: ['#10203a', '#1b3556', '客厅全景 · 2304×1296 · 20fps · 1.8 Mbps'] },
+        { stream_id: 'demo_door', name: '入户门广角', did: '10002', model: 'chuangmi.camera.ipc019', local_ip: '192.168.31.102', online: true, base_url: '', subtype: 'sd', codec: 'H.265', ptz: true, rtsp_url: 'rtsp://127.0.0.1:8554/demo_door', demoTheme: ['#1a2520', '#233b30', '玄关门口 · 640×360 · 15fps · 380 Kbps'] },
+        { stream_id: 'demo_study', name: '书房小白摄像机', did: '10003', model: 'chuangmi.camera.026c02', local_ip: '192.168.31.103', online: true, base_url: '', subtype: 'sd', codec: 'H.265', ptz: true, rtsp_url: 'rtsp://127.0.0.1:8554/demo_study', demoTheme: ['#231a2e', '#38254a', '书房监控 · 640×360 · 15fps · 340 Kbps'] },
+        { stream_id: 'demo_balcony', name: '阳台看护', did: '10004', model: 'chuangmi.camera.039a01', local_ip: '192.168.31.104', online: true, base_url: '', subtype: 'sd', codec: 'H.265', ptz: false, rtsp_url: 'rtsp://127.0.0.1:8554/demo_balcony', demoTheme: ['#241f14', '#3d3320', '南阳台 · 640×360 · 15fps · 410 Kbps'] },
       ];
       state.cameras.forEach(c => addStream(c.stream_id, true));
       renderStage();
@@ -996,6 +1157,7 @@
             </div>
             <div class="cam-meta">
               ${isPrimary ? '<span class="badge main">3/4 主屏</span>' : (playing ? '<span class="badge">监控中</span>' : '')}
+              ${cam.dual_lens ? `<span class="badge lens">${cam.channel === '2' || cam.lens_role === 'fixed' ? '固定镜头' : '云台镜头'}</span>` : ''}
               <span class="badge">${escapeHtml(cam.model || 'camera')}</span>
               <span class="badge">${escapeHtml(cam.codec || '')}</span>
             </div>
@@ -1044,7 +1206,8 @@
             <button class="tile-btn ${isRec ? 'rec-on' : ''}" id="rec_${safeSid}" data-sid="${safeSid}" onclick="toggleRecord(this.dataset.sid)">${isRec ? '⏹ 停止' : '⏺ 录像'}</button>
           </div>
           <div class="ctrl-group">
-            ${cam.ptz ? `<button class="tile-btn" data-sid="${safeSid}" onclick="togglePtzPad(this.dataset.sid)">🕹 云台</button>` : ''}
+            ${!String(cam.model || '').toLowerCase().includes('.cateye.') && !String(cam.model || '').toLowerCase().includes('doorbell') ? `<button class="tile-btn" data-sid="${safeSid}" onclick="openSdModal(this.dataset.sid)" title="查看 SD 卡时间轴与 1×/4×/16× 倍速回放">📼 回看</button>` : ''}
+            ${cam.ptz && cam.channel !== '2' && cam.lens_role !== 'fixed' ? `<button class="tile-btn" data-sid="${safeSid}" onclick="togglePtzPad(this.dataset.sid)">🕹 云台</button>` : ''}
             <button class="tile-btn" data-sid="${safeSid}" onclick="togglePower(this.dataset.sid, true)" title="唤醒">☀</button>
             <button class="tile-btn" data-sid="${safeSid}" onclick="togglePower(this.dataset.sid, false)" title="休眠">🌙</button>
             <button class="tile-btn" data-sid="${safeSid}" onclick="copyRtsp(this.dataset.sid)">RTSP</button>
@@ -1115,11 +1278,13 @@
         el.src = new URL(`api/ws?src=${encodeURIComponent(targetStreamId)}`, state.go2rtcUrl);
         host.appendChild(el);
       } else {
-        const iframe = document.createElement('iframe');
-        iframe.src = `${state.go2rtcUrl}/stream.html?src=${encodeURIComponent(targetStreamId)}&mode=${encodeURIComponent(modeStr)}`;
-        iframe.style.cssText = 'width:100%;height:100%;border:none;';
-        iframe.allow = 'autoplay; fullscreen';
-        host.appendChild(iframe);
+        const vid = document.createElement('video');
+        vid.src = new URL(`api/stream.mp4?src=${encodeURIComponent(targetStreamId)}`, state.go2rtcUrl).href;
+        vid.autoplay = true;
+        vid.muted = true;
+        vid.playsInline = true;
+        vid.controls = false;
+        host.appendChild(vid);
       }
 
       if (!state.hevcSupported && !state.ffmpegAvailable && !state._hevcWarned) {
@@ -1200,8 +1365,8 @@
       if (state.activeStreams.length === 0) {
         stage.innerHTML = `
           <div class="empty-state">
-            <h2>创米 / 米家 64 位多路监控台</h2>
-            <p>单页支持多路摄像头同屏监控，默认 <b>主画面 3/4 + 副画面 1/4</b> 智能分屏（可拖动分隔条调比例、双击副屏零延迟切主屏），内置一键截图落盘、FFmpeg/浏览器双模录像与本地媒体库。</p>
+            <h2>CamDeck 多路监控台</h2>
+            <p>单页支持多路摄像头同屏监控、双摄独立通道、SD 卡 <b>1× / 4× / 16×</b> 平滑倍速回放与标准 RTSP 转发（可直接接入 Home Assistant / Frigate / 群晖监控）。</p>
             <div class="row">
               <button class="primary" onclick="openLoginModal()">立即登录小米账号</button>
               <button onclick="location.href='/?demo=1'">先看演示界面</button>
@@ -1691,13 +1856,309 @@
       else toast(d.error || '电源控制失败');
     }
 
+    function buildPublicRtspUrl(streamId) {
+      const host = window.location.hostname || '127.0.0.1';
+      const port = state.rtspPort || 8554;
+      const auth = state.rtspAuthRequired ? '<用户名>:<密码>@' : '';
+      return `rtsp://${auth}${host}:${port}/${encodeURIComponent(streamId)}`;
+    }
+
+    function copyTextFallback(text, okMsg) {
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(() => toast(okMsg)).catch(() => prompt('复制内容:', text));
+      } else {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.cssText = 'position:fixed;opacity:0;left:-9999px;';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+          toast(okMsg);
+        } catch {
+          prompt('复制内容:', text);
+        }
+      }
+    }
+
     function copyRtsp(streamId) {
       const cam = state.cameras.find(c => c.stream_id === streamId);
       if (!cam) return;
-      navigator.clipboard.writeText(cam.rtsp_url).then(() => {
-        toast('已复制 RTSP 地址（可用 IINA / VLC / OBS 打开）');
-      }).catch(() => prompt('复制 RTSP 地址:', cam.rtsp_url));
+      const url = buildPublicRtspUrl(cam.stream_id);
+      copyTextFallback(url, '已复制 RTSP 地址（可用于 HA / Frigate / VLC / IINA）');
     }
+
+    function openRtspModal() {
+      const box = $('rtspList');
+      if (state.cameras.length === 0) {
+        box.innerHTML = '<div class="hint" style="text-align:center;padding:24px;">暂无已发现的摄像机，请先登录小米账号并刷新设备。</div>';
+      } else {
+        box.innerHTML = state.cameras.map(c => {
+          const url = buildPublicRtspUrl(c.stream_id);
+          const safeSid = escapeHtml(c.stream_id);
+          return `
+            <div class="rtsp-row">
+              <div style="min-width:130px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:600;" title="${escapeHtml(c.name)}">${escapeHtml(c.name)}</div>
+              <code>${escapeHtml(url)}</code>
+              <button class="tile-btn" data-sid="${safeSid}" onclick="copyRtsp(this.dataset.sid)">复制</button>
+            </div>
+          `;
+        }).join('');
+      }
+      $('rtspModal').classList.add('open');
+    }
+
+    function closeRtspModal() {
+      $('rtspModal').classList.remove('open');
+    }
+
+    function copyAllRtspYaml() {
+      if (state.cameras.length === 0) { toast('当前没有摄像机可导出'); return; }
+      const lines = ['streams:'];
+      state.cameras.forEach(c => {
+        lines.push(`  # ${c.name} (${c.model || 'camera'})`);
+        lines.push(`  ${c.stream_id}: ${buildPublicRtspUrl(c.stream_id)}`);
+      });
+      copyTextFallback(lines.join('\n'), '已复制全部摄像机 RTSP YAML 配置');
+    }
+
+    // SD Card Timeline & 1x / 4x / 16x Playback Modal
+    function fmtDayKey(ts) {
+      const d = new Date(ts * 1000);
+      const p = n => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+    }
+
+    function fmtClock(ts) {
+      if (!ts) return '--:--:--';
+      const d = new Date(ts * 1000);
+      const p = n => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+    }
+
+    function updateSdSpeedButtons() {
+      document.querySelectorAll('.sd-spd-btn').forEach(b => {
+        b.classList.toggle('active', Number(b.dataset.spd) === state.sd.speed);
+      });
+    }
+
+    async function openSdModal(streamId) {
+      if (IS_DEMO) { toast('演示模式暂不支持真实 SD 卡回看'); return; }
+      const cam = state.cameras.find(c => c.stream_id === streamId);
+      if (!cam) return;
+      clearInterval(state.sd.pollTimer);
+      state.sd = { streamId, segments: [], days: [], selectedDay: '', speed: 1, currentTs: 0, pollTimer: null };
+      $('sdModalTitle').textContent = `📼 ${cam.name} · SD 卡回看`;
+      $('sdVideoHost').innerHTML = '<div class="sd-overlay-msg" id="sdStageMsg">正在向摄像机读取 SD 卡录像时间轴…</div>';
+      $('sdDays').innerHTML = '';
+      $('sdClock').textContent = '--:--:--';
+      $('sdCursor').style.display = 'none';
+      $('sdTimelineBar').querySelectorAll('.sd-seg').forEach(el => el.remove());
+      updateSdSpeedButtons();
+      $('sdModal').classList.add('open');
+
+      try {
+        const r = await fetch(`/api/sd/timeline?stream_id=${encodeURIComponent(streamId)}`);
+        if (r.status === 401) { closeSdModal(); $('authGate').classList.add('open'); return; }
+        const d = await r.json();
+        if (!d.ok) {
+          $('sdStageMsg').textContent = '读取 SD 卡时间轴失败：' + (d.error || '设备未插卡或离线');
+          return;
+        }
+        const segs = (d.segments || []).filter(s => s && Number(s.start) > 1000000000);
+        if (segs.length === 0) {
+          $('sdStageMsg').textContent = '该摄像机 SD 卡暂无录像片段';
+          return;
+        }
+        state.sd.segments = segs;
+        const daySet = [];
+        segs.forEach(s => {
+          const dk = fmtDayKey(Number(s.start));
+          if (!daySet.includes(dk)) daySet.push(dk);
+        });
+        daySet.sort().reverse();
+        state.sd.days = daySet;
+        state.sd.selectedDay = daySet[0];
+        renderSdDays();
+        renderSdTimeline();
+        const latest = segs[segs.length - 1];
+        const startTs = Math.max(Number(latest.start), Number(latest.start) + Math.max(0, Number(latest.duration || 0) - 30));
+        await seekSdAt(startTs, 1);
+      } catch (e) {
+        const msg = $('sdStageMsg');
+        if (msg) msg.textContent = '读取时间轴失败：' + e.message;
+      }
+    }
+
+    function renderSdDays() {
+      const box = $('sdDays');
+      box.innerHTML = state.sd.days.slice(0, 14).map(dk =>
+        `<button class="tile-btn ${dk === state.sd.selectedDay ? 'active' : ''}" data-day="${escapeHtml(dk)}" onclick="selectSdDay(this.dataset.day)">${escapeHtml(dk.slice(5))}</button>`
+      ).join('');
+    }
+
+    function selectSdDay(dayKey) {
+      state.sd.selectedDay = dayKey;
+      renderSdDays();
+      renderSdTimeline();
+    }
+
+    function dayStartUnix(dayKey) {
+      const [y, m, d] = dayKey.split('-').map(Number);
+      return Math.floor(new Date(y, m - 1, d, 0, 0, 0).getTime() / 1000);
+    }
+
+    function renderSdTimeline() {
+      const bar = $('sdTimelineBar');
+      bar.querySelectorAll('.sd-seg').forEach(el => el.remove());
+      if (!state.sd.selectedDay) return;
+      const d0 = dayStartUnix(state.sd.selectedDay);
+      const d1 = d0 + 86400;
+      state.sd.segments.forEach(seg => {
+        const s0 = Number(seg.start);
+        const s1 = s0 + Math.max(1, Number(seg.duration || 60));
+        if (s1 <= d0 || s0 >= d1) return;
+        const left = Math.max(0, ((Math.max(s0, d0) - d0) / 86400) * 100);
+        const right = Math.min(100, ((Math.min(s1, d1) - d0) / 86400) * 100);
+        const el = document.createElement('div');
+        el.className = 'sd-seg';
+        el.style.left = left.toFixed(3) + '%';
+        el.style.width = Math.max(0.25, right - left).toFixed(3) + '%';
+        bar.appendChild(el);
+      });
+      updateSdCursor();
+    }
+
+    function updateSdCursor() {
+      const cur = $('sdCursor');
+      if (!state.sd.selectedDay || !state.sd.currentTs) { cur.style.display = 'none'; return; }
+      const d0 = dayStartUnix(state.sd.selectedDay);
+      const pct = ((state.sd.currentTs - d0) / 86400) * 100;
+      if (pct >= 0 && pct <= 100) {
+        cur.style.display = 'block';
+        cur.style.left = pct.toFixed(3) + '%';
+      } else {
+        cur.style.display = 'none';
+      }
+      $('sdClock').textContent = `${fmtClock(state.sd.currentTs)} (${state.sd.speed}×)`;
+    }
+
+    async function seekSdAt(ts, speed) {
+      if (!state.sd.streamId) return;
+      const spd = [1, 4, 16].includes(speed) ? speed : state.sd.speed;
+      state.sd.speed = spd;
+      state.sd.currentTs = Math.floor(ts);
+      updateSdSpeedButtons();
+      updateSdCursor();
+      clearInterval(state.sd.pollTimer);
+      const host = $('sdVideoHost');
+      host.innerHTML = `<div class="sd-overlay-msg" id="sdStageMsg">正在加载 ${fmtClock(state.sd.currentTs)} (${spd}×)…</div>`;
+
+      try {
+        const r = await fetch('/api/sd/play', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ stream_id: state.sd.streamId, timestamp: state.sd.currentTs, speed: spd }),
+        });
+        const d = await r.json();
+        if (!d.ok || !d.playback_stream) {
+          host.innerHTML = `<div class="sd-overlay-msg">加载回放失败：${escapeHtml(d.error || '未知错误')}</div>`;
+          return;
+        }
+        host.innerHTML = '';
+        if (customElements.get('video-stream')) {
+          const el = document.createElement('video-stream');
+          el.mode = 'mse,hls,mjpeg';
+          el.background = false;
+          el.pcConfig = { bundlePolicy: 'max-bundle', iceServers: [] };
+          el.CODECS = [
+            'avc1.640029', 'avc1.64002A', 'avc1.640033',
+            'hvc1.1.6.L153.B0', 'hvc1.1.6.L123.B0', 'hvc1.1.6.L93.B0',
+            'mp4a.40.2', 'mp4a.40.5', 'flac', 'opus',
+          ];
+          el.src = new URL(`api/ws?src=${encodeURIComponent(d.playback_stream)}`, state.go2rtcUrl);
+          host.appendChild(el);
+        } else {
+          const vid = document.createElement('video');
+          vid.src = new URL(`api/stream.mp4?src=${encodeURIComponent(d.playback_stream)}`, state.go2rtcUrl).href;
+          vid.autoplay = true;
+          vid.playsInline = true;
+          vid.controls = true;
+          host.appendChild(vid);
+        }
+
+        const sid = state.sd.streamId;
+        state.sd.pollTimer = setInterval(async () => {
+          if (!$('sdModal').classList.contains('open') || state.sd.streamId !== sid) {
+            clearInterval(state.sd.pollTimer);
+            return;
+          }
+          try {
+            const sr = await fetch(`/api/sd/status?stream_id=${encodeURIComponent(sid)}`);
+            const sd = await sr.json();
+            if (sd.active && sd.ts && Number(sd.ts) > 1000000000) {
+              state.sd.currentTs = Number(sd.ts);
+              updateSdCursor();
+            }
+          } catch {}
+        }, 1200);
+      } catch (e) {
+        host.innerHTML = `<div class="sd-overlay-msg">回放出错：${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    async function setSdSpeed(spd) {
+      if (!state.sd.streamId) return;
+      state.sd.speed = spd;
+      updateSdSpeedButtons();
+      if (state.sd.currentTs > 1000000000) {
+        await seekSdAt(state.sd.currentTs, spd);
+      }
+    }
+
+    async function closeSdModal() {
+      clearInterval(state.sd.pollTimer);
+      $('sdModal').classList.remove('open');
+      $('sdVideoHost').innerHTML = '';
+      const sid = state.sd.streamId;
+      state.sd.streamId = '';
+      if (sid) {
+        try {
+          await fetch('/api/sd/stop', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ stream_id: sid }),
+          });
+        } catch {}
+      }
+    }
+
+    $('sdTimelineWrap').addEventListener('click', ev => {
+      if (!state.sd.selectedDay || state.sd.segments.length === 0) return;
+      const rect = $('sdTimelineBar').getBoundingClientRect();
+      const ratio = Math.min(1, Math.max(0, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+      const d0 = dayStartUnix(state.sd.selectedDay);
+      let target = Math.floor(d0 + ratio * 86400);
+      // Snap to nearest recorded segment on that day if user clicked on a gap
+      const daySegs = state.sd.segments.filter(s => {
+        const s0 = Number(s.start);
+        const s1 = s0 + Math.max(1, Number(s.duration || 60));
+        return s1 > d0 && s0 < d0 + 86400;
+      });
+      if (daySegs.length > 0) {
+        const inside = daySegs.find(s => target >= Number(s.start) && target <= Number(s.start) + Number(s.duration || 60));
+        if (!inside) {
+          let best = daySegs[0], bestDist = Infinity;
+          daySegs.forEach(s => {
+            const dist = Math.abs(Number(s.start) - target);
+            if (dist < bestDist) { bestDist = dist; best = s; }
+          });
+          target = Number(best.start);
+        }
+      }
+      seekSdAt(target, state.sd.speed);
+    });
 
     // Toolbar & Drawer events
     document.querySelectorAll('.layout-btn').forEach(btn => {
@@ -1744,6 +2205,7 @@
     });
 
     $('toggleSidebarBtn').addEventListener('click', () => $('appRoot').classList.toggle('sidebar-hidden'));
+    $('openRtspBtn').addEventListener('click', openRtspModal);
     $('openMediaBtn').addEventListener('click', openMediaDrawer);
 
     $('snapAllBtn').addEventListener('click', async () => {
@@ -1772,7 +2234,7 @@
     document.addEventListener('keydown', e => {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
       if (e.key === 's' || e.key === 'S') $('appRoot').classList.toggle('sidebar-hidden');
-      if (e.key === 'Escape') { closeLightbox(); closeMediaDrawer(); }
+      if (e.key === 'Escape') { closeLightbox(); closeMediaDrawer(); closeSdModal(); closeRtspModal(); }
     });
 
     $('refreshBtn').addEventListener('click', loadCameras);
@@ -1915,7 +2377,56 @@
       }
     });
 
-    loadStatus();
+    $('logoutBtn').addEventListener('click', async (ev) => {
+      ev.preventDefault();
+      try { await fetch('/api/auth/logout', { method: 'POST' }); } catch {}
+      location.reload();
+    });
+
+    $('authLoginForm').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const msg = $('authMsg');
+      msg.className = 'msg';
+      const username = $('authUser').value.trim();
+      const password = $('authPass').value;
+      try {
+        const r = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ username, password }),
+        });
+        const d = await r.json();
+        if (r.ok && d.ok) {
+          $('authPass').value = '';
+          $('authGate').classList.remove('open');
+          await loadStatus();
+        } else {
+          msg.textContent = d.error || '认证失败';
+          msg.className = 'msg err';
+        }
+      } catch (e) {
+        msg.textContent = '请求失败: ' + e.message;
+        msg.className = 'msg err';
+      }
+    });
+
+    async function checkAuthAndBoot() {
+      try {
+        const r = await fetch('/api/auth/status');
+        const d = await r.json();
+        state.authEnabled = !!d.auth_enabled;
+        state.dockerMode = !!d.docker_mode;
+        if (d.username) $('authUser').value = d.username;
+        if (d.auth_enabled && !d.authenticated) {
+          $('authGate').classList.add('open');
+          setTimeout(() => $('authPass').focus(), 80);
+          return;
+        }
+      } catch {}
+      await loadStatus();
+    }
+
+    checkAuthAndBoot();
   </script>
 </body>
 </html>

@@ -1,0 +1,52 @@
+# CamDeck NAS Docker Compose 配置（支持 linux/amd64 & linux/arm64）
+# 适用：群晖 Synology / 飞牛 fnOS / 绿联 UGREEN / 极空间 ZSpace / 威联通 QNAP / Unraid / 软路由
+#
+# 快速启动：
+#   docker compose up -d
+# 启动后浏览器访问：
+#   http://<你的NAS局域网IP>:8787
+
+services:
+  camdeck:
+    image: ghcr.io/lovemelong1/camdeck:latest
+    # 如需本地自行编译镜像，可取消下面 build 注释：
+    # build:
+    #   context: .
+    #   args:
+    #     GOPROXY: https://goproxy.cn,direct
+    container_name: camdeck
+    restart: unless-stopped
+
+    # 推荐 host 网络模式：局域网摄像机可低延迟直连，且 WebRTC UDP 无需额外配置 NAT 候选地址。
+    # 若你的 NAS 环境不支持 host 模式，请注释掉下面一行，并取消下方 ports 的注释。
+    network_mode: host
+    # ports:
+    #   - "8787:8787"       # Web 监控台与同源流媒体代理（只需映射此端口即可看画面）
+    #   - "8554:8554"       # 标准 RTSP 输出（供 Home Assistant / Frigate / 群晖监控接入）
+    #   - "8555:8555/tcp"   # WebRTC TCP（可选）
+    #   - "8555:8555/udp"   # WebRTC UDP（可选）
+
+    volumes:
+      # 持久化保存小米登录凭据、配置、截图（/data/snapshots）与录像（/data/recordings）
+      - ./data:/data
+
+    environment:
+      TZ: Asia/Shanghai
+      CAMDECK_PORT: "8787"
+      CAMDECK_RTSP_PORT: "8554"
+      CAMDECK_WEBRTC_PORT: "8555"
+
+      # 【强烈建议】开启 Web 登录密码（设置后需先输入密码才能打开监控台与拉取 Web 流）
+      # CAMDECK_USER: "admin"
+      # CAMDECK_PASSWORD: "change-me-to-a-strong-password"
+
+      # 【可选】为 RTSP 输出端口（8554）开启账号密码认证（防止局域网未授权拉流）
+      # CAMDECK_RTSP_USER: "camdeck"
+      # CAMDECK_RTSP_PASSWORD: "change-me-rtsp-password"
+
+      # 【可选】通过域名反向代理（如 Nginx / 群晖反代 / Lucky / Cloudflare Tunnel）访问时，
+      # 填写允许访问的域名（多个用逗号分隔），防止 DNS Rebinding 攻击：
+      # CAMDECK_ALLOWED_HOSTS: "cam.example.com,nas.home.arpa"
+
+      # 【可选】桥接（bridge）模式下如使用 WebRTC，填写 NAS 局域网 IP:8555：
+      # CAMDECK_WEBRTC_CANDIDATES: "192.168.1.100:8555"

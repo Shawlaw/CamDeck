@@ -81,6 +81,7 @@
       - **多路同屏**：CPU 均值 **1.05%**（峰值 1.77%） vs **13.70%**（峰值 15.50%，约低 **92%**）；GPU 任务管理器口径 **12.07%**（峰值 17.49%） vs **17.90%**（峰值 22.97%，约低 **33%**）；物理工作集 **448 MB** vs **450 MB**（基本持平）
     - 可运行仓库内的 `tools/bench_win_compare.bat` 在自己机器上复测。
   - **macOS (Apple Silicon)**：提供独立 `.dmg`（无需 Python 或 Homebrew）；实测在 Apple M1 上单开 1 路 H.265 实时监控（15 秒采样）时，CamDeck 整套进程内存约 **286 MB**（对比 Mac 运行米家 App 约 **689 MB**，少约 58%），系统能耗指标 **13.6 vs 16.8**。
+  - **NAS / Docker（`linux/amd64` & `linux/arm64`）**：支持群晖、飞牛、绿联、极空间、威联通与 Unraid 一键部署；单端口同源反代看多路实时画面与 SD 卡 `1× / 4× / 16×` 倍速回放，开机自动预注册标准 RTSP 流供 Home Assistant / Frigate / NVR 接入，内置 Web 密码鉴权与 FFmpeg 无损录像（详见 [NAS / Docker 部署指南](docs/nas_docker_guide.md)）。
   - **iOS / iPadOS 原生端（`ios_native/`）**：支持原生音频开关、智能画质按需切换、低发热节能优化、无缝全屏切换以及 iPad 横屏防遮挡停靠布局（源码附于仓库，供 Xcode 自行编译）。
 
 ---
@@ -94,6 +95,7 @@
 | **Windows 10 / 11 (64 位 x64)** | `CamDeck-0.4.4-Win10-x64-Setup.exe`<br>`CamDeck-0.4.4-Win10-x64-Portable.zip` | 64 位推荐，Qt6 + 64 位硬解；便携版解压后直接双击 `CamDeck.exe` 即可运行（内置老显卡/无 Vulkan 兜底库） |
 | **Windows 10 / 11 (32 位 x86)** | `CamDeck-0.4.4-Win10-x86-Setup.exe`<br>`CamDeck-0.4.4-Win10-x86-Portable.zip` | 适配 32 位 Windows 10 / 11 电脑（Qt5 + 32 位硬解，便携版解压双击 `CamDeck.exe` 即用） |
 | **macOS 15+ (Apple Silicon)** | `CamDeck-0.4.4-macOS-arm64.dmg` | Apple Silicon 独立版（支持 macOS 15 Sequoia 及以上全系系统；更早系统可从源码运行） |
+| **NAS / Docker (`amd64` & `arm64`)** | `ghcr.io/lovemelong1/camdeck:latest`<br>[`docker-compose.yml`](docker-compose.yml) | 群晖 / 飞牛 / 绿联 / 极空间 / 威联通 / Unraid 多架构镜像，含 Web 监控台、SD 回放与 RTSP 转发（[部署指南](docs/nas_docker_guide.md)） |
 
 ### Windows 首次运行提示
 免费开源版未购买商业代码签名证书，首次运行 `Setup.exe` 时若 Windows Defender SmartScreen 弹出「Windows 已保护你的电脑」，点击 **「更多信息」→「仍要运行」** 即可（也可先核对 Release 里的 `SHA256SUMS.txt` 校验值或直接自行从源码编译）。

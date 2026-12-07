@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 import atexit
 import base64
+import hashlib
+import hmac
 import ipaddress
 import json
 import mimetypes
@@ -22,6 +24,7 @@ import os
 import platform
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -37,6 +40,7 @@ import webbrowser
 import zipfile
 import http.client
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import queue
@@ -50,7 +54,7 @@ from micloud import MiCloudClient, QRLoginSession
 
 
 def _resolve_data_dir() -> Path:
-    env_dir = os.environ.get("IMICAMERA_DATA_DIR", "").strip()
+    env_dir = (os.environ.get("CAMDECK_DATA_DIR") or os.environ.get("IMICAMERA_DATA_DIR") or "").strip()
     if env_dir:
         p = Path(os.path.expanduser(env_dir)).resolve()
         p.mkdir(parents=True, exist_ok=True)
@@ -91,10 +95,50 @@ LOG_DIR = DATA_DIR / "logs"
 
 HTTPD_SERVER: Optional[ThreadingHTTPServer] = None
 
+SERVER_VERSION = "0.4.4"
 GO2RTC_PORT = 1984
 GO2RTC_RTSP_PORT = 8554
 GO2RTC_WEBRTC_PORT = 8555
 APP_PORT = 8787
+
+
+def _is_docker_mode() -> bool:
+    return os.environ.get("CAMDECK_DOCKER", "").strip().lower() in ("1", "true", "yes")
+
+
+def _env_port(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        if 1 <= val <= 65535:
+            return val
+    except ValueError:
+        pass
+    return default
+
+
+def _rtsp_credentials() -> Tuple[str, str]:
+    user = os.environ.get("CAMDECK_RTSP_USER", "").strip()
+    pw = os.environ.get("CAMDECK_RTSP_PASSWORD", "").strip()
+    if user and pw:
+        return user, pw
+    return "", ""
+
+
+def _webrtc_candidates() -> List[str]:
+    raw = os.environ.get("CAMDECK_WEBRTC_CANDIDATES", "").strip()
+    if not raw:
+        return []
+    return [c.strip() for c in raw.split(",") if c.strip()]
+
+
+def _allowed_hosts_from_env() -> List[str]:
+    raw = os.environ.get("CAMDECK_ALLOWED_HOSTS", "").strip()
+    if not raw:
+        return []
+    return [h.strip().lower().rstrip(".") for h in raw.split(",") if h.strip()]
 
 GO2RTC_DOWNLOADS = {
     ("Darwin", "arm64"): ("go2rtc", "https://github.com/AlexxIT/go2rtc/releases/latest/download/go2rtc_mac_arm64.zip"),
@@ -420,16 +464,29 @@ def write_go2rtc_yaml(accounts: Dict[str, str], bind_host: str = "127.0.0.1") ->
     # Always keep go2rtc HTTP API on loopback with no wildcard CORS so account passTokens
     # and engine control endpoints are never exposed to LAN peers or cross-origin browsers.
     webrtc_listen = f"{bind_host}:{GO2RTC_WEBRTC_PORT}" if bind_host and bind_host != "0.0.0.0" else f":{GO2RTC_WEBRTC_PORT}"
+    rtsp_user, rtsp_pass = _rtsp_credentials()
+    candidates = _webrtc_candidates()
     lines = [
         "api:",
         f'  listen: "127.0.0.1:{GO2RTC_PORT}"',
         "rtsp:",
         f'  listen: "{bind_host}:{GO2RTC_RTSP_PORT}"',
+    ]
+    if rtsp_user and rtsp_pass:
+        lines.append(f"  username: {_yaml_quote(rtsp_user)}")
+        lines.append(f"  password: {_yaml_quote(rtsp_pass)}")
+    lines.extend([
         "webrtc:",
         f'  listen: "{webrtc_listen}"',
+    ])
+    if candidates:
+        lines.append("  candidates:")
+        for cand in candidates:
+            lines.append(f"    - {_yaml_quote(cand)}")
+    lines.extend([
         "log:",
         "  level: info",
-    ]
+    ])
     if accounts:
         lines.append("xiaomi:")
         for uid, token in accounts.items():
@@ -870,7 +927,12 @@ class RecordingManager:
             ts = time.strftime("%Y%m%d_%H%M%S")
             prefix = sanitize_stream_name(camera_name or stream_name, "cam")
             out_file = unique_media_path(rec_dir, f"{prefix}_{ts}", ".mp4")
-            rtsp_url = f"rtsp://127.0.0.1:{GO2RTC_RTSP_PORT}/{urllib.parse.quote(stream_name)}"
+            rtsp_user, rtsp_pass = _rtsp_credentials()
+            if rtsp_user and rtsp_pass:
+                auth_part = f"{urllib.parse.quote(rtsp_user, safe='')}:{urllib.parse.quote(rtsp_pass, safe='')}@"
+            else:
+                auth_part = ""
+            rtsp_url = f"rtsp://{auth_part}127.0.0.1:{GO2RTC_RTSP_PORT}/{urllib.parse.quote(stream_name)}"
             cmd = [
                 self.ffmpeg,
                 "-y",
@@ -1104,6 +1166,274 @@ RECORDER = RecordingManager()
 QR_SESSIONS: Dict[str, QRLoginSession] = {}
 
 
+class WebAuthManager:
+    """Optional HMAC-SHA256 cookie & Basic auth guard enabled whenever CAMDECK_PASSWORD is set."""
+
+    COOKIE_NAME = "camdeck_session"
+    SESSION_TTL_SEC = 30 * 24 * 3600
+    MAX_FAILURES = 10
+    WINDOW_SEC = 60.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._secret: Optional[bytes] = None
+        self._failures: Dict[str, List[float]] = {}
+
+    @property
+    def enabled(self) -> bool:
+        return bool(os.environ.get("CAMDECK_PASSWORD", ""))
+
+    @property
+    def username(self) -> str:
+        return (os.environ.get("CAMDECK_USER") or "admin").strip() or "admin"
+
+    @property
+    def password(self) -> str:
+        return os.environ.get("CAMDECK_PASSWORD", "")
+
+    def _get_secret(self) -> bytes:
+        with self._lock:
+            if self._secret is not None:
+                return self._secret
+            sec_path = DATA_DIR / ".session_secret"
+            try:
+                if sec_path.exists():
+                    raw = sec_path.read_text(encoding="utf-8").strip()
+                    if len(raw) >= 32:
+                        self._secret = raw.encode("utf-8")
+                        return self._secret
+            except Exception:
+                pass
+            tok = secrets.token_hex(32)
+            try:
+                _write_private_atomic(sec_path, tok + "\n")
+            except Exception:
+                pass
+            self._secret = tok.encode("utf-8")
+            return self._secret
+
+    def _pw_digest(self) -> str:
+        return hashlib.sha256(f"{self.username}:{self.password}".encode("utf-8")).hexdigest()[:16]
+
+    def _sign(self, exp: int) -> str:
+        msg = f"v1:{self.username}:{exp}:{self._pw_digest()}".encode("utf-8")
+        return hmac.new(self._get_secret(), msg, hashlib.sha256).hexdigest()
+
+    def issue_token(self) -> str:
+        exp = int(time.time()) + self.SESSION_TTL_SEC
+        return f"v1.{exp}.{self._sign(exp)}"
+
+    def verify_token(self, token: str) -> bool:
+        if not self.enabled:
+            return True
+        if not token or token.count(".") != 2:
+            return False
+        ver, exp_s, sig = token.split(".", 2)
+        if ver != "v1":
+            return False
+        try:
+            exp = int(exp_s)
+        except ValueError:
+            return False
+        if exp < int(time.time()):
+            return False
+        expected = self._sign(exp)
+        return hmac.compare_digest(sig, expected)
+
+    def verify_credentials(self, user: str, pw: str) -> bool:
+        if not self.enabled:
+            return True
+        u_ok = hmac.compare_digest((user or "").strip(), self.username)
+        p_ok = hmac.compare_digest(pw or "", self.password)
+        return u_ok and p_ok
+
+    def is_rate_limited(self, client_ip: str) -> bool:
+        now = time.time()
+        with self._lock:
+            arr = [t for t in self._failures.get(client_ip, []) if now - t < self.WINDOW_SEC]
+            self._failures[client_ip] = arr
+            return len(arr) >= self.MAX_FAILURES
+
+    def record_failure(self, client_ip: str) -> None:
+        now = time.time()
+        with self._lock:
+            arr = [t for t in self._failures.get(client_ip, []) if now - t < self.WINDOW_SEC]
+            arr.append(now)
+            self._failures[client_ip] = arr
+
+    def clear_failures(self, client_ip: str) -> None:
+        with self._lock:
+            self._failures.pop(client_ip, None)
+
+    def check_headers(self, headers: Any) -> bool:
+        if not self.enabled:
+            return True
+        cookie_hdr = headers.get("Cookie") or ""
+        if cookie_hdr:
+            try:
+                ck = SimpleCookie()
+                ck.load(cookie_hdr)
+                m = ck.get(self.COOKIE_NAME)
+                if m is not None and self.verify_token(m.value):
+                    return True
+            except Exception:
+                pass
+        auth_hdr = (headers.get("Authorization") or "").strip()
+        if auth_hdr.lower().startswith("basic "):
+            try:
+                dec = base64.b64decode(auth_hdr[6:].strip()).decode("utf-8", errors="strict")
+                if ":" in dec:
+                    u, p = dec.split(":", 1)
+                    if self.verify_credentials(u, p):
+                        return True
+            except Exception:
+                pass
+        return False
+
+
+WEB_AUTH = WebAuthManager()
+_CAMERA_REGISTRY_LOCK = threading.Lock()
+_CAMERA_REGISTRY: Dict[str, Dict[str, Any]] = {}
+_SD_ACTIVE_STREAMS: Dict[str, str] = {}
+_SD_SEEK_GEN: Dict[str, int] = {}
+
+
+def _discover_and_register_cameras(uid: str, region: str) -> Tuple[List[Dict[str, Any]], str]:
+    """Fetch camera list from go2rtc + MiCloud, expand dual-lens channels, and register streams."""
+    cfg = sync_yaml_tokens_to_config()
+    g_qs = urllib.parse.urlencode({"id": uid, "region": region})
+    code, body, _ = GO2RTC.api_request(f"/api/xiaomi?{g_qs}", timeout=25)
+    sources: List[Dict[str, Any]] = []
+    go2rtc_err = ""
+    if code == 200:
+        try:
+            parsed_go = json.loads(body.decode("utf-8"))
+            sources = parsed_go.get("sources") or []
+        except Exception as e:
+            go2rtc_err = str(e)
+    else:
+        go2rtc_err = body.decode("utf-8", errors="replace")
+
+    cloud_by_did: Dict[str, Dict[str, Any]] = {}
+    cloud_client = get_micloud_client(uid)
+    if cloud_client:
+        try:
+            for dev in cloud_client.get_devices(region):
+                did = str(dev.get("did", ""))
+                if did:
+                    cloud_by_did[did] = dev
+        except Exception:
+            pass
+
+    cameras: List[Dict[str, Any]] = []
+    seen_dids = set()
+
+    for idx, src in enumerate(sources):
+        url = src.get("url", "")
+        name = src.get("name") or f"Camera {idx + 1}"
+        u_parsed = urllib.parse.urlparse(url)
+        u_qs = urllib.parse.parse_qs(u_parsed.query)
+        did = (u_qs.get("did") or [""])[0]
+        model = (u_qs.get("model") or [""])[0]
+        local_ip = u_parsed.hostname or ""
+        if did:
+            seen_dids.add(did)
+
+        cdev = cloud_by_did.get(did, {})
+        profile = DEVICE_PROFILES.get(model, {})
+        stream_id = f"cam_{did}" if did else f"cam_{idx + 1}"
+
+        hd_url = url if "subtype=" in url else (url + ("&" if "?" in url else "?") + "subtype=hd")
+        register_go2rtc_stream(stream_id, hd_url, replace=True)
+
+        prof_codec = profile.get("video_encoding", {}).get("codec")
+        codec_label = "H.265" if prof_codec == 1 else ("H.264" if prof_codec == 0 else "H.265/H.264")
+        cameras.append({
+            "stream_id": stream_id,
+            "name": cdev.get("name") or name,
+            "did": did,
+            "model": model or cdev.get("model", ""),
+            "local_ip": local_ip or cdev.get("localip", ""),
+            "online": cdev.get("isOnline", True),
+            "base_url": url,
+            "current_url": hd_url,
+            "subtype": "hd",
+            "codec": codec_label,
+            "ptz": bool(profile.get("ptz_direction", 1)),
+            "has_cloud_control": bool(cloud_client and cloud_client.service_token and cloud_client.ssecurity),
+            "rtsp_url": f"rtsp://127.0.0.1:{GO2RTC_RTSP_PORT}/{stream_id}",
+        })
+
+    for did, cdev in cloud_by_did.items():
+        if did in seen_dids:
+            continue
+        model = str(cdev.get("model", ""))
+        if "camera" not in model.lower() and "ipc" not in model.lower():
+            continue
+        local_ip = cdev.get("localip", "")
+        url = f"xiaomi://{uid}:{region}@{local_ip}?did={did}&model={model}"
+        stream_id = f"cam_{did}"
+        hd_url = url + "&subtype=hd"
+        register_go2rtc_stream(stream_id, hd_url, replace=True)
+        profile = DEVICE_PROFILES.get(model, {})
+        prof_codec = profile.get("video_encoding", {}).get("codec")
+        codec_label = "H.265" if prof_codec == 1 else ("H.264" if prof_codec == 0 else "H.265/H.264")
+        cameras.append({
+            "stream_id": stream_id,
+            "name": cdev.get("name") or model,
+            "did": did,
+            "model": model,
+            "local_ip": local_ip,
+            "online": cdev.get("isOnline", False),
+            "base_url": url,
+            "current_url": hd_url,
+            "subtype": "hd",
+            "codec": codec_label,
+            "ptz": bool(profile.get("ptz_direction", 1)),
+            "has_cloud_control": True,
+            "rtsp_url": f"rtsp://127.0.0.1:{GO2RTC_RTSP_PORT}/{stream_id}",
+        })
+
+    cam_meta = cfg.get("camera_meta") if isinstance(cfg.get("camera_meta"), dict) else {}
+    cameras = expand_dual_lens_cameras(cameras, cam_meta)
+    for cam in cameras:
+        if cam.get("channel") == "2" and cam.get("current_url"):
+            register_go2rtc_stream(cam["stream_id"], cam["current_url"], replace=True)
+
+    with _CAMERA_REGISTRY_LOCK:
+        for cam in cameras:
+            sid = str(cam.get("stream_id") or "")
+            if sid:
+                _CAMERA_REGISTRY[sid] = dict(cam)
+
+    return cameras, go2rtc_err
+
+
+def _bootstrap_registered_streams() -> None:
+    """Auto-register saved accounts' cameras in go2rtc on NAS boot so HA/Frigate/NVR RTSP works headless."""
+    try:
+        cfg = sync_yaml_tokens_to_config()
+        region = cfg.get("region", "cn")
+        try:
+            region = MiCloudClient._normalize_region(region)
+        except Exception:
+            region = "cn"
+        uids = sorted(set(cfg.get("accounts", {}).keys()) | set(parse_go2rtc_xiaomi_yaml().keys()))
+        if not uids:
+            return
+        total = 0
+        for uid in uids:
+            try:
+                cams, _ = _discover_and_register_cameras(uid, region)
+                total += len(cams)
+            except Exception as exc:
+                print(f"[nas] Auto-register failed for account {uid}: {exc}")
+        if total > 0:
+            print(f"[nas] Auto-registered {total} RTSP stream(s) on boot (port {GO2RTC_RTSP_PORT}).")
+    except Exception as exc:
+        print(f"[nas] Stream bootstrap skipped: {exc}")
+
+
 def sync_yaml_tokens_to_config() -> Dict[str, Any]:
     with _CONFIG_LOCK:
         cfg = load_config()
@@ -1218,12 +1548,15 @@ class AppHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         pass
 
-    def _send_json(self, obj: Any, status: int = 200) -> None:
+    def _send_json(self, obj: Any, status: int = 200, extra_headers: Optional[Dict[str, str]] = None) -> None:
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
@@ -1315,7 +1648,10 @@ class AppHandler(BaseHTTPRequestHandler):
                 remaining -= len(chunk)
 
     _MAX_JSON_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB (enough for base64 4K JPEG snapshots, blocks OOM)
-    _STREAM_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+    _STREAM_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,80}$")
+    _HLS_FILE_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,128}$")
+    _PUBLIC_GET_PATHS = frozenset({"/", "/index.html", "/api/health", "/api/auth/status"})
+    _PUBLIC_POST_PATHS = frozenset({"/api/auth/login", "/api/auth/logout"})
 
     class _BadJSONError(ValueError):
         pass
@@ -1369,6 +1705,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 return True
         if not self._is_wildcard_bind():
             return False
+        env_allowed = _allowed_hosts_from_env()
+        if "*" in env_allowed or h in env_allowed:
+            return True
         try:
             ipaddress.ip_address(h)
             return True
@@ -1404,9 +1743,246 @@ class AppHandler(BaseHTTPRequestHandler):
         if not self._is_allowed_hostname(hostname):
             return False
         req_port = parsed.port
-        if req_port is not None and srv_port is not None and req_port != srv_port:
-            return False
+        # On wildcard NAS/Docker binds (0.0.0.0 / ::), allow Docker port remapping (-p 18787:8787)
+        # and HTTPS reverse proxies (443/80), while keeping strict loopback port checks for desktop.
+        if not self._is_wildcard_bind():
+            if req_port is not None and srv_port is not None and req_port != srv_port:
+                return False
         return True
+
+    def _normalized_host_pair(self, raw_netloc: str, default_scheme: str = "http") -> Tuple[str, int]:
+        parsed = urllib.parse.urlparse(f"{default_scheme}://{raw_netloc}")
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port if parsed.port is not None else (443 if default_scheme == "https" else 80)
+        return host, port
+
+    def _client_ip(self) -> str:
+        if self.client_address and len(self.client_address) >= 1:
+            return str(self.client_address[0] or "")
+        return ""
+
+    def _is_https_request(self) -> bool:
+        xfp = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
+        return xfp == "https"
+
+    def _require_auth(self) -> bool:
+        if WEB_AUTH.check_headers(self.headers):
+            return True
+        self._send_json({"error": "authentication required", "auth_required": True}, 401)
+        return False
+
+    def _handle_go2rtc_proxy(self, path: str, qs: Dict[str, List[str]]) -> None:
+        """Same-origin reverse proxy exposing ONLY safe media playback endpoints of loopback go2rtc."""
+        sub = path[len("/go2rtc"):]
+        if sub in ("/video-stream.js", "/video-rtc.js"):
+            self._proxy_go2rtc_http(sub, stream_mode=False)
+            return
+
+        if sub == "/api/ws":
+            if not self._is_trusted_post_origin():
+                self._send_json({"error": "forbidden websocket origin"}, 403)
+                return
+            src = (qs.get("src") or [""])[0].strip()
+            if not src or not self._STREAM_ID_RE.fullmatch(src):
+                self._send_json({"error": "invalid stream src"}, 400)
+                return
+            up_qs = urllib.parse.urlencode({"src": src})
+            self._proxy_go2rtc_ws(f"/api/ws?{up_qs}")
+            return
+
+        if sub in ("/api/stream.mp4", "/api/stream.m3u8", "/api/stream.mjpeg", "/api/frame.jpeg"):
+            src = (qs.get("src") or [""])[0].strip()
+            if not src or not self._STREAM_ID_RE.fullmatch(src):
+                self._send_json({"error": "invalid stream src"}, 400)
+                return
+            fwd_params: Dict[str, str] = {"src": src}
+            for k in ("mp4", "video", "audio"):
+                if k in qs and qs[k]:
+                    fwd_params[k] = qs[k][0]
+            up_path = f"{sub}?{urllib.parse.urlencode(fwd_params)}"
+            self._proxy_go2rtc_http(up_path, stream_mode=(sub in ("/api/stream.mp4", "/api/stream.mjpeg")))
+            return
+
+        if sub.startswith("/api/hls/"):
+            fname = sub[len("/api/hls/"):]
+            if not fname or "/" in fname or not self._HLS_FILE_RE.fullmatch(fname):
+                self._send_json({"error": "invalid hls path"}, 400)
+                return
+            fwd_params = {}
+            if "src" in qs and qs["src"]:
+                src = qs["src"][0].strip()
+                if not self._STREAM_ID_RE.fullmatch(src):
+                    self._send_json({"error": "invalid stream src"}, 400)
+                    return
+                fwd_params["src"] = src
+            for k in ("id", "n", "mp4"):
+                if k in qs and qs[k] and self._HLS_FILE_RE.fullmatch(qs[k][0]):
+                    fwd_params[k] = qs[k][0]
+            up_path = f"/api/hls/{fname}" + (f"?{urllib.parse.urlencode(fwd_params)}" if fwd_params else "")
+            self._proxy_go2rtc_http(up_path, stream_mode=False)
+            return
+
+        self._send_json({"error": "forbidden go2rtc endpoint"}, 403)
+
+    def _proxy_go2rtc_http(self, upstream_path: str, stream_mode: bool = False) -> None:
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", GO2RTC_PORT, timeout=20.0)
+            req_headers = {
+                "Host": f"127.0.0.1:{GO2RTC_PORT}",
+                "Connection": "close",
+            }
+            conn.request("GET", upstream_path, headers=req_headers)
+            resp = conn.getresponse()
+            ctype = resp.getheader("Content-Type") or "application/octet-stream"
+            if not stream_mode:
+                data = resp.read()
+                extra = {"Cache-Control": "no-store"}
+                if upstream_path.endswith(".js"):
+                    extra = {"Cache-Control": "public, max-age=300"}
+                self._send_bytes(data, ctype, status=int(resp.status), extra_headers=extra)
+                return
+            self.close_connection = True
+            self.send_response(int(resp.status))
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    break
+        except Exception as exc:
+            try:
+                self._send_json({"error": f"go2rtc proxy error: {exc}"}, 502)
+            except Exception:
+                pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _proxy_go2rtc_ws(self, upstream_path: str) -> None:
+        """Transparent RFC 6455 WebSocket TCP tunnel to loopback go2rtc."""
+        up_sock: Optional[socket.socket] = None
+        try:
+            up_sock = socket.create_connection(("127.0.0.1", GO2RTC_PORT), timeout=10.0)
+            hdr_lines = [
+                f"GET {upstream_path} HTTP/1.1",
+                f"Host: 127.0.0.1:{GO2RTC_PORT}",
+                "Connection: Upgrade",
+                "Upgrade: websocket",
+            ]
+            for hk in (
+                "Sec-WebSocket-Key",
+                "Sec-WebSocket-Version",
+                "Sec-WebSocket-Protocol",
+                "Sec-WebSocket-Extensions",
+            ):
+                hv = self.headers.get(hk)
+                if hv:
+                    hdr_lines.append(f"{hk}: {hv}")
+            hdr_lines.append("")
+            hdr_lines.append("")
+            up_sock.sendall("\r\n".join(hdr_lines).encode("latin-1"))
+
+            resp_buf = bytearray()
+            while b"\r\n\r\n" not in resp_buf:
+                chunk = up_sock.recv(8192)
+                if not chunk:
+                    break
+                resp_buf.extend(chunk)
+                if len(resp_buf) > 32768:
+                    break
+
+            sep = resp_buf.find(b"\r\n\r\n")
+            if sep < 0:
+                self._send_json({"error": "upstream websocket handshake failed"}, 502)
+                return
+
+            head_bytes = bytes(resp_buf[: sep + 4])
+            tail_bytes = bytes(resp_buf[sep + 4 :])
+            self.close_connection = True
+            self.connection.sendall(head_bytes)
+            if tail_bytes:
+                self.connection.sendall(tail_bytes)
+
+            status_line = head_bytes.split(b"\r\n", 1)[0].decode("latin-1", errors="ignore")
+            if " 101 " not in status_line:
+                return
+
+            # Forward any bytes already buffered in self.rfile before pumping raw sockets.
+            if hasattr(self.rfile, "peek"):
+                try:
+                    pre = self.rfile.peek(1)
+                    if pre:
+                        raw_pre = self.rfile.read1(65536) if hasattr(self.rfile, "read1") else b""
+                        if raw_pre:
+                            up_sock.sendall(raw_pre)
+                except Exception:
+                    pass
+
+            client_sock = self.connection
+            client_sock.setblocking(False)
+            up_sock.setblocking(False)
+            socks = [client_sock, up_sock]
+            while True:
+                readable, _, exceptional = select.select(socks, [], socks, 300.0)
+                if exceptional or not readable:
+                    break
+                closed = False
+                for s in readable:
+                    dst = up_sock if s is client_sock else client_sock
+                    try:
+                        data = s.recv(65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        closed = True
+                        break
+                    if not data:
+                        closed = True
+                        break
+                    view = memoryview(data)
+                    sent_total = 0
+                    while sent_total < len(data):
+                        try:
+                            n = dst.send(view[sent_total:])
+                            if n <= 0:
+                                closed = True
+                                break
+                            sent_total += n
+                        except BlockingIOError:
+                            _, writable, exc2 = select.select([], [dst], [dst], 10.0)
+                            if exc2 or not writable:
+                                closed = True
+                                break
+                        except OSError:
+                            closed = True
+                            break
+                    if closed:
+                        break
+                if closed:
+                    break
+        except Exception:
+            try:
+                if not self.close_connection:
+                    self._send_json({"error": "go2rtc websocket proxy unavailable"}, 502)
+            except Exception:
+                pass
+        finally:
+            if up_sock is not None:
+                try:
+                    up_sock.close()
+                except Exception:
+                    pass
 
     def do_GET(self) -> None:
         if not self._is_trusted_host():
@@ -1416,9 +1992,36 @@ class AppHandler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
+        if path == "/api/health":
+            ready = GO2RTC.is_ready()
+            self._send_json(
+                {"ok": ready, "go2rtc_ready": ready, "version": SERVER_VERSION},
+                status=200 if ready else 503,
+            )
+            return
+
+        if path == "/api/auth/status":
+            self._send_json({
+                "ok": True,
+                "auth_enabled": WEB_AUTH.enabled,
+                "authenticated": WEB_AUTH.check_headers(self.headers),
+                "username": WEB_AUTH.username if WEB_AUTH.enabled else "",
+                "docker_mode": _is_docker_mode(),
+                "version": SERVER_VERSION,
+            })
+            return
+
         if path == "/" or path == "/index.html":
             html = (STATIC_DIR / "index.html").read_bytes()
             self._send_bytes(html, "text/html; charset=utf-8")
+            return
+
+        if path not in self._PUBLIC_GET_PATHS:
+            if not self._require_auth():
+                return
+
+        if path.startswith("/go2rtc/"):
+            self._handle_go2rtc_proxy(path, qs)
             return
 
         if path == "/api/status":
@@ -1432,12 +2035,19 @@ class AppHandler(BaseHTTPRequestHandler):
                     pass
             all_uids = sorted(set(go_uids) | set(cfg.get("accounts", {}).keys()))
             snap_dir, rec_dir, custom = get_media_dirs()
+            rtsp_user, rtsp_pass = _rtsp_credentials()
             self._send_json({
                 "ok": True,
+                "version": SERVER_VERSION,
+                "docker_mode": _is_docker_mode(),
+                "auth_enabled": WEB_AUTH.enabled,
                 "platform": platform.system(),
                 "arch": platform.machine(),
                 "go2rtc_ready": GO2RTC.is_ready(),
                 "go2rtc_url": f"http://127.0.0.1:{GO2RTC_PORT}",
+                "go2rtc_proxy_url": "/go2rtc",
+                "rtsp_port": GO2RTC_RTSP_PORT,
+                "rtsp_auth_required": bool(rtsp_user and rtsp_pass),
                 "rtsp_base": f"rtsp://127.0.0.1:{GO2RTC_RTSP_PORT}",
                 "accounts": all_uids,
                 "region": cfg.get("region", "cn"),
@@ -1541,106 +2151,7 @@ class AppHandler(BaseHTTPRequestHandler):
             cfg = sync_yaml_tokens_to_config()
             cfg["region"] = region
             save_config(cfg)
-
-            g_qs = urllib.parse.urlencode({"id": uid, "region": region})
-            code, body, _ = GO2RTC.api_request(f"/api/xiaomi?{g_qs}", timeout=25)
-            sources: List[Dict[str, Any]] = []
-            go2rtc_err = ""
-            if code == 200:
-                try:
-                    parsed_go = json.loads(body.decode("utf-8"))
-                    sources = parsed_go.get("sources") or []
-                except Exception as e:
-                    go2rtc_err = str(e)
-            else:
-                go2rtc_err = body.decode("utf-8", errors="replace")
-
-            cloud_by_did: Dict[str, Dict[str, Any]] = {}
-            cloud_client = get_micloud_client(uid)
-            if cloud_client:
-                try:
-                    for dev in cloud_client.get_devices(region):
-                        did = str(dev.get("did", ""))
-                        if did:
-                            cloud_by_did[did] = dev
-                except Exception:
-                    pass
-
-            cameras: List[Dict[str, Any]] = []
-            seen_dids = set()
-
-            for idx, src in enumerate(sources):
-                url = src.get("url", "")
-                name = src.get("name") or f"Camera {idx + 1}"
-                u_parsed = urllib.parse.urlparse(url)
-                u_qs = urllib.parse.parse_qs(u_parsed.query)
-                did = (u_qs.get("did") or [""])[0]
-                model = (u_qs.get("model") or [""])[0]
-                local_ip = u_parsed.hostname or ""
-                if did:
-                    seen_dids.add(did)
-
-                cdev = cloud_by_did.get(did, {})
-                profile = DEVICE_PROFILES.get(model, {})
-                stream_id = f"cam_{did}" if did else f"cam_{idx + 1}"
-
-                hd_url = url if "subtype=" in url else (url + ("&" if "?" in url else "?") + "subtype=hd")
-                register_go2rtc_stream(stream_id, hd_url, replace=True)
-
-                prof_codec = profile.get("video_encoding", {}).get("codec")
-                codec_label = "H.265" if prof_codec == 1 else ("H.264" if prof_codec == 0 else "H.265/H.264")
-                cameras.append({
-                    "stream_id": stream_id,
-                    "name": cdev.get("name") or name,
-                    "did": did,
-                    "model": model or cdev.get("model", ""),
-                    "local_ip": local_ip or cdev.get("localip", ""),
-                    "online": cdev.get("isOnline", True),
-                    "base_url": url,
-                    "current_url": hd_url,
-                    "subtype": "hd",
-                    "codec": codec_label,
-                    "ptz": bool(profile.get("ptz_direction", 1)),
-                    "has_cloud_control": bool(cloud_client and cloud_client.service_token and cloud_client.ssecurity),
-                    "rtsp_url": f"rtsp://127.0.0.1:{GO2RTC_RTSP_PORT}/{stream_id}",
-                })
-
-            for did, cdev in cloud_by_did.items():
-                if did in seen_dids:
-                    continue
-                model = str(cdev.get("model", ""))
-                if "camera" not in model.lower() and "ipc" not in model.lower():
-                    continue
-                local_ip = cdev.get("localip", "")
-                url = f"xiaomi://{uid}:{region}@{local_ip}?did={did}&model={model}"
-                stream_id = f"cam_{did}"
-                hd_url = url + "&subtype=hd"
-                register_go2rtc_stream(stream_id, hd_url, replace=True)
-                profile = DEVICE_PROFILES.get(model, {})
-                prof_codec = profile.get("video_encoding", {}).get("codec")
-                codec_label = "H.265" if prof_codec == 1 else ("H.264" if prof_codec == 0 else "H.265/H.264")
-                cameras.append({
-                    "stream_id": stream_id,
-                    "name": cdev.get("name") or model,
-                    "did": did,
-                    "model": model,
-                    "local_ip": local_ip,
-                    "online": cdev.get("isOnline", False),
-                    "base_url": url,
-                    "current_url": hd_url,
-                    "subtype": "hd",
-                    "codec": codec_label,
-                    "ptz": bool(profile.get("ptz_direction", 1)),
-                    "has_cloud_control": True,
-                    "rtsp_url": f"rtsp://127.0.0.1:{GO2RTC_RTSP_PORT}/{stream_id}",
-                })
-
-            cam_meta = cfg.get("camera_meta") if isinstance(cfg.get("camera_meta"), dict) else {}
-            cameras = expand_dual_lens_cameras(cameras, cam_meta)
-            for cam in cameras:
-                if cam.get("channel") == "2" and cam.get("current_url"):
-                    register_go2rtc_stream(cam["stream_id"], cam["current_url"], replace=True)
-
+            cameras, go2rtc_err = _discover_and_register_cameras(uid, region)
             self._send_json({
                 "ok": True,
                 "uid": uid,
@@ -1648,6 +2159,54 @@ class AppHandler(BaseHTTPRequestHandler):
                 "cameras": cameras,
                 "warning": go2rtc_err if not cameras and go2rtc_err else "",
             })
+            return
+
+        if path == "/api/sd/timeline":
+            sid = (qs.get("stream_id") or [""])[0].strip()
+            if not sid or not self._STREAM_ID_RE.fullmatch(sid):
+                self._send_json({"error": "invalid stream_id"}, 400)
+                return
+            with _CAMERA_REGISTRY_LOCK:
+                cam = _CAMERA_REGISTRY.get(sid)
+            if not cam or not cam.get("base_url"):
+                self._send_json({"error": "camera not registered; refresh cameras first"}, 404)
+                return
+            base_url = str(cam["base_url"])
+            t_qs = urllib.parse.urlencode({"src": base_url})
+            code, body, _ = GO2RTC.api_request(f"/api/xiaomi/timeline?{t_qs}", timeout=28)
+            if code == 200:
+                try:
+                    data = json.loads(body.decode("utf-8"))
+                    segs = data.get("segments") if isinstance(data, dict) else []
+                    self._send_json({"ok": True, "stream_id": sid, "segments": segs or []})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"timeline parse failed: {exc}"}, 502)
+            else:
+                self._send_json({"ok": False, "error": body.decode("utf-8", errors="replace") or f"HTTP {code}"}, code)
+            return
+
+        if path == "/api/sd/status":
+            sid = (qs.get("stream_id") or [""])[0].strip()
+            if not sid or not self._STREAM_ID_RE.fullmatch(sid):
+                self._send_json({"error": "invalid stream_id"}, 400)
+                return
+            with _CAMERA_REGISTRY_LOCK:
+                cam = _CAMERA_REGISTRY.get(sid)
+            if not cam or not cam.get("did"):
+                self._send_json({"ok": True, "active": False})
+                return
+            params: Dict[str, str] = {"did": str(cam["did"])}
+            if cam.get("channel"):
+                params["channel"] = str(cam["channel"])
+            code, body, _ = GO2RTC.api_request(f"/api/xiaomi/playback?{urllib.parse.urlencode(params)}", timeout=5)
+            if code == 200:
+                try:
+                    st = json.loads(body.decode("utf-8"))
+                    self._send_json({"ok": True, **(st if isinstance(st, dict) else {})})
+                except Exception:
+                    self._send_json({"ok": True, "active": False})
+            else:
+                self._send_json({"ok": True, "active": False})
             return
 
         if path == "/api/stream/info":
@@ -1685,12 +2244,19 @@ class AppHandler(BaseHTTPRequestHandler):
                     return False
                 _, srv_port = self._bind_address()
                 oport = ou.port if ou.port is not None else (443 if ou.scheme == "https" else 80)
-                if srv_port is not None and oport != srv_port:
-                    return False
-                if ohost not in ("127.0.0.1", "localhost", "::1"):
-                    host_hdr = (self.headers.get("Host") or "").strip().lower()
-                    if not host_hdr or (ou.netloc or "").lower() != host_hdr:
+                host_hdr = (self.headers.get("Host") or "").strip().lower()
+                if self._is_wildcard_bind():
+                    if not host_hdr:
                         return False
+                    h_host, h_port = self._normalized_host_pair(host_hdr, default_scheme=ou.scheme)
+                    if ohost.rstrip(".") != h_host or oport != h_port:
+                        return False
+                else:
+                    if srv_port is not None and oport != srv_port:
+                        return False
+                    if ohost not in ("127.0.0.1", "localhost", "::1"):
+                        if not host_hdr or (ou.netloc or "").lower() != host_hdr:
+                            return False
             except Exception:
                 return False
         return True
@@ -1699,6 +2265,10 @@ class AppHandler(BaseHTTPRequestHandler):
         if not self._is_trusted_post_origin():
             self._send_json({"error": "forbidden cross-origin request"}, 403)
             return
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path not in self._PUBLIC_POST_PATHS:
+            if not self._require_auth():
+                return
         try:
             self._handle_post()
         except self._BadJSONError as exc:
@@ -1708,6 +2278,107 @@ class AppHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/api/auth/login":
+            if not WEB_AUTH.enabled:
+                self._send_json({"ok": True, "auth_enabled": False, "authenticated": True})
+                return
+            ip = self._client_ip()
+            if WEB_AUTH.is_rate_limited(ip):
+                self._send_json({"ok": False, "error": "尝试次数过多，请 1 分钟后再试"}, 429)
+                return
+            payload = self._read_json()
+            user = str(payload.get("username") or WEB_AUTH.username)
+            pw = str(payload.get("password") or "")
+            if not WEB_AUTH.verify_credentials(user, pw):
+                WEB_AUTH.record_failure(ip)
+                self._send_json({"ok": False, "error": "用户名或密码错误"}, 401)
+                return
+            WEB_AUTH.clear_failures(ip)
+            tok = WEB_AUTH.issue_token()
+            cookie_parts = [
+                f"{WEB_AUTH.COOKIE_NAME}={tok}",
+                "Path=/",
+                "HttpOnly",
+                "SameSite=Lax",
+                f"Max-Age={WEB_AUTH.SESSION_TTL_SEC}",
+            ]
+            if self._is_https_request():
+                cookie_parts.append("Secure")
+            self._send_json(
+                {"ok": True, "authenticated": True, "username": WEB_AUTH.username},
+                extra_headers={"Set-Cookie": "; ".join(cookie_parts)},
+            )
+            return
+
+        if path == "/api/auth/logout":
+            cookie_parts = [
+                f"{WEB_AUTH.COOKIE_NAME}=",
+                "Path=/",
+                "HttpOnly",
+                "SameSite=Lax",
+                "Max-Age=0",
+            ]
+            if self._is_https_request():
+                cookie_parts.append("Secure")
+            self._send_json(
+                {"ok": True, "authenticated": not WEB_AUTH.enabled},
+                extra_headers={"Set-Cookie": "; ".join(cookie_parts)},
+            )
+            return
+
+        if path == "/api/sd/play":
+            payload = self._read_json()
+            sid = str(payload.get("stream_id") or "").strip()
+            if not sid or not self._STREAM_ID_RE.fullmatch(sid):
+                self._send_json({"error": "invalid stream_id"}, 400)
+                return
+            try:
+                ts = int(payload.get("timestamp") or 0)
+                spd = int(payload.get("speed") or 1)
+            except (TypeError, ValueError):
+                self._send_json({"error": "invalid timestamp or speed"}, 400)
+                return
+            if ts <= 1_000_000_000:
+                self._send_json({"error": "invalid playback timestamp"}, 400)
+                return
+            if spd not in (1, 4, 16):
+                self._send_json({"error": "speed must be 1, 4, or 16"}, 400)
+                return
+            with _CAMERA_REGISTRY_LOCK:
+                cam = _CAMERA_REGISTRY.get(sid)
+                prev_sd = _SD_ACTIVE_STREAMS.pop(sid, "")
+                gen = _SD_SEEK_GEN.get(sid, 0) + 1
+                _SD_SEEK_GEN[sid] = gen
+            if not cam or not cam.get("base_url"):
+                self._send_json({"error": "camera not registered"}, 404)
+                return
+            if prev_sd:
+                GO2RTC.api_request(f"/api/streams?{urllib.parse.urlencode({'src': prev_sd})}", method="DELETE", timeout=5)
+                time.sleep(0.14)
+            sd_name = f"sd_{sid}_{gen}"
+            extra_q: Dict[str, str] = {"playback": str(ts), "speed": str(spd)}
+            if spd > 1:
+                extra_q["audio"] = "0"
+            sd_src = append_query_params(str(cam["base_url"]), extra_q)
+            ok = register_go2rtc_stream(sd_name, sd_src, replace=True)
+            if not ok:
+                self._send_json({"ok": False, "error": "无法创建 SD 回放流"}, 502)
+                return
+            with _CAMERA_REGISTRY_LOCK:
+                _SD_ACTIVE_STREAMS[sid] = sd_name
+            self._send_json({"ok": True, "stream_id": sid, "playback_stream": sd_name, "timestamp": ts, "speed": spd})
+            return
+
+        if path == "/api/sd/stop":
+            payload = self._read_json()
+            sid = str(payload.get("stream_id") or "").strip()
+            with _CAMERA_REGISTRY_LOCK:
+                prev_sd = _SD_ACTIVE_STREAMS.pop(sid, "") if sid else ""
+            if prev_sd:
+                GO2RTC.api_request(f"/api/streams?{urllib.parse.urlencode({'src': prev_sd})}", method="DELETE", timeout=5)
+            self._send_json({"ok": True, "stopped": bool(prev_sd)})
+            return
 
         if path == "/api/login/qr/start":
             for s in list(QR_SESSIONS.values()):
@@ -1938,6 +2609,9 @@ class AppHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/media/open-folder":
+            if _is_docker_mode():
+                self._send_json({"error": "NAS/Docker 容器模式不支持打开本机文件夹，请直接挂载 /data 目录或点击下载"}, 400)
+                return
             payload = self._read_json()
             kind = payload.get("kind", "recordings")
             snap_dir, rec_dir, _ = get_media_dirs()
@@ -2007,7 +2681,7 @@ class AppHandler(BaseHTTPRequestHandler):
 
         if path == "/api/shutdown":
             client_ip = self.client_address[0] if self.client_address else ""
-            if client_ip not in ("127.0.0.1", "::1"):
+            if _is_docker_mode() or client_ip not in ("127.0.0.1", "::1"):
                 self._send_json({"error": "forbidden"}, 403)
                 return
             self._send_json({"ok": True, "message": "shutting down"})
@@ -2121,18 +2795,27 @@ def open_desktop_window(url: str, app_mode: bool = True) -> None:
 
 
 def main() -> None:
-    global HTTPD_SERVER
+    global HTTPD_SERVER, GO2RTC_PORT, GO2RTC_RTSP_PORT, GO2RTC_WEBRTC_PORT, APP_PORT
     is_headless = _setup_headless_logging()
 
-    parser = argparse.ArgumentParser(description="CamDeck 64-bit Web Backend (Windows & macOS)")
-    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=APP_PORT, help=f"Web UI port (default: {APP_PORT})")
+    GO2RTC_PORT = _env_port("CAMDECK_GO2RTC_PORT", GO2RTC_PORT)
+    GO2RTC_RTSP_PORT = _env_port("CAMDECK_RTSP_PORT", GO2RTC_RTSP_PORT)
+    GO2RTC_WEBRTC_PORT = _env_port("CAMDECK_WEBRTC_PORT", GO2RTC_WEBRTC_PORT)
+    default_port = _env_port("CAMDECK_PORT", APP_PORT)
+    default_host = (os.environ.get("CAMDECK_HOST") or ("0.0.0.0" if _is_docker_mode() else "127.0.0.1")).strip()
+
+    parser = argparse.ArgumentParser(description="CamDeck Web & NAS Backend (Windows / macOS / Linux Docker)")
+    parser.add_argument("--host", default=default_host, help=f"Bind host (default: {default_host})")
+    parser.add_argument("--port", type=int, default=default_port, help=f"Web UI port (default: {default_port})")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser/window")
     parser.add_argument("--browser-tab", action="store_true", help="Open in normal browser tab instead of standalone app window")
     args = parser.parse_args()
 
+    if _is_docker_mode():
+        args.no_browser = True
+
     url = f"http://{args.host}:{args.port}"
-    if _is_viewer_already_running(args.host, args.port):
+    if not _is_docker_mode() and _is_viewer_already_running(args.host, args.port):
         print(f"[viewer] 检测到后台监控服务已在运行，直接打开窗口: {url}")
         if not args.no_browser:
             open_desktop_window(url, app_mode=not args.browser_tab)
@@ -2145,15 +2828,19 @@ def main() -> None:
     def _sig_handler(_signum: int, _frame: Any) -> None:
         RECORDER.stop_all()
         GO2RTC.stop()
+        if HTTPD_SERVER is not None:
+            threading.Thread(target=HTTPD_SERVER.shutdown, daemon=True).start()
         sys.exit(0)
 
     signal.signal(signal.SIGINT, _sig_handler)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _sig_handler)
 
+    mode_tag = "NAS / Docker" if _is_docker_mode() else f"{platform.system()} {platform.machine()}"
     print("=" * 60)
-    print(f"  CamDeck 64-bit 监控台 ({platform.system()} {platform.machine()})")
+    print(f"  CamDeck v{SERVER_VERSION} 监控台 ({mode_tag})")
     print(f"  数据目录: {DATA_DIR}")
+    print(f"  Web 鉴权: {'已开启 (' + WEB_AUTH.username + ')' if WEB_AUTH.enabled else '未开启 (可设置 CAMDECK_PASSWORD)'}")
     print("=" * 60)
 
     try:
@@ -2170,8 +2857,12 @@ def main() -> None:
         sys.exit(1)
 
     print(f"[viewer] Web 监控台已启动: {url}")
-    print(f"[viewer] go2rtc 64位流引擎: http://127.0.0.1:{GO2RTC_PORT}")
+    print(f"[viewer] RTSP 转发端口: rtsp://{args.host}:{GO2RTC_RTSP_PORT}/<stream_id>")
+    print(f"[viewer] go2rtc 内部引擎: http://127.0.0.1:{GO2RTC_PORT} (同源代理 /go2rtc)")
     print("[viewer] 按 Ctrl+C 退出。")
+
+    if _is_docker_mode() or args.host in ("0.0.0.0", "::") or os.environ.get("CAMDECK_AUTO_REGISTER") == "1":
+        threading.Thread(target=_bootstrap_registered_streams, name="nas-bootstrap", daemon=True).start()
 
     if not args.no_browser:
         threading.Timer(0.6, lambda: open_desktop_window(url, app_mode=not args.browser_tab)).start()

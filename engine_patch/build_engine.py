@@ -51,7 +51,7 @@ def prepare_source(fresh: bool = False) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--target", choices=("mac", "win", "win32", "all"), default="all")
+    ap.add_argument("--target", choices=("mac", "win", "win32", "linux-amd64", "linux-arm64", "all"), default="all")
     ap.add_argument("--skip-prepare", action="store_true", help="Build from existing build/go2rtc_src")
     ap.add_argument("--fresh", action="store_true", help="Re-clone upstream base before patching")
     ap.add_argument("--skip-tests", action="store_true")
@@ -83,6 +83,12 @@ def main() -> None:
     if args.target in ("win32", "all"):
         env = dict(base_env, GOOS="windows", GOARCH="386")
         run(["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(BIN_DIR / "go2rtc_win32.exe"), "."], cwd=SRC_DIR, env=env)
+    if args.target == "linux-amd64":
+        env = dict(base_env, GOOS="linux", GOARCH="amd64")
+        run(["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(BIN_DIR / "go2rtc_linux_amd64"), "."], cwd=SRC_DIR, env=env)
+    if args.target == "linux-arm64":
+        env = dict(base_env, GOOS="linux", GOARCH="arm64")
+        run(["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(BIN_DIR / "go2rtc_linux_arm64"), "."], cwd=SRC_DIR, env=env)
     print("Done.")
 
 
