@@ -4,15 +4,18 @@
 - Owner/executor: the repository owner (or a person the owner explicitly authorizes), on the owner's
   own hardware and account. C14 consumes this checklist and writes the verdict.
 - Frozen architecture under test: `docs/adr/0004-player-decision.md` (ADR-0004) — MSE H.264 primary,
-  WebRTC H.264 fallback, WebRTC audio-only (PCMA/PCMU), mute default, no native/mpv backend, runtime
-  remote Tauri capability for renderer→core, exact-origin CORS with `X-CamDeck-Capability` preflight.
+  WebRTC H.264 fallback, WebRTC audio-only (PCMA/PCMU), mute default, no native/mpv backend,
+  same-origin loopback control API (`POST /api/ipc`, empty Tauri capability set), exact-origin engine
+  CORS with `X-CamDeck-Capability` preflight.
 - Thresholds are C04 proposals; the owner may change them explicitly before the run, but a changed
   threshold must be recorded in the run report with the reason. A failed threshold blocks the
   corresponding release claim, not the architecture.
 - Repair round 1 (C04-R01…R10) added D0 integration-precondition evidence, D2b fallback fault
   injection, D5 token-TTL reconnect, D6 multi-unmute and the corresponding T18/T19/T20 items; repair
-  round 2 (C04-R2-01…R2-04) expands the D0/B9 precondition to the complete renderer IPC/event contract
-  and notes the C07 `deferred_16_grid` flag for D4. The measurement/authorization rules are unchanged.
+  round 2 (C04-R2-01…R2-04) expanded the same-origin control-API contract; repair round 3 aligns with
+  the implemented C07 shell (`task/c07-ui`, head `d80d3c5`) — control API `/api/ipc`, empty Tauri
+  capabilities, programmatic window order, CSP without a Tauri IPC origin, and the C07 16-grid
+  experimental presentation. The measurement/authorization rules are unchanged.
 
 ---
 
@@ -78,7 +81,7 @@ Non-negotiable:
 | App installer/exe | C11 build on the exact commit under test; record commit SHA + CI run | file size + SHA-256 |
 | Engine sidecar | C10/C02 builder output for the same commit, or the pinned C02 build | size + SHA-256 |
 | Synthetic pre-check | C03 harness (`scripts/poc/c03_measure.mjs` + `poc/tauri-player/`) | summary JSON exit code |
-| **C08 integration evidence (B9 precondition)** | C08 production-config integration test: loopback UI + runtime remote Tauri capability with the complete ADR §5.1 command inventory + core→renderer event channel + programmatic window-after-capability order + exact-origin CORS + `OPTIONS` preflight with `X-CamDeck-Capability` + asset-server CSP including the Tauri IPC origin + runtime-port navigation lock | report path + exit code + the runtime app/engine ports, capability URL pattern and permission/invoke list used; must show capability construction without panic, inventory invokes allowed, unlisted command denied, event listen/unlisten, and no CSP violation/`postMessage` fallback |
+| **C08 integration evidence (B9 precondition)** | C08 production-config integration test: loopback UI + same-origin control API (`POST /api/ipc`, typed envelopes, exact Host/Origin/cross-site checks, POST/JSON/64 KiB/allowlist, no CORS) with empty Tauri capabilities + C08 supervisor/player inventory extension + polled directive channel (`engine_status`/`events_poll`) + programmatic window-after-server order + exact-origin engine CORS + `OPTIONS` preflight with `X-CamDeck-Capability` + asset-server CSP without a Tauri IPC origin + runtime-port navigation lock | report path + exit code + runtime app/engine ports and control-API inventory used; must show `/api/ipc` works while Tauri `invoke` is denied, foreign Origin/cross-site 403, exact Host, typed errors/limits, no CSP violation, window created after the server, engine media preflight succeeds, and navigation pinning |
 | Dev-only build (fault/TTL/stats hooks) | C08 `--features dev` build; never shipped | build SHA-256 + hook list |
 | C14 runner | **to be built by C14** on the C03 measurement primitives (see §3) | runner commit + smoke test result |
 
@@ -139,14 +142,16 @@ C14 must build a runner and C08 must expose **dev-only** test seams:
    If C08 cannot provide them, C14 marks the affected items `BLOCKED` (or `confidence: low` for
    manually observable UX only); it must not be presented as equivalent to instrumented evidence.
 2. **C08 integration evidence must be attached first (B9):** production-config synthetic test proving
-   the runtime remote capability is built (correct hyphenated permissions, no panic) and added
-   **before** the programmatic main window is created, every ADR §5.1 inventory command that C14 needs
-   can be invoked from the loopback page, an unlisted command is denied, the `engine-status` /
-   `player-directive` / `session-revoked` event subscriptions work under the granted
-   `core:event:allow-listen`/`allow-unlisten`, the Tauri IPC path runs with **no CSP violation and no
-   `window.ipc.postMessage` fallback**, the preflighted media requests with `X-CamDeck-Capability`
-   succeed, and navigation to another loopback port is blocked. Without this attachment the device run
-   is not evidence for the integration route.
+   the same-origin control API (`POST /api/ipc` on the loopback UI origin) works from the page while
+   `__TAURI_INTERNALS__.invoke` is denied; the control-API hardening holds (foreign Origin and
+   cross-site 403, exact `Host`, POST only, `application/json`, 64 KiB bound, command allowlist, typed
+   `IpcError`, unknown command denied, no CORS headers); the main window is created **after** the
+   asset/control server exists (no auto-created `tauri.conf.json` window); every ADR §5.1 command C14
+   needs is dispatchable; the polled directive channel (`engine_status`/C08's `events_poll`) delivers
+   `engine-status`/`player-directive`/`session-revoked`; there is **zero CSP violation** and no Tauri
+   IPC use; the preflighted engine media requests with `X-CamDeck-Capability` succeed; and navigation
+   to another loopback port is blocked. Without this attachment the device run is not evidence for the
+   integration route.
 3. **C14 runner:** a script (Node or PowerShell) that starts the app through the normal production
    path (supervisor + engine), opens the requested layout, triggers the actions (including dev fault
    injection and short TTL), collects process-tree CPU/RSS samples (same method as
@@ -209,7 +214,7 @@ app-internal ids or redacted; screenshots of the UI are allowed only when no rea
   environment.json
   manifest.json            # sha256 of every file, generated last
   precheck/                # synthetic pre-check outputs
-  integration/             # C08 B9 evidence (IPC/preflight/CSP/nav-pinning) attached as precondition
+  integration/             # C08 B9 evidence (control-API/preflight/CSP/nav-pinning) attached as precondition
   logs/                    # redacted app/engine logs (no tokens/URLs with credentials)
   D0_authorization.md
   T1.json ... T20.json     # T18 fallback switch (D2b), T19 multi-unmute, T20 token TTL
@@ -236,12 +241,12 @@ exploratory / decision input (not a release gate by itself).
 5. Configure the dedicated account and only the test cameras. No shared/family account unless
    explicitly authorized.
 6. **Attach the C08 B9 integration evidence** (§2.2/§3.1 item 2) and the dev-only build:
-   production-config loopback UI + runtime remote Tauri capability with the complete ADR §5.1 command
-   inventory + event channel + programmatic window-after-capability order, `OPTIONS` preflight with
-   `X-CamDeck-Capability`, asset-server CSP including the Tauri IPC origin, navigation pinned to the
-   runtime app port, and the dev fault/TTL hooks. Record the app port, engine port, capability URL
-   pattern, permission/invoke list and hook switches used for the run; if any is missing the affected
-   items are BLOCKED, not estimated.
+   production-config loopback UI + same-origin control API (`/api/ipc`, empty Tauri capabilities) +
+   C08's supervisor/player inventory extension + polled directive channel + programmatic
+   window-after-server order, `OPTIONS` preflight with `X-CamDeck-Capability`, asset-server CSP
+   without a Tauri IPC origin, navigation pinned to the runtime app port, and the dev fault/TTL hooks.
+   Record the app port, engine port, control-API inventory, CSP and hook switches used for the run; if
+   any is missing the affected items are BLOCKED, not estimated.
 
 ### D1 — Startup, idle, and install size (G for startup/idle; size blocks only the size claim, T1/T17)
 
@@ -309,12 +314,13 @@ item exists only because of that gap.
 ### D4 — 16-up exploratory (X, B12)
 
 - Procedure: only if the UI allows 16 tiles; same as D3. Purpose: decide whether 16-up is feasible at
-  all (DESIGN lists it; upstream never had it; C07 implements it only behind the disabled-by-default
-  `deferred_16_grid` flag per ADR-0004 §3.6). Enabling the flag for this exploratory run is allowed;
-  it must be **off** for every other item and for any 1.0 artifact. This is NOT a release gate.
+  all (DESIGN lists it; upstream never had it; C07 shows it only as an explicitly labelled
+  experimental/deferred layout with placeholders per ADR-0004 §3.6). The exploratory run may place
+  live streams in 16-up; that must not be done in any other item or any 1.0 artifact. This is NOT a
+  release gate.
 - Metrics/threshold: record per-tile fps/first frame; no pass/fail gate. Recommendation to the owner:
   keep 16-up out of 1.0 unless all 16 reach ≥ 15 fps with ≤ 10 % drops on the reference machine.
-- Evidence: `T16up.json` (exploratory), with the flag state recorded.
+- Evidence: `T16up.json` (exploratory) with the layout-labelling state recorded.
 
 ### D5 — Reconnect, resilience and token TTL (G, T7/T20; partial C04-R10)
 
@@ -521,9 +527,10 @@ Must be executed on real Apple Silicon. Windows results do not transfer.
 - **macOS claim** requires D15 PASS; until then macOS support must not be claimed in README/release
   notes.
 - The **B9 integration precondition** (D0.6) must be attached for any gating item; without it the
-  player evidence covers the C03 loopback configuration only, not production IPC/events/CORS/CSP.
-- The 1.0 artifact must have the C07 `deferred_16_grid` flag **off**; a run with it enabled is
-  exploratory D4 only and cannot support a release claim.
+  player evidence covers the C03 loopback configuration only, not production control-API/CORS/CSP.
+- The 1.0 artifact must not place live streams in the 16-up layout; 16-up is exploratory D4 only and
+  cannot support a release claim (the 16 layout may appear only with its experimental/deferred label
+  and placeholders).
 - Any FAIL/BLOCKED that affects a gating item blocks the corresponding claim; do not re-run until the
   environment is fixed, and do not substitute synthetic numbers for real-device numbers.
 - Thresholds are re-openable by the owner before the run. If they are changed, record old/new values

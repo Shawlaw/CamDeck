@@ -17,9 +17,11 @@ parity work nor evidence-backed, and the core `GridSize` enum already contains `
 **Need from owner:** whether 16-up is a 1.0 requirement, a 1.x target, or a design aspiration to drop.
 If it is required, C14 must prove 16 concurrent decodes on target hardware before the player
 architecture is expanded; otherwise C04 keeps 16-up out of the 1.0 claim (deferred, not dropped).
-C07 may implement the 16-layout code behind the disabled-by-default `deferred_16_grid` flag but must
-not expose or claim it in 1.0 (ADR-0004 §3.6).
-**C04 default until answered:** 1/4/9 only; 16-up deferred and not claimed; C07 flag off.
+C07 ships the 16 layout only as an explicitly labelled experimental/deferred layout with placeholders;
+live 16-up in a 1.0 artifact requires the owner decision + C14 evidence + an ADR update (ADR-0004
+§3.6).
+**C04 default until answered:** 1/4/9 only; 16-up deferred and not claimed; C07 shows the labelled
+experimental layout only.
 
 ## Q2 — What is the H.265 product contract? (owner; affects C10/C11)
 
@@ -141,14 +143,18 @@ them and flags any owner deviation.
 
 - Primary/fallback transports, no native/mpv backend, mute default, loopback-origin integration,
   rejection of external STUN/TURN and of the G.711→AAC transcode: frozen in ADR-0004.
-- Renderer→core channel (runtime remote Tauri capability + closed app-command set), exact-origin
-  CORS/`OPTIONS` preflight with `X-CamDeck-Capability`, establishment-only token semantics and the
-  no-proxy-in-1.0 decision: frozen in ADR-0004 §3.2/§3.8/§5.1/§5.4; C08/C10 tests own the proof.
-- The complete renderer IPC inventory (C07 shell + C08 player commands), core→renderer event channel,
-  `snapshot_dir_pick` as an app-owned native picker (no dialog plugin in 1.0), programmatic
-  window-after-capability order and the Tauri IPC origin in the asset-server CSP: frozen in
-  ADR-0004 §3.8/§5.1; C08's B9 test owns the proof. Account switch/logout commands are UI/mock state
-  in C07; real account commands are a future recorded inventory extension, not an open question now.
+- Renderer→core channel: the same-origin loopback control API (`POST /api/ipc`, C07's 16-command
+  inventory, empty Tauri capability set, typed envelopes, exact Host/Origin/cross-site checks,
+  POST+JSON, 64 KiB bound, no CORS), the polled directive mechanism, the residual same-user risk and
+  the decision that no app-instance secret is warranted for 1.0: frozen in ADR-0004
+  §3.8.3/§5.1/§5.2; C08's B9 test owns the proof and C14's security review may reopen the residual.
+- Engine media contract: exact-origin CORS/`OPTIONS` preflight with `X-CamDeck-Capability`,
+  establishment-only token semantics and the no-proxy-in-1.0 decision: frozen in
+  ADR-0004 §3.2/§3.8/§5.4; C10/C08 tests own the proof.
+- The C07 command semantics (`snapshot_dir_pick` native picker — no dialog plugin, programmatic
+  window-after-server order, CSP without a Tauri IPC origin) are frozen; C08 extends the same control
+  API with its recorded supervisor/player inventory extension. Account switch/logout already exist in
+  the C07 inventory; the real C06/C08 account backend still has to be wired behind them.
 - 1/4/9 grid semantics, PTZ/dual-lens control plane, snapshot/recording/SD plumbing ownership
   (Rust core): frozen or assigned to C08; only their real-device behaviour is unmeasured.
 - NAS/Docker web edition (NET-01), RTSP relay (NET-02), iOS/macOS native preview apps: deferred by C01,
