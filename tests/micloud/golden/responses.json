@@ -1,0 +1,27 @@
+{
+  "generated_by": "generate_golden_vectors.py",
+  "upstream": "micloud.py:348-351, micloud.py:444-446",
+  "vectors": [
+    {
+      "name": "json-post",
+      "method": "POST",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=",
+      "plaintext": "{\"code\":0,\"result\":{\"list\":[]}}",
+      "ciphertext_b64": "GWFhcQl3zK2psYYj3kxDUAdnyqqCuDzNWwURh5ZBdA=="
+    },
+    {
+      "name": "json-get",
+      "method": "GET",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=",
+      "plaintext": "{\"code\":0,\"data\":{\"events\":[]}}",
+      "ciphertext_b64": "GWFhcQl3zK2psYY12ktXHkk+0rTWsTvKXAURh5ZBdA=="
+    },
+    {
+      "name": "playlist-get",
+      "method": "GET",
+      "s_nonce_b64": "nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=",
+      "plaintext": "#EXTM3U\n#EXTINF:2,\nseg-0.mp4\n",
+      "ciphertext_b64": "QQZaSiAhu5262PwF8nFwBkFp+qLFs3iOAUpb6ME="
+    }
+  ]
+}

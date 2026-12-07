@@ -1,0 +1,488 @@
+# Xiaomi cloud protocol — as implemented by `crates/micloud`
+
+Status: C06 protocol port. Everything below is implemented and tested against a loopback
+mock cloud server plus golden vectors generated from the pinned upstream Python. **No real
+account, token or cloud endpoint was contacted.** Live-account verification is BLOCKED (see
+§13 and [ADR-0005](../adr/0005-micloud-port.md)).
+
+Upstream citations are `file:line` at the pinned baseline `v0.4.4`
+(`8c5312809f805c6e5caa08323ac07c88eaab0b14`; `micloud.py` is byte-identical to that tag,
+git blob `13d90dc87b36d7bbbe0944a83f52a1d4cc4baa7a`; SHA-256
+`2a2825a1deecd2a8ded99d170f337c79d6d71d3fb05eb86b8e3f3de63a913ac9`, computed with CRLF
+normalized to LF so the pin does not depend on the git checkout).
+
+| Area | State | Where |
+|---|---|---|
+| QR login (`longPolling/loginUrl` → `lp` → `_sign`/`location` → tokens) | ported | `crates/micloud/src/qr.rs` |
+| service-token refresh + single-flight + proactive horizon | ported | `client.rs`, `token.rs` |
+| RC4-drop1024 signing (`s_nonce`, `rc4_hash__`, `signature`) | ported byte-exactly | `signing.rs` |
+| regions + host allowlist | ported (6 confirmed, `i3`/`tw` pattern-derived) | `region.rs` |
+| device list + capability derivation + dual-lens expansion | ported | `device.rs`, `client.rs` |
+| PTZ (`set_motor` → `motor_control` fallback) | ported | `client.rs` |
+| username/credential + captcha/2FA login | shape + state machine only, live BLOCKED | `sso_login.rs` |
+| shared / family accounts | **deferred — upstream has no implementation** | [ADR-0005](../adr/0005-micloud-port.md) |
+| SmartCamera event list / thumbnails (`/common/app/get/eventlist`, `/miot/camera/app/v1/img`) | not in C06 scope; signed-GET plumbing is in place (`cloud_m3u8`, `signed_get_text`) | C08/C10 |
+
+---
+
+## 1. Two auth stacks upstream (and what this crate covers)
+
+Upstream has two independent authentication implementations:
+
+1. **Python SSO** — QR-code login and `passToken`-based service-token refresh in
+   `micloud.py` (`:104-240`, `:260-296`). Ported here with golden vectors.
+2. **Go engine SSO** — username+credential login with captcha/2FA inside the patched
+   go2rtc engine: `desktop_app.py:2416-2431` → `POST /api/xiaomi` → `apiAuth`
+   (`engine_patch/go2rtc_camdeck.patch` hunks `@@ -307,6 +349,26 @@` and
+   `@@ -353,6 +416,201 @@`) → `pkg/xiaomi/cloud.go`. Ported as a **state machine + request
+   shape only** (`sso_login.rs`) because the base Go source is not in this repository and
+   there is no Python reference; see §13.
+
+Regions and the signed CoreApi/MiotApi calls are shared by both stacks and are fully
+ported.
+
+---
+
+## 2. Endpoints
+
+### 2.1 SSO (global host `account.xiaomi.com`)
+
+| ID | Method + path | Purpose | Upstream |
+|---|---|---|---|
+| S1 | `GET /longPolling/loginUrl?…` | create a QR session, returns `qr`, `loginUrl`, `lp` | `micloud.py:121-164` |
+| S2 | `GET <lp>` | long-poll for scan/confirm; `65 s` timeout, `240 s` overall | `micloud.py:169-217` |
+| S3 | `GET <location>` | exchange the SSO redirect for the `serviceToken` cookie | `micloud.py:186-199`, `:280-286` |
+| S4 | `GET /pass/serviceLogin?sid=xiaomiio&_json=true&passive=true&hidden=false&userId=…` | refresh `serviceToken`/`ssecurity` from `passToken` | `micloud.py:260-296` |
+| S5 | `GET /pass/serviceLogin?sid=xiaomiio&_json=true&_locale=zh_CN` | credential-login step 1, returns `_sign`/`qs` | Go `apiAuth` path, shape-only (§13) |
+| S6 | `POST /pass/serviceLoginAuth2` | credential-login step 2 (+ `captcha`/`verify` challenge answers) | shape-only (§13) |
+
+SSO responses are prefixed with `&&&START&&&` (`micloud.py:39-43`); the client strips it
+before JSON parsing (`signing::strip_xiaomi_prefix`, `sso.rs`). Two user agents are used
+verbatim from upstream: the Android Mi Home UA for signed API calls and the iOS Mi Home UA
+for SSO (`micloud.py:26-27`, `client.rs` constants).
+
+Server-provided URLs (`lp`, `location`, QR image) are **allowlist-checked before use**
+(§4.2). Upstream followed any `location` (`micloud.py:188-196`) and only allowlisted the QR
+image (`server.py:413-424`); the port applies the stricter rule everywhere.
+
+### 2.2 Signed CoreApi / MiotApi (`api.io.mi.com/app`) — POST
+
+| ID | Path | Payload (upstream order) | Upstream |
+|---|---|---|---|
+| A1 | `/v2/home/device_list_page` | `{getVirtualModel:false, getHuamiDevices:0, get_split_device:false, support_smart_home:true, limit:200[, next_start_did]}` | `micloud.py:353-375` |
+| A2 | `/home/rpc/{did}` | `{id:<ms%1000000>, method, params:[…]}` | `micloud.py:377-379` |
+| A3 | `/miotspec/action` | `{params:{did, siid, aiid, in:[…]}}` | `micloud.py:401-403` |
+
+Device-list paging: `has_more` + `next_start_did`, at most 10 pages
+(`micloud.py:356-374`, `client.rs` `MAX_DEVICE_LIST_PAGES`).
+
+### 2.3 Signed SmartCamera GET (`business.smartcamera.api.io.mi.com`)
+
+| ID | Path | Payload | Upstream |
+|---|---|---|---|
+| G1 | `/common/app/m3u8` | `{did, model, fileId, isAlarm, videoCodec:"H265"}` | `micloud.py:523-533` |
+| G2 | `/common/app/get/eventlist` | event list (not in C06 scope; same signing path) | `micloud.py:460-521` |
+| G3 | `/miot/camera/app/v1/img` | event thumbnail (C12/C13, same signing path) | `engine_patch/new_files/internal/xiaomi/events.go:488-495` |
+
+The signed `GET` keeps `MIOT-ENCRYPT-ALGORITHM: ENCRYPT-RC4` (`micloud.py:424`) and puts the
+parameters in the query string. It omits `ssecurity` (unlike POST) and appends `_nonce` last
+(`micloud.py:411-420`).
+
+---
+
+## 3. Signing and encryption (byte-exact)
+
+### 3.1 Steps
+
+1. **nonce** = `base64(8 random bytes ‖ u32_be(now_ms / 60_000))` — 12 bytes, 16 base64
+   characters (`micloud.py:71-76`; `signing::generate_nonce` / `nonce_from`). Randomness
+   comes from the OS CSPRNG through `camdeck-security`, not `rand`.
+2. **s_nonce** = `base64(sha256(base64_decode(ssecurity) ‖ base64_decode(nonce)))`
+   (`micloud.py:79-83`; `signing::signed_nonce`). This is the RC4 key and the signature
+   salt.
+3. `params = {"data": compact_json(payload)}` where compact JSON is
+   `json.dumps(…, separators=(",", ":"), ensure_ascii=False)` (`micloud.py:313`). Field order
+   is insertion order, so the Rust payloads are typed structs whose field order matches the
+   upstream dict literals (`client.rs`, `device.rs`).
+4. **rc4_hash__** = `base64(sha1("METHOD&path&data=<plain JSON>&s_nonce"))` — computed over
+   the *plaintext* parameters, sorted by key (`micloud.py:86-92`, `:318`).
+5. Encrypt every parameter value with `RC4-drop1024(key = base64_decode(s_nonce))` and
+   base64 the ciphertext (`micloud.py:46-68`, `:95-97`, `:319`).
+6. **signature** = `base64(sha1("METHOD&path&<sorted encrypted k=v pairs>&s_nonce"))` — over
+   the **encrypted** values (`micloud.py:320`).
+7. Append `ssecurity` (POST only) and `_nonce` (`micloud.py:321-322`, `:418`).
+8. Form-encode with Python `urllib.parse.urlencode` semantics (`quote_plus`: space → `+`,
+   only `A-Za-z0-9_.-~` unescaped, `%XX` uppercase) and send.
+
+RC4 is implemented here rather than pulled from a crate because the 1024-byte keystream
+drop is the protocol (`signing::RC4_DROP_BYTES`). The 1024-byte boundary, 1023/1025-byte
+payloads and a 4096-byte payload are covered by golden vectors.
+
+### 3.2 Headers (`micloud.py:325-337`, `:421-432`)
+
+```
+User-Agent: Android-7.1.1-1.0.0-ONEPLUS A3010-136-1234567890ABCDEF APP/xiaomi.smarthome APPV/62830
+Content-Type: application/x-www-form-urlencoded          (POST only)
+Accept-Encoding: identity
+x-xiaomi-protocal-flag-cli: PROTOCAL-HTTP2               ← typo is intentional
+MIOT-ENCRYPT-ALGORITHM: ENCRYPT-RC4
+Cookie: userId=<uid>; yetAnotherServiceToken=<st>; serviceToken=<st>;
+        locale=zh_CN; timezone=GMT+08:00; is_daylight=0; dst_offset=0; channel=MI_APP_STORE
+```
+
+The header typo `protocal` and the value `PROTOCAL-HTTP2` are part of the official client
+protocol and are asserted by unit test `protocol_constants_keep_the_upstream_typo` and by
+the mock server (`crates/micloud/tests/support/mod.rs`, `verify_signed`).
+
+### 3.3 Worked example (from the golden vectors)
+
+Synthetic input: `ssecurity = base64("camdeck-c06-synthetic-ssecurity-0001")`,
+`nonce = base64(bytes 0x0d… )` as recorded in `tests/micloud/golden/s_nonce.json`:
+
+```
+ssecurity_b64 = Y2FtZGVjay1jMDYtc3ludGhldGljLXNzZWN1cml0eS0wMDAx
+nonce_b64     = wY2UAN0UcGUBuoFA
+s_nonce_b64   = nFRWL//9PI1oCFiXMrrjeZWzhMErpWluvOhR2Q836y8=
+```
+
+For `POST /v2/home/device_list_page` with `data` =
+`{"getVirtualModel":false,"getHuamiDevices":0,"get_split_device":false,"support_smart_home":true,"limit":200}`
+(`tests/micloud/golden/signed_requests.json` vector `device-list-page1`):
+
+```
+rc4_hash__ = UNOwlbqwDSdztIRmuNohUnxr1To=
+signature  = qu54rq84+Odv9YK+AnUUYSJ392w=
+body       = data=GWFlexlEh%2BXt6MU99lBSWR9nyrfBuCbbAwVMub90fPOVnd9maKaRa6jb39Gh%2F…
+```
+
+`crates/micloud/tests/golden_vectors.rs` asserts equality of `s_nonce`, `rc4_hash__`,
+`signature`, every encrypted parameter, the body and the query string.
+
+### 3.4 Response decoding
+
+A signed response is either plain JSON (`body` starts with `{`) or base64 RC4 ciphertext
+keyed with `s_nonce` (`micloud.py:348-351`). The signed GET additionally accepts a plain
+`#EXTM3U` playlist (`micloud.py:444-446`). Both branches are implemented in
+`signing::decode_post_response` / `decode_get_response` and covered by golden vectors.
+
+---
+
+## 4. Regions
+
+### 4.1 Table (`micloud.py:29-36`, `:449-458`)
+
+| Region | API base | SmartCamera business host |
+|---|---|---|
+| `cn` | `https://api.io.mi.com/app` | `https://business.smartcamera.api.io.mi.com` |
+| `de` | `https://de.api.io.mi.com/app` | `https://de.business.smartcamera.api.io.mi.com` |
+| `i2` | `https://i2.api.io.mi.com/app` | `https://i2.business.smartcamera.api.io.mi.com` |
+| `ru` | `https://ru.api.io.mi.com/app` | `https://ru.business.smartcamera.api.io.mi.com` |
+| `sg` | `https://sg.api.io.mi.com/app` | `https://sg.business.smartcamera.api.io.mi.com` |
+| `us` | `https://us.api.io.mi.com/app` | `https://us.business.smartcamera.api.io.mi.com` |
+| `i3` | pattern above | pattern above (**not** proven by upstream source; task-pack region) |
+| `tw` | pattern above | pattern above (**not** proven by upstream source; task-pack region) |
+
+Normalization matches `micloud.py:449-453`: trim, lowercase, empty → `cn`, anything else is
+`CloudError::InvalidRegion` (terminal). The signature is computed over the API path **without**
+the `/app` prefix (`micloud.py:311-318`), so region selection never changes the signature,
+only the host.
+
+### 4.2 Host allowlist and URL policy
+
+`region::is_allowed_cloud_host` is an exact-match allowlist (no suffix matching) built from
+the table above plus `account.xiaomi.com` and `sts.api.io.mi.com`. `EndpointSet` has exactly
+two modes:
+
+- **production**: HTTPS, port 443, no userinfo, host in the allowlist
+  (`region::is_allowed_sso_url`). TLS verification is always on (reqwest + rustls with the
+  platform verifier); there is no switch to disable it and no custom root store.
+- **loopback test**: every host is rewritten to `http://127.0.0.1:<port>`; server-provided
+  URLs must still be loopback. A test client cannot be pointed at the internet.
+
+QR image URLs use the upstream rule `https` + port 443 + `xiaomi.com`/`mi.com` subdomain
+(`server.py:413-424`, `region::is_allowed_qr_image_url`).
+
+---
+
+## 5. Credential lifecycle
+
+### 5.1 QR login state machine (`qr.rs`; upstream `micloud.py:104-240`)
+
+```
+Init ──start()──► Waiting ──poll_once()──► Waiting (transient code / "timeout" desc / transport error)
+                     │                     └──► Success (credentials available once)
+                     └─────────────────────► Expired (server rejected / cancelled / 240 s deadline)
+```
+
+- Session id and `deviceId` are CSPRNG values (`micloud.py:108-119`); the create request
+  carries `Cookie: deviceId=<16 chars>; sdkVersion=3.9` (`micloud.py:146`).
+- Transient codes `70016`, `70022`, `87001` keep polling (`micloud.py:208-211`); a `desc`
+  containing "timeout" also keeps polling (`micloud.py:213-214`).
+- Transport failures **and every HTTP error status** (4xx/5xx/429) keep polling, matching
+  upstream: the long-poll loop catches `urllib.error.URLError`, and `HTTPError` is a
+  subclass of it (`micloud.py:218-227`). Only a payload that cannot be decoded is terminal
+  (`except Exception: status=error`); helper `qr::is_transient_qr_poll_error`. Proven by a
+  unit test over a scripted response sequence
+  (`long_poll_keeps_waiting_on_http_error_statuses`) and by an integration scenario that
+  drives real HTTP 503/429 long-polls through the loopback mock
+  (`tests/qr_login.rs::long_poll_survives_http_error_statuses`); `tests/qr_login.rs` is the
+  general QR-flow suite (transient JSON codes, timeout description, success, expiry,
+  cancel).
+- Success reads `userId`, `passToken`, `ssecurity` and follows `location` to collect the
+  `serviceToken` cookie (`micloud.py:181-205`); a failure on the location hop is tolerated
+  exactly like upstream's `except HTTPError: pass` (`micloud.py:195-196`).
+- The UI projection (`QrSessionInfo`) exposes id/status/error/URLs/user id — never tokens
+  (`micloud.py:232-240`).
+- `wait_for_result(deadline)` is a cancellable loop; `cancel()` makes the next step return
+  `QrExpired`. No thread is spawned (upstream used a daemon thread, `micloud.py:162`).
+
+### 5.2 Refresh (`client.rs`; upstream `micloud.py:260-296`, `:343-346`, `:437-441`)
+
+1. `GET pass/serviceLogin?sid=xiaomiio&_json=true&passive=true&hidden=false&userId=…` with
+   `Cookie: userId=…; passToken=…`.
+2. Require `code == 0` and a `location`; follow `location`, read the `serviceToken` cookie.
+3. Keep the old `ssecurity` when the response omits it (`micloud.py:279`).
+4. Persist through `SecretStore` **before** installing the new credential in memory: if
+   persistence fails the refresh fails closed and the old credential stays in use.
+
+Triggers:
+
+| Trigger | Behaviour |
+|---|---|
+| Proactive horizon elapsed (`RefreshSchedule`, default 12 h) | refresh before signing; on failure a *usable* credential is kept and the 401 path decides |
+| Missing `serviceToken`/`ssecurity` | refresh is mandatory; failure → `AuthExpired` |
+| HTTP 401 on a signed call | refresh once, replay once; a second 401 → `AuthExpired`; no refresh token → `AuthExpired` immediately |
+| Explicit `CloudClient::refresh()` | refresh now |
+| Sign-out during a refresh (`sign_out()`) | sign-out **wins**: the refresh aborts without persisting or installing (see below) |
+
+**Single flight**: a caller enters the refresh mutex with the generation it observed, so
+concurrent callers wait for the winner instead of refreshing again. Proven by
+`tests/refresh_concurrency.rs` (`eight_concurrent_calls_refresh_exactly_once`: 8 concurrent
+device-list calls ⇒ exactly 1 `serviceLogin` and 1 `location` request at the server).
+
+**A 401 after a successful refresh is terminal**: the replay is allowed once; if it also
+returns 401 the caller sees `AuthExpired` with no further refresh or retry
+(`second_401_after_refresh_is_auth_expired_and_does_not_loop`).
+
+**Sign-out wins over an in-flight refresh** (C06-R01 fix): `sign_out()` publishes a
+`signed_out` intent flag, then takes the refresh mutex. A refresh re-checks that flag **and**
+the generation counter after its SSO round-trip, while still holding the mutex, and aborts
+without writing to the store or installing the credential; sign-out then deletes the stored
+entry. The race is covered by
+`tests/signout_race.rs::sign_out_during_delayed_refresh_is_not_undone` (delayed mock
+refresh, sign-out in flight, final `store_len == 0` and `has_service_token == false`).
+
+Server-side TTL was never observable upstream and is listed as unconfirmed
+(`docs/upstream/credential-flow.md` §8); the 12 h horizon is a client policy, not a protocol
+constant.
+
+### 5.3 Persistence (`token.rs`)
+
+- The credential set (`userId`, `passToken`, `serviceToken`, `ssecurity`, `issuedAtMs`,
+  `refreshAfterMs`) is serialized into one versioned JSON blob wrapped in
+  `camdeck_security::SecretBytes` and written **only** through
+  `SecretStore::store(AccountId, SecretBytes)`.
+- `Debug` for `Credentials`/`TokenState` shows flags and timestamps only.
+  `expose_service_token()`/`expose_pass_token()`/`expose_ssecurity_b64()` are the explicit,
+  grep-able read paths (mirroring `SecretBytes::expose_secret`).
+- **Transport and SSO types are redacted too** (C06-R03): `HttpRequest`, `HttpResponse` and
+  `SsoJson` have hand-written `Debug` implementations that replace `Cookie`/`Set-Cookie`
+  values with `<redacted>`, drop URL query strings and print bodies as a length. A derived
+  `Debug` would otherwise print `passToken`/`serviceToken` from the refresh-cookie request,
+  the SSO `Set-Cookie` response and the QR long-poll JSON. Covered by
+  `tests/persistence.rs::secrets_never_appear_in_debug_output` and
+  `refresh_request_debug_never_contains_the_pass_token`.
+- Sign-out deletes the secret-store entry and wipes the in-memory credential; the
+  Xiaomi-side session is **not** revoked and the UI must say so
+  (`docs/upstream/credential-flow.md` §7 S8).
+
+---
+
+## 6. Device list and capability derivation (`device.rs`)
+
+- Response shape: `{code, message, result:{list:[…], has_more, next_start_did}}`; consumed
+  fields per device are `did`, `name`, `model`, `localip`, `isOnline`
+  (`micloud.py:353-375`, `server.py:1301-1410`). `isOnline` accepts `true/false`,
+  `1/0` and `"true"/"false"` because older payloads use numbers.
+- Cloud-only devices are filtered to models containing `camera` or `ipc`
+  (`server.py:1375`).
+- Capability derivation (`DeviceProfileCatalog::derive_camera`):
+  - `ptz` ← `device_profiles.json` `ptz_direction`, default `1`
+    (`bool(profile.get("ptz_direction", 1))`, `server.py:1362`, `:1392`);
+  - `h265` ← `video_encoding.codec == 1` (`0` → H.264, absent → "H.265/H.264",
+    `server.py:1349-1350`);
+  - `dual_lens`/`lens_count` ← the 26-model allowlist plus `"dual"` substring and an
+    explicit per-device override, excluding `.cateye.`/`doorbell` models
+    (`server.py:169-196`, `:213-222`);
+  - every other capability stays `false` (the `camdeck_core` contract: only proven
+    capabilities are set).
+- The shipped `device_profiles.json` (35 entries, 34 distinct models — one model appears
+  twice and both upstream and the port key by model, so the last wins) is parsed at
+  runtime; the crate does not embed or fork the table.
+- Online default: cloud-only records default to offline (`server.py:1389`); a caller that
+  matched the record to a live engine source passes `true` (`server.py:1358`) through
+  `devices_with_online_default`.
+
+## 7. PTZ encoding and dual-lens channel selection
+
+- Direction opcodes `up=0, down=1, left=2, right=3, stop=4` (`micloud.py:540`).
+- Command: RPC `set_motor` with `params:[op]`; **only** a structured cloud/device rejection
+  triggers the `motor_control` fallback, then the combined failure is reported
+  (`micloud.py:544-553`). Transport errors propagate and are retried by the retry policy,
+  never by switching methods.
+- Dual-lens expansion (`device::expand_dual_lens`, `server.py:225-270`): the primary slot
+  keeps `cam_<did>` with no channel; a dual-lens camera additionally yields
+  `cam_<did>_ch2` with `channel=2`, `lens_role=fixed`, `ptz=false`. `ptz_slot()` refuses to
+  address PTZ to a fixed lens or to a model whose profile has `ptz_direction: 0`.
+
+---
+
+## 8. Error classification (`error.rs`)
+
+| Class | Meaning | Retryable | Source |
+|---|---|---|---|
+| `Network` | DNS/connect/reset, no HTTP response | yes | `micloud.py:218-227` (transient handling) |
+| `Timeout` | connect or overall deadline elapsed | yes | `micloud.py:149`, `:218-224` |
+| `Tls` | TLS handshake/certificate failure | no | fork rule: never disable TLS |
+| `AuthExpired` | 401 and no successful refresh | no | `micloud.py:306-308`, `:343-346` |
+| `InvalidCredentials` | SSO rejected user/credential/passToken | no | `micloud.py:152-155`, `:277-278` |
+| `PermissionDenied` | HTTP 403 | no | new (fail closed) |
+| `RateLimited` | HTTP 429 (+ `Retry-After`) | yes | observed cloud behaviour |
+| `Server` | HTTP 5xx | yes | `micloud.py:342-346` (only 401 handled there) |
+| `Client` | other 4xx | no | new |
+| `Protocol` | malformed JSON/base64/shape | no | `micloud.py:350-351` |
+| `Rejected` | cloud `code != 0` / device `result.code != 0` | no | `micloud.py:382-395` |
+| `CaptchaRequired` | SSO wants a captcha answer | no (needs input) | `apiAuth` captcha field |
+| `TwoFactorRequired` | SSO wants a verification code | no (needs input) | `apiAuth` verify field |
+| `QrExpired` | QR session expired/cancelled | no | `micloud.py:229-230` |
+| `NotConfigured` | missing token/region/secret store | no | `micloud.py:306-308`, `:451-452` |
+
+Cancellation has no error class: a dropped future simply stops the request and the in-flight
+gauge is decremented by a drop guard (`cancelled_request_leaves_no_inflight_state`); the
+`Cancel`-shaped variant from an earlier draft was removed because nothing could construct it
+(C06-R04).
+
+Retry policy: `RetryPolicy { max_attempts (default 3), base_delay, max_delay, jitter }`;
+exponential backoff, `Retry-After` honoured but capped by `max_delay`; CSPRNG jitter adds
+0–25 % extra delay (never negative). Auth failures are never retried; a 401 gets one
+refresh + one replay (`second_401_after_refresh_is_auth_expired_and_does_not_loop`).
+
+Timeouts: `Timeouts { connect (default 10 s), request (default 15 s) }` — upstream used
+`timeout=15` on every call (`micloud.py:149`, `:340`, `:435`). The client wraps each
+transport call in `tokio::time::timeout`, so cancellation and deadline behaviour is uniform
+across transports.
+
+Cancellation: no per-request task is spawned; dropping the future aborts the request and an
+`InflightGuard` decrements the in-flight gauge on drop (`cancelled_request_leaves_no_inflight_state`,
+`a_hanging_server_times_out_and_leaves_no_inflight_request`).
+
+---
+
+## 9. Golden vectors
+
+- Generator: `tests/reference/generate_golden_vectors.py` (test-only).
+- It imports the **pinned upstream `micloud.py`** after checking its SHA-256, and calls the
+  real functions (`rc4_drop1024`, `signed_nonce`, `generate_nonce`, `generate_enc_signature`,
+  `encrypt_rc4`, `decrypt_rc4`). The signed-request assembly (`micloud.py:313-324`,
+  `:411-420`) is repeated in the generator on top of those upstream primitives because the
+  upstream method performs network I/O.
+- Output: `tests/micloud/golden/*.json`. 43 vectors across 7 files, plus a `manifest.json`
+  that records the upstream SHA-256/git blob, the baseline commit, per-file SHA-256 and the
+  Python version.
+
+| File | Vectors | What it pins |
+|---|---|---|
+| `rc4.json` | 7 | RC4-drop1024 keystream: empty, 1, 1023, 1024, 1025, 4096, 64 bytes; decrypt round-trip |
+| `s_nonce.json` | 4 | `sha256(decoded ssecurity ‖ decoded nonce)` |
+| `nonce.json` | 3 | 8 random bytes + big-endian minutes layout (real `generate_nonce`, patched CSPRNG) |
+| `signature.json` | 12 | sorted-parameter SHA-1 string, POST vs GET, unicode, `+/=` characters |
+| `signed_requests.json` | 7 | full POST/GET assembly, `>1024` payload, unicode payload, query ordering |
+| `responses.json` | 3 | plain JSON, RC4 JSON, `#EXTM3U` playlist passthrough |
+| `payloads.json` | 7 | compact JSON field order for every typed payload |
+
+Regenerate with:
+
+```
+py -3 tests/reference/generate_golden_vectors.py
+```
+
+`crates/micloud/tests/golden_vectors.rs` consumes the files and asserts exact equality, and
+also verifies the manifest hashes (so a hand-edited vector fails). The generator lives under
+`tests/reference/` and is **never** part of an application bundle; CamDeck Fork ships no
+Python (packaging must exclude `tests/`).
+
+## 10. Mock cloud server
+
+`crates/micloud/tests/support/mod.rs` is a test-only HTTP/1.1 server on `127.0.0.1:<random>`:
+
+- implements S1-S6, A1-A3 and G1;
+- **verifies the client's signature itself** from the received bytes: recomputes `s_nonce`,
+  decrypts `data`/`rc4_hash__`, recomputes both signatures and rejects with 401 + a recorded
+  violation on mismatch. It also checks the protocol headers, UA and `Accept-Encoding`;
+- records every request and any violation; success tests call `assert_no_violations()`;
+- scripted scenarios: success, expired token (401 → refresh → success), rate limit
+  (429 + `Retry-After`), 5xx, timeout/hang, malformed body, wrong region host, paged device
+  list, dual-lens device, PTZ structured rejection/fallback, tampered signature/payload,
+  delayed refresh (for the sign-out race).
+
+| Test file | Scenario coverage |
+|---|---|
+| `tests/golden_vectors.rs` | 8 tests over the 43 vectors |
+| `tests/mock_scenarios.rs` | 15 tests: success, paging, dual-lens slots, refresh, 429, 5xx, hang/timeout, malformed body, wrong region, PTZ fallback, signed GET, tampering |
+| `tests/refresh_concurrency.rs` | 8 concurrent calls ⇒ 1 refresh; no redundant refresh |
+| `tests/signout_race.rs` | delayed refresh + sign-out in flight ⇒ store stays empty, no credential installed, no cloud traffic after sign-out; re-login clears the signed-out flag |
+| `tests/qr_login.rs` | transient JSON codes, HTTP 5xx/429 long-polls (real HTTP through the mock), timeout description, success, expired, cancel, single poll |
+| `tests/login_flow.rs` | credential success, captcha, two-factor, wrong credential; credential never sent |
+| `tests/persistence.rs` | SecretStore round-trip, sign-out, fail-closed store, redacted Debug (credentials, requests, responses, SSO JSON), no filesystem writes |
+
+## 11. What the mock proves, and what it does not
+
+It proves: request shape, header/UA/cookie propagation, form/query encoding, RC4/signature
+chain over real HTTP, retry/refresh/single-flight policy, classification, cancellation, and
+secret handling.
+
+It cannot prove: real server behaviour (TTL, rotation, region migration, captcha semantics,
+whether `serviceLoginAuth2` fields are exactly right), TLS interoperability with
+`account.xiaomi.com`, or real device behaviour. Those require the authorized live run
+described in [ADR-0005](../adr/0005-micloud-port.md).
+
+---
+
+## 12. Evidence
+
+Raw logs (gitignored) live in `.agent-local/evidence/C06/`:
+
+| File | Command |
+|---|---|
+| `01-golden-generation.log` / `.exit.txt` | `py -3 tests/reference/generate_golden_vectors.py` → exit 0 |
+| `02-cargo-test.log` / `.exit.txt` | `cargo test -p camdeck-micloud --all-features` → exit 0 |
+| `03-clippy.log` / `.exit.txt` | `cargo clippy -p camdeck-micloud --no-deps --all-features --all-targets -- -D warnings` → exit 0 |
+| `04-workspace-check.log` / `.exit.txt` | `cargo check --workspace --all-features` → exit 0 |
+| `05-core-test.log` / `.exit.txt` | `cargo test -p camdeck-core` (after the additive `Camera.shared_from` field) → exit 0 |
+| `06-no-default-features.log` / `.exit.txt` | `cargo check -p camdeck-micloud --no-default-features` → exit 0 |
+| `08-doc-checker.log` / `.exit.txt` | `py -3 scripts/analysis/check_upstream_docs.py` → exit 0 |
+| `09-cargo-doc.log` / `.exit.txt` | `RUSTDOCFLAGS="-D warnings" cargo doc -p camdeck-micloud --no-deps` → exit 0, zero warnings |
+
+---
+
+## 13. Open items / BLOCKED
+
+1. **Live-account verification** — BLOCKED until the owner authorizes an isolated session
+   with a dedicated account. Until then the region hosts, TLS behaviour and SSO responses
+   are only proven against the mock.
+2. **Username + captcha/2FA login** — the state machine and request shape are implemented
+   and mock-tested, but the base Go source (`pkg/xiaomi/cloud.go`) is not in this repository,
+   so the exact `serviceLoginAuth2` parameter set and the credential-hash function are not
+   provable from source. The hash function is therefore **injected**
+   (`sso_login::CredentialHasher`) and production wiring is BLOCKED. `i3`/`tw` region hosts
+   are pattern-derived, not proven by upstream source.
+3. **`passToken`/`serviceToken` server-side TTL and rotation** — unknown upstream and
+   unobservable here (`docs/upstream/credential-flow.md` §8); the client treats a 401 as the
+   authoritative expiry signal and refreshes proactively on a policy horizon.
+4. **SmartCamera event list / thumbnails** — out of C06 scope; the signed-GET plumbing is
+   implemented (`cloud_m3u8`, `signed_get_text`, `SignedGetHost::Processor`) so C08/C10 can
+   add the typed models without touching the signing core.
+5. **Shared / family accounts** — deferred; upstream has no implementation
+   (`docs/upstream/inventory.md` §2.7, feature-matrix DEV-02). Only the model hook
+   (`camdeck_core::Camera.shared_from`, `device::CloudDevice.shared_from`) exists, always
+   `None`.

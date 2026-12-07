@@ -74,6 +74,16 @@ pub struct Camera {
     pub capabilities: Capabilities,
     /// Number of lenses reported by the device (1 for classic cameras).
     pub lens_count: u8,
+    /// Provenance hook for shared / family-account devices (added by C06, additive).
+    ///
+    /// Upstream CamDeck has **no** shared-account implementation (C01 finding: no
+    /// family/shared API in `micloud.py`/`server.py`, feature-matrix DEV-02 deferred), so
+    /// every camera produced by the cloud device service leaves this `None`. The field
+    /// exists so a future implementation can record which account shared the device
+    /// without reshaping the model. `serde(default)` keeps previously serialized
+    /// cameras loadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_from: Option<String>,
 }
 
 impl Camera {
@@ -86,6 +96,7 @@ impl Camera {
             state: CameraState::Offline,
             capabilities: Capabilities::default(),
             lens_count: 1,
+            shared_from: None,
         }
     }
 
@@ -137,5 +148,28 @@ mod tests {
         let json = serde_json::to_string(&cam).expect("serialize");
         let back: Camera = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(cam, back);
+    }
+
+    #[test]
+    fn legacy_json_without_shared_from_still_parses() {
+        // A camera serialized before C06 has no `shared_from` key. The additive field must
+        // keep such fixtures loadable (serde default) and must not be written when unset.
+        let legacy = r#"{
+            "id": "did-legacy-0001",
+            "name": "Legacy camera",
+            "model": "chuangmi.camera.0c1a",
+            "state": "online",
+            "capabilities": {"ptz": true, "h265": true},
+            "lens_count": 1
+        }"#;
+        let cam: Camera = serde_json::from_str(legacy).expect("legacy fixture parses");
+        assert_eq!(cam.shared_from, None, "no shared-account provenance");
+        assert_eq!(cam.state, CameraState::Online);
+        assert!(cam.capabilities.ptz);
+        let reserialized = serde_json::to_string(&cam).expect("serialize");
+        assert!(
+            !reserialized.contains("shared_from"),
+            "an unset hook must not appear in serialized output: {reserialized}"
+        );
     }
 }

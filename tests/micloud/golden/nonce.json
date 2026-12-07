@@ -1,0 +1,24 @@
+{
+  "generated_by": "generate_golden_vectors.py",
+  "upstream": "micloud.py:71-76",
+  "vectors": [
+    {
+      "name": "nonce-1700000000000",
+      "now_ms": 1700000000000,
+      "random_b64": "S6BUc0KPhMQ=",
+      "nonce_b64": "S6BUc0KPhMQBsFUV"
+    },
+    {
+      "name": "nonce-1766000000123",
+      "now_ms": 1766000000123,
+      "random_b64": "CS/uc1iOf9I=",
+      "nonce_b64": "CS/uc1iOf9IBwR31"
+    },
+    {
+      "name": "nonce-0",
+      "now_ms": 0,
+      "random_b64": "O2exfVNycAs=",
+      "nonce_b64": "O2exfVNycAsAAAAA"
+    }
+  ]
+}
