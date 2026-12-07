@@ -426,7 +426,7 @@ mod tests {
 
     fn credentials() -> Credentials {
         Credentials::from_login(
-            "1234567890",
+            "synthetic-uid-42",
             Some("synthetic-pass-token"),
             Some("synthetic-service-token"),
             "c3ludGhldGljLXNzZWN1cml0eQ==",
@@ -474,7 +474,7 @@ mod tests {
         let blob = credentials.to_blob().expect("blob");
         let text = std::str::from_utf8(blob.expose_secret()).expect("utf8");
         assert!(text.contains("\"v\":1"), "{text}");
-        assert!(text.contains("\"userId\":\"1234567890\""), "{text}");
+        assert!(text.contains("\"userId\":\"synthetic-uid-42\""), "{text}");
         let restored = Credentials::from_blob(&blob).expect("restored");
         assert_eq!(restored.user_id(), credentials.user_id());
         assert_eq!(
@@ -527,7 +527,7 @@ mod tests {
         let store = MemorySecretStore::default();
         let credentials = credentials();
         persist(&store, &credentials).await.expect("persist");
-        let loaded = load(&store, "1234567890")
+        let loaded = load(&store, "synthetic-uid-42")
             .await
             .expect("load")
             .expect("some");
@@ -536,9 +536,14 @@ mod tests {
             credentials.expose_service_token()
         );
         assert!(load(&store, "999").await.expect("missing").is_none());
-        delete(&store, "1234567890").await.expect("delete");
-        assert!(load(&store, "1234567890").await.expect("gone").is_none());
-        delete(&store, "1234567890")
+        delete(&store, "synthetic-uid-42").await.expect("delete");
+        assert!(
+            load(&store, "synthetic-uid-42")
+                .await
+                .expect("gone")
+                .is_none()
+        );
+        delete(&store, "synthetic-uid-42")
             .await
             .expect("idempotent delete");
     }

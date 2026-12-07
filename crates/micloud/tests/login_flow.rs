@@ -1,7 +1,7 @@
 #![allow(clippy::field_reassign_with_default)] // scenarios set one field at a time; struct-update syntax hurts readability
 //! Username/credential login state machine (captcha + two-factor) against the mock.
 //!
-//! The mock implements the request/response *shape* only; see `docs/adr/0004-micloud-port.md`
+//! The mock implements the request/response *shape* only; see `docs/adr/0005-micloud-port.md`
 //! for why live verification of this stack is BLOCKED.
 
 mod support;

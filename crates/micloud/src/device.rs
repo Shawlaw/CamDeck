@@ -115,7 +115,7 @@ pub struct CloudDevice {
     pub parent_model: Option<String>,
     /// Fork-only provenance hook for shared/family devices. Always `None`: upstream has no
     /// shared-account implementation and the cloud record has no actionable owner field.
-    /// See `docs/adr/0004-micloud-port.md` (deferred).
+    /// See `docs/adr/0005-micloud-port.md` (deferred).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_from: Option<String>,
 }

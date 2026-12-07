@@ -1,4 +1,9 @@
-"""Generate golden vectors for the Rust Xiaomi cloud port (TEST-ONLY).
+"""Generate golden vectors for the Rust Xiaomi cloud port (TEST-ONLY — NOT SHIPPED).
+
+**Test-only, not shipped:** this file is a fixture generator. It is not part of the
+application, is never imported by any shipped crate, and release bundles must exclude
+`tests/` entirely — CamDeck Fork ships no Python. It exists so the Rust port can be proven
+byte-exact against the pinned upstream source.
 
 This script imports the **pinned upstream** `micloud.py` from the repository root and
 records the output of its pure crypto/protocol functions for a fixed set of synthetic
@@ -9,9 +14,8 @@ Why the upstream file is imported instead of re-implemented: the point of the go
 vectors is to prove the Rust port matches the *actual* Python source of truth. Re-typing
 the algorithm here would only prove that two copies of my own reading agree.
 
-**This file is not part of the application.** It lives under `tests/reference/`, is never
-imported by any shipped crate and must be excluded from release bundles (no Python is
-shipped by CamDeck Fork). See `docs/protocol/xiaomi-cloud.md` §Golden vectors.
+`tests/micloud/golden/manifest.json` records this file's purpose next to the upstream
+SHA-256. See `docs/protocol/xiaomi-cloud.md` §9 (Golden vectors) and ADR-0005.
 
 Usage:
     py -3 tests/reference/generate_golden_vectors.py
@@ -463,6 +467,8 @@ def main() -> int:
     manifest = {
         "generator": pathlib.Path(__file__).name,
         "generator_version": GENERATOR_VERSION,
+        "purpose": "TEST-ONLY: generates golden vectors for the Rust port; not part of the "
+        "application and must be excluded from release bundles (no Python is shipped)",
         "upstream_file": "micloud.py",
         "upstream_sha256": PINNED_MICLOUD_SHA256,
         "upstream_git_blob": PINNED_MICLOUD_BLOB,

@@ -26,7 +26,7 @@
 //!   contains a "hash the account credential" implementation, because no pinned upstream
 //!   file shows one and getting it wrong silently breaks a login. Production wiring is
 //!   therefore BLOCKED until the Go reader is implemented and verified against a real
-//!   account (see `docs/adr/0004-micloud-port.md`);
+//!   account (see `docs/adr/0005-micloud-port.md`);
 //! - the account credential is never stored, logged or persisted: it exists only inside
 //!   the caller's [`camdeck_security::SecretBytes`] and is exposed exactly once, when the
 //!   hash is computed.

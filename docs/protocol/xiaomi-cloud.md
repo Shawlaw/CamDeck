@@ -3,7 +3,7 @@
 Status: C06 protocol port. Everything below is implemented and tested against a loopback
 mock cloud server plus golden vectors generated from the pinned upstream Python. **No real
 account, token or cloud endpoint was contacted.** Live-account verification is BLOCKED (see
-§13 and [ADR-0004](../adr/0004-micloud-port.md)).
+§13 and [ADR-0005](../adr/0005-micloud-port.md)).
 
 Upstream citations are `file:line` at the pinned baseline `v0.4.4`
 (`8c5312809f805c6e5caa08323ac07c88eaab0b14`; `micloud.py` is byte-identical to that tag,
@@ -20,7 +20,7 @@ normalized to LF so the pin does not depend on the git checkout).
 | device list + capability derivation + dual-lens expansion | ported | `device.rs`, `client.rs` |
 | PTZ (`set_motor` → `motor_control` fallback) | ported | `client.rs` |
 | username/credential + captcha/2FA login | shape + state machine only, live BLOCKED | `sso_login.rs` |
-| shared / family accounts | **deferred — upstream has no implementation** | [ADR-0004](../adr/0004-micloud-port.md) |
+| shared / family accounts | **deferred — upstream has no implementation** | [ADR-0005](../adr/0005-micloud-port.md) |
 | SmartCamera event list / thumbnails (`/common/app/get/eventlist`, `/miot/camera/app/v1/img`) | not in C06 scope; signed-GET plumbing is in place (`cloud_m3u8`, `signed_get_text`) | C08/C10 |
 
 ---
@@ -407,7 +407,7 @@ secret handling.
 It cannot prove: real server behaviour (TTL, rotation, region migration, captcha semantics,
 whether `serviceLoginAuth2` fields are exactly right), TLS interoperability with
 `account.xiaomi.com`, or real device behaviour. Those require the authorized live run
-described in [ADR-0004](../adr/0004-micloud-port.md).
+described in [ADR-0005](../adr/0005-micloud-port.md).
 
 ---
 

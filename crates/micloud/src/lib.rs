@@ -13,7 +13,7 @@
 //! | signing/encryption (`s_nonce`, `rc4_hash__`, `signature`, RC4-drop1024, form/query encoding) | ported byte-exactly | golden vectors generated from the pinned `micloud.py` |
 //! | QR login state machine | ported | `micloud.py:104-240`, mock SSO server |
 //! | service-token refresh + single-flight | ported | `micloud.py:260-296`, `:343-346` |
-//! | credential persistence | ported to `SecretStore` only | ADR-0002 / ADR-0004 |
+//! | credential persistence | ported to `SecretStore` only | ADR-0002 / ADR-0005 |
 //! | regions | ported (6 confirmed + `i3`/`tw` pattern-derived) | `micloud.py:29-36`, `:449-458` |
 //! | device list + capability derivation | ported | `micloud.py:353-375`, `server.py:1301-1410` |
 //! | PTZ encoding + dual-lens channel | ported | `micloud.py:535-553`, `server.py:225-270` |
@@ -46,7 +46,7 @@
 //! - [`sso`] — shared SSO request plumbing.
 //!
 //! Documentation: `docs/protocol/xiaomi-cloud.md` (protocol as implemented) and
-//! `docs/adr/0004-micloud-port.md` (decisions, deferred and BLOCKED items).
+//! `docs/adr/0005-micloud-port.md` (decisions, deferred and BLOCKED items).
 
 #![deny(missing_docs)]
 #![deny(unsafe_code)]

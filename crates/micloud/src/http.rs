@@ -529,7 +529,7 @@ impl EndpointSet {
     ///
     /// The request/response shape is ported from the SSO contract documented in the C06
     /// brief and the engine's `apiAuth` hunk; it is exercised against the mock only and
-    /// is **not** verified against a live account (see `docs/adr/0004-micloud-port.md`).
+    /// is **not** verified against a live account (see `docs/adr/0005-micloud-port.md`).
     pub fn service_login_auth2_url(&self) -> String {
         format!("{}/pass/serviceLoginAuth2", self.sso_base())
     }

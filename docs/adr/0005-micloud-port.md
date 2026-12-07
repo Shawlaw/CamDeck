@@ -1,4 +1,4 @@
-# ADR-0004 — Xiaomi cloud protocol port (`crates/micloud`)
+# ADR-0005 — Xiaomi cloud protocol port (`crates/micloud`)
 
 - Status: accepted. QR/refresh/regions/device-list/PTZ ported and tested against a loopback
   mock; username+captcha/2FA live verification and the live-account run are **BLOCKED**;

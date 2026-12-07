@@ -1,6 +1,7 @@
 {
   "generator": "generate_golden_vectors.py",
   "generator_version": 1,
+  "purpose": "TEST-ONLY: generates golden vectors for the Rust port; not part of the application and must be excluded from release bundles (no Python is shipped)",
   "upstream_file": "micloud.py",
   "upstream_sha256": "2a2825a1deecd2a8ded99d170f337c79d6d71d3fb05eb86b8e3f3de63a913ac9",
   "upstream_git_blob": "13d90dc87b36d7bbbe0944a83f52a1d4cc4baa7a",

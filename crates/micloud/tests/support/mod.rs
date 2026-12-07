@@ -42,7 +42,7 @@ pub const SYNTHETIC_SERVICE_TOKEN: &str = "test-service-token-initial";
 /// Synthetic rotated `serviceToken` handed out by a refresh.
 pub const SYNTHETIC_REFRESHED_TOKEN: &str = "test-service-token-refreshed";
 /// Synthetic account id.
-pub const SYNTHETIC_USER_ID: &str = "1000000042";
+pub const SYNTHETIC_USER_ID: &str = "synthetic-uid-42";
 
 /// One device-list page.
 #[derive(Debug, Clone)]

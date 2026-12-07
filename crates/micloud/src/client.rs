@@ -1217,7 +1217,7 @@ mod tests {
 
     fn credentials(clock: &ManualClock) -> Credentials {
         Credentials::from_login(
-            "1234567890",
+            "synthetic-uid-42",
             Some("synthetic-pass-token"),
             Some("synthetic-service-token"),
             "c3ludGhldGljLXNzZWN1cml0eQ==",
@@ -1430,7 +1430,7 @@ mod tests {
         );
         assert_eq!(
             requests[0].header("cookie"),
-            Some("userId=1234567890; passToken=synthetic-pass-token")
+            Some("userId=synthetic-uid-42; passToken=synthetic-pass-token")
         );
         assert!(requests[1].url.ends_with("/sso/loc"));
     }
