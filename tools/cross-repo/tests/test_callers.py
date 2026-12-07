@@ -34,6 +34,13 @@ class CallerContractTests(unittest.TestCase):
         lock = support.load_lock()
         for spec in callers.CALLERS:
             self.assertEqual(spec.consumes_contract, f"issue-task/v1@{lock['contract']['version']}")
+        # C13-R4-01: the caller<->authority mapping is one-to-one in the lock module too.
+        mapping = authority_lock.REVIEWED_CALLER_BY_AUTHORITY
+        self.assertEqual(sorted(mapping), sorted(spec.authority_key for spec in callers.CALLERS))
+        self.assertEqual(
+            {spec.authority_key: spec.caller_id for spec in callers.CALLERS}, mapping
+        )
+        self.assertEqual(len(set(mapping.values())), len(mapping))
 
     def test_c02_both_callers_are_blocked_with_evidence(self) -> None:
         lock = support.load_lock()
@@ -195,32 +202,14 @@ class CallerContractTests(unittest.TestCase):
                 encoding="utf-8",
             )
             authority_lock_file = root / "authority-lock.json"
+            # A complete, loader-valid document: scripts/ci/validate_workflows.py loads the
+            # authority lock through authority_lock.load_lock (C13-R4-02), so a minimal fixture
+            # would be rejected before the caller contract is even evaluated.
             authority_lock_file.write_text(
                 json.dumps(
-                    {
-                        "authorities": {
-                            "upstreamsync": {
-                                "repository": "Shawlaw/UpstreamSync",
-                                "reusable_workflow": {
-                                    "path": spec.planned_authority_workflows[0],
-                                    "sha": sha,
-                                    "tag": "v1.0.0",
-                                    "workflow_call": True,
-                                    "reviewed_at_utc": "2026-12-20T00:00:00Z",
-                                    "reviewed_by": "reviewer",
-                                },
-                            }
-                        },
-                        "install_authorization": [
-                            {
-                                "caller": spec.caller_id,
-                                "authority_repository": "Shawlaw/UpstreamSync",
-                                "reusable_workflow_path": spec.planned_authority_workflows[0],
-                                "owner_authorized": True,
-                                "authorized_at_utc": "2026-12-20T00:00:00Z",
-                            }
-                        ],
-                    }
+                    support.published_authority_lock(
+                        "upstreamsync", spec.planned_authority_workflows[0], sha
+                    )
                 ),
                 encoding="utf-8",
             )
@@ -282,6 +271,174 @@ class CallerContractTests(unittest.TestCase):
             exit_code = callers.main(["--render", "upstreamsync-watch"])
         support.note(f"ASSERT --render without --sha exits {exit_code}, no unpinned caller")
         self.assertEqual(exit_code, 1)
+
+    # --------------------------------------- C13-R4-01: authorize by the full identity
+    WORKFLOW_SHA = "89abcdef0123456789abcdef0123456789abcdef"
+    WORKFLOW_PATH = ".github/workflows/watch.yml"
+    AGENTLOOP_SHA = "abcdef0123456789abcdef0123456789abcdef01"
+    AGENTLOOP_PATH = ".github/workflows/task.yml"
+    SANDBOX = "Shawlaw/camdeck-sandbox"
+
+    def _watch_lock(self, **kwargs) -> dict:
+        return support.published_authority_lock(
+            "upstreamsync", self.WORKFLOW_PATH, self.WORKFLOW_SHA, **kwargs
+        )
+
+    def _watch_pins(self) -> dict[str, str]:
+        return {f"Shawlaw/UpstreamSync/{self.WORKFLOW_PATH}@{self.WORKFLOW_SHA}": "v1.0.0"}
+
+    def _watch_caller(
+        self, *, dry_run: bool = True, target: str = "Shawlaw/CamDeck"
+    ) -> dict:
+        return {
+            "on": {"workflow_dispatch": None, "schedule": [{"cron": "17 */6 * * *"}]},
+            "permissions": {"contents": "read"},
+            "concurrency": {"group": "upstream-sync", "cancel-in-progress": False},
+            "jobs": {
+                "upstreamsync-watch": {
+                    "uses": f"Shawlaw/UpstreamSync/{self.WORKFLOW_PATH}@{self.WORKFLOW_SHA}",
+                    "permissions": {"contents": "read", "issues": "write"},
+                    "with": {
+                        "config": "tools/upstream-sync/config.toml",
+                        "dry-run": dry_run,
+                        "target-repository": target,
+                    },
+                }
+            },
+        }
+
+    def _caller_problems(self, lock: dict, workflow: dict | None = None) -> list[str]:
+        return callers.caller_contract_problems(
+            workflow or self._watch_caller(), self._watch_pins(), lock
+        )
+
+    @staticmethod
+    def _evil_authorization(**flags) -> dict:
+        entry = {
+            "caller": "upstreamsync-watch",
+            "authority_repository": "evil/repo",
+            "reusable_workflow_path": "evil/workflow.yml",
+            "owner_authorized": True,
+            "authorized_at_utc": support.REVIEWED_AT_UTC,
+        }
+        entry.update(flags)
+        return entry
+
+    def test_c11_extra_crossed_authorization_is_rejected(self) -> None:
+        lock = self._watch_lock(
+            extra_authorizations=(self._evil_authorization(live_execution_authorized=True),)
+        )
+        support.note("ASSERT an extra owner-authorized entry for evil/repo binds to nothing")
+        binding = authority_lock.authorization_binding_problems(
+            lock["authorities"], lock["install_authorization"]
+        )
+        self.assertTrue(any("one-to-one" in problem for problem in binding), binding)
+        self.assertTrue(callers.lock_binding_problems(lock, self._watch_pins()))
+        # The live flag on the wrong entry is never harvested: dry-run: false still fails.
+        problems = self._caller_problems(lock, self._watch_caller(dry_run=False))
+        self.assertTrue(any("dry-run" in problem for problem in problems), problems)
+
+    def test_c12_authorization_must_match_caller_and_authority_and_path(self) -> None:
+        self.assertEqual(self._caller_problems(self._watch_lock()), [])
+        for label, override in (
+            ("wrong-caller", {"caller": "agentloop-issue-task"}),
+            ("wrong-repository", {"authority_repository": "evil/repo"}),
+            ("wrong-path", {"reusable_workflow_path": "evil/workflow.yml"}),
+        ):
+            lock = self._watch_lock()
+            lock["install_authorization"][0].update(override)
+            support.note(f"ASSERT a {label} authorization does not authorize the watch caller")
+            problems = self._caller_problems(lock)
+            self.assertTrue(
+                any("no owner authorization" in problem for problem in problems),
+                (label, problems),
+            )
+
+    def test_c13_ambiguous_bound_authorization_is_rejected(self) -> None:
+        lock = self._watch_lock()
+        lock["install_authorization"].append(dict(lock["install_authorization"][0]))
+        problems = self._caller_problems(lock)
+        self.assertTrue(
+            any("exactly one reviewed authorization" in problem for problem in problems), problems
+        )
+        binding = authority_lock.authorization_binding_problems(
+            lock["authorities"], lock["install_authorization"]
+        )
+        self.assertTrue(
+            any("exactly one reviewed authorization" in problem for problem in binding), binding
+        )
+
+    def test_c14_reusable_tag_must_participate_in_the_mapping(self) -> None:
+        lock = self._watch_lock(tag="v9.9.9")
+        problems = callers.lock_binding_problems(lock, self._watch_pins())
+        support.note("ASSERT an authority-lock tag that differs from tools.lock is rejected")
+        self.assertTrue(any("tag" in problem for problem in problems), problems)
+        lock = self._watch_lock()
+        lock["authorities"]["upstreamsync"]["reusable_workflow"].pop("tag")
+        problems = callers.lock_binding_problems(lock, self._watch_pins())
+        self.assertTrue(any("tag is missing" in problem for problem in problems), problems)
+
+    def test_c15_agentloop_sandbox_equality_is_required_when_present(self) -> None:
+        pins = {f"Shawlaw/AgentLoop/{self.AGENTLOOP_PATH}@{self.AGENTLOOP_SHA}": "v1.0.0"}
+
+        def agentloop_caller(sandbox: str) -> dict:
+            return {
+                "on": {"workflow_dispatch": None},
+                "permissions": {"contents": "read"},
+                "concurrency": {"group": "agentloop", "cancel-in-progress": False},
+                "jobs": {
+                    "agentloop-issue-task": {
+                        "uses": f"Shawlaw/AgentLoop/{self.AGENTLOOP_PATH}@{self.AGENTLOOP_SHA}",
+                        "permissions": {"contents": "read", "issues": "write"},
+                        "with": {
+                            "issue-number": "${{ inputs.issue_number }}",
+                            "sandbox-repository": sandbox,
+                            "dry-run": True,
+                        },
+                    }
+                },
+            }
+
+        for recorded, expected_clean in (
+            (None, False),
+            (self.SANDBOX, True),
+            ("other/sandbox", False),
+        ):
+            lock = support.published_authority_lock(
+                "agentloop", self.AGENTLOOP_PATH, self.AGENTLOOP_SHA, sandbox=recorded
+            )
+            problems = callers.caller_contract_problems(
+                agentloop_caller(self.SANDBOX), pins, lock
+            )
+            support.note(
+                f"ASSERT recorded sandbox {recorded!r}: {'accepted' if expected_clean else 'rejected'}"
+            )
+            if expected_clean:
+                self.assertEqual(problems, [])
+            else:
+                self.assertTrue(
+                    any("sandbox" in problem for problem in problems), (recorded, problems)
+                )
+
+    def test_c16_expression_inputs_are_strictly_owner_flag_gated(self) -> None:
+        expression = "${{ inputs.repo }}"
+        problems = self._caller_problems(self._watch_lock(), self._watch_caller(target=expression))
+        support.note("ASSERT an expression without allow_expression_inputs is rejected")
+        self.assertTrue(
+            any("allow_expression_inputs" in problem for problem in problems), problems
+        )
+        clean = self._caller_problems(
+            self._watch_lock(allow_expression=True), self._watch_caller(target=expression)
+        )
+        self.assertEqual(clean, [])
+        # A flag recorded on an authorization for another repository/path is not inherited.
+        crossed = self._watch_lock(
+            extra_authorizations=(self._evil_authorization(allow_expression_inputs=True),)
+        )
+        problems = self._caller_problems(crossed, self._watch_caller(target=expression))
+        self.assertTrue(
+            any("allow_expression_inputs" in problem for problem in problems), problems
+        )
 
 
 if __name__ == "__main__":

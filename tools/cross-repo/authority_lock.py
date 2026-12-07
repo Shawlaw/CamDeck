@@ -46,6 +46,15 @@ LOCK_SCHEMA = "camdeck.cross-repo.authority-lock/v1"
 SUMS_FILE = "SHA256SUMS"
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+UTC_STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+# The reviewed one-to-one mapping every install PR must record: one caller per authority.
+# `callers.py` cross-checks its CallerSpec table against this mapping (test_callers) and
+# both enforcement layers call `authorization_binding_problems`, so an authorization can
+# never be attached to a caller/authority/path combination that was not reviewed together.
+REVIEWED_CALLER_BY_AUTHORITY: dict[str, str] = {
+    "upstreamsync": "upstreamsync-watch",
+    "agentloop": "agentloop-issue-task",
+}
 # Independent expectations: these are the values the C12 vendoring review approved.  The
 # lock must reproduce them and verify_vendored.py must still assert the same commit; a
 # disagreement means a pin was changed without the reviewed re-vendor.
@@ -86,8 +95,114 @@ def _expect_str(container: dict, key: str, where: str, pattern: re.Pattern[str] 
 
 
 # ------------------------------------------------------------------------------- lock
+def published_workflows(authorities: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The reviewed ``workflow_call`` identity each authority publishes, keyed by authority.
+
+    Only a lock that records ``authorities.<key>.reusable_workflow`` publishes a workflow;
+    the full identity is (authority repository, reusable-workflow path, pinned SHA, tag).
+    """
+    published: dict[str, dict[str, Any]] = {}
+    if not isinstance(authorities, dict):
+        return published
+    for key, entry in authorities.items():
+        if not isinstance(entry, dict):
+            continue
+        reusable = entry.get("reusable_workflow")
+        if not isinstance(reusable, dict):
+            continue
+        repository = entry.get("repository")
+        path = reusable.get("path")
+        if isinstance(repository, str) and isinstance(path, str):
+            published[str(key)] = {
+                "repository": repository,
+                "path": path,
+                "sha": reusable.get("sha"),
+                "tag": reusable.get("tag"),
+            }
+    return published
+
+
+def authorization_binding_problems(
+    authorities: dict[str, Any], authorizations: Any
+) -> list[str]:
+    """Bind every ``install_authorization`` entry to the full reviewed identity (C13-R4-01).
+
+    An authorization is reviewable only for the one (caller, authority repository,
+    reusable-workflow path) triple the lock already publishes.  Extra entries for other
+    repositories/paths, a crossed caller id, or two entries for the same published workflow
+    are rejected: otherwise ``live_execution_authorized`` / ``allow_expression_inputs`` /
+    ``sandbox_repository`` could be harvested from an authorization that was reviewed for
+    something else entirely.
+
+    Pure function (no I/O) so both enforcement layers can call it on an in-memory lock —
+    the workflow validator and the independent integration-policy check must not trust the
+    file loader alone.
+    """
+    published = published_workflows(authorities)
+    if not isinstance(authorizations, list):
+        return ["install_authorization must be a list"]
+    problems: list[str] = []
+    bound: dict[str, list[int]] = {}
+    for index, entry in enumerate(authorizations):
+        if not isinstance(entry, dict):
+            continue  # structural problems are reported by load_lock's shape checks
+        repository = entry.get("authority_repository")
+        path = entry.get("reusable_workflow_path")
+        caller = entry.get("caller")
+        matches = [
+            key
+            for key, identity in published.items()
+            if identity["repository"] == repository and identity["path"] == path
+        ]
+        if not matches:
+            recorded = (
+                ", ".join(f"{item['repository']}/{item['path']}" for item in published.values())
+                or "none"
+            )
+            problems.append(
+                f"install_authorization[{index}] (caller {caller!r}, {repository!r}/"
+                f"{path!r}) does not correspond one-to-one to a published workflow_call "
+                f"reusable workflow (published: {recorded}); extra or crossed authorization "
+                "entries are rejected"
+            )
+            continue
+        if len(matches) > 1:
+            problems.append(
+                f"install_authorization[{index}]: {repository}/{path} is published by more than "
+                "one authority; the mapping is not one-to-one"
+            )
+            continue
+        authority_key = matches[0]
+        expected_caller = REVIEWED_CALLER_BY_AUTHORITY.get(authority_key)
+        if caller != expected_caller:
+            problems.append(
+                f"install_authorization[{index}]: caller {caller!r} does not match the reviewed "
+                f"caller {expected_caller!r} for authorities.{authority_key} "
+                f"({published[authority_key]['repository']}/"
+                f"{published[authority_key]['path']}); authorization flags must come from the "
+                "correctly bound entry"
+            )
+            continue
+        bound.setdefault(authority_key, []).append(index)
+    for authority_key, indexes in bound.items():
+        if len(indexes) != 1:
+            problems.append(
+                f"install_authorization: {len(indexes)} entries bind to "
+                f"authorities.{authority_key}.reusable_workflow ({indexes}); exactly one "
+                "reviewed authorization is allowed"
+            )
+    return problems
+
+
 def load_lock(path: Path = DEFAULT_LOCK) -> dict[str, Any]:
-    """Load and structurally validate the authority lock (offline, no schema library)."""
+    """Load and structurally validate the authority lock (offline, no schema library).
+
+    Fail-closed contract (C13-R4-02): the lock's own schema identity, version, contract
+    section, consumer record and blocked-dependency table are required, and every
+    ``install_authorization`` entry is bound to the published caller/authority/path triple
+    (C13-R4-01).  ``scripts/ci/validate_workflows.py`` loads the lock through this function,
+    so a malformed or crossed lock is rejected identically by both enforcement layers.
+    """
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -99,6 +214,9 @@ def load_lock(path: Path = DEFAULT_LOCK) -> dict[str, Any]:
     _require(isinstance(lock, dict), f"{path}: lock root must be an object")
     _require(lock.get("schema") == LOCK_SCHEMA, f"{path}: unexpected schema {lock.get('schema')!r}")
     _require(lock.get("lock_version") == 1, f"{path}: unsupported lock_version {lock.get('lock_version')!r}")
+    _expect_str(lock, "consumer_repository", "lock")
+    _expect_str(lock, "recorded_at_utc", "lock", UTC_STAMP)
+    _expect_str(lock, "recorded_by", "lock")
     contract = lock.get("contract")
     _require(isinstance(contract, dict), f"{path}: missing contract section")
     for key in ("protocol", "version", "authority_repository", "authority_path", "authority_commit"):
@@ -177,17 +295,24 @@ def load_lock(path: Path = DEFAULT_LOCK) -> dict[str, Any]:
                 "workflow_call workflow at the observed head",
             )
             authorizations = lock.get("install_authorization")
+            expected_caller = REVIEWED_CALLER_BY_AUTHORITY.get(key)
+            matching = [
+                item
+                for item in (authorizations if isinstance(authorizations, list) else [])
+                if isinstance(item, dict)
+                and item.get("owner_authorized") is True
+                and item.get("caller") == expected_caller
+                and item.get("reusable_workflow_path") == reusable["path"]
+                and item.get("authority_repository") == entry["repository"]
+            ]
             _require(
-                isinstance(authorizations, list)
-                and any(
-                    isinstance(item, dict)
-                    and item.get("owner_authorized") is True
-                    and item.get("reusable_workflow_path") == reusable["path"]
-                    and item.get("authority_repository") == entry["repository"]
-                    for item in authorizations
-                ),
-                f"authorities.{key}.reusable_workflow needs a matching install_authorization "
-                "entry (owner_authorized=true) recorded by the same reviewed install PR",
+                len(matching) == 1,
+                f"authorities.{key}.reusable_workflow needs exactly one install_authorization "
+                f"entry bound to caller={expected_caller!r}, "
+                f"authority_repository={entry['repository']!r}, "
+                f"reusable_workflow_path={reusable['path']!r} with owner_authorized=true "
+                f"(found {len(matching)}); the reviewed caller/authority/path mapping is "
+                "one-to-one and an authorization reviewed for something else never applies",
             )
     authorizations = lock.get("install_authorization")
     _require(isinstance(authorizations, list), "lock.install_authorization must be a list")
@@ -254,6 +379,10 @@ def load_lock(path: Path = DEFAULT_LOCK) -> dict[str, Any]:
         _require(isinstance(item, dict), "blocked_dependencies entries must be objects")
         for key in ("id", "repository", "required_artifact", "unblock_condition", "issue"):
             _expect_str(item, key, "blocked_dependencies")
+    # C13-R4-01: every authorization must bind to the published caller/authority/path triple;
+    # extras for arbitrary repositories/paths are rejected instead of being ignored.
+    binding = authorization_binding_problems(authorities, lock.get("install_authorization"))
+    _require(not binding, "; ".join(binding))
     return lock
 
 

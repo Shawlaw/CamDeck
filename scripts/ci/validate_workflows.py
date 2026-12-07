@@ -27,7 +27,12 @@ repository's own workflows.  It fails on:
   reviewed reusable-workflow jobs with ordinary jobs;
 * missing required jobs or required commands (docs checker, contract verification,
   upstream-sync tests, web typecheck/test/build, engine build + ``go test -race``, SBOM);
-* artifact uploads without ``retention-days`` <= 7 or without ``if-no-files-found: error``.
+* artifact uploads without ``retention-days`` <= 7 or without ``if-no-files-found: error``;
+* a C13 authority lock (``--authority-lock``) whose ``install_authorization`` entries are not
+  bound one-to-one to the published caller/authority/reusable-workflow identity, or whose
+  reusable-workflow tag disagrees with ``tools.lock.toml``.  The lock is loaded through
+  ``tools/cross-repo/authority_lock.load_lock`` so a malformed lock fails closed here exactly
+  as it does in ``tools/cross-repo/integration_policy.py`` (C13-R4-01/R4-02).
 
 Usage::
 
@@ -68,6 +73,7 @@ CALLER_TOOL_DIR = REPO_ROOT / "tools" / "cross-repo"
 if str(CALLER_TOOL_DIR) not in sys.path:
     sys.path.insert(0, str(CALLER_TOOL_DIR))
 import callers as caller_contract  # noqa: E402
+import authority_lock as authority_lock_loader  # noqa: E402
 
 DEFAULT_AUTHORITY_LOCK = CALLER_TOOL_DIR / "authority-lock.json"
 
@@ -192,14 +198,23 @@ def load_workflow_pins(path: Path = LOCK_FILE) -> dict[str, str]:
 
 
 def load_authority_lock(path: Path = DEFAULT_AUTHORITY_LOCK) -> dict[str, Any]:
-    """Load the C13 authority lock (caller contract + owner install authorizations)."""
+    """Load the C13 authority lock through its schema-aware loader (fail closed).
+
+    C13-R4-02: a raw ``json.loads`` here accepted a lock with no ``schema``/
+    ``lock_version``/``contract``/``blocked_dependencies`` record and green-lit a caller,
+    while ``tools/cross-repo/integration_policy.py`` rejected the same input.  Both layers
+    now use ``tools/cross-repo/authority_lock.load_lock``, so a malformed (or crossed)
+    lock fails both with exit code 2 — the validator never enforces a caller contract
+    against unvalidated input.  A missing file still yields ``{}`` (no published workflow,
+    hence no caller contract to enforce); a caller that references a reusable workflow
+    without an authorization is then rejected by the caller contract itself.
+    """
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"{path}: authority lock is unreadable: {exc}") from exc
-    return data if isinstance(data, dict) else {}
+        return authority_lock_loader.load_lock(path)
+    except authority_lock_loader.LockError as exc:
+        raise SystemExit(f"{path}: authority lock is invalid: {exc}") from exc
 
 
 def as_mapping(value: Any, where: str, problems: list[str]) -> dict[str, Any]:
@@ -558,6 +573,9 @@ def validate(
     if not workflows.is_dir():
         raise SystemExit(f"FAIL no workflow directory at {workflows}")
     problems: list[str] = []
+    # C13-R4-01/residual (a): the same identity/tag binding the policy check enforces, so an
+    # in-memory lock (or a lock that reached this far) cannot carry crossed authorizations.
+    problems.extend(caller_contract.lock_binding_problems(caller_lock, workflow_pins))
     summary: dict[str, Any] = {}
     files = sorted(workflows.glob("*.yml")) + sorted(workflows.glob("*.yaml"))
     names = {path.name for path in files}

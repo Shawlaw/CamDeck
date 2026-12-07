@@ -353,6 +353,11 @@ def check_permission_scope(lock: dict[str, Any], workflow_dir: Path | None = Non
     locked_refs = _locked_workflow_refs(lock)
     workflow_pins = load_reusable_workflow_pins()
     problems: list[str] = []
+    # C13-R4-01/residual (a): the same full-identity binding the workflow validator enforces.
+    # An authorization may only drive caller flags when its caller + authority_repository +
+    # reusable_workflow_path equal the published workflow; extras/crossed entries and a
+    # divergent reusable-workflow tag are rejected here too, not just in the file loader.
+    problems.extend(callers.lock_binding_problems(lock, workflow_pins))
     summary: list[dict[str, Any]] = []
     for name, text in _read_workflows(workflow_dir).items():
         try:

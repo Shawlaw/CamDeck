@@ -18,6 +18,7 @@ import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 import support
 
@@ -281,35 +282,10 @@ class InstallPlanTests(unittest.TestCase):
     WORKFLOW_PATH = ".github/workflows/watch.yml"
     AUTHORIZED_AT = "2026-12-20T00:00:00Z"
 
-    def _published_lock(self) -> dict:
-        lock = json.loads(json.dumps(support.load_lock()))
-        authority = lock["authorities"]["upstreamsync"]
-        # The authority publishes a new workflow; `ci.yml` keeps its own CI triggers.
-        authority["workflows"].append(
-            {
-                "path": self.WORKFLOW_PATH,
-                "sha256": "a" * 64,
-                "workflow_call": True,
-                "triggers": ["workflow_dispatch", "schedule"],
-            }
+    def _published_lock(self, **kwargs) -> dict:
+        return support.published_authority_lock(
+            "upstreamsync", self.WORKFLOW_PATH, self.WORKFLOW_SHA, **kwargs
         )
-        authority["reusable_workflow"] = {
-            "path": self.WORKFLOW_PATH,
-            "sha": self.WORKFLOW_SHA,
-            "workflow_call": True,
-            "reviewed_at_utc": self.AUTHORIZED_AT,
-            "reviewed_by": "reviewer (base/head named in the install PR)",
-        }
-        lock["install_authorization"] = [
-            {
-                "caller": "upstreamsync-watch",
-                "authority_repository": "Shawlaw/UpstreamSync",
-                "reusable_workflow_path": self.WORKFLOW_PATH,
-                "owner_authorized": True,
-                "authorized_at_utc": self.AUTHORIZED_AT,
-            }
-        ]
-        return lock
 
     def test_c60_published_workflow_needs_a_recorded_owner_authorization(self) -> None:
         lock = self._published_lock()
@@ -346,13 +322,19 @@ class InstallPlanTests(unittest.TestCase):
         self.assertEqual(statuses["upstreamsync-watch"], "READY_FOR_OWNER_AUTHORIZATION")
 
     # ------------------------------------ R3: policy-level caller contract enforcement
-    def _policy_with_caller(self, caller_text: str) -> dict[str, dict]:
-        lock = self._published_lock()
+    def _policy_with_caller(
+        self,
+        caller_text: str,
+        lock: dict | None = None,
+        workflow_name: str | None = None,
+    ) -> dict[str, dict]:
+        active_lock = lock if lock is not None else self._published_lock()
         spec = next(spec for spec in integration_policy.callers.CALLERS if spec.caller_id == "upstreamsync-watch")
+        name = workflow_name or spec.install_workflow_path.rsplit("/", 1)[-1]
         with tempfile.TemporaryDirectory() as scratch:
             workflows = Path(scratch)
-            (workflows / spec.install_workflow_path.rsplit("/", 1)[-1]).write_text(caller_text, encoding="utf-8")
-            results = integration_policy.run_all(lock, workflow_dir=workflows)
+            (workflows / name).write_text(caller_text, encoding="utf-8")
+            results = integration_policy.run_all(active_lock, workflow_dir=workflows)
         return {item["name"]: item for item in results}
 
     def _rendered_caller(self) -> str:
@@ -389,6 +371,104 @@ class InstallPlanTests(unittest.TestCase):
         support.note("ASSERT permission-scope independently rejects a second reviewed caller job")
         self.assertEqual(results["permission-scope"]["status"], "FAIL")
         self.assertIn("exactly one", results["permission-scope"]["detail"])
+
+    # ------------------------- R4: authorization identity binding at the policy layer
+    def _evil_authorization(self, **flags) -> dict:
+        entry = {
+            "caller": "upstreamsync-watch",
+            "authority_repository": "evil/repo",
+            "reusable_workflow_path": "evil/workflow.yml",
+            "owner_authorized": True,
+            "authorized_at_utc": self.AUTHORIZED_AT,
+        }
+        entry.update(flags)
+        return entry
+
+    def _file_lock_problems(self, lock: dict) -> Exception | None:
+        with tempfile.TemporaryDirectory() as scratch:
+            path = support.write_lock_document(Path(scratch), lock)
+            try:
+                authority_lock.load_lock(path)
+            except authority_lock.LockError as exc:
+                return exc
+        return None
+
+    def test_c65_policy_rejects_an_extra_crossed_authorization(self) -> None:
+        lock = self._published_lock(
+            extra_authorizations=(self._evil_authorization(live_execution_authorized=True),)
+        )
+        rendered = self._rendered_caller().replace("dry-run: true", "dry-run: false")
+        results = self._policy_with_caller(rendered, lock)
+        support.note("ASSERT permission-scope independently rejects an extra evil-repo authorization")
+        detail = results["permission-scope"]["detail"]
+        self.assertEqual(results["permission-scope"]["status"], "FAIL")
+        self.assertIn("one-to-one", detail)
+        self.assertIn("dry-run", detail)
+        # The policy's own loader rejects the same lock file (fail closed, exit 2).
+        self.assertIsInstance(self._file_lock_problems(lock), authority_lock.LockError)
+
+    def test_c66_policy_rejects_a_wrong_caller_authorization(self) -> None:
+        lock = self._published_lock(caller="agentloop-issue-task")
+        results = self._policy_with_caller(self._rendered_caller(), lock)
+        support.note("ASSERT a wrong-caller matching entry does not authorize the watch caller")
+        detail = results["permission-scope"]["detail"]
+        self.assertEqual(results["permission-scope"]["status"], "FAIL")
+        self.assertIn("no owner authorization", detail)
+        self.assertIsInstance(self._file_lock_problems(lock), authority_lock.LockError)
+
+    def test_c67_policy_does_not_inherit_the_live_flag_from_a_wrong_entry(self) -> None:
+        lock = self._published_lock(
+            extra_authorizations=(self._evil_authorization(live_execution_authorized=True),)
+        )
+        rendered = self._rendered_caller().replace("dry-run: true", "dry-run: false")
+        results = self._policy_with_caller(rendered, lock)
+        support.note("ASSERT live_execution_authorized is only read from the bound entry")
+        self.assertEqual(results["permission-scope"]["status"], "FAIL")
+        self.assertIn("dry-run", results["permission-scope"]["detail"])
+
+    def test_c68_policy_requires_the_reusable_tag_to_match_tools_lock(self) -> None:
+        ref = f"Shawlaw/UpstreamSync/{self.WORKFLOW_PATH}@{self.WORKFLOW_SHA}"
+        lock = self._published_lock(tag="v9.9.9")  # tools.lock.toml pins v1.0.0
+        with mock.patch.object(
+            integration_policy, "load_reusable_workflow_pins", return_value={ref: "v1.0.0"}
+        ):
+            results = self._policy_with_caller(self._rendered_caller(), lock)
+        support.note("ASSERT a reusable-workflow tag that differs from tools.lock is rejected")
+        self.assertEqual(results["permission-scope"]["status"], "FAIL")
+        self.assertIn("tag", results["permission-scope"]["detail"])
+
+    def test_c69_policy_keeps_expression_inputs_owner_flag_gated(self) -> None:
+        expression = '${{ inputs.repo }}'
+        rendered = self._rendered_caller().replace('"Shawlaw/CamDeck"', json.dumps(expression))
+        results = self._policy_with_caller(rendered)
+        support.note("ASSERT permission-scope rejects an expression without the owner flag")
+        self.assertEqual(results["permission-scope"]["status"], "FAIL")
+        self.assertIn("allow_expression_inputs", results["permission-scope"]["detail"])
+        results = self._policy_with_caller(
+            rendered, self._published_lock(allow_expression=True)
+        )
+        self.assertEqual(results["permission-scope"]["status"], "PASS")
+
+    def test_c70_policy_requires_the_agentloop_sandbox_to_be_recorded(self) -> None:
+        spec = next(
+            spec
+            for spec in integration_policy.callers.CALLERS
+            if spec.caller_id == "agentloop-issue-task"
+        )
+        path = ".github/workflows/task.yml"
+        sha = "fedcba9876543210fedcba9876543210fedcba98"
+        sandbox = "Shawlaw/camdeck-sandbox"
+        rendered = integration_policy.callers.render_caller_yaml(
+            spec, sha, path, "v1.0.0", {"sandbox-repository": sandbox}
+        )
+        unrecorded = support.published_authority_lock("agentloop", path, sha)
+        results = self._policy_with_caller(rendered, unrecorded, workflow_name="agentloop.yml")
+        support.note("ASSERT permission-scope rejects a sandbox the owner never recorded")
+        self.assertEqual(results["permission-scope"]["status"], "FAIL")
+        self.assertIn("sandbox", results["permission-scope"]["detail"])
+        recorded = support.published_authority_lock("agentloop", path, sha, sandbox=sandbox)
+        results = self._policy_with_caller(rendered, recorded, workflow_name="agentloop.yml")
+        self.assertEqual(results["permission-scope"]["status"], "PASS")
 
 
 if __name__ == "__main__":

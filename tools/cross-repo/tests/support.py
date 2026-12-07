@@ -74,6 +74,90 @@ def copy_contract_to(tmp: Path) -> Path:
     return target
 
 
+REVIEWED_AT_UTC = "2026-12-20T00:00:00Z"
+"""Fixed timestamp for the simulated post-publication lock documents."""
+
+AUTHORITY_REPOSITORIES = {
+    "upstreamsync": "Shawlaw/UpstreamSync",
+    "agentloop": "Shawlaw/AgentLoop",
+}
+REVIEWED_CALLER_BY_AUTHORITY = {
+    "upstreamsync": "upstreamsync-watch",
+    "agentloop": "agentloop-issue-task",
+}
+
+
+def published_authority_lock(
+    authority_key: str,
+    workflow_path: str,
+    workflow_sha: str,
+    *,
+    tag: str = "v1.0.0",
+    caller: str | None = None,
+    owner_authorized: bool = True,
+    live: bool = False,
+    allow_expression: bool = False,
+    sandbox: str | None = None,
+    extra_authorizations: tuple[dict, ...] = (),
+) -> dict:
+    """A *complete* authority-lock document for the simulated post-publication state.
+
+    Starts from the committed lock (so the fail-closed schema checks of C13-R4-02 are
+    exercised with real fields instead of a minimal fixture) and adds the published
+    ``workflow_call`` workflow plus its owner authorization.  ``extra_authorizations`` /
+    ``caller`` / ``tag`` / ``sandbox`` exist to build the crossed and mismatched inputs the
+    round-4 review reproduced.
+    """
+    document = load_lock()
+    repository = AUTHORITY_REPOSITORIES[authority_key]
+    authority = document["authorities"][authority_key]
+    authority["workflows"] = [
+        item
+        for item in authority["workflows"]
+        if not (isinstance(item, dict) and item.get("path") == workflow_path)
+    ]
+    authority["workflows"].append(
+        {
+            "path": workflow_path,
+            "sha256": "a" * 64,
+            "workflow_call": True,
+            "triggers": ["workflow_dispatch"],
+        }
+    )
+    authority["reusable_workflow"] = {
+        "path": workflow_path,
+        "sha": workflow_sha,
+        "tag": tag,
+        "workflow_call": True,
+        "reviewed_at_utc": REVIEWED_AT_UTC,
+        "reviewed_by": "reviewer (base/head named in the install PR)",
+    }
+    document["install_authorization"] = []
+    if owner_authorized:
+        entry = {
+            "caller": caller or REVIEWED_CALLER_BY_AUTHORITY[authority_key],
+            "authority_repository": repository,
+            "reusable_workflow_path": workflow_path,
+            "owner_authorized": True,
+            "authorized_at_utc": REVIEWED_AT_UTC,
+        }
+        if live:
+            entry["live_execution_authorized"] = True
+        if allow_expression:
+            entry["allow_expression_inputs"] = True
+        if sandbox is not None:
+            entry["sandbox_repository"] = sandbox
+        document["install_authorization"].append(entry)
+    document["install_authorization"].extend(extra_authorizations)
+    return document
+
+
+def write_lock_document(tmp: Path, document: dict, name: str = "authority-lock.json") -> Path:
+    target = tmp / name
+    target.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return target
+
+
 def find_shared_agent_local() -> Path | None:
     for base in (REPO_ROOT, *REPO_ROOT.parents):
         for candidate in (base / ".agent-local", base):

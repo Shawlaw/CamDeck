@@ -62,7 +62,12 @@ class CallerSpec:
     #   {"kind": "exact", "value": ...}          exact reviewed value
     #   {"kind": "boolean", "reviewed_value": True, "live_requires_authorization": True}
     #   {"kind": "expression", "pattern": ..., "value": ...}
-    #   {"kind": "owner_sandbox"}                owner-authorized sandbox repository
+    #   {"kind": "owner_sandbox"}                owner-authorized sandbox repository: a value is
+    #                                            always required and must equal the bound
+    #                                            install_authorization.sandbox_repository
+    # Every flag used by these rules (live_execution_authorized / allow_expression_inputs /
+    # sandbox_repository) is read only from the authorization bound to the full reviewed
+    # identity (caller + authority repository + reusable-workflow path).
     contract_inputs: dict[str, dict[str, Any]] = field(default_factory=dict)
     extra_preconditions: tuple[str, ...] = ()
     forbidden_permissions: tuple[str, ...] = ("contents: write", "pull-requests: write", "actions: write")
@@ -239,11 +244,104 @@ def _spec_for_reference(lock: dict[str, Any], ref: str) -> CallerSpec | None:
     return None
 
 
-def _authorization_for(lock: dict[str, Any], caller_id: str) -> dict[str, Any] | None:
-    for entry in lock.get("install_authorization") or []:
-        if isinstance(entry, dict) and entry.get("caller") == caller_id and entry.get("owner_authorized") is True:
-            return entry
-    return None
+def authority_identity(lock: dict[str, Any], spec: CallerSpec) -> tuple[str, str] | None:
+    """The reviewed ``(authority repository, reusable-workflow path)`` published for a spec.
+
+    ``None`` until the lock records ``authorities.<key>.reusable_workflow``: an
+    authorization cannot be bound before the workflow it authorizes is published.
+    """
+    authority = (lock.get("authorities") or {}).get(spec.authority_key)
+    if not isinstance(authority, dict):
+        return None
+    reusable = authority.get("reusable_workflow")
+    if not isinstance(reusable, dict):
+        return None
+    repository = authority.get("repository") or AUTHORITY_REPOSITORIES[spec.authority_key]
+    path = reusable.get("path")
+    if not isinstance(repository, str) or not isinstance(path, str):
+        return None
+    return repository, path
+
+
+def _authorization_for(
+    lock: dict[str, Any], spec: CallerSpec
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """The single ``install_authorization`` entry bound to the spec's reviewed identity.
+
+    C13-R4-01: a matching caller id alone is not authorization.  The entry must also name
+    the authority repository **and** the reusable-workflow path the lock publishes for that
+    authority, so ``live_execution_authorized`` / ``allow_expression_inputs`` /
+    ``sandbox_repository`` can only ever be harvested from the correctly bound entry.
+    Returns ``(entry, problems)``; ``problems`` reports an ambiguous (duplicate) binding.
+    """
+    identity = authority_identity(lock, spec)
+    if identity is None:
+        return None, []
+    repository, path = identity
+    entries = lock.get("install_authorization")
+    if not isinstance(entries, list):
+        return None, []
+    bound = [
+        entry
+        for entry in entries
+        if isinstance(entry, dict)
+        and entry.get("caller") == spec.caller_id
+        and entry.get("owner_authorized") is True
+        and entry.get("authority_repository") == repository
+        and entry.get("reusable_workflow_path") == path
+    ]
+    if len(bound) > 1:
+        return None, [
+            f"caller {spec.caller_id!r}: {len(bound)} install_authorization entries bind to "
+            f"{repository}/{path}; exactly one reviewed authorization is allowed"
+        ]
+    return (bound[0] if bound else None), []
+
+
+def lock_binding_problems(lock: dict[str, Any], workflow_pins: dict[str, str]) -> list[str]:
+    """Bind the whole authority lock to the reviewed identity, independent of the loader.
+
+    C13-R4-01/-R4-02/residuals: the shared enforcement for both layers.  Even when an
+    in-memory lock reaches the checker without going through ``authority_lock.load_lock``
+    (tests, future tooling), crossed/extra authorizations, a mismatched reviewed caller and
+    a reusable-workflow tag that disagrees with ``tools.lock.toml`` are all rejected here.
+    ``scripts/ci/validate_workflows.py`` and the independent ``permission-scope``
+    integration-policy check both call this function.
+    """
+    problems: list[str] = []
+    authorities = lock.get("authorities")
+    authorizations = lock.get("install_authorization")
+    if isinstance(authorities, dict):
+        problems.extend(authority_lock.authorization_binding_problems(authorities, authorizations))
+    # The caller table and the lock's reviewed mapping must be the same one-to-one mapping.
+    for spec in CALLERS:
+        expected_caller = authority_lock.REVIEWED_CALLER_BY_AUTHORITY.get(spec.authority_key)
+        if expected_caller != spec.caller_id:
+            problems.append(
+                f"callers.py: {spec.caller_id!r} != the reviewed caller {expected_caller!r} for "
+                f"authority {spec.authority_key!r} (authority_lock.REVIEWED_CALLER_BY_AUTHORITY)"
+            )
+    # Residual (a): the optional tag is part of the mapping, so it must equal the
+    # tools.lock.toml tag for the same pinned ref — a divergent tag is a review failure.
+    published = authority_lock.published_workflows(authorities if isinstance(authorities, dict) else {})
+    for authority_key, identity in published.items():
+        ref = f"{identity['repository']}/{identity['path']}@{identity['sha']}"
+        locked_tag = workflow_pins.get(ref)
+        if locked_tag is None:
+            continue
+        tag = identity.get("tag")
+        if not isinstance(tag, str) or not tag:
+            problems.append(
+                f"authorities.{authority_key}.reusable_workflow.tag is missing while "
+                f"tools.lock.toml [reusable_workflows] pins {ref} as {locked_tag!r}; the tag "
+                "participates in the reviewed mapping"
+            )
+        elif tag != locked_tag:
+            problems.append(
+                f"authorities.{authority_key}.reusable_workflow.tag {tag!r} != tools.lock.toml "
+                f"[reusable_workflows] tag {locked_tag!r} for {ref}"
+            )
+    return problems
 
 
 def _input_problems(
@@ -265,9 +363,15 @@ def _input_problems(
         if kind == "exact":
             if value == rule.get("value"):
                 continue
-            if expression_authorized and isinstance(value, str) and EXPRESSION_RE.match(value):
-                continue
-            problems.append(f"with.{key}: {value!r} != the reviewed value {rule.get('value')!r}")
+            if isinstance(value, str) and EXPRESSION_RE.match(value):
+                if expression_authorized:
+                    continue
+                problems.append(
+                    f"with.{key}: {value!r} is an expression; the bound install_authorization "
+                    "must set allow_expression_inputs=true (owner flag) for it to be accepted"
+                )
+            else:
+                problems.append(f"with.{key}: {value!r} != the reviewed value {rule.get('value')!r}")
         elif kind == "boolean":
             if not isinstance(value, bool):
                 problems.append(f"with.{key}: must be a boolean, found {value!r}")
@@ -281,15 +385,19 @@ def _input_problems(
                 problems.append(f"with.{key}: {value!r} is not the reviewed expression")
         elif kind == "owner_sandbox":
             sandbox = (authorization or {}).get("sandbox_repository")
-            if sandbox is not None:
-                if value != sandbox:
-                    problems.append(f"with.{key}: {value!r} != the owner-authorized sandbox {sandbox!r}")
-            elif not (isinstance(value, str) and value.strip()):
+            # Residual (b): equality whenever a sandbox input is present.  A non-empty value
+            # that no owner authorization recorded would be an unreviewed sandbox, so the
+            # authorization must name the sandbox even before a mismatch is considered.
+            if not (isinstance(value, str) and value.strip()):
                 problems.append(f"with.{key}: a non-empty sandbox repository is required")
-            elif isinstance(value, str) and value.startswith("${{") and not expression_authorized:
+            elif not (isinstance(sandbox, str) and sandbox.strip()):
                 problems.append(
-                    f"with.{key}: an expression requires install_authorization.allow_expression_inputs"
+                    f"with.{key}: {value!r} cannot be reviewed because the install authorization "
+                    "does not record install_authorization.sandbox_repository; the sandbox input "
+                    "must equal the owner-authorized sandbox whenever it is present"
                 )
+            elif value != sandbox:
+                problems.append(f"with.{key}: {value!r} != the owner-authorized sandbox {sandbox!r}")
         else:
             problems.append(f"with.{key}: unknown contract rule {kind!r}")
     return problems
@@ -340,11 +448,16 @@ def caller_contract_problems(
             "tools/cross-repo/authority-lock.json"
         )
         return problems
-    authorization = _authorization_for(lock, spec.caller_id)
+    authorization, authorization_problems = _authorization_for(lock, spec)
+    problems.extend(authorization_problems)
     if authorization is None:
+        identity = authority_identity(lock, spec)
+        target = f" {identity[0]}/{identity[1]}" if identity is not None else ""
         problems.append(
-            f"caller {spec.caller_id!r} has no owner authorization "
-            "(tools/cross-repo/authority-lock.json install_authorization)"
+            f"caller {spec.caller_id!r} has no owner authorization for{target}: "
+            "tools/cross-repo/authority-lock.json install_authorization must contain exactly one "
+            "entry with caller, authority_repository and reusable_workflow_path bound to the "
+            "published workflow and owner_authorized=true"
         )
     if job_id != spec.caller_id:
         problems.append(
@@ -485,9 +598,11 @@ def install_plan(spec: CallerSpec, lock: dict[str, Any]) -> dict[str, Any]:
             "before first use",
             "the install PR records the reviewed workflow in "
             "tools/cross-repo/authority-lock.json (authorities.<key>.reusable_workflow with "
-            "workflow_call=true) plus a matching install_authorization entry "
-            "(owner_authorized=true); authority_lock.load_lock rejects a published workflow "
-            "without that owner authorization",
+            "workflow_call=true, path, full 40-hex sha and the tag that tools.lock.toml records) "
+            "plus exactly one install_authorization entry bound to the same caller, "
+            "authority_repository and reusable_workflow_path with owner_authorized=true; "
+            "authority_lock.load_lock rejects a published workflow without that owner "
+            "authorization and rejects extra/crossed authorization entries",
             "scripts/ci/validate_workflows.py is extended for this workflow in the same PR: the "
             "file is added to the reviewed allowlist, a reusable `uses:` job is accepted (no "
             "runs-on/steps/checkout/timeout-minutes/secrets; keys limited to "
