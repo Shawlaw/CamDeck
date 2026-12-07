@@ -409,7 +409,7 @@ Facts, stated plainly:
 
 ## 9. Verification performed for this document
 
-All commands run in a dedicated git worktree of this repository. The checker count below is re-measured at the head of this document: the earlier figure of 512 was measured before a local absolute path was redacted from this section.
+All commands run in a dedicated git worktree of this repository. The checker count below is re-measured at the current main head: the earlier figure of 512 predates `docs/upstream/tracker.md`, which added an eighth per-file hygiene check (459 citations + 54 checks = 513).
 (PowerShell 7 / git 2.53 / gh 2.96). Exit codes are PowerShell `$LASTEXITCODE` unless the
 command is a built-in.
 
@@ -440,18 +440,19 @@ Exit code `0` = all citations resolve, TSV valid. Current output at this commit
 (`py -3 scripts/analysis/check_upstream_docs.py`):
 
 ```
-INFO  checking 7 files in docs/upstream/
+INFO  checking 8 files in docs/upstream/
 INFO  credential-flow.md: 75 file:line citations
 INFO  feature-matrix.tsv: 98 file:line citations
 INFO  inventory.md: 152 file:line citations
 INFO  licensing.md: 8 file:line citations
 INFO  protocol-endpoints.md: 97 file:line citations
 INFO  release-artifacts.md: 4 file:line citations
+INFO  tracker.md: 0 file:line citations
 INFO  unconfirmed.md: 25 file:line citations
 INFO  feature matrix rows: 45
 
 RESULT PASS — 513 check(s) passed
 ```
 
-i.e. 459 `file:line` citations across 7 files plus 53 schema/hygiene checks; exit code `0`.
+i.e. 459 `file:line` citations across 8 files plus 54 schema/hygiene checks (46 matrix + 8 per-file hygiene); exit code `0`.
 This is the mechanical guard against stale `file:line` evidence.
