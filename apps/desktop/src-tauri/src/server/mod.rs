@@ -43,32 +43,32 @@ use crate::ipc::types::{IpcError, OriginAllocation};
 /// Same-origin control endpoint used by the renderer instead of Tauri IPC.
 pub const CONTROL_PATH: &str = "/api/ipc";
 
-/// Builds the Content-Security-Policy for one launch.
+/// Builds the Content-Security-Policy for one launch from the frozen ADR list.
 ///
-/// ADR-0004 §3.8.1 requires the asset server to derive the policy from the **exact**
-/// runtime app origin (`'self'`, so the app origin is never wildcarded) and the **exact**
-/// engine origin when the engine is running. There is deliberately:
-/// * no `http://127.0.0.1:*` wildcard — another loopback port must be blocked by CSP;
-/// * no Tauri IPC origin (`http://ipc.localhost`) — the frozen renderer→core channel is
-///   the same-origin `POST /api/ipc` API, not Tauri IPC;
-/// * no remote host, no `unsafe-eval`, no CDN.
+/// ADR-0004 §3.8.1 (merged 721fc84) freezes exactly:
+/// `default-src 'self'`; `script-src 'self'`; `style-src 'self' 'unsafe-inline'`;
+/// **`img-src 'self'`** (no `data:`); `font-src 'self'`; `worker-src 'self'`;
+/// `object-src 'none'`; `base-uri 'none'`; `frame-src 'none'`; `form-action 'none'`;
+/// `media-src 'self' blob: <exact app origin> <exact engine origin>`;
+/// `connect-src 'self' <exact app origin> <exact engine origin>`.
 ///
-/// `engine_origin` must already be normalized by [`normalize_engine_origin`].
-pub fn build_csp(engine_origin: Option<&str>) -> String {
-    let engine = engine_origin.unwrap_or("");
-    let media_engine = if engine.is_empty() {
-        String::new()
+/// Only `'self'`, `blob:` (media only) and the two exact runtime origins may appear.
+/// There is no `http://127.0.0.1:*` wildcard, no Tauri IPC origin and no `data:` source.
+/// `app_origin` is the bound origin (`http://127.0.0.1:<app_port>`); `engine_origin` is
+/// already normalized by [`normalize_engine_origin`].
+pub fn build_csp(app_origin: &str, engine_origin: Option<&str>) -> String {
+    let engine = if let Some(origin) = engine_origin {
+        format!(" {origin}")
     } else {
-        format!(" {engine}")
+        String::new()
     };
-    let connect_engine = media_engine.clone();
     format!(
         "default-src 'self'; \
 script-src 'self'; \
 style-src 'self' 'unsafe-inline'; \
-img-src 'self' data:; \
-media-src 'self' blob:{media_engine}; \
-connect-src 'self'{connect_engine}; \
+img-src 'self'; \
+media-src 'self' blob: {app_origin}{engine}; \
+connect-src 'self' {app_origin}{engine}; \
 font-src 'self'; \
 worker-src 'self'; \
 object-src 'none'; \
@@ -76,6 +76,28 @@ base-uri 'none'; \
 frame-src 'none'; \
 form-action 'none'"
     )
+}
+
+/// Injects the `<meta>` CSP copy required by the frozen ADR into an HTML asset.
+///
+/// The CSP is still delivered as a response header (authoritative); the meta copy is a
+/// second line of defence. The policy contains no `"` characters, so it is safe in a
+/// double-quoted `content` attribute.
+fn inject_meta_csp(html: &[u8], csp: &str) -> Vec<u8> {
+    let text = String::from_utf8_lossy(html);
+    let tag = format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">");
+    if let Some(index) = text.find("<head>") {
+        let insert_at = index + "<head>".len();
+        let mut out = String::with_capacity(text.len() + tag.len());
+        out.push_str(&text[..insert_at]);
+        out.push_str(&tag);
+        out.push_str(&text[insert_at..]);
+        return out.into_bytes();
+    }
+    let mut out = String::with_capacity(text.len() + tag.len());
+    out.push_str(&tag);
+    out.push_str(&text);
+    out.into_bytes()
 }
 
 /// Normalizes a loopback engine origin (`http://127.0.0.1:<port>`) or rejects it.
@@ -205,7 +227,7 @@ impl BoundUiServer {
             port,
             allocation,
         } = self;
-        let csp = build_csp(engine_origin.as_deref());
+        let csp = build_csp(&origin, engine_origin.as_deref());
         let csp_for_server = csp.clone();
         let expected_host = format!("127.0.0.1:{port}");
         let expected_origin = origin.clone();
@@ -415,11 +437,18 @@ fn serve_connection(
     if !mime_matches(&asset.mime, expected_mime) {
         return write_rejection(&mut stream, csp, &Rejection::NotFound, head_only);
     }
+    // The frozen ADR requires the CSP as a response header *and* a <meta> copy in
+    // the HTML document. Only index.html is HTML in the asset allowlist.
+    let body = if asset_path == "index.html" {
+        inject_meta_csp(&asset.bytes, csp)
+    } else {
+        asset.bytes.clone()
+    };
     let mut extra = vec![
         ("Content-Type".to_string(), asset.mime.clone()),
         ("Cache-Control".to_string(), "no-store".to_string()),
     ];
-    write_response(&mut stream, csp, 200, "OK", &asset.bytes, &mut extra, head_only)
+    write_response(&mut stream, csp, 200, "OK", &body, &mut extra, head_only)
 }
 
 fn handle_control(
@@ -734,7 +763,14 @@ mod tests {
                 "index.html",
                 (
                     "text/html; charset=utf-8",
-                    b"<!doctype html><title>CamDeck Fork</title><div id=\"app\"></div>" as &[u8],
+                    b"<!doctype html><html><head><title>CamDeck Fork</title></head><body><div id=\"app\"></div></body></html>" as &[u8],
+                ),
+            );
+            map.insert(
+                "favicon.svg",
+                (
+                    "image/svg+xml",
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>" as &[u8],
                 ),
             );
             map.insert(
@@ -798,18 +834,24 @@ mod tests {
     }
 
     #[test]
-    fn csp_is_built_from_exact_origins_without_loopback_wildcards() {
-        let with_engine = build_csp(Some("http://127.0.0.1:39201"));
-        assert!(with_engine.contains("media-src 'self' blob: http://127.0.0.1:39201;"));
-        assert!(with_engine.contains("connect-src 'self' http://127.0.0.1:39201;"));
+    fn csp_is_built_from_the_frozen_source_list() {
+        let app = "http://127.0.0.1:53100";
+        let with_engine = build_csp(app, Some("http://127.0.0.1:39201"));
+        assert!(with_engine.contains("img-src 'self';"));
+        assert!(!with_engine.contains("data:"));
+        assert!(with_engine
+            .contains("media-src 'self' blob: http://127.0.0.1:53100 http://127.0.0.1:39201;"));
+        assert!(with_engine
+            .contains("connect-src 'self' http://127.0.0.1:53100 http://127.0.0.1:39201;"));
         assert!(!with_engine.contains("127.0.0.1:*"));
         assert!(!with_engine.contains("ipc.localhost"));
         assert!(!with_engine.contains("http://127.0.0.1:39202"));
 
-        let without_engine = build_csp(None);
-        assert!(without_engine.contains("media-src 'self' blob:;"));
-        assert!(without_engine.contains("connect-src 'self';"));
-        assert!(!without_engine.contains("127.0.0.1"));
+        let without_engine = build_csp(app, None);
+        assert!(without_engine.contains("media-src 'self' blob: http://127.0.0.1:53100;"));
+        assert!(without_engine.contains("connect-src 'self' http://127.0.0.1:53100;"));
+        assert!(!without_engine.contains("data:"));
+        assert!(!without_engine.contains("127.0.0.1:*"));
         assert!(!without_engine.contains("ipc.localhost"));
     }
 
@@ -879,14 +921,23 @@ mod tests {
     #[test]
     fn serves_index_with_csp_and_no_cors() {
         let (server, _) = start();
+        let app = server.origin().to_string();
         let response = get(server.port(), "/");
         assert_eq!(status(&response), 200);
         assert!(response.contains("Content-Type: text/html"));
         assert!(response.contains("Content-Security-Policy: default-src 'self'"));
-        assert!(response.contains("media-src 'self' blob: http://127.0.0.1:39201;"));
-        assert!(response.contains("connect-src 'self' http://127.0.0.1:39201;"));
+        assert!(response.contains("img-src 'self';"));
+        assert!(!response.contains("data:"));
+        assert!(response.contains(&format!(
+            "media-src 'self' blob: {app} http://127.0.0.1:39201;"
+        )));
+        assert!(response.contains(&format!(
+            "connect-src 'self' {app} http://127.0.0.1:39201;"
+        )));
         assert!(!response.contains("127.0.0.1:*"));
         assert!(!response.contains("ipc.localhost"));
+        // The frozen ADR requires a <meta> CSP copy as well as the response header.
+        assert!(response.contains("http-equiv=\"Content-Security-Policy\""));
         assert!(response.contains("X-Content-Type-Options: nosniff"));
         assert!(response.contains("Cross-Origin-Opener-Policy: same-origin"));
         assert!(!response.to_ascii_lowercase().contains("access-control-allow-origin"));

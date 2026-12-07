@@ -68,6 +68,9 @@ describe("accessibility and local-only assets", () => {
     expect(html).not.toMatch(/(?:src|href)="https?:/);
     // First paint is dark before any stylesheet loads (no white flash in the shell).
     expect(html).toContain("background: #0b0f14");
+    // The favicon is a served asset, not a data: URI (frozen CSP has img-src 'self').
+    expect(html).toContain('href="/favicon.svg"');
+    expect(html).not.toContain("data:");
 
     const locales = readAsset("src/i18n/locales.ts");
     expect(locales).not.toMatch(/(?:src|href)="https?:/);

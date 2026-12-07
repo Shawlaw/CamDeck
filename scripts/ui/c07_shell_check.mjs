@@ -71,10 +71,40 @@ const evidence = {
 let exitCode = 2;
 let child = null;
 
+/** The frozen ADR-0004 §3.8.1 source list, with the exact mock engine origin. */
+function frozenCsp(appOrigin) {
+  return (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+    "img-src 'self'; " +
+    `media-src 'self' blob: ${appOrigin} http://127.0.0.1:39201; ` +
+    `connect-src 'self' ${appOrigin} http://127.0.0.1:39201; ` +
+    "font-src 'self'; worker-src 'self'; object-src 'none'; " +
+    "base-uri 'none'; frame-src 'none'; form-action 'none'"
+  );
+}
+
 function check(name, passed, detail) {
   evidence.assertions.push({ name, passed: Boolean(passed), detail });
   log(`${passed ? "PASS" : "FAIL"} ${name}${detail ? ` — ${detail}` : ""}`);
   return Boolean(passed);
+}
+
+/**
+ * Windows loopback + Node's keep-alive pool occasionally hands a closed socket to the
+ * next request (the server answers `Connection: close`); retry the same request a few
+ * times so a transient reset cannot masquerade as an application failure.
+ */
+async function fetchRetry(url, options = {}, attempts = 4) {
+  let lastError = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      return await fetch(url, options);
+    } catch (error) {
+      lastError = error;
+      await sleep(250);
+    }
+  }
+  throw lastError;
 }
 
 class CdpSession {
@@ -247,7 +277,7 @@ async function main() {
   check("loopback server is accepting requests", serverReady);
 
   // 2. Asset server: HTML + CSP, no CORS.
-  const indexResponse = await fetch(`${evidence.origin}/`, { cache: "no-store" });
+  const indexResponse = await fetchRetry(`${evidence.origin}/`, { cache: "no-store" });
   const html = await indexResponse.text();
   evidence.webview.indexStatus = indexResponse.status;
   check(
@@ -255,13 +285,34 @@ async function main() {
     indexResponse.status === 200 && html.includes('id="app"'),
   );
   const csp = indexResponse.headers.get("content-security-policy");
-  check("loopback asset server sends the strict CSP", Boolean(csp?.includes("default-src 'self'")), csp ?? undefined);
+  const expectedCsp = frozenCsp(evidence.origin);
+  evidence.csp = { served: csp, expected: expectedCsp };
   check(
-    "CSP pins the exact mock engine origin and has no loopback wildcard",
-    Boolean(csp?.includes("http://127.0.0.1:39201")) &&
-      !csp?.includes("127.0.0.1:*") &&
-      !csp?.includes("ipc.localhost"),
-    csp ?? undefined,
+    "CSP equals the frozen ADR-0004 source list",
+    csp === expectedCsp,
+    csp ?? "missing CSP",
+  );
+  check(
+    "CSP has no data:, loopback wildcard or Tauri IPC source",
+    Boolean(csp) &&
+      !csp.includes("data:") &&
+      !csp.includes("127.0.0.1:*") &&
+      !csp.includes("ipc.localhost"),
+  );
+  check(
+    "HTML carries the <meta> CSP copy",
+    html.includes('http-equiv="Content-Security-Policy"') && html.includes(expectedCsp),
+  );
+  check(
+    "favicon is served from /favicon.svg and no data: URI is used",
+    html.includes('href="/favicon.svg"') && !html.includes("data:image"),
+  );
+  const faviconResponse = await fetchRetry(`${evidence.origin}/favicon.svg`, { cache: "no-store" });
+  check(
+    "serves /favicon.svg as an SVG",
+    faviconResponse.status === 200 &&
+      (faviconResponse.headers.get("content-type") ?? "").includes("image/svg"),
+    String(faviconResponse.status),
   );
   check(
     "no CORS headers on the UI origin",
@@ -269,7 +320,7 @@ async function main() {
   );
 
   // 3. Control API over HTTP (outside the WebView).
-  const envelope = await fetch(`${evidence.origin}/api/ipc`, {
+  const envelope = await fetchRetry(`${evidence.origin}/api/ipc`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ command: "app_origin", payload: {} }),
@@ -279,7 +330,7 @@ async function main() {
     envelope.ok === true && envelope.data?.origin === evidence.origin,
     JSON.stringify(envelope).slice(0, 160),
   );
-  const foreignOrigin = await fetch(`${evidence.origin}/api/ipc`, {
+  const foreignOrigin = await fetchRetry(`${evidence.origin}/api/ipc`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Origin: "http://tauri.localhost" },
     body: JSON.stringify({ command: "app_origin", payload: {} }),
@@ -376,7 +427,7 @@ async function main() {
     let lastError = null;
     for (let attempt = 0; attempt < 4; attempt += 1) {
       try {
-        const response = await fetch(`${evidence.origin}/api/ipc`, {
+        const response = await fetchRetry(`${evidence.origin}/api/ipc`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ command, payload }),

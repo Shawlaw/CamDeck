@@ -47,7 +47,8 @@ trying to avoid.
 
 ### 2.2 Decision (option b): same-origin loopback control API
 
-Frozen by ADR-0004 at **9cc6ac9**: the renderer does **not** call Tauri IPC. It calls:
+Frozen by ADR-0004 at **721fc84** (merged to main as **532e8b3**): the renderer does **not**
+call Tauri IPC. It calls:
 
 ```
 POST http://127.0.0.1:<ui_port>/api/ipc
@@ -125,14 +126,17 @@ removed and not needed for the shipping path.
   constructed and the control server is serving. This avoids a config-created window
   navigating before the origin/ACL/CSP story is in place (the C04 review raised this for a
   remote-capability variant; the same rule applies here).
-* **CSP is generated per launch from exact origins (ADR-0004 §3.8.1).** The server builds
-  the policy from the bound app origin (`'self'`, never wildcarded) and the **exact**
-  engine origin supplied at startup: C08 passes `CAMDECK_ENGINE_ORIGIN`; the C07 mock build
-  passes the exact synthetic mock origin (`http://127.0.0.1:39201`); no engine → only
-  `'self'`/`blob:`. There is **no `http://127.0.0.1:*` wildcard and no Tauri IPC origin**
-  (`http://ipc.localhost`) in the served policy. `tauri.conf.json` carries a minimal
-  self-only policy because it does not apply to the external HTTP origin. The screenshot
-  harness and the real-shell check both probe a *different* loopback port (must be blocked
+* **CSP is generated per launch from the frozen source list (ADR-0004 §3.8.1).** The
+  server builds the policy from the bound app origin and the **exact** engine origin
+  supplied at startup: C08 passes `CAMDECK_ENGINE_ORIGIN`; the C07 mock build passes the
+  exact synthetic mock origin (`http://127.0.0.1:39201`); no engine → only the app origin.
+  The list is exactly `'self'`, `blob:` (media only) and those two origins; `img-src` is
+  `'self'` (no `data:`), and the policy is emitted as a response header **and** a `<meta>`
+  copy. There is **no `http://127.0.0.1:*` wildcard, no Tauri IPC origin**
+  (`http://ipc.localhost`) and no `data:` source. The favicon is the served
+  `/favicon.svg`. `tauri.conf.json` carries a minimal self-only policy because it does not
+  apply to the external HTTP origin. The screenshot harness and the real-shell check
+  compare the full frozen source list, probe a *different* loopback port (must be blocked
   by CSP) and the exact engine origin (must be permitted / no CSP violation). The renderer
   never calls Tauri IPC, so nothing needs the IPC transport origin.
 * **No Tauri plugins.** No fs/shell/http/process/dialog plugin is installed and the
@@ -166,15 +170,17 @@ removed and not needed for the shipping path.
   host + port + prefix); remote http(s), `file:`, `data:`, custom protocols and the
   bundled `tauri://` origin are blocked and logged.
 * **CSP** is set by the server, not by `tauri.conf.json`’s Tauri-protocol injection (that
-  injection does not apply to an external HTTP origin). It is rebuilt per launch from
-  `'self'` + the exact engine origin (see §2.5):
+  injection does not apply to an external HTTP origin). It is rebuilt per launch with the
+  full frozen source list (see §2.5):
   `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
-  'self' data:; media-src 'self' blob: <exact engine origin>; connect-src 'self'
-  <exact engine origin>; object-src 'none'; base-uri 'none'; frame-src 'none';
-  form-action 'none'`.
-  With no engine origin configured, the engine tokens are absent. C08 narrows the
-  engine origin by passing `CAMDECK_ENGINE_ORIGIN` from the supervisor; a second loopback
-  port is never allowed.
+  'self'; media-src 'self' blob: <exact app origin> <exact engine origin>; connect-src
+  'self' <exact app origin> <exact engine origin>; font-src 'self'; worker-src 'self';
+  object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'`.
+  The policy is emitted as a response header **and** as a `<meta
+  http-equiv="Content-Security-Policy">` copy in `index.html`; there is no `data:` source
+  (the favicon is the served `/favicon.svg`). With no engine origin configured, the engine
+  token is absent. C08 supplies the exact engine origin via `CAMDECK_ENGINE_ORIGIN`; a
+  second loopback port is never allowed.
 * **No white flash:** the window gets a dark background colour before creation, and
   `index.html` paints `#0b0f14` before any stylesheet loads.
 * **Window close / exit:** `CloseRequested` calls `shutdown()` (engine seam + server
@@ -410,16 +416,17 @@ the player module for a request header, and the engine CORS allowlist is pinned 
 
 ## 11. ADR conflicts / caveats
 
-* **No conflict with ADR-0004 (9cc6ac9).** C07 renders no video, does not add a second
-  player path, keeps mute-by-default, keeps 1/4/9 as the upstream-backed layouts and keeps
-  16 hidden behind `deferred_16_grid` by default. H.265 is an explicit
+* **No conflict with ADR-0004 (721fc84 / merge 532e8b3).** C07 renders no video, does not
+  add a second player path, keeps mute-by-default, keeps 1/4/9 as the upstream-backed
+  layouts and keeps 16 hidden behind `deferred_16_grid` by default. H.265 is an explicit
   conditional/unsupported state, not a silent fallback.
-* **ADR revision incorporated:** 9cc6ac9 freezes the same-origin `POST /api/ipc` channel,
-  the empty Tauri capability set, the 16-command inventory and polling as the reverse path
-  (C08 adds `events_poll`). The implementation follows it: capability file removed, no
-  app commands registered, per-launch exact-origin CSP, runtime port pinned in the
-  navigation lock and exposed for C08’s exact-origin CORS. C08 must not re-introduce
-  remote capabilities without a new decision.
+* **Merged ADR incorporated:** 721fc84 (merge 532e8b3) freezes the same-origin
+  `POST /api/ipc` channel, the empty Tauri capability set, the 16-command inventory and
+  polling as the reverse path (C08 adds `events_poll`). The implementation follows it:
+  capability file removed, no app commands registered, per-launch CSP with the full frozen
+  source list (`img-src 'self'`, both exact origins, header + meta copy, no `data:`),
+  served `/favicon.svg`, runtime port pinned in the navigation lock and exposed for C08’s
+  exact-origin CORS. C08 must not re-introduce remote capabilities without a new decision.
 * **16-grid is deferred, not approved** (upstream VID-04 has none; ADR-0004 §3.6 defers
   16-up to an owner decision + C14). The default build never exposes or activates it;
   the flag-on dev evidence build is clearly labelled, and 9-up/16-up are not claimed

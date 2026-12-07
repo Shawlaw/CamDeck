@@ -92,13 +92,25 @@ const MIME = {
 };
 
 const MOCK_ENGINE_ORIGIN = "http://127.0.0.1:39201";
-// Mirrors the Rust `build_csp`: exact app origin ("self") + the exact mock engine origin.
-// No loopback wildcard and no Tauri IPC origin in the frozen channel (ADR-0004 §3.8.1).
-const CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-  `img-src 'self' data:; media-src 'self' blob: ${MOCK_ENGINE_ORIGIN}; ` +
-  `connect-src 'self' ${MOCK_ENGINE_ORIGIN}; worker-src 'self'; object-src 'none'; ` +
-  "base-uri 'none'; frame-src 'none'; form-action 'none'";
+// Mirrors the Rust `build_csp`: the frozen ADR-0004 §3.8.1 source list, with the exact
+// runtime app origin plus the exact mock engine origin. No wildcard, no Tauri IPC origin,
+// and no `data:` source (the favicon is served from /favicon.svg).
+function buildCsp(appOrigin) {
+  return (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+    "img-src 'self'; " +
+    `media-src 'self' blob: ${appOrigin} ${MOCK_ENGINE_ORIGIN}; ` +
+    `connect-src 'self' ${appOrigin} ${MOCK_ENGINE_ORIGIN}; ` +
+    "font-src 'self'; worker-src 'self'; object-src 'none'; " +
+    "base-uri 'none'; frame-src 'none'; form-action 'none'"
+  );
+}
+
+function withMetaCsp(html, csp) {
+  const tag = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
+  const index = html.indexOf("<head>");
+  return index >= 0 ? `${html.slice(0, index + 6)}${tag}${html.slice(index + 6)}` : `${tag}${html}`;
+}
 
 function startStaticServer(webDist, backend) {
   const server = createServer((req, res) => {
@@ -110,6 +122,8 @@ function startStaticServer(webDist, backend) {
           res.writeHead(405, { "Content-Type": "text/plain" }).end("method not allowed");
           return;
         }
+        const appOrigin = `http://127.0.0.1:${server.address().port}`;
+        const csp = buildCsp(appOrigin);
         let path = decodeURIComponent(url.pathname);
         if (path === "/") path = "/index.html";
         if (path === "/favicon.ico") {
@@ -129,16 +143,24 @@ function startStaticServer(webDist, backend) {
           res.writeHead(404, { "Content-Type": "text/plain" }).end("not found");
           return;
         }
-        res.writeHead(200, {
+        const headers = {
           "Content-Type": MIME[extname(file)] ?? "application/octet-stream",
-          "Content-Security-Policy": CSP,
+          "Content-Security-Policy": csp,
           "X-Content-Type-Options": "nosniff",
           "Referrer-Policy": "no-referrer",
           "Cross-Origin-Opener-Policy": "same-origin",
           "Cross-Origin-Resource-Policy": "same-origin",
           "Cache-Control": "no-store",
-          "Content-Length": statSync(file).size,
-        });
+        };
+        if (path === "/index.html") {
+          const html = withMetaCsp(readFileSync(file, "utf8"), csp);
+          const body = Buffer.from(html, "utf8");
+          res.writeHead(200, { ...headers, "Content-Length": body.length });
+          if (req.method === "HEAD") res.end();
+          else res.end(body);
+          return;
+        }
+        res.writeHead(200, { ...headers, "Content-Length": statSync(file).size });
         if (req.method === "HEAD") res.end();
         else createReadStream(file).pipe(res);
       })
@@ -351,9 +373,29 @@ async function main() {
 
   // CSP + no CORS on the served document (same policy as the Rust loopback server).
   const indexResponse = await fetch(`${origin}/`, { cache: "no-store" });
+  const indexHtml = await indexResponse.text();
   const csp = indexResponse.headers.get("content-security-policy");
+  const expectedCsp = buildCsp(origin);
   evidence.csp = csp;
-  check("serves HTML with the loopback CSP", Boolean(csp && csp.includes("default-src 'self'")));
+  check(
+    "served CSP equals the frozen ADR-0004 source list",
+    csp === expectedCsp,
+    csp ? `${csp}` : "missing CSP",
+  );
+  check(
+    "HTML carries the <meta> CSP copy",
+    indexHtml.includes('http-equiv="Content-Security-Policy"') && indexHtml.includes(expectedCsp),
+  );
+  check(
+    "favicon is served from /favicon.svg and no data: URI is used",
+    indexHtml.includes('href="/favicon.svg"') && !indexHtml.includes("data:image"),
+  );
+  const favicon = await fetch(`${origin}/favicon.svg`, { cache: "no-store" });
+  check(
+    "serves /favicon.svg as an SVG",
+    favicon.status === 200 && (favicon.headers.get("content-type") ?? "").includes("image/svg"),
+    String(favicon.status),
+  );
   check(
     "serves no CORS headers (same-origin only)",
     !indexResponse.headers.get("access-control-allow-origin"),
