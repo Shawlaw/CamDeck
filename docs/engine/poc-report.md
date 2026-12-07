@@ -5,6 +5,9 @@
 - Date: 2026-12-07
 - Review: repair round 1 (review `c02-review-r1`) — C02-R01 single flags pin, C02-R02 host OS
   header, C02-R03 lock timestamp, C02-R04 always-run process cleanup; evidence refreshed.
+- Review: repair round 2 (review `c02-review-r2`) — C02-R2-01 track and terminate the
+  signal-shutdown engine too, strict `all_terminated`, final post-cleanup manifest,
+  signal-instance-never-healthy regression (evidence `53_cleanup_signal_failure_path.txt`).
 - Machine: host `Windows-11-10.0.28000-SP0` (from `00_environment.json` / `05_provenance_*.json`),
   pinned Windows SDK `10.0.26100.0`, Go `go1.27.4 windows/amd64`, ffmpeg `8.0.1` (gyan.dev essentials)
 - Evidence: `<repo>/.agent-local/evidence/C02/` (gitignored). Every claim below maps to one of
@@ -192,8 +195,8 @@ Media is generated with ffmpeg lavfi (`01_media_generation.json`):
 
 | Source | WebRTC signalling | MSE / fMP4 |
 |---|---|---|
-| H.264 | **PASS** — SDP answer: `m=video ... sendonly`, H264/90000; 1 ICE candidate `127.0.0.1:… typ host`; consumer sender codec `h264`, 515 RTP packets pushed | **PASS** — HTTP 200, 1 005 874 bytes, ffprobe `h264` **115 frames** in a 4 s capture |
-| H.265 | **PASS** — SDP answer: `m=video ... sendonly`, H265/90000; 1 loopback host candidate; consumer sender codec `hevc`, 146 RTP packets | **PASS** — HTTP 200, 250 338 bytes, ffprobe `hevc` **107 frames** |
+| H.264 | **PASS** — SDP answer: `m=video ... sendonly`, H264/90000; 1 ICE candidate `127.0.0.1:… typ host`; consumer sender codec `h264`, 529 RTP packets pushed | **PASS** — HTTP 200, 1 022 702 bytes, ffprobe `h264` **117 frames** in a 4 s capture |
+| H.265 | **PASS** — SDP answer: `m=video ... sendonly`, H265/90000; 1 loopback host candidate; consumer sender codec `hevc`, 146 RTP packets | **PASS** — HTTP 200, 259 107 bytes, ffprobe `hevc` **110 frames** |
 | G.711 A-law | **PASS** — SDP answer: `m=audio ... sendonly`, PCMA/8000 (video `inactive`); 1 loopback host candidate; consumer sender codec `pcm_alaw`, 36 RTP packets | **UNSUPPORTED** — HTTP 500 `streams: codecs not matched: audio:PCMA => video:H264, video:H265, audio:AAC` |
 
 Additional evidence captured for each source (`10_rtsp_publishers.json`,
@@ -252,26 +255,40 @@ security boundary.
 
 | Metric | Value |
 |---|---|
-| PoC wall clock (media generation + 3 sources × WebRTC/MSE + shutdown checks) | 27.8 s |
+| PoC wall clock (media generation + 3 sources × WebRTC/MSE + shutdown checks) | 30.2 s |
 | Engine binary size (windows/amd64) | 21 406 720 bytes |
-| Engine RSS peak / mean (serving 3 consumers, 1 RTSP client per stream) | 34.7 MB / 26.4 MB |
-| Engine RSS right after start | 15.2 MB |
-| WebRTC SDP exchange latency per source | 0.77–0.83 s |
-| MSE capture per source | 4 s (`duration=4`), 1.01 MB (H264) / 0.25 MB (H265) |
+| Engine RSS peak / mean (serving 3 consumers, 1 RTSP client per stream) | 33.9 MB / 26.7 MB |
+| Engine RSS right after start | 15.5 MB |
+| WebRTC SDP exchange latency per source | 0.82–0.85 s |
+| MSE capture per source | 4 s (`duration=4`), 1.02 MB (H264) / 0.26 MB (H265) |
 | Graceful stop (`POST /api/exit?code=0`) | exit code **0** for both instances |
 | Signal stop (`CTRL_BREAK_EVENT` → `SIGINT`) | exit code **0**, log line `exit with signal: interrupt`, no orphan process |
 
 No orphan child processes: `children_before_shutdown` is empty for both instances, both PIDs are
 gone after shutdown (`pids_alive_after_shutdown: false`), no leftover children were found and
 `no_orphans: true`; the signal instance likewise reports `pid_alive_after_signal: false`
-(`50_shutdown.json`, `51_signal_shutdown.json`, and `92_cleanup.json` from the always-run
-`finally` block: every engine PID has `alive_after_cleanup: false`).
+(`50_shutdown.json`, `51_signal_shutdown.json`). The always-run `finally` block tracks
+**all three** instances (`camera`, `engine`, `signal`): `92_cleanup.json` lists each PID
+with `alive_after_cleanup: false`, has `tracked_engines: [camera, engine, signal]` and
+computes `all_terminated` strictly over every *started* entry (never-started instances are
+recorded as not alive).
 
 The cleanup path itself is tested negatively (C02-R04): with a fake engine that answers
 `-version` but never becomes healthy, the script exits **1** after ~24 s and its `finally`
 block terminates the started process; `tasklist` afterwards reports no `fake_engine.exe`
 (`52_cleanup_failure_path.txt`, demo `92_cleanup.json`). ffmpeg publishers are owned by the test harness
 and are terminated after the run.
+
+The signal-instance-never-healthy path is regression-tested too (C02-R2-01): a wrapper engine
+delegates `-version` and the camera/engine configs to the pinned binary, but a config under a
+`signal` directory segment never serves HTTP. The full matrix and the camera/engine graceful
+stop pass, then the signal `wait_health` raises; the script exits **1**, `92_cleanup.json`
+contains `signal` with `started: true` and `alive_after_cleanup: false`, and `tasklist`
+afterwards shows neither `wrapper_engine.exe` nor the delegated engine
+(`53_cleanup_signal_failure_path.txt`, demo `.agent-local/evidence/C02-signal-cleanup-demo/`).
+The evidence manifest is written twice: an interim snapshot during the run and a final
+post-cleanup snapshot (`phase: "final (written after process cleanup)"`) that also covers
+`92_cleanup.json` and the copied `90_*.log` files.
 
 ---
 
@@ -369,12 +386,13 @@ Evidence root: `<repo>/.agent-local/evidence/C02/` (outside the worktree, gitign
 | `40_network_sockets.json` | per-PID TCP listeners/connections + UDP endpoints, wildcard analysis |
 | `50_shutdown.json` | graceful `/api/exit?code=0` — exit code 0, children before/after, `no_orphans: true` |
 | `51_signal_shutdown.json` | CTRL_BREAK_EVENT → `exit with signal: interrupt`, exit code 0, PID gone, no children |
-| `52_cleanup_failure_path.txt` | failed-run demonstration: fake engine, exit 1, no surviving process (C02-R04) |
-| `92_cleanup.json` | always-run cleanup: per-engine PID `alive_after_cleanup`, `all_terminated` |
+| `52_cleanup_failure_path.txt` | failed-run demonstration: fake engine never healthy, exit 1, no surviving process (C02-R04) |
+| `53_cleanup_signal_failure_path.txt` | signal-instance-never-healthy wrapper reproduction: signal PID tracked and terminated, exit 1 (C02-R2-01) |
+| `92_cleanup.json` | always-run cleanup for camera/engine/signal: per-PID `alive_after_cleanup`, strict `all_terminated`, `tracked_engines` |
 | `60_metrics.json` | wall clock, RSS samples, binary sizes, port map |
 | `90_engine.log`, `90_camera.log` | engine stdout/stderr for the recorded run |
 | `summary.json` | machine-readable matrix, checks, findings, limitations |
-| `99_evidence_manifest.json` | SHA-256 of every evidence file |
+| `99_evidence_manifest.json` | SHA-256 of every evidence file; final snapshot is refreshed after cleanup so it includes `92_cleanup.json` and `90_*.log` |
 
 Reproduction commands (from the worktree, evidence/scratch paths as used here):
 

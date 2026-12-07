@@ -129,6 +129,26 @@ class Evidence:
     def manifest(self) -> dict:
         return {"evidence_dir": str(self.root), "files": self.files}
 
+    def write_manifest(self, name: str = "99_evidence_manifest.json") -> Path:
+        """(Re)write the sha256 manifest over every file in the evidence directory.
+
+        Called from the cleanup path so the final manifest also covers files written
+        by ``finally`` (92_cleanup.json, 90_*.log) - the manifest written during the
+        main run is only an interim snapshot.
+        """
+        files = []
+        for path in sorted(self.root.iterdir()):
+            if path.name == name or not path.is_file():
+                continue
+            files.append({"file": path.name, "bytes": path.stat().st_size,
+                          "sha256": sha256_file(path)})
+        return self.write_json(name, {
+            "evidence_dir": str(self.root),
+            "phase": "final (written after process cleanup)",
+            "file_count": len(files),
+            "files": files,
+        }, "final sha256 manifest, refreshed after cleanup")
+
 
 def run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None,
         timeout: float = 120.0) -> dict:
@@ -346,6 +366,20 @@ def process_is_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def terminate_process(pid: int) -> bool:
+    """Force-terminate a process (tree on Windows); return True once it is gone."""
+    try:
+        if IS_WINDOWS:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, text=True, timeout=30)
+        else:
+            os.kill(pid, 9)
+    except Exception:  # noqa: BLE001 - best effort, verified via process_is_alive
+        pass
+    time.sleep(0.2)
+    return not process_is_alive(pid)
 
 
 def socket_listing(pids: dict[str, int]) -> dict:
@@ -993,6 +1027,9 @@ def main(argv: list[str] | None = None) -> int:
         "eng_webrtc": free_webrtc_port(),
     }
     engines: dict[str, Engine] = {}
+    # Every Engine ever started, in start order; the always-run finally block
+    # iterates this list so no instance (camera, engine, signal) can leak.
+    cleanup_engines: list[tuple[str, Engine]] = []
     publishers: dict = {}
     sampler: RSSSampler | None = None
     summary: dict = {
@@ -1056,6 +1093,8 @@ def main(argv: list[str] | None = None) -> int:
         camera = Engine(engine_binary, configs["camera"], workdir / "camera.log")
         engine = Engine(engine_binary, configs["engine"], workdir / "engine.log")
         engines = {"camera": camera, "engine": engine}
+        for role in ("camera", "engine"):
+            cleanup_engines.append((role, engines[role]))
         camera.start()
         wait_health(f"http://127.0.0.1:{ports['cam_api']}")
         engine.start()
@@ -1253,6 +1292,7 @@ def main(argv: list[str] | None = None) -> int:
         signal_configs = make_configs(workdir / "signal", signal_ports)
         signal_engine = Engine(engine_binary, signal_configs["engine"],
                                workdir / "engine-signal.log")
+        cleanup_engines.append(("signal", signal_engine))
         signal_engine.start()
         wait_health(f"http://127.0.0.1:{signal_ports['eng_api']}")
         signal_children = process_children(signal_engine.pid)
@@ -1359,12 +1399,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if all_ok else 1
     finally:
         # Always tear down every process this script started, including when a
-        # check failed early (e.g. wait_health timeout): a failed run must not leave
-        # an engine/camera process behind.
+        # check failed early (e.g. wait_health timeout, or the signal-shutdown
+        # instance never becoming healthy): a failed run must not leave any engine
+        # process behind.  ``cleanup_engines`` contains camera, engine AND signal.
         if sampler is not None:
             sampler.stop()
         cleanup: dict = {}
-        for role, inst in engines.items():
+        for role, inst in cleanup_engines:
             pid = inst.proc.pid if inst.proc is not None else None
             entry: dict = {"pid": pid, "started": pid is not None}
             if pid is None:
@@ -1373,9 +1414,20 @@ def main(argv: list[str] | None = None) -> int:
                 cleanup[role] = entry
                 continue
             try:
-                entry["children_before_cleanup"] = process_children(pid)
+                children = process_children(pid)
+                entry["children_before_cleanup"] = children
                 inst.stop_terminate()
                 entry["exit_code"] = inst.proc.poll() if inst.proc else None
+                # Descendants of a wrapper/parent process must not survive either.
+                leftover = [child for child in children
+                            if child.get("ProcessId")
+                            and process_is_alive(int(child["ProcessId"]))]
+                entry["children_killed"] = [
+                    int(child["ProcessId"]) for child in leftover
+                    if terminate_process(int(child["ProcessId"]))]
+                entry["leftover_children_after_cleanup"] = [
+                    int(child["ProcessId"]) for child in leftover
+                    if process_is_alive(int(child["ProcessId"]))]
                 entry["alive_after_cleanup"] = process_is_alive(pid)
             except Exception as exc:  # noqa: BLE001 - cleanup must not mask the error
                 entry["error"] = f"{type(exc).__name__}: {exc}"
@@ -1387,7 +1439,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001
             cleanup.setdefault("publishers", {})["error"] = \
                 f"{type(exc).__name__}: {exc}"
-        for path_name in ("engine.log", "camera.log"):
+        for path_name in ("engine.log", "camera.log", "engine-signal.log"):
             src = workdir / path_name
             if src.is_file():
                 try:
@@ -1395,21 +1447,36 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception:  # noqa: BLE001
                     pass
         if EVIDENCE is not None:
-            cleanup["all_terminated"] = all(
-                entry.get("alive_after_cleanup") is False
-                for entry in cleanup.values() if isinstance(entry, dict)
-                and "alive_after_cleanup" in entry)
+            # Strict: every *started* entry must be verified dead; never-started
+            # entries are not alive by definition.  Children must be gone too.
+            started_entries = [entry for entry in cleanup.values()
+                               if isinstance(entry, dict) and "started" in entry]
+            all_terminated = (
+                bool(started_entries)
+                and all(entry.get("alive_after_cleanup") is False
+                        for entry in started_entries)
+                and all(not entry.get("leftover_children_after_cleanup")
+                        for entry in started_entries)
+            )
+            cleanup["all_terminated"] = all_terminated
+            cleanup["tracked_engines"] = [role for role, _ in cleanup_engines]
             try:
                 EVIDENCE.write_json("92_cleanup.json", cleanup,
                                     "process cleanup (always runs; proves no engine "
                                     "survives, including failed runs)")
-            except Exception:  # noqa: BLE001
-                pass
+                # Refresh the manifest *after* cleanup so it also covers
+                # 92_cleanup.json and the copied 90_*.log files.
+                EVIDENCE.write_manifest()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[poc] WARN: could not write cleanup evidence: {exc}",
+                      file=sys.stderr)
             log("cleanup: " + ", ".join(
-                f"{role} pid={entry.get('pid')} "
-                f"alive_after_cleanup={entry.get('alive_after_cleanup')}"
-                for role, entry in cleanup.items() if isinstance(entry, dict)
-                and "pid" in entry))
+                f"{role} pid={cleanup[role].get('pid')} "
+                f"started={cleanup[role].get('started')} "
+                f"alive_after_cleanup={cleanup[role].get('alive_after_cleanup')}"
+                for role, _ in cleanup_engines))
+            log(f"cleanup: all_terminated={all_terminated} "
+                f"tracked={cleanup['tracked_engines']}")
 
 
 if __name__ == "__main__":

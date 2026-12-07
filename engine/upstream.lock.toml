@@ -13,7 +13,7 @@
 # covered by the /bin/ ignore rules; only this lock (metadata) is versioned.
 
 schema_version = 1
-recorded_at = "2026-12-07T06:41:51Z"
+recorded_at = "2026-12-07T07:07:43Z"
 recorded_by = "task C02 (branch task/c02-engine-poc, base 9d73ac0)"
 report = "docs/engine/poc-report.md"
 
@@ -142,26 +142,31 @@ race_result = "go: -race requires cgo; enable cgo by setting CGO_ENABLED=1. CI m
 poc_command = "python scripts/engine/poc_stream_check.py --engine <binary> --outdir .agent-local/evidence/C02 --workdir <scratch>"
 poc_exit_code = 0
 poc_summary_file = ".agent-local/evidence/C02/summary.json"
-# The always-run finally block also records .agent-local/evidence/C02/92_cleanup.json
-# (every engine PID alive_after_cleanup:false) and the failed-run demonstration
-# 52_cleanup_failure_path.txt.  A post-repair windows/amd64 rebuild is recorded in
-# 07_build_recheck.txt (same size/SHA-256 as the matrix).  tools.lock.toml was corrected
-# in repair round 1 (C02-R01) to pin the same -buildvcs=false invocation and to name
-# scripts/engine/build_engine.py as the authoritative builder.
+# The always-run finally block records .agent-local/evidence/C02/92_cleanup.json for
+# every started engine instance (camera, engine AND the separately started signal
+# instance), with strict all_terminated over started entries; failure-path demos are
+# 52_cleanup_failure_path.txt (fake engine never healthy) and
+# 53_cleanup_signal_failure_path.txt (signal instance never healthy, wrapper
+# reproduction).  The evidence manifest is written twice: interim during the run and
+# final after cleanup, so the final 99_evidence_manifest.json includes
+# 92_cleanup.json and the copied 90_*.log files.  A post-repair windows/amd64 rebuild
+# is recorded in 07_build_recheck.txt (same size/SHA-256 as the matrix).  tools.lock.toml
+# was corrected in repair round 1 (C02-R01) to pin the same -buildvcs=false invocation
+# and to name scripts/engine/build_engine.py as the authoritative builder.
 
 [poc]
 # Synthetic RTSP -> WebRTC/MSE matrix (C02, loopback only, no external STUN/TURN).
 rtsp_input = "ffmpeg RTSP ANNOUNCE/RECORD -> camera instance; engine pulls rtsp://127.0.0.1:<port>/<name> as RTSP client"
 matrix = [
   { source = "h264", transport = "webrtc", result = "PASS", detail = "SDP answer video sendonly H264; 1 loopback host ICE candidate; WebRTC sender pushed h264 RTP" },
-  { source = "h264", transport = "mse",    result = "PASS", detail = "fMP4 200, ffprobe h264, 115 frames in 4 s (1005874 bytes); WebRTC sender pushed 515 H264 RTP packets" },
+  { source = "h264", transport = "mse",    result = "PASS", detail = "fMP4 200, ffprobe h264, 117 frames in 4 s (1022702 bytes); WebRTC sender pushed 529 H264 RTP packets" },
   { source = "h265", transport = "webrtc", result = "PASS", detail = "SDP answer video sendonly H265; 1 loopback host ICE candidate; WebRTC sender pushed hevc RTP" },
-  { source = "h265", transport = "mse",    result = "PASS", detail = "fMP4 200, ffprobe hevc, 107 frames in 4 s (250338 bytes); WebRTC sender pushed 146 H265 RTP packets" },
+  { source = "h265", transport = "mse",    result = "PASS", detail = "fMP4 200, ffprobe hevc, 110 frames in 4 s (259107 bytes); WebRTC sender pushed 146 H265 RTP packets" },
   { source = "g711", transport = "webrtc", result = "PASS", detail = "SDP answer audio sendonly PCMA/8000; 1 loopback host ICE candidate; audio sender pushed pcm_alaw RTP" },
   { source = "g711", transport = "mse",    result = "UNSUPPORTED", detail = "HTTP 500 'streams: codecs not matched: audio:PCMA => video:H264, video:H265, audio:AAC'; the fMP4 consumer only accepts AAC and no transcode path is enabled" },
 ]
-engine_rss_peak_bytes = 34746368
-poc_wall_clock_seconds = 27.838
+engine_rss_peak_bytes = 33857536
+poc_wall_clock_seconds = 30.184
 
 # Findings that are NOT fixes in C02 (they need a decision/code change):
 [poc.findings]
