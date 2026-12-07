@@ -36,7 +36,13 @@ python = "3.14.3"
 gh = "2.96.0"
 git = "2.53.0.windows.2"
 ffmpeg = "chocolatey shim (version recorded in docs/upstream/inventory.md)"
-actionlint = "not installed locally; CI pins the actionlint action by full SHA"
+# Workflow lint is scripts/ci/validate_workflows.py (stdlib + PyYAML, pinned in
+# requirements-ci.txt) because GitHub Actions is disabled on the fork: the policy has to
+# be executable locally.  Developers may additionally run actionlint 1.7.12 from a
+# SHA-256-verified release download (windows zip sha256
+# 6e7241b51e6817ea6a047693d8e6fed13b31819c9a0dd6c5a726e1592d22f6e9, checked against the
+# published checksums file); it is not part of CI and not shipped.
+actionlint = "1.7.12 (optional local lint; SHA-256 verified download)"
 
 [upstreams]
 # Porting baseline: the latest stable upstream release at fork time.
@@ -77,9 +83,35 @@ engine_build_flags = "CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -buildv
 "LICENSE" = "0e71a598f6b55630f061bc6a06323afe5d76978a02c4afd16456c267f67578ce"
 "THIRD_PARTY_NOTICES.txt" = "41087e93c6ea65301f28760501d16009bb5220eb951791eb5516bf982279a8d3"
 
+[ci]
+# GitHub-hosted runners install these tool versions explicitly; the values are the ones
+# `apps/web/package.json` (engines >= 22.6), `rust-toolchain.toml` and the engine build
+# require.  Local development uses the portable toolcache pins in [toolchains]; the two
+# differ only where a GitHub runner image cannot carry the local pin (see docs/ci/README.md
+# "Runtime pins").  Update here + in the workflow in the same PR.
+python = "3.14"
+node = "24"
+go = "1.27.4"
+rust = "1.95.0"
+python_requirements = "requirements-ci.txt"
+
 [github_actions]
-# Filled in by the CI task; every action reference must be a full 40-char commit SHA.
-# Example shape: "actions/checkout@<full-sha>" = "v4.3.0"
+# Every `uses:` in .github/workflows/ must be a full 40-character commit SHA of the
+# action's own repository; the tag it resolved to is recorded as the value.
+#
+# Format: "owner/repo@<40-hex-commit-sha>" = "<annotated-or-lightweight tag>"
+#
+# Fill/update only after independently resolving the tag to the commit yourself
+# (`gh api repos/owner/repo/git/ref/tags/<tag>` and `git ls-remote`) and re-running
+#   python scripts/ci/verify_action_pins.py
+# which fails if the lock and the upstream tag disagree, or if a workflow references an
+# action that is not in this table.  See docs/ci/README.md for the recorded evidence.
+"actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" = "v7.0.1"
+"actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333" = "v8.0.2"
+"actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5" = "v7.1.0"
+"actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce" = "v7.2.0"
+"actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0" = "v7.1.0"
+"actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9" = "v7.0.2"
 
 # Bodies of the public protocols this repo consumes are pinned by commit + manifest hash.
 [protocols]
