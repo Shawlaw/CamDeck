@@ -1,0 +1,3088 @@
+diff --git a/internal/ffmpeg/api.go b/internal/ffmpeg/api.go
+deleted file mode 100644
+index d802f87..0000000
+--- a/internal/ffmpeg/api.go
++++ /dev/null
+@@ -1,51 +0,0 @@
+-package ffmpeg
+-
+-import (
+-	"net/http"
+-	"strings"
+-
+-	"github.com/AlexxIT/go2rtc/internal/streams"
+-)
+-
+-func apiFFmpeg(w http.ResponseWriter, r *http.Request) {
+-	if r.Method != "POST" {
+-		http.Error(w, "", http.StatusMethodNotAllowed)
+-		return
+-	}
+-
+-	query := r.URL.Query()
+-	dst := query.Get("dst")
+-	stream := streams.Get(dst)
+-	if stream == nil {
+-		http.Error(w, "", http.StatusNotFound)
+-		return
+-	}
+-
+-	var src string
+-	if s := query.Get("file"); s != "" {
+-		if streams.Validate(s) == nil {
+-			src = "ffmpeg:" + s + "#audio=auto#input=file"
+-		}
+-	} else if s = query.Get("live"); s != "" {
+-		if streams.Validate(s) == nil {
+-			src = "ffmpeg:" + s + "#audio=auto"
+-		}
+-	} else if s = query.Get("text"); s != "" {
+-		if strings.IndexAny(s, `'"&%$`) < 0 {
+-			src = "ffmpeg:tts?text=" + s
+-			if s = query.Get("voice"); s != "" {
+-				src += "&voice=" + s
+-			}
+-			src += "#audio=auto"
+-		}
+-	}
+-
+-	if src == "" {
+-		http.Error(w, "", http.StatusBadRequest)
+-		return
+-	}
+-
+-	if err := stream.Play(src); err != nil {
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
+-	}
+-}
+diff --git a/internal/ffmpeg/ffmpeg.go b/internal/ffmpeg/ffmpeg.go
+index ae9ae43..d33bcf4 100644
+--- a/internal/ffmpeg/ffmpeg.go
++++ b/internal/ffmpeg/ffmpeg.go
+@@ -1,28 +1,19 @@
+ package ffmpeg
+ 
+ import (
+-	"net/url"
+ 	"strings"
+ 
+ 	"github.com/AlexxIT/go2rtc/internal/app"
+-	"github.com/AlexxIT/go2rtc/internal/ffmpeg/device"
+-	"github.com/AlexxIT/go2rtc/internal/ffmpeg/hardware"
+-	"github.com/AlexxIT/go2rtc/internal/ffmpeg/virtual"
+-	"github.com/AlexxIT/go2rtc/internal/rtsp"
+-	"github.com/AlexxIT/go2rtc/internal/streams"
+-	"github.com/AlexxIT/go2rtc/pkg/core"
+-	"github.com/AlexxIT/go2rtc/pkg/ffmpeg"
+ 	"github.com/rs/zerolog"
+ )
+ 
+-// Init configures the helper used by the still-snapshot endpoint only.
++// Init configures the still-snapshot helper only.
+ //
+-// C10 restrictions (C01 D14): the `ffmpeg:` source, the `/api/ffmpeg` route, the device
+-// and hardware probing (`ffmpeg -devices`/`-hwaccels` shell-outs) and the implicit PATH
+-// lookup of an `ffmpeg` binary are removed. A binary is used only when the supervisor
+-// pins an absolute path in `ffmpeg.bin` (the config validator refuses relative paths);
+-// with no pin the snapshot endpoint fails closed instead of executing a binary found on
+-// PATH.
++// C10 minimal build (C01 D14): the upstream `ffmpeg:` source, the `/api/ffmpeg` route,
++// the virtual/device source inputs and the device/hardware probing shell-outs are not
++// compiled. A binary is used only when the supervisor pins an absolute path in
++// `ffmpeg.bin` (the config validator refuses relative paths and PATH lookups); with no
++// pin the snapshot endpoint fails closed instead of executing a PATH-found binary.
+ func Init() {
+ 	log = app.GetLogger("ffmpeg")
+ 
+@@ -51,332 +42,12 @@ func Init() {
+ 	}
+ }
+ 
+-var defaults = map[string]string{
+-	"bin":     "ffmpeg",
+-	"global":  "-hide_banner",
+-	"timeout": "5",
+-
+-	// inputs
+-	"file":     "-re -i {input}",
+-	"http":     "-fflags nobuffer -flags low_delay -i {input}",
+-	"rtsp":     "-fflags nobuffer -flags low_delay -timeout {timeout} -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i {input}",
+-	"rtsp/udp": "-fflags nobuffer -flags low_delay -timeout {timeout} -user_agent go2rtc/ffmpeg -i {input}",
+-
+-	// output
+-	"output":       "-user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}",
+-	"output/mjpeg": "-f mjpeg -",
+-	"output/raw":   "-f yuv4mpegpipe -",
+-	"output/aac":   "-f adts -",
+-	"output/wav":   "-f wav -",
+-
+-	// `-preset superfast` - we can't use ultrafast because it doesn't support `-profile main -level 4.1`
+-	// `-tune zerolatency` - for minimal latency
+-	// `-profile high -level 4.1` - most used streaming profile
+-	// `-pix_fmt:v yuv420p` - important for Telegram
+-	"h264":  "-c:v libx264 -g 50 -profile:v high -level:v 4.1 -preset:v superfast -tune:v zerolatency -pix_fmt:v yuv420p",
+-	"h265":  "-c:v libx265 -g 50 -profile:v main -x265-params level=5.1:high-tier=0 -preset:v superfast -tune:v zerolatency -pix_fmt:v yuv420p",
+-	"mjpeg": "-c:v mjpeg",
+-	//"mjpeg": "-c:v mjpeg -force_duplicated_matrix:v 1 -huffman:v 0 -pix_fmt:v yuvj420p",
+-
+-	"raw":         "-c:v rawvideo",
+-	"raw/gray8":   "-c:v rawvideo -pix_fmt:v gray8",
+-	"raw/yuv420p": "-c:v rawvideo -pix_fmt:v yuv420p",
+-	"raw/yuv422p": "-c:v rawvideo -pix_fmt:v yuv422p",
+-	"raw/yuv444p": "-c:v rawvideo -pix_fmt:v yuv444p",
+-
+-	// https://ffmpeg.org/ffmpeg-codecs.html#libopus-1
+-	// https://github.com/pion/webrtc/issues/1514
+-	// https://ffmpeg.org/ffmpeg-resampler.html
+-	// `-async 1` or `-min_comp 0` - force resampling for static timestamp inc, important for WebRTC audio quality
+-	"opus":       "-c:a libopus -application:a lowdelay -min_comp 0",
+-	"opus/16000": "-c:a libopus -application:a lowdelay -min_comp 0 -ar:a 16000 -ac:a 1",
+-	"pcmu":       "-c:a pcm_mulaw -ar:a 8000 -ac:a 1",
+-	"pcmu/8000":  "-c:a pcm_mulaw -ar:a 8000 -ac:a 1",
+-	"pcmu/16000": "-c:a pcm_mulaw -ar:a 16000 -ac:a 1",
+-	"pcmu/48000": "-c:a pcm_mulaw -ar:a 48000 -ac:a 1",
+-	"pcma":       "-c:a pcm_alaw -ar:a 8000 -ac:a 1",
+-	"pcma/8000":  "-c:a pcm_alaw -ar:a 8000 -ac:a 1",
+-	"pcma/16000": "-c:a pcm_alaw -ar:a 16000 -ac:a 1",
+-	"pcma/48000": "-c:a pcm_alaw -ar:a 48000 -ac:a 1",
+-	"aac":        "-c:a aac", // keep sample rate and channels
+-	"aac/16000":  "-c:a aac -ar:a 16000 -ac:a 1",
+-	"mp3":        "-c:a libmp3lame -q:a 8",
+-	"pcm":        "-c:a pcm_s16be -ar:a 8000 -ac:a 1",
+-	"pcm/8000":   "-c:a pcm_s16be -ar:a 8000 -ac:a 1",
+-	"pcm/16000":  "-c:a pcm_s16be -ar:a 16000 -ac:a 1",
+-	"pcm/48000":  "-c:a pcm_s16be -ar:a 48000 -ac:a 1",
+-	"pcml":       "-c:a pcm_s16le -ar:a 8000 -ac:a 1",
+-	"pcml/8000":  "-c:a pcm_s16le -ar:a 8000 -ac:a 1",
+-	"pcml/16000": "-c:a pcm_s16le -ar:a 16000 -ac:a 1",
+-	"pcml/44100": "-c:a pcm_s16le -ar:a 44100 -ac:a 1",
+-
+-	// hardware Intel and AMD on Linux
+-	// better not to set `-async_depth:v 1` like for QSV, because framedrops
+-	// `-bf 0` - disable B-frames is very important
+-	"h264/vaapi":  "-c:v h264_vaapi -g 50 -bf 0 -profile:v high -level:v 4.1 -sei:v 0",
+-	"h265/vaapi":  "-c:v hevc_vaapi -g 50 -bf 0 -profile:v main -level:v 5.1 -sei:v 0",
+-	"mjpeg/vaapi": "-c:v mjpeg_vaapi",
+-
+-	// hardware Raspberry
+-	"h264/v4l2m2m": "-c:v h264_v4l2m2m -g 50 -bf 0",
+-	"h265/v4l2m2m": "-c:v hevc_v4l2m2m -g 50 -bf 0",
+-
+-	// hardware Rockchip
+-	// important to use custom ffmpeg https://github.com/AlexxIT/go2rtc/issues/768
+-	// hevc - doesn't have a profile setting
+-	"h264/rkmpp":  "-c:v h264_rkmpp -g 50 -bf 0 -profile:v high -level:v 4.1",
+-	"h265/rkmpp":  "-c:v hevc_rkmpp -g 50 -bf 0 -profile:v main -level:v 5.1",
+-	"mjpeg/rkmpp": "-c:v mjpeg_rkmpp",
+-
+-	// hardware NVidia on Linux and Windows
+-	// preset=p2 - faster, tune=ll - low latency
+-	"h264/cuda": "-c:v h264_nvenc -g 50 -bf 0 -profile:v high -level:v auto -preset:v p2 -tune:v ll",
+-	"h265/cuda": "-c:v hevc_nvenc -g 50 -bf 0 -profile:v main -level:v auto",
+-
+-	// hardware Intel on Windows
+-	"h264/dxva2":  "-c:v h264_qsv -g 50 -bf 0 -profile:v high -level:v 4.1 -async_depth:v 1",
+-	"h265/dxva2":  "-c:v hevc_qsv -g 50 -bf 0 -profile:v main -level:v 5.1 -async_depth:v 1",
+-	"mjpeg/dxva2": "-c:v mjpeg_qsv",
+-
+-	// hardware macOS
+-	"h264/videotoolbox": "-c:v h264_videotoolbox -g 50 -bf 0 -profile:v high -level:v 4.1",
+-	"h265/videotoolbox": "-c:v hevc_videotoolbox -g 50 -bf 0 -profile:v main -level:v 5.1",
+-}
+-
+ var log zerolog.Logger
+ 
+-// configTemplate - return template from config (defaults) if exist or return raw template
+-func configTemplate(template string) string {
+-	if s := defaults[template]; s != "" {
+-		return s
+-	}
+-	return template
+-}
+-
+-// inputTemplate - select input template from YAML config by template name
+-// if query has input param - select another template by this name
+-// if there is no another template - use input param as template
+-func inputTemplate(name, s string, query url.Values) string {
+-	var template string
+-	if input := query.Get("input"); input != "" {
+-		template = configTemplate(input)
+-	} else {
+-		template = defaults[name]
+-	}
+-	if strings.Contains(template, "{timeout}") {
+-		timeout := query.Get("timeout")
+-		if timeout == "" {
+-			timeout = defaults["timeout"]
+-		}
+-		template = strings.Replace(template, "{timeout}", timeout+"000000", 1)
+-	}
+-	return strings.Replace(template, "{input}", s, 1)
+-}
+-
+-func parseArgs(s string) *ffmpeg.Args {
+-	// init FFmpeg arguments
+-	args := &ffmpeg.Args{
+-		Bin:     defaults["bin"],
+-		Global:  defaults["global"],
+-		Output:  defaults["output"],
+-		Version: verAV,
+-	}
+-
+-	var source = s
+-	var query url.Values
+-	if i := strings.IndexByte(s, '#'); i >= 0 {
+-		query = streams.ParseQuery(s[i+1:])
+-		args.Video = len(query["video"])
+-		args.Audio = len(query["audio"])
+-		s = s[:i]
+-	}
+-
+-	// Parse input:
+-	//   1. Input as xxxx:// link (http or rtsp or any other)
+-	//   2. Input as stream name
+-	//   3. Input as FFmpeg device (local USB camera)
+-	if i := strings.Index(s, "://"); i > 0 {
+-		switch s[:i] {
+-		case "http", "https", "rtmp":
+-			args.Input = inputTemplate("http", s, query)
+-		case "rtsp", "rtsps":
+-			// https://ffmpeg.org/ffmpeg-protocols.html#rtsp
+-			// skip unnecessary input tracks
+-			switch {
+-			case (args.Video > 0 && args.Audio > 0) || (args.Video == 0 && args.Audio == 0):
+-				args.Input = "-allowed_media_types video+audio "
+-			case args.Video > 0:
+-				args.Input = "-allowed_media_types video "
+-			case args.Audio > 0:
+-				args.Input = "-allowed_media_types audio "
+-			}
+-
+-			args.Input += inputTemplate("rtsp", s, query)
+-		default:
+-			args.Input = "-i " + s
+-		}
+-	} else if streams.Get(s) != nil {
+-		s = "rtsp://127.0.0.1:" + rtsp.Port + "/" + url.PathEscape(s)
+-		switch {
+-		case args.Video > 0 && args.Audio == 0:
+-			s += "?video"
+-		case args.Audio > 0 && args.Video == 0:
+-			s += "?audio"
+-		default:
+-			s += "?video&audio"
+-		}
+-		s += "&source=ffmpeg:" + url.QueryEscape(source)
+-		for _, v := range query["query"] {
+-			s += "&" + v
+-		}
+-		args.Input = inputTemplate("rtsp", s, query)
+-	} else if i = strings.Index(s, "?"); i > 0 {
+-		switch s[:i] {
+-		case "device":
+-			args.Input = device.GetInput(s[i+1:])
+-		case "virtual":
+-			args.Input = virtual.GetInput(s[i+1:])
+-		case "tts":
+-			args.Input = virtual.GetInputTTS(s[i+1:])
+-		}
+-	} else {
+-		args.Input = inputTemplate("file", s, query)
+-	}
+-
+-	if query["async"] != nil {
+-		args.Input = "-use_wallclock_as_timestamps 1 -async 1 " + args.Input
+-	}
+-
+-	// Parse query params:
+-	//   1. `width`/`height` params
+-	//   2. `rotate` param
+-	//   3. `video` params (support multiple)
+-	//   4. `audio` params (support multiple)
+-	//   5. `hardware` param
+-	if query != nil {
+-		// 1. Process raw params for FFmpeg
+-		for _, raw := range query["raw"] {
+-			// support templates https://github.com/AlexxIT/go2rtc/issues/487
+-			raw = configTemplate(raw)
+-			args.AddCodec(raw)
+-		}
+-
+-		// 2. Process video filters (resize and rotation)
+-		if query["width"] != nil || query["height"] != nil {
+-			filter := "scale="
+-			if query["width"] != nil {
+-				filter += query["width"][0]
+-			} else {
+-				filter += "-1"
+-			}
+-			filter += ":"
+-			if query["height"] != nil {
+-				filter += query["height"][0]
+-			} else {
+-				filter += "-1"
+-			}
+-			args.AddFilter(filter)
+-		}
+-
+-		if query["rotate"] != nil {
+-			var filter string
+-			switch query["rotate"][0] {
+-			case "90":
+-				filter = "transpose=1" // 90 degrees clockwise
+-			case "180":
+-				filter = "transpose=1,transpose=1"
+-			case "-90", "270":
+-				filter = "transpose=2" // 90 degrees counterclockwise
+-			}
+-			if filter != "" {
+-				args.AddFilter(filter)
+-			}
+-		}
+-
+-		for _, drawtext := range query["drawtext"] {
+-			// support templates https://github.com/AlexxIT/go2rtc/issues/487
+-			drawtext = configTemplate(drawtext)
+-
+-			// support default timestamp format
+-			if !strings.Contains(drawtext, "text=") && !strings.Contains(drawtext, "textfile=") {
+-				drawtext += `:text='%{localtime\:%Y-%m-%d %X}'`
+-			}
+-
+-			args.AddFilter("drawtext=" + drawtext)
+-		}
+-
+-		// 3. Process video codecs
+-		if args.Video > 0 {
+-			for _, video := range query["video"] {
+-				if video != "copy" {
+-					if codec := defaults[video]; codec != "" {
+-						args.AddCodec(codec)
+-					} else {
+-						args.AddCodec(video)
+-					}
+-				} else {
+-					args.AddCodec("-c:v copy")
+-				}
+-			}
+-		}
+-
+-		if query["bitrate"] != nil {
+-			// https://trac.ffmpeg.org/wiki/Limiting%20the%20output%20bitrate
+-			b := query["bitrate"][0]
+-			args.AddCodec("-b:v " + b + " -maxrate " + b + " -bufsize " + b)
+-		}
+-
+-		// 4. Process audio codecs
+-		if args.Audio > 0 {
+-			for _, audio := range query["audio"] {
+-				if audio != "copy" {
+-					if codec := defaults[audio]; codec != "" {
+-						args.AddCodec(codec)
+-					} else {
+-						args.AddCodec(audio)
+-					}
+-				} else {
+-					args.AddCodec("-c:a copy")
+-				}
+-			}
+-		}
+-
+-		if query["hardware"] != nil {
+-			hardware.MakeHardware(args, query["hardware"][0], defaults)
+-		}
+-	}
+-
+-	switch {
+-	case args.Video == 0 && args.Audio == 0:
+-		args.AddCodec("-c copy")
+-	case args.Video == 0:
+-		args.AddCodec("-vn")
+-	case args.Audio == 0:
+-		args.AddCodec("-an")
+-	}
+-
+-	// change otput from RTSP to some other pipe format
+-	switch {
+-	case args.Video == 0 && args.Audio == 0:
+-		// no transcoding from mjpeg input (ffmpeg device with support output as raw MJPEG)
+-		if strings.Contains(args.Input, " mjpeg ") {
+-			args.Output = defaults["output/mjpeg"]
+-		}
+-	case args.Video == 1 && args.Audio == 0:
+-		switch core.Before(query.Get("video"), "/") {
+-		case "mjpeg":
+-			args.Output = defaults["output/mjpeg"]
+-		case "raw":
+-			args.Output = defaults["output/raw"]
+-		}
+-	case args.Video == 0 && args.Audio == 1:
+-		switch core.Before(query.Get("audio"), "/") {
+-		case "aac":
+-			args.Output = defaults["output/aac"]
+-		case "pcma", "pcmu", "pcml":
+-			args.Output = defaults["output/wav"]
+-		}
+-	}
+-
+-	return args
++// defaults holds only the knobs the JPEG snapshot helper needs.
++var defaults = map[string]string{
++	"bin":          "",
++	"global":       "-hide_banner",
++	"mjpeg":        "-c:v mjpeg",
++	"output/mjpeg": "-f mjpeg -",
+ }
+diff --git a/internal/ffmpeg/ffmpeg_test.go b/internal/ffmpeg/ffmpeg_test.go
+deleted file mode 100644
+index 5a7fe5d..0000000
+--- a/internal/ffmpeg/ffmpeg_test.go
++++ /dev/null
+@@ -1,427 +0,0 @@
+-package ffmpeg
+-
+-import (
+-	"net/url"
+-	"runtime"
+-	"strings"
+-	"testing"
+-
+-	"github.com/AlexxIT/go2rtc/internal/rtsp"
+-	"github.com/AlexxIT/go2rtc/internal/streams"
+-	"github.com/AlexxIT/go2rtc/pkg/ffmpeg"
+-	"github.com/stretchr/testify/require"
+-)
+-
+-func TestParseArgsFile(t *testing.T) {
+-	tests := []struct {
+-		name   string
+-		source string
+-		expect string
+-	}{
+-		{
+-			name:   "[FILE] all tracks will be copied without transcoding codecs",
+-			source: "/media/bbb.mp4",
+-			expect: `ffmpeg -hide_banner -re -i /media/bbb.mp4 -c copy -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[FILE] video will be transcoded to H264, audio will be skipped",
+-			source: "/media/bbb.mp4#video=h264",
+-			expect: `ffmpeg -hide_banner -re -i /media/bbb.mp4 -c:v libx264 -g 50 -profile:v high -level:v 4.1 -preset:v superfast -tune:v zerolatency -pix_fmt:v yuv420p -an -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[FILE] video will be copied, audio will be transcoded to pcmu",
+-			source: "/media/bbb.mp4#video=copy#audio=pcmu",
+-			expect: `ffmpeg -hide_banner -re -i /media/bbb.mp4 -c:v copy -c:a pcm_mulaw -ar:a 8000 -ac:a 1 -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[FILE] video will be transcoded to H265 and rotate 270º, audio will be skipped",
+-			source: "/media/bbb.mp4#video=h265#rotate=-90",
+-			expect: `ffmpeg -hide_banner -re -i /media/bbb.mp4 -c:v libx265 -g 50 -profile:v main -x265-params level=5.1:high-tier=0 -preset:v superfast -tune:v zerolatency -pix_fmt:v yuv420p -an -vf "transpose=2" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[FILE] video will be output for MJPEG to pipe, audio will be skipped",
+-			source: "/media/bbb.mp4#video=mjpeg",
+-			expect: `ffmpeg -hide_banner -re -i /media/bbb.mp4 -c:v mjpeg -an -f mjpeg -`,
+-		},
+-		{
+-			name:   "https://github.com/AlexxIT/go2rtc/issues/509",
+-			source: "ffmpeg:test.mp4#raw=-ss 00:00:20",
+-			expect: `ffmpeg -hide_banner -re -i ffmpeg:test.mp4 -ss 00:00:20 -c copy -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-	}
+-	for _, test := range tests {
+-		t.Run(test.name, func(t *testing.T) {
+-			args := parseArgs(test.source)
+-			require.Equal(t, test.expect, args.String())
+-		})
+-	}
+-}
+-
+-func TestParseArgsDevice(t *testing.T) {
+-	if runtime.GOOS != "windows" {
+-		t.Skip("dshow device input is only built on Windows")
+-	}
+-
+-	tests := []struct {
+-		name   string
+-		source string
+-		expect string
+-	}{
+-		{
+-			name:   "[DEVICE] video will be output for MJPEG to pipe, with size 1920x1080",
+-			source: "device?video=0&video_size=1920x1080",
+-			expect: `ffmpeg -hide_banner -f dshow -video_size 1920x1080 -i "video=0" -c copy -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[DEVICE] video will be transcoded to H265 with framerate 20, audio will be skipped",
+-			source: "device?video=0&framerate=20#video=h265",
+-			expect: `ffmpeg -hide_banner -f dshow -framerate 20 -i "video=0" -c:v libx265 -g 50 -profile:v main -x265-params level=5.1:high-tier=0 -preset:v superfast -tune:v zerolatency -pix_fmt:v yuv420p -an -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[DEVICE] video/audio",
+-			source: "device?video=FaceTime HD Camera&audio=Microphone (High Definition Audio Device)",
+-			expect: `ffmpeg -hide_banner -f dshow -i "video=FaceTime HD Camera:audio=Microphone (High Definition Audio Device)" -c copy -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-	}
+-	for _, test := range tests {
+-		t.Run(test.name, func(t *testing.T) {
+-			args := parseArgs(test.source)
+-			require.Equal(t, test.expect, args.String())
+-		})
+-	}
+-}
+-
+-func TestParseArgsIpCam(t *testing.T) {
+-	tests := []struct {
+-		name   string
+-		source string
+-		expect string
+-	}{
+-		{
+-			name:   "[HTTP] video will be copied",
+-			source: "http://example.com",
+-			expect: `ffmpeg -hide_banner -fflags nobuffer -flags low_delay -i http://example.com -c copy -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[HTTP-MJPEG] video will be transcoded to H264",
+-			source: "http://example.com#video=h264",
+-			expect: `ffmpeg -hide_banner -fflags nobuffer -flags low_delay -i http://example.com -c:v libx264 -g 50 -profile:v high -level:v 4.1 -preset:v superfast -tune:v zerolatency -pix_fmt:v yuv420p -an -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[HLS] video will be copied, audio will be skipped",
+-			source: "https://example.com#video=copy",
+-			expect: `ffmpeg -hide_banner -fflags nobuffer -flags low_delay -i https://example.com -c:v copy -an -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[RTSP] video will be copied without transcoding codecs",
+-			source: "rtsp://example.com",
+-			expect: `ffmpeg -hide_banner -allowed_media_types video+audio -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c copy -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[RTSP] video with resize to 1280x720, should be transcoded, so select H265",
+-			source: "rtsp://example.com#video=h265#width=1280#height=720",
+-			expect: `ffmpeg -hide_banner -allowed_media_types video -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:v libx265 -g 50 -profile:v main -x265-params level=5.1:high-tier=0 -preset:v superfast -tune:v zerolatency -pix_fmt:v yuv420p -an -vf "scale=1280:720" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[RTSP] video will be copied, changing RTSP transport from TCP to UDP+TCP",
+-			source: "rtsp://example.com#input=rtsp/udp",
+-			expect: `ffmpeg -hide_banner -allowed_media_types video+audio -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -i rtsp://example.com -c copy -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[RTMP] video will be copied, changing RTSP transport from TCP to UDP+TCP",
+-			source: "rtmp://example.com#input=rtsp/udp",
+-			expect: `ffmpeg -hide_banner -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -i rtmp://example.com -c copy -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[RTSP] custom timeout",
+-			source: "rtsp://example.com#timeout=10",
+-			expect: `ffmpeg -hide_banner -allowed_media_types video+audio -fflags nobuffer -flags low_delay -timeout 10000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c copy -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-	}
+-	for _, test := range tests {
+-		t.Run(test.name, func(t *testing.T) {
+-			args := parseArgs(test.source)
+-			require.Equal(t, test.expect, args.String())
+-		})
+-	}
+-}
+-
+-func TestParseArgsAudio(t *testing.T) {
+-	tests := []struct {
+-		name   string
+-		source string
+-		expect string
+-	}{
+-		{
+-			name:   "[AUDIO] audio will be transcoded to AAC, video will be skipped",
+-			source: "rtsp://example.com#audio=aac",
+-			expect: `ffmpeg -hide_banner -allowed_media_types audio -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:a aac -vn -f adts -`,
+-		},
+-		{
+-			name:   "[AUDIO] audio will be transcoded to AAC/16000, video will be skipped",
+-			source: "rtsp://example.com#audio=aac/16000",
+-			expect: `ffmpeg -hide_banner -allowed_media_types audio -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:a aac -ar:a 16000 -ac:a 1 -vn -f adts -`,
+-		},
+-		{
+-			name:   "[AUDIO] audio will be transcoded to OPUS, video will be skipped",
+-			source: "rtsp://example.com#audio=opus",
+-			expect: `ffmpeg -hide_banner -allowed_media_types audio -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:a libopus -application:a lowdelay -min_comp 0 -vn -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[AUDIO] audio will be transcoded to PCMU, video will be skipped",
+-			source: "rtsp://example.com#audio=pcmu",
+-			expect: `ffmpeg -hide_banner -allowed_media_types audio -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:a pcm_mulaw -ar:a 8000 -ac:a 1 -vn -f wav -`,
+-		},
+-		{
+-			name:   "[AUDIO] audio will be transcoded to PCMU/16000, video will be skipped",
+-			source: "rtsp://example.com#audio=pcmu/16000",
+-			expect: `ffmpeg -hide_banner -allowed_media_types audio -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:a pcm_mulaw -ar:a 16000 -ac:a 1 -vn -f wav -`,
+-		},
+-		{
+-			name:   "[AUDIO] audio will be transcoded to PCMU/48000, video will be skipped",
+-			source: "rtsp://example.com#audio=pcmu/48000",
+-			expect: `ffmpeg -hide_banner -allowed_media_types audio -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:a pcm_mulaw -ar:a 48000 -ac:a 1 -vn -f wav -`,
+-		},
+-		{
+-			name:   "[AUDIO] audio will be transcoded to PCMA, video will be skipped",
+-			source: "rtsp://example.com#audio=pcma",
+-			expect: `ffmpeg -hide_banner -allowed_media_types audio -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:a pcm_alaw -ar:a 8000 -ac:a 1 -vn -f wav -`,
+-		},
+-		{
+-			name:   "[AUDIO] audio will be transcoded to PCMA/16000, video will be skipped",
+-			source: "rtsp://example.com#audio=pcma/16000",
+-			expect: `ffmpeg -hide_banner -allowed_media_types audio -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:a pcm_alaw -ar:a 16000 -ac:a 1 -vn -f wav -`,
+-		},
+-		{
+-			name:   "[AUDIO] audio will be transcoded to PCMA/48000, video will be skipped",
+-			source: "rtsp://example.com#audio=pcma/48000",
+-			expect: `ffmpeg -hide_banner -allowed_media_types audio -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:a pcm_alaw -ar:a 48000 -ac:a 1 -vn -f wav -`,
+-		},
+-	}
+-	for _, test := range tests {
+-		t.Run(test.name, func(t *testing.T) {
+-			args := parseArgs(test.source)
+-			require.Equal(t, test.expect, args.String())
+-		})
+-	}
+-}
+-
+-func TestParseArgsStreamName(t *testing.T) {
+-	rtsp.Port = "8554"
+-
+-	// Home Assistant Nest creates names like "nest_enterprises%2Fproject%2Fdevices%2Fcamera"
+-	for _, name := range []string{"test%2Fcamera", "test/camera"} {
+-		_, _ = streams.New(name)
+-
+-		args := parseArgs(name + "#audio=opus")
+-		i := strings.Index(args.Input, "rtsp://")
+-		require.True(t, i > 0)
+-
+-		u, err := url.Parse(strings.Fields(args.Input[i:])[0])
+-		require.Nil(t, err)
+-		require.Equal(t, "/"+name, u.Path)
+-	}
+-}
+-
+-func TestParseArgsHwVaapi(t *testing.T) {
+-	tests := []struct {
+-		name   string
+-		source string
+-		expect string
+-	}{
+-		{
+-			name:   "[HTTP-MJPEG] video will be transcoded to H264",
+-			source: "http:///example.com#video=h264#hardware=vaapi",
+-			expect: `ffmpeg -hide_banner -init_hw_device vaapi=vaapi0 -filter_hw_device vaapi0 -hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_flags allow_profile_mismatch -fflags nobuffer -flags low_delay -i http:///example.com -c:v h264_vaapi -g 50 -bf 0 -profile:v high -level:v 4.1 -sei:v 0 -an -vf "format=vaapi|nv12,hwupload,scale_vaapi=out_color_matrix=bt709:out_range=tv:format=nv12" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[RTSP] video with rotation, should be transcoded, so select H264",
+-			source: "rtsp://example.com#video=h264#rotate=180#hardware=vaapi",
+-			expect: `ffmpeg -hide_banner -init_hw_device vaapi=vaapi0 -filter_hw_device vaapi0 -hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_flags allow_profile_mismatch -allowed_media_types video -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:v h264_vaapi -g 50 -bf 0 -profile:v high -level:v 4.1 -sei:v 0 -an -vf "format=vaapi|nv12,hwupload,transpose_vaapi=4,scale_vaapi=out_color_matrix=bt709:out_range=tv:format=nv12" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[RTSP] video with resize to 1280x720, should be transcoded, so select H265",
+-			source: "rtsp://example.com#video=h265#width=1280#height=720#hardware=vaapi",
+-			expect: `ffmpeg -hide_banner -init_hw_device vaapi=vaapi0 -filter_hw_device vaapi0 -hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_flags allow_profile_mismatch -allowed_media_types video -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:v hevc_vaapi -g 50 -bf 0 -profile:v main -level:v 5.1 -sei:v 0 -an -vf "format=vaapi|nv12,hwupload,scale_vaapi=1280:720" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[FILE] video will be output for MJPEG to pipe, audio will be skipped",
+-			source: "/media/bbb.mp4#video=mjpeg#hardware=vaapi",
+-			expect: `ffmpeg -hide_banner -init_hw_device vaapi=vaapi0 -filter_hw_device vaapi0 -hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_flags allow_profile_mismatch -re -i /media/bbb.mp4 -c:v mjpeg_vaapi -an -vf "format=vaapi|nv12,hwupload" -f mjpeg -`,
+-		},
+-		{
+-			name:   "[VIRTUAL] raw video with size 1920x1080 will be transcoded to H265",
+-			source: "virtual?video=testsrc2&size=1920x1080#video=h265#hardware=vaapi",
+-			expect: `ffmpeg -hide_banner -init_hw_device vaapi=vaapi0 -filter_hw_device vaapi0 -hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_flags allow_profile_mismatch -re -f lavfi -i testsrc2=size=1920x1080 -c:v hevc_vaapi -g 50 -bf 0 -profile:v main -level:v 5.1 -sei:v 0 -an -vf "format=vaapi|nv12,hwupload" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-	}
+-	for _, test := range tests {
+-		t.Run(test.name, func(t *testing.T) {
+-			args := parseArgs(test.source)
+-			require.Equal(t, test.expect, args.String())
+-		})
+-	}
+-}
+-
+-func _TestParseArgsHwV4l2m2m(t *testing.T) {
+-	// [HTTP-MJPEG] video will be transcoded to H264
+-	args := parseArgs("http:///example.com#video=h264#hardware=v4l2m2m")
+-	require.Equal(t, `ffmpeg -hide_banner -fflags nobuffer -flags low_delay -i http:///example.com -c:v h264_v4l2m2m -g 50 -bf 0 -an -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-
+-	// [RTSP] video with rotation, should be transcoded, so select H264
+-	args = parseArgs("rtsp://example.com#video=h264#rotate=180#hardware=v4l2m2m")
+-	require.Equal(t, `ffmpeg -hide_banner -allowed_media_types video -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:v h264_v4l2m2m -g 50 -bf 0 -an -vf "transpose=1,transpose=1" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-
+-	// [RTSP] video with resize to 1280x720, should be transcoded, so select H265
+-	args = parseArgs("rtsp://example.com#video=h265#width=1280#height=720#hardware=v4l2m2m")
+-	require.Equal(t, `ffmpeg -hide_banner -allowed_media_types video -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:v hevc_v4l2m2m -g 50 -bf 0 -an -vf "scale=1280:720" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-
+-	// [VIRTUAL] raw video with size 1920x1080 will be transcoded to H265
+-	args = parseArgs("virtual?video=testsrc2&size=1920x1080#video=h265#hardware=v4l2m2m")
+-	require.Equal(t, `ffmpeg -hide_banner -re -f lavfi -i testsrc2=size=1920x1080 -c:v hevc_v4l2m2m -g 50 -bf 0 -an -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-}
+-
+-func TestParseArgsHwRKMPP(t *testing.T) {
+-	tests := []struct {
+-		name   string
+-		source string
+-		expect string
+-	}{
+-		{
+-			name:   "[FILE] transcoding to H264",
+-			source: "bbb.mp4#video=h264#hardware=rkmpp",
+-			expect: `ffmpeg -hide_banner -hwaccel rkmpp -hwaccel_output_format drm_prime -afbc rga -re -i bbb.mp4 -c:v h264_rkmpp -g 50 -bf 0 -profile:v high -level:v 4.1 -an -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[FILE] transcoding with rotation",
+-			source: "bbb.mp4#video=h264#rotate=180#hardware=rkmpp",
+-			expect: `ffmpeg -hide_banner -hwaccel rkmpp -hwaccel_output_format drm_prime -afbc rga -re -i bbb.mp4 -c:v h264_rkmpp -g 50 -bf 0 -profile:v high -level:v 4.1 -an -vf "format=drm_prime|nv12,hwupload,vpp_rkrga=transpose=4" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			name:   "[FILE] transcoding with scaling",
+-			source: "bbb.mp4#video=h264#height=320#hardware=rkmpp",
+-			expect: `ffmpeg -hide_banner -hwaccel rkmpp -hwaccel_output_format drm_prime -afbc rga -re -i bbb.mp4 -c:v h264_rkmpp -g 50 -bf 0 -profile:v high -level:v 4.1 -an -vf "format=drm_prime|nv12,hwupload,scale_rkrga=-1:320:force_original_aspect_ratio=0" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-	}
+-	for _, test := range tests {
+-		t.Run(test.name, func(t *testing.T) {
+-			args := parseArgs(test.source)
+-			require.Equal(t, test.expect, args.String())
+-		})
+-	}
+-}
+-
+-func TestParseArgsHwCuda(t *testing.T) {
+-	// [HTTP-MJPEG] video will be transcoded to H264
+-	args := parseArgs("http:///example.com#video=h264#hardware=cuda")
+-	require.Equal(t, `ffmpeg -hide_banner -hwaccel cuda -hwaccel_output_format cuda -fflags nobuffer -flags low_delay -i http:///example.com -c:v h264_nvenc -g 50 -bf 0 -profile:v high -level:v auto -preset:v p2 -tune:v ll -an -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-
+-	// [RTSP] video with rotation, should be transcoded, so select H264
+-	args = parseArgs("rtsp://example.com#video=h264#rotate=180#hardware=cuda")
+-	require.Equal(t, `ffmpeg -hide_banner -hwaccel cuda -hwaccel_output_format nv12 -allowed_media_types video -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:v h264_nvenc -g 50 -bf 0 -profile:v high -level:v auto -preset:v p2 -tune:v ll -an -vf "transpose=1,transpose=1,hwupload" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-
+-	// [RTSP] video with resize to 1280x720, should be transcoded, so select H265
+-	args = parseArgs("rtsp://example.com#video=h265#width=1280#height=720#hardware=cuda")
+-	require.Equal(t, `ffmpeg -hide_banner -hwaccel cuda -hwaccel_output_format cuda -allowed_media_types video -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:v hevc_nvenc -g 50 -bf 0 -profile:v main -level:v auto -an -vf "scale_cuda=1280:720" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-
+-	// [VIRTUAL] raw video with size 1920x1080 will be transcoded to H265
+-	args = parseArgs("virtual?video=testsrc2&size=1920x1080#video=h265#hardware=cuda")
+-	require.Equal(t, `ffmpeg -hide_banner -hwaccel cuda -hwaccel_output_format cuda -re -f lavfi -i testsrc2=size=1920x1080 -c:v hevc_nvenc -g 50 -bf 0 -profile:v main -level:v auto -an -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-}
+-
+-func TestParseArgsHwDxva2(t *testing.T) {
+-	// [HTTP-MJPEG] video will be transcoded to H264
+-	args := parseArgs("http:///example.com#video=h264#hardware=dxva2")
+-	require.Equal(t, `ffmpeg -hide_banner -hwaccel dxva2 -hwaccel_output_format dxva2_vld -fflags nobuffer -flags low_delay -i http:///example.com -c:v h264_qsv -g 50 -bf 0 -profile:v high -level:v 4.1 -async_depth:v 1 -an -vf "hwmap=derive_device=qsv,format=qsv" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-
+-	// [RTSP] video with rotation, should be transcoded, so select H264
+-	args = parseArgs("rtsp://example.com#video=h264#rotate=180#hardware=dxva2")
+-	require.Equal(t, `ffmpeg -hide_banner -hwaccel dxva2 -hwaccel_output_format dxva2_vld -allowed_media_types video -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:v h264_qsv -g 50 -bf 0 -profile:v high -level:v 4.1 -async_depth:v 1 -an -vf "hwmap=derive_device=qsv,format=qsv,transpose=1,transpose=1" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-
+-	// [RTSP] video with resize to 1280x720, should be transcoded, so select H265
+-	args = parseArgs("rtsp://example.com#video=h265#width=1280#height=720#hardware=dxva2")
+-	require.Equal(t, `ffmpeg -hide_banner -hwaccel dxva2 -hwaccel_output_format dxva2_vld -allowed_media_types video -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:v hevc_qsv -g 50 -bf 0 -profile:v main -level:v 5.1 -async_depth:v 1 -an -vf "hwmap=derive_device=qsv,format=qsv,scale_qsv=1280:720" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-
+-	// [FILE] video will be output for MJPEG to pipe, audio will be skipped
+-	args = parseArgs("/media/bbb.mp4#video=mjpeg#hardware=dxva2")
+-	require.Equal(t, `ffmpeg -hide_banner -hwaccel dxva2 -hwaccel_output_format dxva2_vld -re -i /media/bbb.mp4 -c:v mjpeg_qsv -an -vf "hwmap=derive_device=qsv,format=qsv" -f mjpeg -`, args.String())
+-
+-	// [VIRTUAL] raw video with size 1920x1080 will be transcoded to H265
+-	args = parseArgs("virtual?video=testsrc2&size=1920x1080#video=h265#hardware=dxva2")
+-	require.Equal(t, `ffmpeg -hide_banner -hwaccel dxva2 -hwaccel_output_format dxva2_vld -re -f lavfi -i testsrc2=size=1920x1080 -c:v hevc_qsv -g 50 -bf 0 -profile:v main -level:v 5.1 -async_depth:v 1 -an -vf "hwmap=derive_device=qsv,format=qsv" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-}
+-
+-func TestParseArgsHwVideotoolbox(t *testing.T) {
+-	// [HTTP-MJPEG] video will be transcoded to H264
+-	args := parseArgs("http:///example.com#video=h264#hardware=videotoolbox")
+-	require.Equal(t, `ffmpeg -hide_banner -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld -fflags nobuffer -flags low_delay -i http:///example.com -c:v h264_videotoolbox -g 50 -bf 0 -profile:v high -level:v 4.1 -an -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-
+-	// [RTSP] video with rotation, should be transcoded, so select H264
+-	args = parseArgs("rtsp://example.com#video=h264#rotate=180#hardware=videotoolbox")
+-	require.Equal(t, `ffmpeg -hide_banner -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld -allowed_media_types video -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:v h264_videotoolbox -g 50 -bf 0 -profile:v high -level:v 4.1 -an -vf "transpose=1,transpose=1" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-
+-	// [RTSP] video with resize to 1280x720, should be transcoded, so select H265
+-	args = parseArgs("rtsp://example.com#video=h265#width=1280#height=720#hardware=videotoolbox")
+-	require.Equal(t, `ffmpeg -hide_banner -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld -allowed_media_types video -fflags nobuffer -flags low_delay -timeout 5000000 -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i rtsp://example.com -c:v hevc_videotoolbox -g 50 -bf 0 -profile:v main -level:v 5.1 -an -vf "scale=1280:720" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-
+-	// [VIRTUAL] raw video with size 1920x1080 will be transcoded to H265
+-	args = parseArgs("virtual?video=testsrc2&size=1920x1080#video=h265#hardware=videotoolbox")
+-	require.Equal(t, `ffmpeg -hide_banner -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld -re -f lavfi -i testsrc2=size=1920x1080 -c:v hevc_videotoolbox -g 50 -bf 0 -profile:v main -level:v 5.1 -an -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-}
+-
+-func TestDeckLink(t *testing.T) {
+-	args := parseArgs(`DeckLink SDI (2)#video=h264#hardware=vaapi#input=-format_code Hp29 -f decklink -i "{input}"`)
+-	require.Equal(t, `ffmpeg -hide_banner -init_hw_device vaapi=vaapi0 -filter_hw_device vaapi0 -hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_flags allow_profile_mismatch -format_code Hp29 -f decklink -i "DeckLink SDI (2)" -c:v h264_vaapi -g 50 -bf 0 -profile:v high -level:v 4.1 -sei:v 0 -an -vf "format=vaapi|nv12,hwupload,scale_vaapi=out_color_matrix=bt709:out_range=tv:format=nv12" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`, args.String())
+-}
+-
+-func TestDrawText(t *testing.T) {
+-	tests := []struct {
+-		name   string
+-		source string
+-		expect string
+-	}{
+-		{
+-			source: "http:///example.com#video=h264#drawtext=fontsize=12",
+-			expect: `ffmpeg -hide_banner -fflags nobuffer -flags low_delay -i http:///example.com -c:v libx264 -g 50 -profile:v high -level:v 4.1 -preset:v superfast -tune:v zerolatency -pix_fmt:v yuv420p -an -vf "drawtext=fontsize=12:text='%{localtime\:%Y-%m-%d %X}'" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			source: "http:///example.com#video=h264#width=640#drawtext=fontsize=12",
+-			expect: `ffmpeg -hide_banner -fflags nobuffer -flags low_delay -i http:///example.com -c:v libx264 -g 50 -profile:v high -level:v 4.1 -preset:v superfast -tune:v zerolatency -pix_fmt:v yuv420p -an -vf "scale=640:-1,drawtext=fontsize=12:text='%{localtime\:%Y-%m-%d %X}'" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			source: "http:///example.com#video=h264#drawtext=fontsize=12#hardware=vaapi",
+-			expect: `ffmpeg -hide_banner -init_hw_device vaapi=vaapi0 -filter_hw_device vaapi0 -hwaccel vaapi -hwaccel_output_format nv12 -hwaccel_flags allow_profile_mismatch -fflags nobuffer -flags low_delay -i http:///example.com -c:v h264_vaapi -g 50 -bf 0 -profile:v high -level:v 4.1 -sei:v 0 -an -vf "drawtext=fontsize=12:text='%{localtime\:%Y-%m-%d %X}',format=nv12,hwupload" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-		{
+-			source: "http:///example.com#video=h264#width=640#drawtext=fontsize=12#hardware=vaapi",
+-			expect: `ffmpeg -hide_banner -init_hw_device vaapi=vaapi0 -filter_hw_device vaapi0 -hwaccel vaapi -hwaccel_output_format nv12 -hwaccel_flags allow_profile_mismatch -fflags nobuffer -flags low_delay -i http:///example.com -c:v h264_vaapi -g 50 -bf 0 -profile:v high -level:v 4.1 -sei:v 0 -an -vf "scale=640:-1,drawtext=fontsize=12:text='%{localtime\:%Y-%m-%d %X}',format=nv12,hwupload" -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-	}
+-	for _, test := range tests {
+-		t.Run(test.name, func(t *testing.T) {
+-			args := parseArgs(test.source)
+-			require.Equal(t, test.expect, args.String())
+-		})
+-	}
+-}
+-
+-func TestVersion(t *testing.T) {
+-	defer func(v string) { verAV = v }(verAV)
+-	verAV = ffmpeg.Version61
+-	tests := []struct {
+-		name   string
+-		source string
+-		expect string
+-	}{
+-		{
+-			source: "/media/bbb.mp4",
+-			expect: `ffmpeg -hide_banner -readrate_initial_burst 0.001 -re -i /media/bbb.mp4 -c copy -user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}`,
+-		},
+-	}
+-	for _, test := range tests {
+-		t.Run(test.name, func(t *testing.T) {
+-			args := parseArgs(test.source)
+-			require.Equal(t, test.expect, args.String())
+-		})
+-	}
+-}
+diff --git a/internal/ffmpeg/jpeg.go b/internal/ffmpeg/jpeg.go
+index 63d886d..ede57c2 100644
+--- a/internal/ffmpeg/jpeg.go
++++ b/internal/ffmpeg/jpeg.go
+@@ -2,16 +2,20 @@ package ffmpeg
+ 
+ import (
+ 	"bytes"
++	"errors"
+ 	"fmt"
+ 	"net/url"
+ 	"os/exec"
++	"strings"
+ 
+-	"github.com/AlexxIT/go2rtc/internal/ffmpeg/hardware"
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+ 	"github.com/AlexxIT/go2rtc/pkg/ffmpeg"
+-	"github.com/AlexxIT/go2rtc/pkg/shell"
+ )
+ 
++// ErrBinaryNotConfigured is returned when no absolute ffmpeg path is pinned by the
++// supervisor. The snapshot endpoint fails closed instead of searching PATH (C10 D14).
++var ErrBinaryNotConfigured = errors.New("camdeck: ffmpeg.bin is not configured")
++
+ func JPEGWithQuery(b []byte, query url.Values) ([]byte, error) {
+ 	args := parseQuery(query)
+ 	return transcode(b, args.String())
+@@ -24,12 +28,48 @@ func JPEGWithScale(b []byte, width, height int) ([]byte, error) {
+ }
+ 
+ func transcode(b []byte, args string) ([]byte, error) {
+-	cmdArgs := shell.QuoteSplit(args)
++	if defaults["bin"] == "" {
++		return nil, ErrBinaryNotConfigured
++	}
++	cmdArgs := quoteSplit(args)
++	if len(cmdArgs) == 0 {
++		return nil, ErrBinaryNotConfigured
++	}
+ 	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
+ 	cmd.Stdin = bytes.NewBuffer(b)
+ 	return cmd.Output()
+ }
+ 
++// quoteSplit splits a fixed, internally generated argument string on whitespace while
++// keeping quoted filters together. It mirrors pkg/shell.QuoteSplit but keeps the
++// minimal engine free of the command/shell package (C10: no shell surface).
++func quoteSplit(s string) []string {
++	var out []string
++	for len(s) > 0 {
++		switch c := s[0]; c {
++		case '\t', '\n', '\r', ' ':
++			s = s[1:]
++		case '"', '\'':
++			i := strings.IndexByte(s[1:], c)
++			if i <= 0 {
++				return nil
++			}
++			out = append(out, s[1:i+1])
++			s = s[i+2:]
++		default:
++			i := strings.IndexAny(s, "\t\n\r ")
++			if i > 0 {
++				out = append(out, s[:i])
++				s = s[i:]
++			} else {
++				out = append(out, s)
++				s = ""
++			}
++		}
++	}
++	return out
++}
++
+ func defaultArgs() *ffmpeg.Args {
+ 	return &ffmpeg.Args{
+ 		Bin:    defaults["bin"],
+@@ -40,12 +80,15 @@ func defaultArgs() *ffmpeg.Args {
+ 	}
+ }
+ 
++// parseQuery maps only the numeric resize/rotate parameters of the snapshot request
++// into ffmpeg filters; hardware selection and free-form options are not part of the
++// minimal surface.
+ func parseQuery(query url.Values) *ffmpeg.Args {
+ 	args := defaultArgs()
+ 
+-	var width = -1
+-	var height = -1
+-	var r, hw string
++	width := -1
++	height := -1
++	var rotate string
+ 
+ 	for k, v := range query {
+ 		switch k {
+@@ -54,9 +97,7 @@ func parseQuery(query url.Values) *ffmpeg.Args {
+ 		case "height", "h":
+ 			height = core.Atoi(v[0])
+ 		case "rotate":
+-			r = v[0]
+-		case "hardware", "hw":
+-			hw = v[0]
++			rotate = v[0]
+ 		}
+ 	}
+ 
+@@ -64,19 +105,13 @@ func parseQuery(query url.Values) *ffmpeg.Args {
+ 		args.AddFilter(fmt.Sprintf("scale=%d:%d", width, height))
+ 	}
+ 
+-	if r != "" {
+-		switch r {
+-		case "90":
+-			args.AddFilter("transpose=1") // 90 degrees clockwise
+-		case "180":
+-			args.AddFilter("transpose=1,transpose=1")
+-		case "-90", "270":
+-			args.AddFilter("transpose=2") // 90 degrees counterclockwise
+-		}
+-	}
+-
+-	if hw != "" {
+-		hardware.MakeHardware(args, hw, defaults)
++	switch rotate {
++	case "90":
++		args.AddFilter("transpose=1") // 90 degrees clockwise
++	case "180":
++		args.AddFilter("transpose=1,transpose=1")
++	case "-90", "270":
++		args.AddFilter("transpose=2") // 90 degrees counterclockwise
+ 	}
+ 
+ 	return args
+diff --git a/internal/ffmpeg/jpeg_test.go b/internal/ffmpeg/jpeg_test.go
+index f6f8593..106e8c1 100644
+--- a/internal/ffmpeg/jpeg_test.go
++++ b/internal/ffmpeg/jpeg_test.go
+@@ -8,6 +8,10 @@ import (
+ )
+ 
+ func TestParseQuery(t *testing.T) {
++	previous := defaults["bin"]
++	defaults["bin"] = "ffmpeg"
++	t.Cleanup(func() { defaults["bin"] = previous })
++
+ 	args := parseQuery(nil)
+ 	require.Equal(t, `ffmpeg -hide_banner -i - -c:v mjpeg -f mjpeg -`, args.String())
+ 
+@@ -16,8 +20,19 @@ func TestParseQuery(t *testing.T) {
+ 	args = parseQuery(query)
+ 	require.Equal(t, `ffmpeg -hide_banner -i - -c:v mjpeg -vf "scale=-1:480" -f mjpeg -`, args.String())
+ 
++	// Hardware selection is not part of the minimal snapshot surface: the parameter is
++	// ignored instead of selecting a transcoder.
+ 	query, err = url.ParseQuery("hw=vaapi")
+ 	require.Nil(t, err)
+ 	args = parseQuery(query)
+-	require.Equal(t, `ffmpeg -hide_banner -init_hw_device vaapi=vaapi0 -filter_hw_device vaapi0 -hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_flags allow_profile_mismatch -i - -c:v mjpeg_vaapi -vf "format=vaapi|nv12,hwupload" -f mjpeg -`, args.String())
++	require.Equal(t, `ffmpeg -hide_banner -i - -c:v mjpeg -f mjpeg -`, args.String())
++}
++
++func TestTranscodeFailsClosedWithoutPinnedBinary(t *testing.T) {
++	previous := defaults["bin"]
++	defaults["bin"] = ""
++	t.Cleanup(func() { defaults["bin"] = previous })
++
++	_, err := JPEGWithQuery(nil, nil)
++	require.ErrorIs(t, err, ErrBinaryNotConfigured)
+ }
+diff --git a/internal/ffmpeg/producer.go b/internal/ffmpeg/producer.go
+deleted file mode 100644
+index fb04446..0000000
+--- a/internal/ffmpeg/producer.go
++++ /dev/null
+@@ -1,122 +0,0 @@
+-package ffmpeg
+-
+-import (
+-	"encoding/json"
+-	"errors"
+-	"net/url"
+-	"strconv"
+-	"strings"
+-
+-	"github.com/AlexxIT/go2rtc/internal/streams"
+-	"github.com/AlexxIT/go2rtc/pkg/aac"
+-	"github.com/AlexxIT/go2rtc/pkg/core"
+-)
+-
+-type Producer struct {
+-	core.Connection
+-	url    string
+-	query  url.Values
+-	ffmpeg core.Producer
+-}
+-
+-// NewProducer - FFmpeg producer with auto selection video/audio codec based on client capabilities
+-func NewProducer(url string) (core.Producer, error) {
+-	p := &Producer{}
+-
+-	i := strings.IndexByte(url, '#')
+-	p.url, p.query = url[:i], streams.ParseQuery(url[i+1:])
+-
+-	// ffmpeg.NewProducer support only one audio
+-	if len(p.query["video"]) != 0 || len(p.query["audio"]) != 1 {
+-		return nil, errors.New("ffmpeg: unsupported params: " + url[i:])
+-	}
+-
+-	p.ID = core.NewID()
+-	p.FormatName = "ffmpeg"
+-	p.Medias = []*core.Media{
+-		{
+-			// we can support only audio, because don't know FmtpLine for H264 and PayloadType for MJPEG
+-			Kind:      core.KindAudio,
+-			Direction: core.DirectionRecvonly,
+-			// codecs in order from best to worst
+-			Codecs: []*core.Codec{
+-				// OPUS will always marked as OPUS/48000/2
+-				{Name: core.CodecOpus, ClockRate: 48000, Channels: 2},
+-				{Name: core.CodecPCML, ClockRate: 16000},
+-				{Name: core.CodecPCM, ClockRate: 16000},
+-				{Name: core.CodecPCMA, ClockRate: 16000},
+-				{Name: core.CodecPCMU, ClockRate: 16000},
+-				{Name: core.CodecPCML, ClockRate: 8000},
+-				{Name: core.CodecPCM, ClockRate: 8000},
+-				{Name: core.CodecPCMA, ClockRate: 8000},
+-				{Name: core.CodecPCMU, ClockRate: 8000},
+-				// AAC has unknown problems on Dahua two way
+-				{Name: core.CodecAAC, ClockRate: 16000, FmtpLine: aac.FMTP + "1408"},
+-			},
+-		},
+-	}
+-	return p, nil
+-}
+-
+-func (p *Producer) Start() error {
+-	var err error
+-	if p.ffmpeg, err = streams.GetProducer(p.newURL()); err != nil {
+-		return err
+-	}
+-
+-	for i, media := range p.ffmpeg.GetMedias() {
+-		track, err := p.ffmpeg.GetTrack(media, media.Codecs[0])
+-		if err != nil {
+-			return err
+-		}
+-		p.Receivers[i].Replace(track)
+-	}
+-
+-	return p.ffmpeg.Start()
+-}
+-
+-func (p *Producer) Stop() error {
+-	if p.ffmpeg == nil {
+-		return nil
+-	}
+-	return p.ffmpeg.Stop()
+-}
+-
+-func (p *Producer) MarshalJSON() ([]byte, error) {
+-	if p.ffmpeg == nil {
+-		return json.Marshal(p.Connection)
+-	}
+-	return json.Marshal(p.ffmpeg)
+-}
+-
+-func (p *Producer) newURL() string {
+-	s := p.url
+-	// rewrite codecs in url from auto to known presets from defaults
+-	for _, receiver := range p.Receivers {
+-		codec := receiver.Codec
+-		switch codec.Name {
+-		case core.CodecOpus:
+-			s += "#audio=opus/16000"
+-		case core.CodecAAC:
+-			s += "#audio=aac/16000"
+-		case core.CodecPCML:
+-			s += "#audio=pcml/" + strconv.Itoa(int(codec.ClockRate))
+-		case core.CodecPCM:
+-			s += "#audio=pcm/" + strconv.Itoa(int(codec.ClockRate))
+-		case core.CodecPCMA:
+-			s += "#audio=pcma/" + strconv.Itoa(int(codec.ClockRate))
+-		case core.CodecPCMU:
+-			s += "#audio=pcmu/" + strconv.Itoa(int(codec.ClockRate))
+-		}
+-	}
+-	// add other params
+-	for key, values := range p.query {
+-		if key != "audio" {
+-			for _, value := range values {
+-				s += "#" + key + "=" + value
+-			}
+-		}
+-	}
+-
+-	return s
+-}
+diff --git a/internal/ffmpeg/version.go b/internal/ffmpeg/version.go
+deleted file mode 100644
+index 191e038..0000000
+--- a/internal/ffmpeg/version.go
++++ /dev/null
+@@ -1,47 +0,0 @@
+-package ffmpeg
+-
+-import (
+-	"errors"
+-	"os/exec"
+-	"sync"
+-
+-	"github.com/AlexxIT/go2rtc/pkg/ffmpeg"
+-)
+-
+-var verMu sync.Mutex
+-var verErr error
+-var verFF string
+-var verAV string
+-
+-func Version() (string, error) {
+-	verMu.Lock()
+-	defer verMu.Unlock()
+-
+-	if verFF != "" {
+-		return verFF, verErr
+-	}
+-
+-	cmd := exec.Command(defaults["bin"], "-version")
+-	b, err := cmd.Output()
+-	if err != nil {
+-		verFF = "-"
+-		verErr = err
+-		return verFF, verErr
+-	}
+-
+-	verFF, verAV = ffmpeg.ParseVersion(b)
+-
+-	if verFF == "" {
+-		verFF = "?"
+-	}
+-
+-	// FFmpeg 5.0 changed the meaning of the RTSP -timeout option:
+-	// older versions use -stimeout for socket I/O timeout.
+-	if verAV != "" && verAV < ffmpeg.Version50 {
+-		verErr = errors.New("ffmpeg: unsupported version: " + verFF)
+-	}
+-
+-	log.Debug().Str("version", verFF).Str("libavformat", verAV).Msgf("[ffmpeg] bin")
+-
+-	return verFF, verErr
+-}
+diff --git a/internal/mjpeg/mjpeg.go b/internal/mjpeg/mjpeg.go
+index 1361727..f3956c8 100644
+--- a/internal/mjpeg/mjpeg.go
++++ b/internal/mjpeg/mjpeg.go
+@@ -2,33 +2,28 @@ package mjpeg
+ 
+ import (
+ 	"context"
+-	"errors"
+-	"io"
+ 	"net/http"
+ 	"net/url"
+ 	"strconv"
+-	"strings"
+ 	"sync"
+ 	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/internal/api"
+-	"github.com/AlexxIT/go2rtc/internal/api/ws"
+ 	"github.com/AlexxIT/go2rtc/internal/app"
+ 	"github.com/AlexxIT/go2rtc/internal/camdeck"
+ 	"github.com/AlexxIT/go2rtc/internal/ffmpeg"
+ 	"github.com/AlexxIT/go2rtc/internal/streams"
+-	"github.com/AlexxIT/go2rtc/pkg/ascii"
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+ 	"github.com/AlexxIT/go2rtc/pkg/magic"
+ 	"github.com/AlexxIT/go2rtc/pkg/mjpeg"
+-	"github.com/AlexxIT/go2rtc/pkg/mpjpeg"
+-	"github.com/AlexxIT/go2rtc/pkg/y4m"
+ 	"github.com/rs/zerolog"
+ )
+ 
+-// Init registers only the still-snapshot endpoint. The upstream MJPEG/ASCII/Y4M
+-// streams and the WebSocket handler are not part of the minimal player contract; the
+-// snapshot endpoint requires a `snapshot` capability token (ADR-0004, VID-14).
++// Init registers the still-snapshot endpoint only.
++//
++// C10 minimal build: the upstream MJPEG/ASCII/Y4M streaming handlers and the WebSocket
++// handler are removed; the snapshot endpoint requires a `snapshot` capability token
++// (ADR-0004 VID-14) and never accepts a caller-supplied source URL.
+ func Init() {
+ 	api.HandleFunc("api/frame.jpeg", handlerKeyframe)
+ 
+@@ -39,7 +34,6 @@ var log zerolog.Logger
+ 
+ const keyframeTimeout = 15 * time.Second
+ 
+-// noinspection DuplicatedCode
+ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
+ 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+ 		w.Header().Set("Allow", "GET, HEAD")
+@@ -94,6 +88,7 @@ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
+ 
+ 	if err := stream.AddConsumer(cons); err != nil {
+ 		log.Error().Err(err).Caller().Send()
++		http.Error(w, err.Error(), http.StatusInternalServerError)
+ 		return
+ 	}
+ 
+@@ -162,117 +157,9 @@ func writeJPEGResponse(w http.ResponseWriter, b []byte) {
+ 	h.Set("Cache-Control", "no-cache")
+ 	h.Set("Connection", "close")
+ 	h.Set("Pragma", "no-cache")
++	h.Set("X-Content-Type-Options", "nosniff")
+ 
+ 	if _, err := w.Write(b); err != nil {
+ 		log.Error().Err(err).Caller().Send()
+ 	}
+ }
+-
+-func handlerStream(w http.ResponseWriter, r *http.Request) {
+-	if r.Method != "POST" {
+-		outputMjpeg(w, r)
+-	} else {
+-		inputMjpeg(w, r)
+-	}
+-}
+-
+-func outputMjpeg(w http.ResponseWriter, r *http.Request) {
+-	src := r.URL.Query().Get("src")
+-	stream := streams.Get(src)
+-	if stream == nil {
+-		http.Error(w, api.StreamNotFound, http.StatusNotFound)
+-		return
+-	}
+-
+-	cons := mjpeg.NewConsumer()
+-	cons.WithRequest(r)
+-
+-	if err := stream.AddConsumer(cons); err != nil {
+-		log.Error().Err(err).Msg("[api.mjpeg] add consumer")
+-		return
+-	}
+-
+-	h := w.Header()
+-	h.Set("Cache-Control", "no-cache")
+-	h.Set("Connection", "close")
+-	h.Set("Pragma", "no-cache")
+-
+-	if strings.HasSuffix(r.URL.Path, "mjpeg") {
+-		wr := mjpeg.NewWriter(w)
+-		_, _ = cons.WriteTo(wr)
+-	} else {
+-		cons.FormatName = "ascii"
+-
+-		query := r.URL.Query()
+-		wr := ascii.NewWriter(w, query.Get("color"), query.Get("back"), query.Get("text"))
+-		_, _ = cons.WriteTo(wr)
+-	}
+-
+-	stream.RemoveConsumer(cons)
+-}
+-
+-func inputMjpeg(w http.ResponseWriter, r *http.Request) {
+-	dst := r.URL.Query().Get("dst")
+-	stream := streams.Get(dst)
+-	if stream == nil {
+-		http.Error(w, api.StreamNotFound, http.StatusNotFound)
+-		return
+-	}
+-
+-	prod, _ := mpjpeg.Open(r.Body)
+-	prod.WithRequest(r)
+-
+-	stream.AddProducer(prod)
+-
+-	if err := prod.Start(); err != nil && err != io.EOF {
+-		log.Warn().Err(err).Caller().Send()
+-	}
+-
+-	stream.RemoveProducer(prod)
+-}
+-
+-func handlerWS(tr *ws.Transport, _ *ws.Message) error {
+-	stream, _ := streams.GetOrPatch(tr.Request.URL.Query())
+-	if stream == nil {
+-		return errors.New(api.StreamNotFound)
+-	}
+-
+-	cons := mjpeg.NewConsumer()
+-	cons.WithRequest(tr.Request)
+-
+-	if err := stream.AddConsumer(cons); err != nil {
+-		log.Debug().Err(err).Msg("[mjpeg] add consumer")
+-		return err
+-	}
+-
+-	tr.Write(&ws.Message{Type: "mjpeg"})
+-
+-	go cons.WriteTo(tr.Writer())
+-
+-	tr.OnClose(func() {
+-		stream.RemoveConsumer(cons)
+-	})
+-
+-	return nil
+-}
+-
+-func apiStreamY4M(w http.ResponseWriter, r *http.Request) {
+-	src := r.URL.Query().Get("src")
+-	stream := streams.Get(src)
+-	if stream == nil {
+-		http.Error(w, api.StreamNotFound, http.StatusNotFound)
+-		return
+-	}
+-
+-	cons := y4m.NewConsumer()
+-	cons.WithRequest(r)
+-
+-	if err := stream.AddConsumer(cons); err != nil {
+-		log.Error().Err(err).Caller().Send()
+-		return
+-	}
+-
+-	_, _ = cons.WriteTo(w)
+-
+-	stream.RemoveConsumer(cons)
+-}
+diff --git a/internal/mp4/ws.go b/internal/mp4/ws.go
+deleted file mode 100644
+index c1afac2..0000000
+--- a/internal/mp4/ws.go
++++ /dev/null
+@@ -1,74 +0,0 @@
+-package mp4
+-
+-import (
+-	"errors"
+-
+-	"github.com/AlexxIT/go2rtc/internal/api"
+-	"github.com/AlexxIT/go2rtc/internal/api/ws"
+-	"github.com/AlexxIT/go2rtc/internal/streams"
+-	"github.com/AlexxIT/go2rtc/pkg/core"
+-	"github.com/AlexxIT/go2rtc/pkg/mp4"
+-)
+-
+-func handlerWSMSE(tr *ws.Transport, msg *ws.Message) error {
+-	stream, _ := streams.GetOrPatch(tr.Request.URL.Query())
+-	if stream == nil {
+-		return errors.New(api.StreamNotFound)
+-	}
+-
+-	var medias []*core.Media
+-	if codecs := msg.String(); codecs != "" {
+-		log.Trace().Str("codecs", codecs).Msgf("[mp4] new WS/MSE consumer")
+-		medias = mp4.ParseCodecs(codecs, true)
+-	}
+-
+-	cons := mp4.NewConsumer(medias)
+-	cons.FormatName = "mse/fmp4"
+-	cons.WithRequest(tr.Request)
+-
+-	if err := stream.AddConsumer(cons); err != nil {
+-		log.Debug().Err(err).Msg("[mp4] add consumer")
+-		return err
+-	}
+-
+-	tr.Write(&ws.Message{Type: "mse", Value: mp4.ContentType(cons.Codecs())})
+-
+-	go cons.WriteTo(tr.Writer())
+-
+-	tr.OnClose(func() {
+-		stream.RemoveConsumer(cons)
+-	})
+-
+-	return nil
+-}
+-
+-func handlerWSMP4(tr *ws.Transport, msg *ws.Message) error {
+-	stream, _ := streams.GetOrPatch(tr.Request.URL.Query())
+-	if stream == nil {
+-		return errors.New(api.StreamNotFound)
+-	}
+-
+-	var medias []*core.Media
+-	if codecs := msg.String(); codecs != "" {
+-		log.Trace().Str("codecs", codecs).Msgf("[mp4] new WS/MP4 consumer")
+-		medias = mp4.ParseCodecs(codecs, false)
+-	}
+-
+-	cons := mp4.NewKeyframe(medias)
+-	cons.WithRequest(tr.Request)
+-
+-	if err := stream.AddConsumer(cons); err != nil {
+-		log.Error().Err(err).Caller().Send()
+-		return err
+-	}
+-
+-	tr.Write(&ws.Message{Type: "mse", Value: mp4.ContentType(cons.Codecs())})
+-
+-	go cons.WriteTo(tr.Writer())
+-
+-	tr.OnClose(func() {
+-		stream.RemoveConsumer(cons)
+-	})
+-
+-	return nil
+-}
+diff --git a/internal/webrtc/candidates.go b/internal/webrtc/candidates.go
+index d378022..69578ec 100644
+--- a/internal/webrtc/candidates.go
++++ b/internal/webrtc/candidates.go
+@@ -4,7 +4,6 @@ import (
+ 	"net"
+ 	"strings"
+ 
+-	"github.com/AlexxIT/go2rtc/internal/api/ws"
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+ 	"github.com/AlexxIT/go2rtc/pkg/webrtc"
+ 	"github.com/AlexxIT/go2rtc/pkg/xnet"
+@@ -107,43 +106,3 @@ func NetworkType(network, host string) string {
+ 	}
+ }
+ 
+-func asyncCandidates(tr *ws.Transport, cons *webrtc.Conn) {
+-	tr.WithContext(func(ctx map[any]any) {
+-		if candidates, ok := ctx["candidate"].([]string); ok {
+-			// process candidates that receive before this moment
+-			for _, candidate := range candidates {
+-				_ = cons.AddCandidate(candidate)
+-			}
+-
+-			// remove already processed candidates
+-			delete(ctx, "candidate")
+-		}
+-
+-		// set variable for process candidates after this moment
+-		ctx["webrtc"] = cons
+-	})
+-
+-	for _, candidate := range GetCandidates() {
+-		log.Trace().Str("candidate", candidate).Msg("[webrtc] config")
+-		tr.Write(&ws.Message{Type: "webrtc/candidate", Value: candidate})
+-	}
+-}
+-
+-func candidateHandler(tr *ws.Transport, msg *ws.Message) error {
+-	// process incoming candidate in sync function
+-	tr.WithContext(func(ctx map[any]any) {
+-		candidate := msg.String()
+-		log.Trace().Str("candidate", candidate).Msg("[webrtc] remote")
+-
+-		if cons, ok := ctx["webrtc"].(*webrtc.Conn); ok {
+-			// if webrtc.Server already initialized - process candidate
+-			_ = cons.AddCandidate(candidate)
+-		} else {
+-			// or collect candidate and process it later
+-			list, _ := ctx["candidate"].([]string)
+-			ctx["candidate"] = append(list, candidate)
+-		}
+-	})
+-
+-	return nil
+-}
+diff --git a/internal/webrtc/client.go b/internal/webrtc/client.go
+deleted file mode 100644
+index 34e9cd3..0000000
+--- a/internal/webrtc/client.go
++++ /dev/null
+@@ -1,263 +0,0 @@
+-package webrtc
+-
+-import (
+-	"encoding/base64"
+-	"errors"
+-	"io"
+-	"net/http"
+-	"net/url"
+-	"strings"
+-	"sync"
+-	"time"
+-
+-	"github.com/AlexxIT/go2rtc/internal/api/ws"
+-	"github.com/AlexxIT/go2rtc/internal/streams"
+-	"github.com/AlexxIT/go2rtc/pkg/core"
+-	"github.com/AlexxIT/go2rtc/pkg/webrtc"
+-	"github.com/gorilla/websocket"
+-	pion "github.com/pion/webrtc/v4"
+-)
+-
+-// streamsHandler supports:
+-//  1. WHEP:    webrtc:http://192.168.1.123:1984/api/webrtc?src=camera1
+-//  2. go2rtc:  webrtc:ws://192.168.1.123:1984/api/ws?src=camera1
+-//  3. Wyze:    webrtc:http://192.168.1.123:5000/signaling/camera1?kvs#format=wyze
+-//  4. Kinesis: webrtc:wss://...amazonaws.com/?...#format=kinesis#client_id=...#ice_servers=[{...},{...}]
+-func streamsHandler(rawURL string) (core.Producer, error) {
+-	var query url.Values
+-	if i := strings.IndexByte(rawURL, '#'); i > 0 {
+-		query = streams.ParseQuery(rawURL[i+1:])
+-		rawURL = rawURL[:i]
+-	}
+-
+-	rawURL = rawURL[7:] // remove webrtc:
+-	if i := strings.IndexByte(rawURL, ':'); i > 0 {
+-		scheme := rawURL[:i]
+-		format := query.Get("format")
+-
+-		switch scheme {
+-		case "ws", "wss":
+-			if format == "kinesis" {
+-				// https://aws.amazon.com/kinesis/video-streams/
+-				// https://docs.aws.amazon.com/kinesisvideostreams-webrtc-dg/latest/devguide/what-is-kvswebrtc.html
+-				// https://github.com/orgs/awslabs/repositories?q=kinesis+webrtc
+-				return kinesisClient(rawURL, query, "webrtc/kinesis", nil)
+-			} else if format == "openipc" {
+-				return openIPCClient(rawURL, query)
+-			} else if format == "switchbot" {
+-				return switchbotClient(rawURL, query)
+-			} else {
+-				return go2rtcClient(rawURL)
+-			}
+-
+-		case "http", "https":
+-			if format == "milestone" {
+-				return milestoneClient(rawURL, query)
+-			} else if format == "wyze" {
+-				// https://github.com/mrlt8/docker-wyze-bridge
+-				return wyzeClient(rawURL)
+-			} else if format == "creality" {
+-				return crealityClient(rawURL)
+-			} else {
+-				return whepClient(rawURL)
+-			}
+-		}
+-	}
+-	return nil, errors.New("unsupported url: " + rawURL)
+-}
+-
+-// go2rtcClient can connect only to go2rtc server
+-// ex: ws://localhost:1984/api/ws?src=camera1
+-func go2rtcClient(url string) (core.Producer, error) {
+-	// 1. Connect to signalign server
+-	conn, _, err := Dial(url)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	// close websocket when we ready return Producer or connection error
+-	defer conn.Close()
+-
+-	// 2. Create PeerConnection
+-	pc, err := PeerConnection(true)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	defer func() {
+-		if err != nil {
+-			_ = pc.Close()
+-		}
+-	}()
+-
+-	// waiter will wait PC error or WS error or nil (connection OK)
+-	var connState core.Waiter
+-	var connMu sync.Mutex
+-
+-	prod := webrtc.NewConn(pc)
+-	prod.Mode = core.ModeActiveProducer
+-	prod.Protocol = "ws"
+-	prod.URL = url
+-	prod.Listen(func(msg any) {
+-		switch msg := msg.(type) {
+-		case *pion.ICECandidate:
+-			s := msg.ToJSON().Candidate
+-			log.Trace().Str("candidate", s).Msg("[webrtc] local ")
+-			connMu.Lock()
+-			_ = conn.WriteJSON(&ws.Message{Type: "webrtc/candidate", Value: s})
+-			connMu.Unlock()
+-
+-		case pion.PeerConnectionState:
+-			switch msg {
+-			case pion.PeerConnectionStateConnecting:
+-			case pion.PeerConnectionStateConnected:
+-				connState.Done(nil)
+-			default:
+-				connState.Done(errors.New("webrtc: " + msg.String()))
+-			}
+-		}
+-	})
+-
+-	medias := []*core.Media{
+-		{Kind: core.KindVideo, Direction: core.DirectionRecvonly},
+-		{Kind: core.KindAudio, Direction: core.DirectionRecvonly},
+-		{Kind: core.KindAudio, Direction: core.DirectionSendonly},
+-	}
+-
+-	// 3. Create offer
+-	offer, err := prod.CreateOffer(medias)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	// 4. Send offer
+-	msg := &ws.Message{Type: "webrtc/offer", Value: offer}
+-	connMu.Lock()
+-	_ = conn.WriteJSON(msg)
+-	connMu.Unlock()
+-
+-	// 5. Get answer
+-	if err = conn.ReadJSON(msg); err != nil {
+-		return nil, err
+-	}
+-
+-	if msg.Type != "webrtc/answer" {
+-		err = errors.New("wrong answer: " + msg.String())
+-		return nil, err
+-	}
+-
+-	answer := msg.String()
+-	if err = prod.SetAnswer(answer); err != nil {
+-		return nil, err
+-	}
+-
+-	// 6. Continue to receiving candidates
+-	go func() {
+-		var err error
+-
+-		for {
+-			// receive data from remote
+-			var msg ws.Message
+-			if err = conn.ReadJSON(&msg); err != nil {
+-				break
+-			}
+-
+-			switch msg.Type {
+-			case "webrtc/candidate":
+-				if msg.Value != nil {
+-					_ = prod.AddCandidate(msg.String())
+-				}
+-			}
+-		}
+-
+-		connState.Done(err)
+-	}()
+-
+-	if err = connState.Wait(); err != nil {
+-		return nil, err
+-	}
+-
+-	return prod, nil
+-}
+-
+-// whepClient - support WebRTC-HTTP Egress Protocol (WHEP)
+-// ex: http://localhost:1984/api/webrtc?src=camera1
+-func whepClient(url string) (core.Producer, error) {
+-	// 2. Create PeerConnection
+-	pc, err := PeerConnection(true)
+-	if err != nil {
+-		log.Error().Err(err).Caller().Send()
+-		return nil, err
+-	}
+-
+-	defer func() {
+-		if err != nil {
+-			_ = pc.Close()
+-		}
+-	}()
+-
+-	prod := webrtc.NewConn(pc)
+-	prod.Mode = core.ModeActiveProducer
+-	prod.Protocol = "http"
+-	prod.URL = url
+-
+-	medias := []*core.Media{
+-		{Kind: core.KindVideo, Direction: core.DirectionRecvonly},
+-		{Kind: core.KindAudio, Direction: core.DirectionRecvonly},
+-	}
+-
+-	// 3. Create offer
+-	offer, err := prod.CreateCompleteOffer(medias)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	req, err := http.NewRequest("POST", url, strings.NewReader(offer))
+-	if err != nil {
+-		return nil, err
+-	}
+-	req.Header.Set("Content-Type", MimeSDP)
+-
+-	client := http.Client{Timeout: 5 * time.Second}
+-	defer client.CloseIdleConnections()
+-
+-	res, err := client.Do(req)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	answer, err := io.ReadAll(res.Body)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	if err = prod.SetAnswer(string(answer)); err != nil {
+-		return nil, err
+-	}
+-
+-	return prod, nil
+-}
+-
+-// Dial - websocket.Dial with Basic auth support
+-func Dial(rawURL string) (*websocket.Conn, *http.Response, error) {
+-	u, err := url.Parse(rawURL)
+-	if err != nil {
+-		return nil, nil, err
+-	}
+-
+-	if u.User == nil {
+-		return websocket.DefaultDialer.Dial(rawURL, nil)
+-	}
+-
+-	user := u.User.Username()
+-	pass, _ := u.User.Password()
+-	u.User = nil
+-
+-	header := http.Header{
+-		"Authorization": []string{
+-			"Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass)),
+-		},
+-	}
+-
+-	return websocket.DefaultDialer.Dial(u.String(), header)
+-}
+diff --git a/internal/webrtc/client_creality.go b/internal/webrtc/client_creality.go
+deleted file mode 100644
+index 7a12d1f..0000000
+--- a/internal/webrtc/client_creality.go
++++ /dev/null
+@@ -1,158 +0,0 @@
+-package webrtc
+-
+-import (
+-	"encoding/base64"
+-	"encoding/json"
+-	"io"
+-	"net/http"
+-	"strings"
+-	"time"
+-
+-	"github.com/AlexxIT/go2rtc/pkg/core"
+-	"github.com/AlexxIT/go2rtc/pkg/webrtc"
+-	"github.com/pion/sdp/v3"
+-)
+-
+-// https://github.com/AlexxIT/go2rtc/issues/1600
+-func crealityClient(url string) (core.Producer, error) {
+-	pc, err := PeerConnection(true)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	defer func() {
+-		if err != nil {
+-			_ = pc.Close()
+-		}
+-	}()
+-
+-	prod := webrtc.NewConn(pc)
+-	prod.FormatName = "webrtc/creality"
+-	prod.Mode = core.ModeActiveProducer
+-	prod.Protocol = "http"
+-	prod.URL = url
+-
+-	medias := []*core.Media{
+-		{Kind: core.KindVideo, Direction: core.DirectionRecvonly},
+-	}
+-
+-	// TODO: return webrtc.SessionDescription
+-	offer, err := prod.CreateCompleteOffer(medias)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	log.Trace().Msgf("[webrtc] offer:\n%s", offer)
+-
+-	body, err := offerToB64(offer)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	req, err := http.NewRequest("POST", url, body)
+-	if err != nil {
+-		return nil, err
+-	}
+-	req.Header.Set("Content-Type", "plain/text")
+-
+-	// TODO: change http.DefaultClient settings
+-	client := http.Client{Timeout: 5 * time.Second}
+-	defer client.CloseIdleConnections()
+-
+-	res, err := client.Do(req)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	answer, err := answerFromB64(res.Body)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	log.Trace().Msgf("[webrtc] answer:\n%s", answer)
+-
+-	if answer, err = fixCrealitySDP(answer); err != nil {
+-		return nil, err
+-	}
+-
+-	if err = prod.SetAnswer(answer); err != nil {
+-		return nil, err
+-	}
+-
+-	return prod, nil
+-}
+-
+-func offerToB64(sdp string) (io.Reader, error) {
+-	// JS object
+-	v := map[string]string{
+-		"type": "offer",
+-		"sdp":  sdp,
+-	}
+-
+-	// bytes
+-	b, err := json.Marshal(v)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	// base64, why? who knows...
+-	s := base64.StdEncoding.EncodeToString(b)
+-
+-	return strings.NewReader(s), nil
+-}
+-
+-func answerFromB64(r io.Reader) (string, error) {
+-	// base64
+-	b, err := io.ReadAll(r)
+-	if err != nil {
+-		return "", err
+-	}
+-
+-	// bytes
+-	if b, err = base64.StdEncoding.DecodeString(string(b)); err != nil {
+-		return "", err
+-	}
+-
+-	// JS object
+-	var v map[string]string
+-	if err = json.Unmarshal(b, &v); err != nil {
+-		return "", err
+-	}
+-
+-	// string "v=0..."
+-	return v["sdp"], nil
+-}
+-
+-func fixCrealitySDP(value string) (string, error) {
+-	var sd sdp.SessionDescription
+-	if err := sd.UnmarshalString(value); err != nil {
+-		return "", err
+-	}
+-
+-	md := sd.MediaDescriptions[0]
+-
+-	// important to skip first codec, because second codec will be used
+-	skip := md.MediaName.Formats[0]
+-	md.MediaName.Formats = md.MediaName.Formats[1:]
+-
+-	attrs := make([]sdp.Attribute, 0, len(md.Attributes))
+-	for _, attr := range md.Attributes {
+-		switch attr.Key {
+-		case "fmtp", "rtpmap":
+-			// important to skip fmtp with x-google, because this is second fmtp for same codec
+-			// and pion library will fail parsing this SDP
+-			if strings.HasPrefix(attr.Value, skip) || strings.Contains(attr.Value, "x-google") {
+-				continue
+-			}
+-		}
+-		attrs = append(attrs, attr)
+-	}
+-
+-	md.Attributes = attrs
+-
+-	b, err := sd.Marshal()
+-	if err != nil {
+-		return "", err
+-	}
+-	return string(b), nil
+-}
+diff --git a/internal/webrtc/kinesis.go b/internal/webrtc/kinesis.go
+deleted file mode 100644
+index d35d69d..0000000
+--- a/internal/webrtc/kinesis.go
++++ /dev/null
+@@ -1,241 +0,0 @@
+-package webrtc
+-
+-import (
+-	"encoding/json"
+-	"errors"
+-	"fmt"
+-	"io"
+-	"net/http"
+-	"net/url"
+-	"time"
+-
+-	"github.com/AlexxIT/go2rtc/pkg/core"
+-	"github.com/AlexxIT/go2rtc/pkg/webrtc"
+-	"github.com/gorilla/websocket"
+-	pion "github.com/pion/webrtc/v4"
+-)
+-
+-type kinesisRequest struct {
+-	Action   string `json:"action"`
+-	ClientID string `json:"recipientClientId"`
+-	Payload  []byte `json:"messagePayload"`
+-}
+-
+-func (k kinesisRequest) String() string {
+-	return fmt.Sprintf("action=%s, payload=%s", k.Action, k.Payload)
+-}
+-
+-type kinesisResponse struct {
+-	Payload []byte `json:"messagePayload"`
+-	Type    string `json:"messageType"`
+-}
+-
+-func (k kinesisResponse) String() string {
+-	return fmt.Sprintf("type=%s, payload=%s", k.Type, k.Payload)
+-}
+-
+-func kinesisClient(
+-	rawURL string, query url.Values, format string,
+-	sdpOffer func(prod *webrtc.Conn, query url.Values) (any, error),
+-) (core.Producer, error) {
+-	// 1. Connect to signalign server
+-	conn, _, err := websocket.DefaultDialer.Dial(rawURL, nil)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	// 2. Load ICEServers from query param (base64 json)
+-	conf := pion.Configuration{}
+-
+-	if s := query.Get("ice_servers"); s != "" {
+-		conf.ICEServers, err = webrtc.UnmarshalICEServers([]byte(s))
+-		if err != nil {
+-			log.Warn().Err(err).Caller().Send()
+-		}
+-	}
+-
+-	// close websocket when we ready return Producer or connection error
+-	defer conn.Close()
+-
+-	// 3. Create Peer Connection
+-	api, err := webrtc.NewAPI()
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	pc, err := api.NewPeerConnection(conf)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	defer func() {
+-		if err != nil {
+-			_ = pc.Close()
+-		}
+-	}()
+-
+-	// protect from sending ICE candidate before Offer
+-	var sendOffer core.Waiter
+-
+-	// protect from blocking on errors
+-	defer sendOffer.Done(nil)
+-
+-	// waiter will wait PC error or WS error or nil (connection OK)
+-	var connState core.Waiter
+-
+-	req := kinesisRequest{
+-		ClientID: query.Get("client_id"),
+-	}
+-
+-	prod := webrtc.NewConn(pc)
+-	prod.FormatName = format
+-	prod.Mode = core.ModeActiveProducer
+-	prod.Protocol = "ws"
+-	prod.URL = rawURL
+-	prod.Listen(func(msg any) {
+-		switch msg := msg.(type) {
+-		case *pion.ICECandidate:
+-			_ = sendOffer.Wait()
+-
+-			req.Action = "ICE_CANDIDATE"
+-			req.Payload, _ = json.Marshal(msg.ToJSON())
+-			if err = conn.WriteJSON(&req); err != nil {
+-				connState.Done(err)
+-				return
+-			}
+-
+-			log.Trace().Msgf("[webrtc] kinesis send: %s", req)
+-
+-		case pion.PeerConnectionState:
+-			switch msg {
+-			case pion.PeerConnectionStateConnecting:
+-			case pion.PeerConnectionStateConnected:
+-				connState.Done(nil)
+-			default:
+-				connState.Done(errors.New("webrtc: " + msg.String()))
+-			}
+-		}
+-	})
+-
+-	var payload any
+-
+-	if sdpOffer == nil {
+-		medias := []*core.Media{
+-			{Kind: core.KindVideo, Direction: core.DirectionRecvonly},
+-			{Kind: core.KindAudio, Direction: core.DirectionRecvonly},
+-		}
+-
+-		// 4. Create offer
+-		var offer string
+-		if offer, err = prod.CreateOffer(medias); err != nil {
+-			return nil, err
+-		}
+-
+-		// 5. Send offer
+-		payload = pion.SessionDescription{
+-			Type: pion.SDPTypeOffer,
+-			SDP:  offer,
+-		}
+-	} else {
+-		if payload, err = sdpOffer(prod, query); err != nil {
+-			return nil, err
+-		}
+-	}
+-
+-	req.Action = "SDP_OFFER"
+-	req.Payload, _ = json.Marshal(payload)
+-	if err = conn.WriteJSON(req); err != nil {
+-		return nil, err
+-	}
+-
+-	log.Trace().Msgf("[webrtc] kinesis send: %s", req)
+-
+-	sendOffer.Done(nil)
+-
+-	go func() {
+-		var err error
+-
+-		// will be closed when conn will be closed
+-		for {
+-			var res kinesisResponse
+-			if err = conn.ReadJSON(&res); err != nil {
+-				// some buggy messages from Amazon servers
+-				if errors.Is(err, io.ErrUnexpectedEOF) {
+-					continue
+-				}
+-				break
+-			}
+-
+-			log.Trace().Msgf("[webrtc] kinesis recv: %s", res)
+-
+-			switch res.Type {
+-			case "SDP_ANSWER":
+-				// 6. Get answer
+-				var sd pion.SessionDescription
+-				if err = json.Unmarshal(res.Payload, &sd); err != nil {
+-					break
+-				}
+-
+-				if err = prod.SetAnswer(sd.SDP); err != nil {
+-					break
+-				}
+-
+-			case "ICE_CANDIDATE":
+-				// 7. Continue to receiving candidates
+-				var ci pion.ICECandidateInit
+-				if err = json.Unmarshal(res.Payload, &ci); err != nil {
+-					break
+-				}
+-
+-				if err = prod.AddCandidate(ci.Candidate); err != nil {
+-					break
+-				}
+-			}
+-		}
+-
+-		connState.Done(err)
+-	}()
+-
+-	if err = connState.Wait(); err != nil {
+-		return nil, err
+-	}
+-
+-	return prod, nil
+-}
+-
+-type wyzeKVS struct {
+-	ClientId string          `json:"ClientId"`
+-	Cam      string          `json:"cam"`
+-	Result   string          `json:"result"`
+-	Servers  json.RawMessage `json:"servers"`
+-	URL      string          `json:"signalingUrl"`
+-}
+-
+-func wyzeClient(rawURL string) (core.Producer, error) {
+-	client := http.Client{Timeout: 5 * time.Second}
+-	res, err := client.Get(rawURL)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	b, err := io.ReadAll(res.Body)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	var kvs wyzeKVS
+-	if err = json.Unmarshal(b, &kvs); err != nil {
+-		return nil, err
+-	}
+-
+-	if kvs.Result != "ok" {
+-		return nil, errors.New("wyse: wrong result: " + kvs.Result)
+-	}
+-
+-	query := url.Values{
+-		"client_id":   []string{kvs.ClientId},
+-		"ice_servers": []string{string(kvs.Servers)},
+-	}
+-
+-	return kinesisClient(kvs.URL, query, "webrtc/wyze", nil)
+-}
+diff --git a/internal/webrtc/milestone.go b/internal/webrtc/milestone.go
+deleted file mode 100644
+index f3f3c84..0000000
+--- a/internal/webrtc/milestone.go
++++ /dev/null
+@@ -1,226 +0,0 @@
+-package webrtc
+-
+-import (
+-	"bytes"
+-	"encoding/json"
+-	"errors"
+-	"net/http"
+-	"net/url"
+-	"strconv"
+-	"strings"
+-
+-	"github.com/AlexxIT/go2rtc/pkg/core"
+-	"github.com/AlexxIT/go2rtc/pkg/tcp"
+-	"github.com/AlexxIT/go2rtc/pkg/webrtc"
+-	pion "github.com/pion/webrtc/v4"
+-)
+-
+-// This package handles the Milestone WebRTC session lifecycle, including authentication,
+-// session creation, and session update with an SDP answer. It is designed to be used with
+-// a specific URL format that encodes session parameters. For example:
+-// webrtc:https://milestone-host/api#format=milestone#username=User#password=TestPassword#cameraId=a539f254-af05-4d67-a1bb-cd9b3c74d122
+-//
+-// https://github.com/milestonesys/mipsdk-samples-protocol/tree/main/WebRTC_JavaScript
+-
+-type milestoneAPI struct {
+-	url       string
+-	query     url.Values
+-	token     string
+-	sessionID string
+-}
+-
+-func (m *milestoneAPI) GetToken() error {
+-	data := url.Values{
+-		"client_id":  {"GrantValidatorClient"},
+-		"grant_type": {"password"},
+-		"username":   m.query["username"],
+-		"password":   m.query["password"],
+-	}
+-
+-	req, err := http.NewRequest("POST", m.url+"/IDP/connect/token", strings.NewReader(data.Encode()))
+-	if err != nil {
+-		return err
+-	}
+-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+-
+-	// support httpx protocol
+-	res, err := tcp.Do(req)
+-	if err != nil {
+-		return err
+-	}
+-	defer res.Body.Close()
+-
+-	if res.StatusCode != http.StatusOK {
+-		return errors.New("milesone: authentication failed: " + res.Status)
+-	}
+-
+-	var payload map[string]interface{}
+-	if err = json.NewDecoder(res.Body).Decode(&payload); err != nil {
+-		return err
+-	}
+-
+-	token, ok := payload["access_token"].(string)
+-	if !ok {
+-		return errors.New("milesone: token not found in the response")
+-	}
+-
+-	m.token = token
+-
+-	return nil
+-}
+-
+-func parseFloat(s string) float64 {
+-	if s == "" {
+-		return 0
+-	}
+-	f, _ := strconv.ParseFloat(s, 64)
+-	return f
+-}
+-
+-func (m *milestoneAPI) GetOffer() (string, error) {
+-	request := struct {
+-		CameraId         string `json:"cameraId"`
+-		StreamId         string `json:"streamId,omitempty"`
+-		PlaybackTimeNode struct {
+-			PlaybackTime string  `json:"playbackTime,omitempty"`
+-			SkipGaps     bool    `json:"skipGaps,omitempty"`
+-			Speed        float64 `json:"speed,omitempty"`
+-		} `json:"playbackTimeNode,omitempty"`
+-		//ICEServers []string `json:"iceServers,omitempty"`
+-		//Resolution string   `json:"resolution,omitempty"`
+-	}{
+-		CameraId: m.query.Get("cameraId"),
+-		StreamId: m.query.Get("streamId"),
+-	}
+-	request.PlaybackTimeNode.PlaybackTime = m.query.Get("playbackTime")
+-	request.PlaybackTimeNode.SkipGaps = m.query.Has("skipGaps")
+-	request.PlaybackTimeNode.Speed = parseFloat(m.query.Get("speed"))
+-
+-	data, err := json.Marshal(request)
+-	if err != nil {
+-		return "", err
+-	}
+-
+-	req, err := http.NewRequest("POST", m.url+"/REST/v1/WebRTC/Session", bytes.NewBuffer(data))
+-	if err != nil {
+-		return "", err
+-	}
+-	req.Header.Set("Authorization", "Bearer "+m.token)
+-	req.Header.Set("Content-Type", "application/json")
+-
+-	res, err := tcp.Do(req)
+-	if err != nil {
+-		return "", err
+-	}
+-	defer res.Body.Close()
+-
+-	if res.StatusCode != http.StatusOK {
+-		return "", errors.New("milesone: create session: " + res.Status)
+-	}
+-
+-	var response struct {
+-		SessionId string `json:"sessionId"`
+-		OfferSDP  string `json:"offerSDP"`
+-	}
+-	if err = json.NewDecoder(res.Body).Decode(&response); err != nil {
+-		return "", err
+-	}
+-
+-	var offer pion.SessionDescription
+-	if err = json.Unmarshal([]byte(response.OfferSDP), &offer); err != nil {
+-		return "", err
+-	}
+-
+-	m.sessionID = response.SessionId
+-
+-	return offer.SDP, nil
+-}
+-
+-func (m *milestoneAPI) SetAnswer(sdp string) error {
+-	answer := pion.SessionDescription{
+-		Type: pion.SDPTypeAnswer,
+-		SDP:  sdp,
+-	}
+-	data, err := json.Marshal(answer)
+-	if err != nil {
+-		return err
+-	}
+-
+-	request := struct {
+-		AnswerSDP string `json:"answerSDP"`
+-	}{
+-		AnswerSDP: string(data),
+-	}
+-	if data, err = json.Marshal(request); err != nil {
+-		return err
+-	}
+-
+-	req, err := http.NewRequest("PATCH", m.url+"/REST/v1/WebRTC/Session/"+m.sessionID, bytes.NewBuffer(data))
+-	if err != nil {
+-		return err
+-	}
+-	req.Header.Set("Authorization", "Bearer "+m.token)
+-	req.Header.Set("Content-Type", "application/json")
+-
+-	res, err := tcp.Do(req)
+-	if err != nil {
+-		return err
+-	}
+-	defer res.Body.Close()
+-
+-	if res.StatusCode != http.StatusOK {
+-		return errors.New("milesone: patch session: " + res.Status)
+-	}
+-
+-	return nil
+-}
+-
+-func milestoneClient(rawURL string, query url.Values) (core.Producer, error) {
+-	mc := &milestoneAPI{url: rawURL, query: query}
+-	if err := mc.GetToken(); err != nil {
+-		return nil, err
+-	}
+-
+-	api, err := webrtc.NewAPI()
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	conf := pion.Configuration{}
+-	pc, err := api.NewPeerConnection(conf)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	defer func() {
+-		if err != nil {
+-			_ = pc.Close()
+-		}
+-	}()
+-
+-	prod := webrtc.NewConn(pc)
+-	prod.FormatName = "webrtc/milestone"
+-	prod.Mode = core.ModeActiveProducer
+-	prod.Protocol = "http"
+-	prod.URL = rawURL
+-
+-	offer, err := mc.GetOffer()
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	if err = prod.SetOffer(offer); err != nil {
+-		return nil, err
+-	}
+-
+-	answer, err := prod.GetAnswer()
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	if err = mc.SetAnswer(answer); err != nil {
+-		return nil, err
+-	}
+-
+-	return prod, nil
+-}
+diff --git a/internal/webrtc/openipc.go b/internal/webrtc/openipc.go
+deleted file mode 100644
+index 9c2bc5f..0000000
+--- a/internal/webrtc/openipc.go
++++ /dev/null
+@@ -1,176 +0,0 @@
+-package webrtc
+-
+-import (
+-	"encoding/json"
+-	"errors"
+-	"io"
+-	"net/url"
+-
+-	"github.com/AlexxIT/go2rtc/pkg/core"
+-	"github.com/AlexxIT/go2rtc/pkg/webrtc"
+-	"github.com/gorilla/websocket"
+-	pion "github.com/pion/webrtc/v4"
+-)
+-
+-func openIPCClient(rawURL string, query url.Values) (core.Producer, error) {
+-	// 1. Connect to signalign server
+-	conn, _, err := websocket.DefaultDialer.Dial(rawURL, nil)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	// 2. Load ICEServers from query param (base64 json)
+-	var conf pion.Configuration
+-
+-	if s := query.Get("ice_servers"); s != "" {
+-		conf.ICEServers, err = webrtc.UnmarshalICEServers([]byte(s))
+-		if err != nil {
+-			log.Warn().Err(err).Caller().Send()
+-		}
+-	}
+-
+-	// close websocket when we ready return Producer or connection error
+-	defer conn.Close()
+-
+-	// 3. Create Peer Connection
+-	api, err := webrtc.NewAPI()
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	pc, err := api.NewPeerConnection(conf)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	defer func() {
+-		if err != nil {
+-			_ = pc.Close()
+-		}
+-	}()
+-
+-	// protect from sending ICE candidate before Offer
+-	var sendAnswer core.Waiter
+-
+-	// protect from blocking on errors
+-	defer sendAnswer.Done(nil)
+-
+-	// waiter will wait PC error or WS error or nil (connection OK)
+-	var connState core.Waiter
+-
+-	prod := webrtc.NewConn(pc)
+-	prod.FormatName = "webrtc/openipc"
+-	prod.Mode = core.ModeActiveProducer
+-	prod.Protocol = "ws"
+-	prod.URL = rawURL
+-	prod.Listen(func(msg any) {
+-		switch msg := msg.(type) {
+-		case *pion.ICECandidate:
+-			_ = sendAnswer.Wait()
+-
+-			req := openIPCReq{
+-				Data: msg.ToJSON().Candidate,
+-				Req:  "candidate",
+-			}
+-			if err = conn.WriteJSON(&req); err != nil {
+-				connState.Done(err)
+-				return
+-			}
+-
+-			log.Trace().Msgf("[webrtc] openipc send: %s", req)
+-
+-		case pion.PeerConnectionState:
+-			switch msg {
+-			case pion.PeerConnectionStateConnecting:
+-			case pion.PeerConnectionStateConnected:
+-				connState.Done(nil)
+-			default:
+-				connState.Done(errors.New("webrtc: " + msg.String()))
+-			}
+-		}
+-	})
+-
+-	go func() {
+-		var err error
+-
+-		// will be closed when conn will be closed
+-		for err == nil {
+-			var rep openIPCReply
+-			if err = conn.ReadJSON(&rep); err != nil {
+-				// some buggy messages from Amazon servers
+-				if errors.Is(err, io.ErrUnexpectedEOF) {
+-					continue
+-				}
+-				break
+-			}
+-
+-			log.Trace().Msgf("[webrtc] openipc recv: %s", rep)
+-
+-			switch rep.Reply {
+-			case "webrtc_answer":
+-				// 6. Get answer
+-				var sd pion.SessionDescription
+-				if err = json.Unmarshal(rep.Data, &sd); err != nil {
+-					break
+-				}
+-
+-				if err = prod.SetOffer(sd.SDP); err != nil {
+-					break
+-				}
+-
+-				var answer string
+-				if answer, err = prod.GetAnswer(); err != nil {
+-					break
+-				}
+-
+-				req := openIPCReq{Data: answer, Req: "answer"}
+-				if err = conn.WriteJSON(req); err != nil {
+-					break
+-				}
+-
+-				log.Trace().Msgf("[webrtc] kinesis send: %s", req)
+-
+-				sendAnswer.Done(nil)
+-
+-			case "webrtc_candidate":
+-				// 7. Continue to receiving candidates
+-				var ci pion.ICECandidateInit
+-				if err = json.Unmarshal(rep.Data, &ci); err != nil {
+-					break
+-				}
+-
+-				if err = prod.AddCandidate(ci.Candidate); err != nil {
+-					break
+-				}
+-			}
+-		}
+-
+-		connState.Done(err)
+-	}()
+-
+-	if err = connState.Wait(); err != nil {
+-		return nil, err
+-	}
+-
+-	return prod, nil
+-}
+-
+-type openIPCReply struct {
+-	Data  json.RawMessage `json:"data"`
+-	Reply string          `json:"reply"`
+-}
+-
+-func (r openIPCReply) String() string {
+-	b, _ := json.Marshal(r)
+-	return string(b)
+-}
+-
+-type openIPCReq struct {
+-	Data string `json:"data"`
+-	Req  string `json:"req"`
+-}
+-
+-func (r openIPCReq) String() string {
+-	b, _ := json.Marshal(r)
+-	return string(b)
+-}
+diff --git a/internal/webrtc/switchbot.go b/internal/webrtc/switchbot.go
+deleted file mode 100644
+index 6f72e55..0000000
+--- a/internal/webrtc/switchbot.go
++++ /dev/null
+@@ -1,44 +0,0 @@
+-package webrtc
+-
+-import (
+-	"net/url"
+-
+-	"github.com/AlexxIT/go2rtc/pkg/core"
+-	"github.com/AlexxIT/go2rtc/pkg/webrtc"
+-)
+-
+-func switchbotClient(rawURL string, query url.Values) (core.Producer, error) {
+-	return kinesisClient(rawURL, query, "webrtc/switchbot", func(prod *webrtc.Conn, query url.Values) (any, error) {
+-		medias := []*core.Media{
+-			{Kind: core.KindVideo, Direction: core.DirectionRecvonly},
+-		}
+-
+-		offer, err := prod.CreateOffer(medias)
+-		if err != nil {
+-			return nil, err
+-		}
+-
+-		v := struct {
+-			Type       string `json:"type"`
+-			SDP        string `json:"sdp"`
+-			Resolution int    `json:"resolution"`
+-			PlayType   int    `json:"play_type"`
+-		}{
+-			Type: "offer",
+-			SDP:  offer,
+-		}
+-
+-		switch query.Get("resolution") {
+-		case "hd":
+-			v.Resolution = 0
+-		case "sd":
+-			v.Resolution = 1
+-		case "auto":
+-			v.Resolution = 2
+-		}
+-
+-		v.PlayType = core.Atoi(query.Get("play_type")) // zero by default
+-
+-		return v, nil
+-	})
+-}
+diff --git a/internal/webrtc/webrtc.go b/internal/webrtc/webrtc.go
+index e6068c5..20c2beb 100644
+--- a/internal/webrtc/webrtc.go
++++ b/internal/webrtc/webrtc.go
+@@ -1,12 +1,10 @@
+ package webrtc
+ 
+ import (
+-	"errors"
+ 	"net"
+ 	"strings"
+ 
+ 	"github.com/AlexxIT/go2rtc/internal/api"
+-	"github.com/AlexxIT/go2rtc/internal/api/ws"
+ 	"github.com/AlexxIT/go2rtc/internal/app"
+ 	"github.com/AlexxIT/go2rtc/internal/streams"
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+@@ -103,188 +101,6 @@ var log zerolog.Logger
+ 
+ var PeerConnection func(active bool) (*pion.PeerConnection, error)
+ 
+-func asyncHandler(tr *ws.Transport, msg *ws.Message) (err error) {
+-	var stream *streams.Stream
+-	var mode core.Mode
+-
+-	query := tr.Request.URL.Query()
+-	if name := query.Get("src"); name != "" {
+-		stream, _ = streams.GetOrPatch(query)
+-		mode = core.ModePassiveConsumer
+-		log.Debug().Str("src", name).Msg("[webrtc] new consumer")
+-	} else if name = query.Get("dst"); name != "" {
+-		stream = streams.Get(name)
+-		mode = core.ModePassiveProducer
+-		log.Debug().Str("src", name).Msg("[webrtc] new producer")
+-	}
+-
+-	if stream == nil {
+-		return errors.New(api.StreamNotFound)
+-	}
+-
+-	var offer struct {
+-		Type       string           `json:"type"`
+-		SDP        string           `json:"sdp"`
+-		ICEServers []pion.ICEServer `json:"ice_servers"`
+-	}
+-
+-	// V2 - json/object exchange, V1 - raw SDP exchange
+-	apiV2 := msg.Type == "webrtc"
+-
+-	if apiV2 {
+-		if err = msg.Unmarshal(&offer); err != nil {
+-			return err
+-		}
+-	} else {
+-		offer.SDP = msg.String()
+-	}
+-
+-	// new offer from the same remote peer - renegotiation of existing PeerConnection
+-	if mode == core.ModePassiveConsumer {
+-		if conn := getConn(tr); conn != nil && conn.IsReOffer(offer.SDP) {
+-			return renegotiate(tr, stream, conn, offer.SDP, apiV2)
+-		}
+-	}
+-
+-	// create new PeerConnection instance
+-	var pc *pion.PeerConnection
+-	if offer.ICEServers == nil {
+-		pc, err = PeerConnection(false)
+-	} else {
+-		pc, err = serverAPI.NewPeerConnection(pion.Configuration{ICEServers: offer.ICEServers})
+-	}
+-	if err != nil {
+-		log.Error().Err(err).Caller().Send()
+-		return err
+-	}
+-
+-	var sendAnswer core.Waiter
+-
+-	// protect from blocking on errors
+-	defer sendAnswer.Done(nil)
+-
+-	conn := webrtc.NewConn(pc)
+-	conn.Mode = mode
+-	conn.Protocol = "ws"
+-	conn.UserAgent = tr.Request.UserAgent()
+-	conn.Listen(func(msg any) {
+-		switch msg := msg.(type) {
+-		case pion.PeerConnectionState:
+-			if msg != pion.PeerConnectionStateClosed {
+-				return
+-			}
+-			switch mode {
+-			case core.ModePassiveConsumer:
+-				stream.RemoveConsumer(conn)
+-			case core.ModePassiveProducer:
+-				stream.RemoveProducer(conn)
+-			}
+-
+-		case *pion.ICECandidate:
+-			if !FilterCandidate(msg) {
+-				return
+-			}
+-			_ = sendAnswer.Wait()
+-
+-			s := msg.ToJSON().Candidate
+-			log.Trace().Str("candidate", s).Msg("[webrtc] local ")
+-			tr.Write(&ws.Message{Type: "webrtc/candidate", Value: s})
+-		}
+-	})
+-
+-	log.Trace().Msgf("[webrtc] offer:\n%s", offer.SDP)
+-
+-	// 1. SetOffer, so we can get remote client codecs
+-	if err = conn.SetOffer(offer.SDP); err != nil {
+-		log.Warn().Err(err).Caller().Send()
+-		return err
+-	}
+-
+-	switch mode {
+-	case core.ModePassiveConsumer:
+-		// 2. AddConsumer, so we get new tracks
+-		if err = stream.AddConsumer(conn); err != nil {
+-			log.Debug().Err(err).Msg("[webrtc] add consumer")
+-			_ = conn.Close()
+-			return err
+-		}
+-	case core.ModePassiveProducer:
+-		stream.AddProducer(conn)
+-	}
+-
+-	// 3. Exchange SDP without waiting all candidates
+-	answer, err := conn.GetAnswer()
+-	log.Trace().Msgf("[webrtc] answer\n%s", answer)
+-
+-	if err != nil {
+-		log.Error().Err(err).Caller().Send()
+-		return err
+-	}
+-
+-	if apiV2 {
+-		desc := pion.SessionDescription{Type: pion.SDPTypeAnswer, SDP: answer}
+-		tr.Write(&ws.Message{Type: "webrtc", Value: desc})
+-	} else {
+-		tr.Write(&ws.Message{Type: "webrtc/answer", Value: answer})
+-	}
+-
+-	sendAnswer.Done(nil)
+-
+-	asyncCandidates(tr, conn)
+-
+-	return nil
+-}
+-
+-// getConn - get existing PeerConnection for this WebSocket transport
+-func getConn(tr *ws.Transport) (conn *webrtc.Conn) {
+-	tr.WithContext(func(ctx map[any]any) {
+-		conn, _ = ctx["webrtc"].(*webrtc.Conn)
+-	})
+-	return
+-}
+-
+-// renegotiate - process new offer for existing PeerConnection.
+-// For example, browser changes audio direction from recvonly to sendrecv for two-way audio.
+-func renegotiate(tr *ws.Transport, stream *streams.Stream, conn *webrtc.Conn, offer string, apiV2 bool) error {
+-	log.Trace().Msgf("[webrtc] renegotiation offer:\n%s", offer)
+-
+-	medias, err := conn.SetReOffer(offer)
+-	if err != nil {
+-		log.Warn().Err(err).Caller().Send()
+-		return err
+-	}
+-
+-	// match only new medias, already matched medias continue to work
+-	if len(medias) > 0 {
+-		if err = stream.AddConsumerMedias(conn, webrtc.WithResampling(medias)); err != nil {
+-			// not fatal, answer anyway, so remote peer can continue with old medias
+-			log.Debug().Err(err).Msg("[webrtc] renegotiation add medias")
+-		}
+-	}
+-
+-	answer, err := conn.GetAnswer()
+-	log.Trace().Msgf("[webrtc] renegotiation answer\n%s", answer)
+-
+-	if err != nil {
+-		log.Error().Err(err).Caller().Send()
+-		return err
+-	}
+-
+-	if apiV2 {
+-		desc := pion.SessionDescription{Type: pion.SDPTypeAnswer, SDP: answer}
+-		tr.Write(&ws.Message{Type: "webrtc", Value: desc})
+-	} else {
+-		tr.Write(&ws.Message{Type: "webrtc/answer", Value: answer})
+-	}
+-
+-	// resend candidates from config in case of ICE restart
+-	for _, candidate := range GetCandidates() {
+-		tr.Write(&ws.Message{Type: "webrtc/candidate", Value: candidate})
+-	}
+-
+-	return nil
+-}
+-
+ func ExchangeSDP(stream *streams.Stream, offer, desc, userAgent string) (answer string, err error) {
+ 	pc, err := PeerConnection(false)
+ 	if err != nil {
+diff --git a/internal/webrtc/webrtc_test.go b/internal/webrtc/webrtc_test.go
+deleted file mode 100644
+index 1f82a0a..0000000
+--- a/internal/webrtc/webrtc_test.go
++++ /dev/null
+@@ -1,73 +0,0 @@
+-package webrtc
+-
+-import (
+-	"encoding/json"
+-	"strings"
+-	"testing"
+-
+-	"github.com/AlexxIT/go2rtc/internal/api/ws"
+-	pion "github.com/pion/webrtc/v4"
+-	"github.com/stretchr/testify/require"
+-)
+-
+-func TestWebRTCAPIv1(t *testing.T) {
+-	raw := `{"type":"webrtc/offer","value":"v=0\n..."}`
+-	msg := new(ws.Message)
+-	err := json.Unmarshal([]byte(raw), msg)
+-	require.Nil(t, err)
+-
+-	require.Equal(t, "v=0\n...", msg.String())
+-}
+-
+-func TestWebRTCAPIv2(t *testing.T) {
+-	raw := `{"type":"webrtc","value":{"type":"offer","sdp":"v=0\n...","ice_servers":[{"urls":["stun:stun.l.google.com:19302"]}]}}`
+-	msg := new(ws.Message)
+-	err := json.Unmarshal([]byte(raw), msg)
+-	require.Nil(t, err)
+-
+-	var offer struct {
+-		Type       string           `json:"type"`
+-		SDP        string           `json:"sdp"`
+-		ICEServers []pion.ICEServer `json:"ice_servers"`
+-	}
+-	err = msg.Unmarshal(&offer)
+-	require.Nil(t, err)
+-
+-	require.Equal(t, "offer", offer.Type)
+-	require.Equal(t, "v=0\n...", offer.SDP)
+-	require.Equal(t, "stun:stun.l.google.com:19302", offer.ICEServers[0].URLs[0])
+-}
+-
+-func TestCrealitySDP(t *testing.T) {
+-	sdp := `v=0
+-o=- 1495799811084970 1495799811084970 IN IP4 0.0.0.0
+-s=-
+-t=0 0
+-a=msid-semantic:WMS *
+-a=group:BUNDLE 0
+-m=video 9 UDP/TLS/RTP/SAVPF 96 98
+-a=rtcp-fb:98 nack
+-a=rtcp-fb:98 nack pli
+-a=fmtp:96 profile-level-id=42e01f;level-asymmetry-allowed=1
+-a=fmtp:98 profile-level-id=42e01f;packetization-mode=1;level-asymmetry-allowed=1
+-a=fmtp:98 x-google-max-bitrate=6000;x-google-min-bitrate=2000;x-google-start-bitrate=4000
+-a=rtpmap:96 H264/90000
+-a=rtpmap:98 H264/90000
+-a=ssrc:1 cname:pear
+-c=IN IP4 0.0.0.0
+-a=sendonly
+-a=mid:0
+-a=rtcp-mux
+-a=ice-ufrag:7AVa
+-a=ice-pwd:T+F/5y05Paw+mtG5Jrd8N3
+-a=ice-options:trickle
+-a=fingerprint:sha-256 A5:AB:C0:4E:29:5B:BD:3B:7D:88:24:6C:56:6B:2A:79:A3:76:99:35:57:75:AD:C8:5A:A6:34:20:88:1B:68:EF
+-a=setup:passive
+-a=candidate:1 1 UDP 2015363327 172.22.233.10 48929 typ host
+-a=candidate:2 1 TCP 1015021823 172.22.233.10 0 typ host tcptype active
+-a=candidate:3 1 TCP 1010827519 172.22.233.10 60677 typ host tcptype passive
+-`
+-	sdp, err := fixCrealitySDP(sdp)
+-	require.Nil(t, err)
+-	require.False(t, strings.Contains(sdp, "x-google-max-bitrate"))
+-}
+diff --git a/main.go b/main.go
+index fa34842..92bfec0 100644
+--- a/main.go
++++ b/main.go
+@@ -1,39 +1,20 @@
+ package main
+ 
+ import (
++	"os"
++	"os/signal"
+ 	"slices"
++	"syscall"
+ 
+-	"github.com/AlexxIT/go2rtc/internal/alsa"
+ 	"github.com/AlexxIT/go2rtc/internal/api"
+ 	"github.com/AlexxIT/go2rtc/internal/app"
+-	"github.com/AlexxIT/go2rtc/internal/bubble"
+-	"github.com/AlexxIT/go2rtc/internal/doorbird"
+-	"github.com/AlexxIT/go2rtc/internal/dvrip"
+-	"github.com/AlexxIT/go2rtc/internal/eseecloud"
+ 	"github.com/AlexxIT/go2rtc/internal/ffmpeg"
+-	"github.com/AlexxIT/go2rtc/internal/flussonic"
+-	"github.com/AlexxIT/go2rtc/internal/gopro"
+-	"github.com/AlexxIT/go2rtc/internal/hls"
+-	"github.com/AlexxIT/go2rtc/internal/isapi"
+-	"github.com/AlexxIT/go2rtc/internal/ivideon"
+-	"github.com/AlexxIT/go2rtc/internal/kasa"
+ 	"github.com/AlexxIT/go2rtc/internal/mjpeg"
+ 	"github.com/AlexxIT/go2rtc/internal/mp4"
+-	"github.com/AlexxIT/go2rtc/internal/mpeg"
+-	"github.com/AlexxIT/go2rtc/internal/multitrans"
+-	"github.com/AlexxIT/go2rtc/internal/nest"
+-	"github.com/AlexxIT/go2rtc/internal/ring"
+-	"github.com/AlexxIT/go2rtc/internal/roborock"
+ 	"github.com/AlexxIT/go2rtc/internal/rtsp"
+ 	"github.com/AlexxIT/go2rtc/internal/streams"
+-	"github.com/AlexxIT/go2rtc/internal/tapo"
+-	"github.com/AlexxIT/go2rtc/internal/tuya"
+-	"github.com/AlexxIT/go2rtc/internal/v4l2"
+ 	"github.com/AlexxIT/go2rtc/internal/webrtc"
+-	"github.com/AlexxIT/go2rtc/internal/wyze"
+ 	"github.com/AlexxIT/go2rtc/internal/xiaomi"
+-	"github.com/AlexxIT/go2rtc/internal/yandex"
+-	"github.com/AlexxIT/go2rtc/pkg/shell"
+ )
+ 
+ func main() {
+@@ -45,46 +26,30 @@ func main() {
+ 		init func()
+ 	}
+ 
+-	// C10 security layer: the process/exec, arbitrary-URL, WebSocket-control,
+-	// tunnel, diagnostics and third-party server modules are not compiled into the
+-	// minimal engine any more. What remains is the CamDeck product path: Xiaomi
+-	// local/cloud protocol, RTSP pull, fMP4 (MSE), WebRTC egress and still snapshots.
++	// The minimal CamDeck engine compiles exactly the modules the product uses:
++	//   app     - in-memory config bootstrap
++	//   api     - loopback HTTP API, Host/Origin/Sec-Fetch-Site + exact-origin CORS
++	//   streams - immutable in-memory stream registry
++	//   rtsp    - RTSP/TCP pull (the synthetic camera path and real cameras)
++	//   webrtc  - WebRTC egress signalling (/api/webrtc)
++	//   mp4     - fMP4/MSE playback (/api/stream.mp4, /api/frame.mp4)
++	//   mjpeg   - JPEG snapshot (/api/frame.jpeg)
++	//   xiaomi  - Xiaomi local/cloud protocol (MISS/CS2, timeline, PTZ)
++	//   ffmpeg  - still-image helper only, absolute binary path, no source
++	// Everything else (exec/shell, HTTP/TCP URL sources, ONVIF/RTMP/homekit/hass,
++	// MQTT, hardware capture, WebTorrent, tunnels, HLS, WebSocket API, static UI) is
++	// not part of the build; see engine/patches/04-minimal.patch and
++	// docs/engine/threat-surface.md.
+ 	modules := []module{
+-		{"", app.Init},    // init config and logs
+-		{"api", api.Init}, // init API before all others
++		{"", app.Init}, // init config and logs
++		{"api", api.Init},
+ 		{"", streams.Init},
+-		// Main sources and servers
+-		{"rtsp", rtsp.Init},     // rtsp source, optional loopback RTSP server
+-		{"webrtc", webrtc.Init}, // WebRTC egress server
+-		// Main API
+-		{"mp4", mp4.Init},     // fMP4 API (MSE) + MP4 frame
+-		{"mjpeg", mjpeg.Init}, // JPEG snapshot API
+-		// Xiaomi product protocol
++		{"rtsp", rtsp.Init},
++		{"webrtc", webrtc.Init},
++		{"mp4", mp4.Init},
++		{"mjpeg", mjpeg.Init},
+ 		{"xiaomi", xiaomi.Init},
+-		// Snapshot helper (no source, no device probing; absolute bin only)
+ 		{"ffmpeg", ffmpeg.Init},
+-		// Realms that stay in the layered build until 04-minimal; see that patch.
+-		{"hls", hls.Init},
+-		{"alsa", alsa.Init},
+-		{"v4l2", v4l2.Init},
+-		{"bubble", bubble.Init},
+-		{"doorbird", doorbird.Init},
+-		{"dvrip", dvrip.Init},
+-		{"eseecloud", eseecloud.Init},
+-		{"flussonic", flussonic.Init},
+-		{"gopro", gopro.Init},
+-		{"isapi", isapi.Init},
+-		{"ivideon", ivideon.Init},
+-		{"kasa", kasa.Init},
+-		{"mpegts", mpeg.Init},
+-		{"multitrans", multitrans.Init},
+-		{"nest", nest.Init},
+-		{"ring", ring.Init},
+-		{"roborock", roborock.Init},
+-		{"tapo", tapo.Init},
+-		{"tuya", tuya.Init},
+-		{"wyze", wyze.Init},
+-		{"yandex", yandex.Init},
+ 	}
+ 
+ 	for _, m := range modules {
+@@ -93,5 +58,10 @@ func main() {
+ 		}
+ 	}
+ 
+-	shell.RunUntilSignal()
++	// The supervisor owns the process lifecycle (Windows Job Object); a SIGINT/SIGTERM
++	// from a console or test harness still stops the loop cleanly. No daemon mode, no
++	// self re-exec, no shell (C01 D5).
++	sigs := make(chan os.Signal, 1)
++	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
++	<-sigs
+ }

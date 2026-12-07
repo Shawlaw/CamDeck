@@ -1,0 +1,340 @@
+# C10 — minimal Go engine: layered patches, removed surface, C05 pipe/token, C04 CORS, mDNS fix
+
+- Status: **PASS_WITH_BLOCKED** (functional, security and media matrices green on the
+  layered build; `-race`, macOS runtime and the C08 E2E remain blocked — see §11)
+- Task: C10 (engine minimisation), branch `task/c10-engine-min`, base
+  `9ed805f` (`main` with C01/C02/C03/C05/C06/C12 merged)
+- Date: 2026-12-07
+- Engine base: `AlexxIT/go2rtc` `e220416fd477324be6d4e85491b1b2903a8bf4ee` (v1.10.0)
+- **DAG deviation (recorded):** C10 was started before C08 by lead decision because its
+  inputs were already merged. C08 must re-run its E2E and its port/capability checks
+  against this engine (§9.3); C10's acceptance is engine-local and is met here.
+- Evidence: `<repo>/.agent-local/evidence/C10/` (gitignored) — `summary.json`,
+  `99_evidence_manifest.json` (SHA-256 of every evidence file), `10_layer_apply.txt`,
+  `11_build_a.json`/`12_build_b.json`, `20_negative/`, `21_media/`, `30_go_test.txt`,
+  `31_go_vet.txt`, `32_deps_{base,c02,final}.txt`, `33_endpoint_inventory.json`,
+  `40_sockets_idle.json`, `41_sockets_media.json`.
+
+This document supersedes the C02 statement that the engine is built from a single frozen
+upstream patch. C02's report is kept unchanged; a "C10 supersedes" note is appended to
+`docs/engine/poc-report.md`. The frozen upstream patch in `engine_patch/` is untouched and
+remains reproducible (`build_engine.py --reference-patch`).
+
+---
+
+## 1. Layered patches
+
+The engine source is produced by applying five reviewable diffs to a pristine checkout of
+the pinned base commit, in this order. Each patch is verified against
+`engine/upstream.lock.toml` before `git apply --check`, and the check must pass before
+`git apply` is run. There is no fuzzy application.
+
+| # | Patch | SHA-256 | Bytes | What / why |
+|---|---|---|---:|---|
+| 1 | `01-camdeck.patch` | `c78a8152da678a93654fa2180afbb6cd04c2776024a271faa80f32c2c2d12329` | 156,136 | Xiaomi local/cloud protocol core (MISS/CS2 producer, cloud client, events, timeline, PTZ), split **by file** out of the frozen upstream patch. No content is rewritten. |
+| 2 | `02-compat.patch` | `f8d986377c42016f6b965dae569fcbaaa93b78ee3a7a794c5c793cf20a582563` | 21,507 | Remaining upstream-patch hunks: H.265 RTP, RTSP consumer, node/config/loopback compatibility, C02 tests. Together with 01 this reproduces the C02 binary byte-for-byte. |
+| 3 | `03-security.patch` | `babb7446cde9a602d0fc970322f0f80eeb62120602de37eeca7a996d238082b9` | 172,429 | New: `internal/camdeck` (HMAC, capability tokens, control API, exact-origin CORS, loopback config validator), endpoint enforcement, removal of config-write/CRUD/exec/URL/RTSP-default/verbose-diagnostics surfaces, pion mDNS wildcard fix. |
+| 4 | `04-minimal.patch` | `6a4bd0ef28d1e9a5371db5f45789a3a0d9e8ceb3a0f6cef20ebc38329c212275` | 99,413 | Build only the product modules (app/api/streams/rtsp/webrtc/mp4/mjpeg/xiaomi/ffmpeg); drop HLS, WebSocket API, hardware/device capture, third-party camera modules, tunnels; trim ffmpeg to a snapshot helper and MJPEG to `/api/frame.jpeg`. |
+| 5 | `05-integration.patch` | `489a9e6f5b524200fc95db3014a80a3ff4414f79e1ae96038bbd8e3783a6d03c` | 19,438 | `CAMDECK-PIPE/1` stdin bootstrap: session key + in-memory YAML, EOF-required, digest-checked; no config file, path or flag; handshake tests. |
+
+Order, base SHA and per-patch hashes are pinned in `engine/upstream.lock.toml`
+(`[engine.patch.layers]`). `scripts/engine/build_engine.py` applies the layers by default
+and only falls back to the C02 reference patch with `--reference-patch`.
+
+Evidence that the patch set is complete and reproducible:
+
+- `10_layer_apply.txt`: all five `git apply --check`/`git apply` exits are 0 on a pristine
+  `e220416` tree; the resulting tree (579 tracked files) is byte-identical (600 files
+  compared, 0 differences) to the development tree;
+- `11_build_a.json` / `12_build_b.json`: two independent clean source trees built by the
+  builder produce the **same** binary,
+  `windows/amd64` 13,965,312 B,
+  SHA-256 `1e9bc42f3269786652c13146074038a3d34d79fe7a0c80431e5287eaa40fb83f`;
+- with only layers 01+02 applied the build still reproduces the C02 reference binary
+  21,406,720 B / SHA-256 `9baef1a3…` exactly.
+
+---
+
+## 2. Security minimalisation (03 + 04)
+
+### 2.1 Removed
+
+| Removed surface | Patch | Evidence (negative test in `engine/tests/negative_matrix.py`) |
+|---|---|---|
+| `GET/POST/PATCH /api/config` (whole config read + **write**) | 03 | endpoint inventory + `removed.GET./api/config`, `removed.POST.…`, `removed.PATCH.…` → 404 |
+| `GET/DELETE /api/log`, `POST /api/restart`, `POST /api/exit` | 03 | `removed.…` → 404 |
+| `GET /api`, `GET /api/stack`, `GET /api/ffmpeg` (verbose diagnostics, D9) | 03/04 | `removed.…` → 404; `log.level` now restricted to info/warn/error by the config validator |
+| Stream CRUD `PUT/PATCH/POST/DELETE /api/streams`, `GET /api/streams`, `GET /api/streams.dot`, `GET/PUT /api/preload`, `GET /api/schemes` | 03 | `removed.…` → 404; dynamic stream registration removed (`streams.GetOrPatch` only resolves registered ids) |
+| `POST /api/stream` (unauthenticated publish), `http:`/`https:`/`httpx:`/`tcp:` URL sources | 03 | `removed.POST./api/stream` → 404; startup config with `http://`/`tcp://` source exits 2 (`pipe-refused.http-source`) |
+| `exec:`, `echo:`, `expr:`, `ffmpeg:` sources, the `ffmpeg` API/device/hardware probing, self re-exec daemon mode | 03 (registration) + 04 (build) | `pipe-refused.exec-source` → exit 2; `go list -deps` no longer contains `internal/exec`, `internal/echo`, `internal/expr`, `internal/ffmpeg/{device,hardware}`; snapshot helper runs only an absolute `ffmpeg.bin` |
+| `/api/xiaomi` credential CRUD (login with password/pass-token over HTTP, token delete) and `/api/xiaomi/events*` cloud-clip endpoints | 03 | endpoint inventory; `removed.GET./api/xiaomi`, `removed.GET./api/xiaomi/events` → 404 |
+| HLS (`/api/stream.m3u8`, `/api/hls/*`), MJPEG/ASCII/Y4M streams, RTMP/FLV, ONVIF (`/onvif/*`), homekit, hass, WebTorrent, wyoming, ngrok/pinggy tunnels, hardware capture, WebSocket API (`/api/ws` and the `mse`/`mp4`/`mjpeg`/`hls`/`webrtc` WS handlers) | 04 | `removed.…` → 404 for every route; `go list -deps` no longer contains `internal/hls`, `internal/api/ws`, `gorilla/websocket`, `internal/onvif`, `internal/rtmp`, … |
+| Static web UI (`www` embed) and TLS/Unix listeners on the API | 03 | the `www` embed and `crypto/tls` listener code are not compiled; endpoint inventory has no `/` route |
+| Default RTSP listener `:8554`, wildcard CORS `origin: "*"`, default external STUN servers (`stun.cloudflare.com`, `stun.l.google.com`), wildcard UDP mDNS sockets | 03 | `pipe-refused.wildcard-api`, `pipe-refused.external-stun`, `pipe-refused.wildcard-origin` → exit 2; `40_sockets_idle.json` has no `:8554` and no wildcard endpoint; `41_sockets_media.json` has no `0.0.0.0`/`[::]` UDP socket |
+
+The config file is never written: `app.PatchConfig` is fail-closed, the CRUD routes are
+gone, and the engine's working directory stays empty in the negative matrix
+(`config.not-written`). Xiaomi pass tokens exist in the in-memory YAML only.
+
+### 2.2 Kept (each with a positive test)
+
+| Kept surface | Positive evidence |
+|---|---|
+| Xiaomi local/cloud protocol (`xiaomi://` source, MISS/CS2 producer) | config validator accepts it; `kept-gate.timeline` reaches the handler with a valid token (502 without a camera, i.e. past the auth gate); C06 golden vectors unchanged (C06 tests) |
+| RTSP/TCP pull (`rtsp:`, `rtsps:`, `rtspx:` sources) | synthetic media matrix: engine pulls all three sources from the loopback camera instance |
+| MSE fMP4 `/api/stream.mp4`, `/api/frame.mp4` | H.264 and H.265 ffprobe PASS in `21_media/21_media_matrix.json` |
+| WebRTC signalling `POST /api/webrtc` | H.264, H.265 and G.711 SDP answers PASS, one loopback host candidate each |
+| H.264/H.265/AAC/PCMA/PCMU codec set | media matrix; C02 codec list unchanged |
+| JPEG snapshot `/api/frame.jpeg` (VID-14) | `snapshot.h264` PASS: 200 `image/jpeg`, valid JPEG magic, snapshot capability required |
+| SD timeline `/api/xiaomi/timeline`, `/api/xiaomi/playback`, PTZ `/api/xiaomi/ptz` (VID-16/17/11) | capability-gated: timeline/playback require `read` on the stream, PTZ requires `ptz`; `did` must match the registered stream; an unregistered URL or foreign `did` is refused (`kept-gate`, `scope.*`, `dynamic.*`) |
+| Control API `GET /control/health` | `control.signed` 200 + `X-CamDeck-Server-Proof` verified; `control.unsigned/stale/wrong-host` → 401 |
+
+---
+
+## 3. C05 contract on the Go side
+
+### 3.1 `CAMDECK-PIPE/1` (stdin)
+
+`internal/camdeck/pipe.go` implements the reader that C05's Rust supervisor writes:
+
+- one bounded line (≤512 B including `\n`), exactly four space-separated fields;
+- version must be exactly `CAMDECK-PIPE/1`;
+- session key must be the **canonical** 43-character unpadded base64url encoding of
+  32 bytes (a second encoding of the same bytes is rejected);
+- announced body length 1…256 KiB, body read exactly, SHA-256 compared in constant time;
+- the next read must be EOF (trailing bytes → refuse);
+- the key lives in memory only: no log line, no file, no environment, no wire value.
+
+`app.Init` takes **no config argument**: `os.Args` must be exactly `[binary_path]`, the
+handshake is read from stdin, the YAML is validated in memory, and the engine exits 2 on
+any error. There is no unauthenticated mode. Tests: `internal/camdeck/pipe_test.go`,
+`internal/app/app_test.go`, plus process-level refusals
+(`empty-stdin`, `wrong-version`, `bad-digest`, `trailing-data`, `bad-key`,
+`oversize-config`, `missing-api`, `wildcard-*`, `exec-source`, `http-source`,
+`verbose-log`, `relative-ffmpeg` — all exit 2, no listener, no file, key not in stderr).
+
+### 3.2 Capability tokens
+
+`internal/camdeck/token.go` verifies the C05 `c1.<claims-b64url>.<mac-b64url>` format:
+HMAC over `b"camdeck-fork/capability-token/v1\0" || claims-b64` keyed with the
+session key; claims `{"v":1,"s":<stream>,"e":<expiry>,"o":<ops>,"n":<nonce>}` with unknown
+fields rejected; stream ids 1…128 printable ASCII; ops bits 1/2/4 (read/snapshot/ptz).
+Verification order is structure → version → MAC (constant time) → claims → expiry →
+scope. Status mapping is the frozen C04 contract:
+
+- **401** absent, malformed, tampered, foreign-key or expired token;
+- **403** valid token bound to another stream or lacking the operation.
+
+The token is accepted from `X-CamDeck-Capability` (the ADR-0004 header) or the equivalent
+`Authorization: Bearer` transport used by `crates/engine/src/client.rs`; two different
+tokens in one request are rejected.
+
+Enforced on `/api/stream.mp4`, `/api/frame.mp4` (read), `/api/frame.jpeg` (snapshot),
+`POST /api/webrtc` (read), `/api/xiaomi/timeline` + `/api/xiaomi/playback` (read),
+`/api/xiaomi/ptz` (ptz). Cross-language compatibility is proven end-to-end: the Python
+matrices mint tokens exactly as `crates/security/src/token.rs` does and the Go engine
+accepts them; tampered/expired/foreign tokens are rejected with the expected status.
+
+### 3.3 Signed control API
+
+`internal/camdeck/control.go` implements `GET /control/health`: `X-CamDeck-Timestamp`
+(±30 s), `X-CamDeck-Nonce` (16 lowercase hex), `X-CamDeck-Signature` = HMAC over
+`GET /control/health / <ts> / <nonce> / <Host>` with the request domain; the response
+carries `X-CamDeck-Server-Proof` = HMAC over `<status> / <nonce>` with the response domain.
+This matches `crates/security/src/mac.rs` and `crates/engine/src/client.rs` (the Rust
+lifecycle tests are the contract reference). Unsigned, stale, wrong-path, wrong-Host and
+wrong-method requests are refused. Replay inside the ±30 s window is the accepted residual
+documented in ADR-0002 §4.
+
+---
+
+## 4. C04 CORS / preflight contract
+
+`internal/camdeck/cors.go` implements the frozen contract on the Go side:
+
+- `Access-Control-Allow-Origin` is the **exact** pinned app origin (`api.origin`), never
+  `*`; `Vary: Origin` is always set;
+- `OPTIONS` from the pinned origin returns **204 before** any media/signalling handler,
+  with `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Max-Age: 600`
+  and `Access-Control-Allow-Headers: Content-Type, X-CamDeck-Capability`;
+- an `Origin` that is not exactly the pinned origin is refused with **403** before the
+  handler;
+- the upstream `Host` / `Origin` / `Sec-Fetch-Site` middleware is unchanged
+  (`middlewareLoopbackHost`), and the config validator refuses `api.origin: "*"`, a
+  non-loopback origin, `https` (no TLS listener) and paths/queries in the origin.
+
+With no pinned origin no CORS header is emitted at all, so a browser cross-origin request
+fails closed. **C08 must render `api.origin`** (the exact loopback app origin) in the
+in-memory YAML; the C05 renderer currently does not (see §9.3).
+
+---
+
+## 5. pion mDNS wildcard fix
+
+`pkg/webrtc/api.go` now calls `s.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)` and
+`internal/webrtc` binds an ephemeral **loopback UDP mux** (`127.0.0.1:0`) when no WebRTC
+listener is configured, always includes the loopback candidate and never gathers host
+candidates on other interfaces.
+
+Measured on the layered build (`40_sockets_idle.json`, `41_sockets_media.json`):
+
+- idle: only `127.0.0.1:<api>` TCP listener and the loopback UDP mux; **no `:8554`**;
+- during an active MSE stream and a fresh WebRTC peer connection: every TCP listener,
+  TCP peer and UDP endpoint is `127.0.0.1`/`::1`; **zero wildcard UDP sockets**
+  (C02 measured 3 wildcard mDNS pairs per WebRTC consumer);
+- every WebRTC SDP answer has exactly **1 loopback host ICE candidate**; no LAN/IPv6
+  link-local candidate is emitted (this was a real finding of this task: without a mux,
+  pion gathered host candidates on every interface).
+
+Residual: DTLS/ICE media is not established by the synthetic harness; it verifies
+signalling, candidate and socket state, as C02 did. Browser decode remains C03/C08.
+
+---
+
+## 6. Before / after
+
+| Metric | C02 reference (single patch) | C10 minimal (layers 01–05) | Delta |
+|---|---:|---:|---:|
+| `go list -deps .` packages | **494** | **370** | **−124** |
+| Windows/amd64 binary | 21,406,720 B | **13,965,312 B** | **−7,441,408 B (−34.8 %)** |
+| HTTP endpoints registered (source inventory) | **51** (upstream) | **8** | **47 upstream routes removed**; the final 8 = 4 upstream media routes kept (`/api/stream.mp4`, `/api/frame.mp4`, `/api/frame.jpeg`, `/api/webrtc`) + 3 new Xiaomi control routes + `/control/health` |
+| Default listeners | API `:1984`, RTSP `:8554`, WebRTC `:8555`, wildcard mDNS UDP | API: configured loopback only; RTSP: **disabled by default**; WebRTC: loopback ephemeral mux; no wildcard UDP | no unauthenticated network listener |
+| Flags | build-identical (2 clean builds) | build-identical (2 clean builds) | reproducible |
+| Module deltas (examples) | `internal/exec`, `internal/http`, `internal/hls`, `internal/onvif`, `internal/rtmp`, `internal/hass`, `internal/homekit`, `internal/webtorrent`, `internal/wyoming`, `internal/api/ws`, `gorilla/websocket`, `internal/ffmpeg/{device,hardware}` present | **absent from the build** | see `32_deps_*.txt` |
+| Remaining package of note | `os/exec` + `pkg/shell` | still present, but only for (a) the pinned absolute `ffmpeg.bin` snapshot helper and (b) the Xiaomi PCM/backchannel helper; no `exec:`/shell source is registered | documented residual, no source surface |
+
+Endpoint inventory detail is in `33_endpoint_inventory.json` (kept: `/api/frame.jpeg`,
+`/api/frame.mp4`, `/api/stream.mp4`, `/api/webrtc`, `/api/xiaomi/{timeline,playback,ptz}`,
+`/control/health`).
+
+---
+
+## 7. Tests
+
+### 7.1 Go tests / vet
+
+Command and exit codes (canonical patched tree, `builder-a/source`):
+
+```
+CGO_ENABLED=0 GOTOOLCHAIN=local go test -count=1 ./internal/camdeck/... ./internal/api/... \
+  ./internal/streams/... ./internal/mp4/... ./internal/mjpeg/... ./internal/webrtc/... \
+  ./internal/ffmpeg/... ./internal/rtsp/... ./internal/xiaomi/... ./internal/app/... ./pkg/webrtc/...
+exit 0
+```
+
+`30_go_test.txt` records the full output. `go vet ./...` exits **1** with exactly the same
+8 pre-existing upstream findings as C02 (`pkg/bits`, `pkg/mqtt`, `pkg/webrtc`); no new
+finding was introduced (`31_go_vet.txt`). `-race` is **BLOCKED**: it requires cgo, which is
+disabled on this host; CI must run it on Linux.
+
+### 7.2 Negative matrix (`engine/tests/negative_matrix.py`)
+
+**97 checks, 0 failed, exit code 0** on the layered build
+(`20_negative/20_negative_matrix.json`). It covers: 14 bootstrap/pipe/config refusals
+(exit 2, no listener, no file, no key in stderr); 44 removed endpoints → 404; 7
+unauthenticated media/signalling endpoints → 401; 4 invalid token classes → 401; 5 scope
+violations → 403; 4 kept endpoints pass the gate with a valid token; 3 URL-shaped
+unregistered stream ids → 404 (no dynamic registration); method gating → 405; 5 control
+API checks (signed 200 + proof, unsigned/stale/wrong Host 401, POST 405); 5
+Host/Origin/Sec-Fetch-Site refusals → 403; 2 preflight checks (204 with exact ACAO +
+`Vary: Origin` + ACAH, foreign origin 403); config-not-written; idle socket inventory
+(loopback only, no `:8554`).
+
+### 7.3 Synthetic media matrix (`engine/tests/media_matrix.py`)
+
+**9 checks, 0 failed, exit code 0** (`21_media/21_media_matrix.json`,
+`21_media/23_feature_matrix.tsv`), topology identical to C02: ffmpeg → loopback RTSP
+camera instance (the same layered binary) → engine under test → fMP4/WebRTC client.
+
+| Source | MSE fMP4 | WebRTC | Snapshot |
+|---|---|---|---|
+| H.264 | **PASS** — 200, ffprobe `h264`, 1,075,126 B, preflight 204 | **PASS** — `video sendonly H264`, 1 loopback candidate | **PASS** — 200 `image/jpeg`, valid JPEG |
+| H.265 | **PASS** — 200, ffprobe `hevc`, 254,159 B, preflight 204 | **PASS** — `video sendonly H265`, 1 loopback candidate | — |
+| G.711 A-law | **UNSUPPORTED** — 500 `codecs not matched` (unchanged C02 finding, no transcode path) | **PASS** — `audio sendonly PCMA`, 1 loopback candidate | — |
+
+The media matrix also runs the C05 control health check with the signed protocol and the
+socket snapshots during MSE and WebRTC (§5).
+
+---
+
+## 8. Reproduction
+
+```powershell
+$env:PATH = "<repo>/.agent-local/toolcache/go/go1.27.4/go/bin;" + $env:PATH
+$env:CGO_ENABLED = "0"; $env:GOTOOLCHAIN = "local"
+
+# layered build (two independent clean trees must hash identically)
+py -3 scripts/engine/build_engine.py --clone <go2rtc-clone> `
+  --work <scratch>/build-a --output <scratch>/bin/go2rtc-a.exe `
+  --provenance <scratch>/provenance-a.json
+py -3 scripts/engine/build_engine.py --clone <go2rtc-clone> `
+  --work <scratch>/build-b --output <scratch>/bin/go2rtc-b.exe `
+  --provenance <scratch>/provenance-b.json
+
+# negative matrix (exit 0 expected)
+py -3 engine/tests/negative_matrix.py --engine <scratch>/bin/go2rtc-a.exe `
+  --outdir .agent-local/evidence/C10/20_negative --workdir <scratch>/neg
+
+# synthetic media matrix (exit 0 expected; ffmpeg/ffprobe on PATH)
+py -3 engine/tests/media_matrix.py --engine <scratch>/bin/go2rtc-a.exe `
+  --outdir .agent-local/evidence/C10/21_media --workdir <scratch>/media
+
+# C02 reference build reproduction (optional)
+py -3 scripts/engine/build_engine.py --reference-patch --clone <go2rtc-clone> `
+  --work <scratch>/ref --output <scratch>/bin/go2rtc-ref.exe
+```
+
+The builder refuses to build (exit 2) when a patch hash, the order or the base commit in
+`engine/upstream.lock.toml` does not match; it records both `git apply --check` and
+`git apply` exit codes per layer in the provenance JSON.
+
+---
+
+## 9. C08 compatibility gate / what C08 must re-validate
+
+9.1 The minimal engine still satisfies the C02 feature matrix (§7.3) and the C04 media
+contract (§4): exact-origin preflight, capability header, 401/403 semantics, loopback
+listeners and WebRTC answers on the new engine.
+
+9.2 The engine now **requires** the C05 handshake before it starts. The Rust supervisor
+already writes `CAMDECK-PIPE/1` and health-checks `/control/health`; the mock sidecar and
+the lifecycle tests encode the same contract (`crates/security`, `crates/engine`).
+
+9.3 C08 must, against this engine:
+
+1. run its E2E (supervisor starts the real engine, health check, media playback) and
+   confirm `CAMDECK-PIPE/1` + `/control/health` + `X-CamDeck-Server-Proof` still work;
+2. render **`api.origin`** (the exact loopback app origin) in `EngineConfig::render_yaml`,
+   otherwise browser media requests are refused by the exact-origin contract (fail closed);
+3. if snapshot (VID-14) is required, pin **`ffmpeg.bin`** as an absolute path in the YAML
+   (forward slashes or escaped backslashes on Windows; double-quoted `C:\...` YAML
+   interprets `\f` as an escape); with no pin the snapshot endpoint fails closed;
+4. re-check its ports/capability checks against the minimal engine, as required by the
+   C10-before-C08 deviation;
+5. keep `X-CamDeck-Capability` as the media header (or the `Authorization: Bearer`
+   equivalent); the engine accepts both but rejects two different tokens.
+
+---
+
+## 10. Kept/removed mapping vs C01 D1–D15
+
+See `docs/engine/threat-surface.md` for the full table. Engine-side summary: D1
+(config write/CRUD), D2 (URL passthrough), D3 (client-supplied source URL), D9 (verbose
+diagnostics), D11 (plaintext config writes), D12 (unauthenticated PTZ), D13
+(unauthenticated RTSP), D14 (ffmpeg transcode source) are fixed or removed in the engine;
+D10 is fail-closed (loopback + mandatory token). D4–D8 and D15 are Python/server-scope and
+outside the Go engine — they are not "fixed by C10" and must be handled where the Python
+surface is ported (C07/C11/C14). This distinction is stated explicitly rather than counting
+out-of-scope items as done.
+
+---
+
+## 11. BLOCKED
+
+| Item | Reason |
+|---|---|
+| `-race` Go tests | `-race` needs cgo; `CGO_ENABLED=0` on this host. Run `go test -race` for the touched packages in Linux CI. |
+| darwin/arm64 runtime verification | No macOS hardware in this environment; C10 only builds windows/amd64 (cross-compile not claimed). |
+| C08 E2E | C08 was not merged when C10 started (recorded DAG deviation); C08 must re-run against this engine (§9.3). |
+| Full real-time browser decode | Out of C10 scope (C03/C08); the matrix is signalling + fMP4 container + socket evidence, as C02. |
+

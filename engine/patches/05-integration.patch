@@ -1,0 +1,596 @@
+diff --git a/internal/app/app.go b/internal/app/app.go
+index 83963a9..c8a4081 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -6,33 +6,27 @@ import (
+ 	"os"
+ 	"runtime"
+ 	"runtime/debug"
+-
+-	"github.com/AlexxIT/go2rtc/internal/camdeck"
+ )
+ 
+ var (
+-	Version    string
+-	Modules    []string
+-	UserAgent  string
+-	ConfigPath string
+-	Info       = make(map[string]any)
++	Version   string
++	Modules   []string
++	UserAgent string
++	Info      = make(map[string]any)
+ )
+ 
+-const usage = `Usage of go2rtc (CamDeck minimal engine):
++const usage = `Usage of the CamDeck minimal engine:
+ 
+-  -c, --config   Development only: config file or config string (no session key)
+   -v, --version  Print version and exit
+ 
+-In production the engine is started by the CamDeck supervisor with no argv: the session
+-key and the engine YAML are read from stdin using the CAMDECK-PIPE/1 handshake.
++The engine takes no config argument. It is started by the CamDeck supervisor with an
++empty argv; the session key and the engine YAML are read from stdin using the
++CAMDECK-PIPE/1 handshake and never touch the filesystem.
+ `
+ 
+ func Init() {
+-	var config flagConfig
+ 	var version bool
+ 
+-	flag.Var(&config, "config", "")
+-	flag.Var(&config, "c", "")
+ 	flag.BoolVar(&version, "version", false, "")
+ 	flag.BoolVar(&version, "v", false, "")
+ 
+@@ -46,17 +40,21 @@ func Init() {
+ 		os.Exit(0)
+ 	}
+ 
++	if flag.NArg() != 0 {
++		// The supervisor starts the engine with exactly [binary_path].
++		fmt.Fprintln(os.Stderr, "camdeck: the engine takes no positional arguments")
++		os.Exit(2)
++	}
++
+ 	UserAgent = "go2rtc/" + Version
+ 
+ 	Info["version"] = Version
+ 	Info["revision"] = revision
+ 
+-	initConfig(config)
+-
+-	// Fail closed before any listener is bound (C10): non-loopback listeners, external
+-	// ICE servers, forbidden source schemes, a wildcard CORS origin and verbose log
+-	// levels are refused. No value from the config is echoed.
+-	if err := camdeck.ValidateEngineConfig(RawConfig()); err != nil {
++	// Production bootstrap: CAMDECK-PIPE/1 on stdin, in-memory YAML, fail-closed
++	// validation before any listener binds. An interactive/empty stdin is refused: the
++	// session key is mandatory, there is no unauthenticated mode.
++	if err := ReadAndValidateHandshake(os.Stdin); err != nil {
+ 		fmt.Fprintln(os.Stderr, err)
+ 		os.Exit(2)
+ 	}
+diff --git a/internal/app/app_test.go b/internal/app/app_test.go
+new file mode 100644
+index 0000000..af07794
+--- /dev/null
++++ b/internal/app/app_test.go
+@@ -0,0 +1,94 @@
++package app
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"fmt"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/AlexxIT/go2rtc/internal/camdeck"
++)
++
++const appTestConfig = "api:\n  listen: \"127.0.0.1:4711\"\nrtsp:\n  listen: \"\"\n"
++
++func writeFrame(t *testing.T, config []byte, key []byte, version string, digestHex string) *os.File {
++	t.Helper()
++	if version == "" {
++		version = camdeck.PipeLinePrefix
++	}
++	if digestHex == "" {
++		sum := sha256.Sum256(config)
++		digestHex = hex.EncodeToString(sum[:])
++	}
++	line := fmt.Sprintf("%s %s %d %s\n", version,
++		base64.RawURLEncoding.EncodeToString(key), len(config), digestHex)
++	path := filepath.Join(t.TempDir(), "stdin")
++	if err := os.WriteFile(path, append([]byte(line), config...), 0o600); err != nil {
++		t.Fatalf("write frame: %v", err)
++	}
++	file, err := os.Open(path)
++	if err != nil {
++		t.Fatalf("open frame: %v", err)
++	}
++	t.Cleanup(func() { _ = file.Close() })
++	return file
++}
++
++// TestReadAndValidateHandshakeFailsClosed runs the production bootstrap against bad
++// handshakes first (so no key is installed) and then against a good one.
++func TestReadAndValidateHandshakeFailsClosed(t *testing.T) {
++	key := bytes.Repeat([]byte{0x11}, camdeck.SessionKeyBytes)
++	config := []byte(appTestConfig)
++
++	// Digest mismatch: refused before any key is installed.
++	configs = nil
++	file := writeFrame(t, config, key, "", hex.EncodeToString(make([]byte, 32)))
++	if err := ReadAndValidateHandshake(file); err == nil {
++		t.Fatal("bad digest accepted")
++	}
++	if camdeck.HasSessionKey() {
++		t.Fatal("session key installed for a rejected handshake")
++	}
++
++	// Wrong protocol version.
++	configs = nil
++	file = writeFrame(t, config, key, "CAMDECK-PIPE/2", "")
++	if err := ReadAndValidateHandshake(file); err == nil {
++		t.Fatal("wrong version accepted")
++	}
++
++	// Valid frame but a config that fails the loopback gate: refused, no key.
++	configs = nil
++	badConfig := []byte("api:\n  listen: \"0.0.0.0:4711\"\n")
++	file = writeFrame(t, badConfig, key, "", "")
++	if err := ReadAndValidateHandshake(file); err == nil {
++		t.Fatal("non-loopback config accepted")
++	}
++	if camdeck.HasSessionKey() {
++		t.Fatal("session key installed for an invalid config")
++	}
++
++	// Valid frame and config: bootstrap succeeds, the key is installed and the config
++	// is in memory only (never written to disk).
++	configs = nil
++	file = writeFrame(t, config, key, "", "")
++	if err := ReadAndValidateHandshake(file); err != nil {
++		t.Fatalf("valid handshake rejected: %v", err)
++	}
++	if !camdeck.HasSessionKey() {
++		t.Fatal("session key not installed")
++	}
++	if len(configs) != 1 {
++		t.Fatalf("config not kept in memory: %d entries", len(configs))
++	}
++	if !bytes.Contains(RawConfig(), []byte("api:")) {
++		t.Fatal("in-memory config empty")
++	}
++	if _, err := os.Stat("go2rtc.yaml"); err == nil {
++		t.Fatal("engine wrote go2rtc.yaml")
++	}
++}
+diff --git a/internal/app/config.go b/internal/app/config.go
+index 71019e1..fb25dda 100644
+--- a/internal/app/config.go
++++ b/internal/app/config.go
+@@ -3,9 +3,8 @@ package app
+ import (
+ 	"errors"
+ 	"os"
+-	"path/filepath"
+-	"strings"
+ 
++	"github.com/AlexxIT/go2rtc/internal/camdeck"
+ 	"github.com/AlexxIT/go2rtc/pkg/creds"
+ 	"github.com/AlexxIT/go2rtc/pkg/yaml"
+ )
+@@ -21,8 +20,8 @@ func LoadConfig(v any) {
+ // RawConfig returns the in-memory engine configuration bytes for the fail-closed
+ // validation in camdeck.ValidateEngineConfig.
+ //
+-// The engine never writes these bytes to disk (C10 / C01 D11): the configuration is
+-// delivered in memory and only ever read back for validation.
++// The engine never writes these bytes to disk (C10 / C01 D11): the configuration arrives
++// on the inherited stdin pipe and is only ever read back for validation.
+ func RawConfig() []byte {
+ 	var size int
+ 	for _, data := range configs {
+@@ -37,84 +36,39 @@ func RawConfig() []byte {
+ }
+ 
+ // PatchConfig is retained only so packages that are not part of the minimal build still
+-// compile; it is fail-closed. The engine has no config-write surface any more: the
+-// C01 D1 CRUD routes are removed and the config exists in memory only (D11).
++// compile; it is fail-closed. The engine has no config-write surface: the C01 D1 CRUD
++// routes are removed and the config exists in memory only (D11).
+ func PatchConfig(path []string, value any) error {
+ 	return errors.New("camdeck: config file writes are disabled in the minimal engine")
+ }
+ 
+-type flagConfig []string
+-
+-func (c *flagConfig) String() string {
+-	return strings.Join(*c, " ")
+-}
+-
+-func (c *flagConfig) Set(value string) error {
+-	*c = append(*c, value)
+-	return nil
+-}
+-
+ var configs [][]byte
+ 
+-func initConfig(confs flagConfig) {
+-	if confs == nil {
+-		confs = []string{"go2rtc.yaml"}
+-	}
+-
+-	for _, conf := range confs {
+-		if len(conf) == 0 {
+-			continue
+-		}
+-		if conf[0] == '{' {
+-			// config as raw YAML or JSON
+-			configs = append(configs, []byte(conf))
+-		} else if data := parseConfString(conf); data != nil {
+-			configs = append(configs, data)
+-		} else {
+-			// config as file
+-			if ConfigPath == "" {
+-				ConfigPath = conf
+-				initStorage()
+-			}
+-
+-			if data, _ = os.ReadFile(conf); data == nil {
+-				continue
+-			}
+-
+-			loadEnv(data)
+-			data = creds.ReplaceVars(data)
+-			configs = append(configs, data)
+-		}
+-	}
+-
+-	if ConfigPath != "" {
+-		if !filepath.IsAbs(ConfigPath) {
+-			if cwd, err := os.Getwd(); err == nil {
+-				ConfigPath = filepath.Join(cwd, ConfigPath)
+-			}
+-		}
+-		// C01 D9: never expose the local config path through any API.
++// initConfigBytes installs the in-memory engine YAML that was read from the
++// CAMDECK-PIPE/1 handshake. No file is read and no path is remembered.
++func initConfigBytes(data []byte) {
++	if len(data) == 0 {
++		return
+ 	}
++	initStorage()
++	loadEnv(data)
++	configs = append(configs, creds.ReplaceVars(data))
+ }
+ 
+-func parseConfString(s string) []byte {
+-	i := strings.IndexByte(s, '=')
+-	if i < 0 {
+-		return nil
++// ReadAndValidateHandshake is the production bootstrap: it reads CAMDECK-PIPE/1 from
++// stdin, installs the session key, stores the YAML in memory and validates it before
++// any listener can bind. The key and the config are never printed.
++func ReadAndValidateHandshake(stdin *os.File) error {
++	handshake, err := camdeck.ReadHandshake(stdin)
++	if err != nil {
++		return err
+ 	}
+-
+-	items := strings.Split(s[:i], ".")
+-	if len(items) < 2 {
+-		return nil
++	initConfigBytes(handshake.Config)
++	if err = camdeck.ValidateEngineConfig(RawConfig()); err != nil {
++		return err
+ 	}
+-
+-	// `log.level=trace` => `{log: {level: trace}}`
+-	var pre string
+-	var suf = s[i+1:]
+-	for _, item := range items {
+-		pre += "{" + item + ": "
+-		suf += "}"
++	if !camdeck.InstallSessionKey(&handshake.Key) {
++		return errors.New("camdeck: session key already installed")
+ 	}
+-
+-	return []byte(pre + suf)
++	return nil
+ }
+diff --git a/internal/camdeck/pipe.go b/internal/camdeck/pipe.go
+new file mode 100644
+index 0000000..099d92a
+--- /dev/null
++++ b/internal/camdeck/pipe.go
+@@ -0,0 +1,149 @@
++package camdeck
++
++import (
++	"bufio"
++	"crypto/sha256"
++	"crypto/subtle"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"io"
++	"strconv"
++	"strings"
++)
++
++// CAMDECK-PIPE/1 framing constants (docs/adr/0002 §3, crates/security/src/pipe.rs).
++const (
++	// PipeLinePrefix is the handshake line prefix and protocol version.
++	PipeLinePrefix = "CAMDECK-PIPE/1"
++	// MaxHandshakeLineBytes is the maximum handshake line length including '\n'.
++	MaxHandshakeLineBytes = 512
++	// MaxEngineConfigBytes is the maximum in-memory engine YAML size.
++	MaxEngineConfigBytes = 256 * 1024
++	// SessionKeyB64Len is the canonical base64url length of a 32-byte key.
++	SessionKeyB64Len = 43
++	// ConfigDigestHexChars is the lowercase hex length of the config SHA-256.
++	ConfigDigestHexChars = 64
++)
++
++// Pipe errors. No error carries the session key, the config bytes or any digest value.
++var (
++	ErrPipeIO            = errors.New("camdeck: handshake pipe io error")
++	ErrPipeLineTooLong   = errors.New("camdeck: handshake line too long or unterminated")
++	ErrPipeFormat        = errors.New("camdeck: handshake format is invalid")
++	ErrPipeVersion       = errors.New("camdeck: unsupported handshake protocol version")
++	ErrPipeConfigTooBig  = errors.New("camdeck: engine config exceeds the maximum size")
++	ErrPipeDigest        = errors.New("camdeck: engine config digest mismatch")
++	ErrPipeTrailing      = errors.New("camdeck: unexpected trailing bytes after the handshake frame")
++	ErrPipeSessionKey    = errors.New("camdeck: handshake session key is invalid")
++	ErrPipeStdinRequired = errors.New("camdeck: CAMDECK-PIPE/1 handshake required on stdin")
++)
++
++// Handshake is one decoded CAMDECK-PIPE/1 frame: the in-memory session key and the
++// in-memory engine YAML.
++type Handshake struct {
++	// Key is the 32-byte session key; it never leaves process memory.
++	Key SessionKey
++	// Config is the engine YAML delivered after the handshake line.
++	Config []byte
++	// DigestHex is the lowercase hex SHA-256 of Config (safe to log).
++	DigestHex string
++}
++
++func readByteLimited(reader *bufio.Reader) (byte, error) {
++	b, err := reader.ReadByte()
++	if err != nil {
++		return 0, err
++	}
++	return b, nil
++}
++
++// ReadHandshake reads and validates one CAMDECK-PIPE/1 frame and requires EOF right
++// after it, exactly as the Rust supervisor writes it:
++//
++//	<line>  CAMDECK-PIPE/1 <session-key-b64url> <config-bytes-decimal> <sha256-hex>\n
++//	<body>  exactly <config-bytes-decimal> bytes of UTF-8 engine YAML
++//	<eof>   the writer closes stdin; the reader must see EOF right after the body
++//
++// Failure is always closed: the caller must not start any listener when this returns an
++// error.
++func ReadHandshake(reader io.Reader) (*Handshake, error) {
++	buffered := bufio.NewReaderSize(reader, 4096)
++
++	line := make([]byte, 0, MaxHandshakeLineBytes)
++	for {
++		b, err := readByteLimited(buffered)
++		if err != nil {
++			if len(line) == 0 {
++				return nil, ErrPipeStdinRequired
++			}
++			return nil, ErrPipeLineTooLong
++		}
++		if len(line) >= MaxHandshakeLineBytes {
++			return nil, ErrPipeLineTooLong
++		}
++		line = append(line, b)
++		if b == '\n' {
++			break
++		}
++	}
++	if line[len(line)-1] != '\n' {
++		return nil, ErrPipeLineTooLong
++	}
++	text := string(line[:len(line)-1])
++	if text == "" {
++		return nil, ErrPipeFormat
++	}
++	fields := strings.Split(text, " ")
++	if len(fields) != 4 || fields[0] == "" || fields[1] == "" || fields[2] == "" || fields[3] == "" {
++		return nil, ErrPipeFormat
++	}
++	if fields[0] != PipeLinePrefix {
++		return nil, ErrPipeVersion
++	}
++
++	keyBytes, canonical := CanonicalBase64URL(fields[1], SessionKeyBytes)
++	if !canonical || len(fields[1]) != SessionKeyB64Len {
++		return nil, ErrPipeSessionKey
++	}
++
++	configLen, err := strconv.Atoi(fields[2])
++	if err != nil || configLen <= 0 {
++		return nil, ErrPipeFormat
++	}
++	if configLen > MaxEngineConfigBytes {
++		return nil, ErrPipeConfigTooBig
++	}
++	announcedDigest := strings.ToLower(fields[3])
++	if len(announcedDigest) != ConfigDigestHexChars {
++		return nil, ErrPipeFormat
++	}
++	if _, err = hex.DecodeString(announcedDigest); err != nil {
++		return nil, ErrPipeFormat
++	}
++
++	config := make([]byte, configLen)
++	if _, err = io.ReadFull(buffered, config); err != nil {
++		return nil, fmt.Errorf("%w: %v", ErrPipeIO, err)
++	}
++	digest := sha256.Sum256(config)
++	digestHex := hex.EncodeToString(digest[:])
++	if subtle.ConstantTimeCompare([]byte(digestHex), []byte(announcedDigest)) != 1 {
++		return nil, ErrPipeDigest
++	}
++
++	var extra [1]byte
++	switch n, err := buffered.Read(extra[:]); {
++	case n == 0 && err == nil:
++		// Read returned no data and no error: treat as EOF for a short read.
++	case n > 0:
++		return nil, ErrPipeTrailing
++	case errors.Is(err, io.EOF):
++	default:
++		return nil, fmt.Errorf("%w: %v", ErrPipeIO, err)
++	}
++
++	var key SessionKey
++	copy(key[:], keyBytes)
++	return &Handshake{Key: key, Config: config, DigestHex: digestHex}, nil
++}
+diff --git a/internal/camdeck/pipe_test.go b/internal/camdeck/pipe_test.go
+new file mode 100644
+index 0000000..2454d28
+--- /dev/null
++++ b/internal/camdeck/pipe_test.go
+@@ -0,0 +1,127 @@
++package camdeck
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"errors"
++	"strings"
++	"testing"
++)
++
++const pipeConfig = "api:\n  listen: \"127.0.0.1:4711\"\nrtsp:\n  listen: \"\"\n"
++
++func encodeFrame(t *testing.T, key *SessionKey, config []byte) []byte {
++	t.Helper()
++	keyB64 := base64.RawURLEncoding.EncodeToString(key[:])
++	digest := sha256.Sum256(config)
++	line := PipeLinePrefix + " " + keyB64 + " " + strconvItoa(len(config)) + " " + hex.EncodeToString(digest[:]) + "\n"
++	return append([]byte(line), config...)
++}
++
++func strconvItoa(n int) string {
++	if n == 0 {
++		return "0"
++	}
++	var digits []byte
++	for n > 0 {
++		digits = append([]byte{byte('0' + n%10)}, digits...)
++		n /= 10
++	}
++	return string(digits)
++}
++
++func TestReadHandshakeHappyPath(t *testing.T) {
++	key := testKey(41)
++	frame := encodeFrame(t, key, []byte(pipeConfig))
++	handshake, err := ReadHandshake(bytes.NewReader(frame))
++	if err != nil {
++		t.Fatalf("valid handshake rejected: %v", err)
++	}
++	if handshake.Key != *key {
++		t.Fatal("session key mismatch")
++	}
++	if string(handshake.Config) != pipeConfig {
++		t.Fatalf("config mismatch: %q", handshake.Config)
++	}
++	if handshake.DigestHex != sha256Hex([]byte(pipeConfig)) {
++		t.Fatal("digest mismatch")
++	}
++}
++
++func sha256Hex(data []byte) string {
++	sum := sha256.Sum256(data)
++	return hex.EncodeToString(sum[:])
++}
++
++func TestReadHandshakeRejectsMalformedFrames(t *testing.T) {
++	key := testKey(42)
++	valid := encodeFrame(t, key, []byte(pipeConfig))
++	validText := string(valid)
++
++	bad := map[string][]byte{
++		"empty":            nil,
++		"no-newline":       []byte(PipeLinePrefix + " abc"),
++		"three-fields":     []byte(strings.SplitN(validText, " ", 4)[0] + " " + strings.SplitN(validText, " ", 4)[1] + " " + strings.SplitN(validText, " ", 4)[2] + "\n"),
++		"five-fields":      []byte(PipeLinePrefix + " a b c d\n"),
++		"wrong-version":    []byte("CAMDECK-PIPE/2" + strings.TrimPrefix(validText, PipeLinePrefix)),
++		"bad-key":          bytes.Replace(valid, []byte(base64.RawURLEncoding.EncodeToString(key[:])), []byte("short-key"), 1),
++		"padded-key":       bytes.Replace(valid, []byte("\n"+pipeConfig), []byte("=\n"+pipeConfig), 1),
++		"zero-length":      []byte(PipeLinePrefix + " " + base64.RawURLEncoding.EncodeToString(key[:]) + " 0 " + sha256Hex(nil) + "\n"),
++		"negative-length":  []byte(PipeLinePrefix + " " + base64.RawURLEncoding.EncodeToString(key[:]) + " -1 " + sha256Hex(nil) + "\n"),
++		"non-numeric":      []byte(PipeLinePrefix + " " + base64.RawURLEncoding.EncodeToString(key[:]) + " abc " + sha256Hex(nil) + "\n"),
++		"short-digest":     []byte(PipeLinePrefix + " " + base64.RawURLEncoding.EncodeToString(key[:]) + " 1 abc\nbody"),
++		"bad-digest":       bytes.Replace(valid, []byte(sha256Hex([]byte(pipeConfig))), []byte(strings.Repeat("0", 64)), 1),
++		"truncated-body":   valid[:len(valid)-5],
++		"trailing-newline": append(append([]byte{}, valid...), '\n'),
++		"trailing-byte":    append(append([]byte{}, valid...), 'x'),
++		"oversize-config": []byte(PipeLinePrefix + " " + base64.RawURLEncoding.EncodeToString(key[:]) + " " +
++			strconvItoa(MaxEngineConfigBytes+1) + " " + sha256Hex([]byte("x")) + "\n"),
++	}
++
++	for name, frame := range bad {
++		_, err := ReadHandshake(bytes.NewReader(frame))
++		if err == nil {
++			t.Errorf("%s: frame accepted", name)
++		}
++	}
++
++	// A very large line without a newline must be rejected, not buffered unbounded.
++	longLine := strings.Repeat("x", MaxHandshakeLineBytes+10)
++	if _, err := ReadHandshake(strings.NewReader(longLine)); !errors.Is(err, ErrPipeLineTooLong) {
++		t.Errorf("long line: err=%v, want line-too-long", err)
++	}
++
++	// Empty stdin means the supervisor never wrote the handshake: fail closed.
++	if _, err := ReadHandshake(&bytes.Buffer{}); !errors.Is(err, ErrPipeStdinRequired) {
++		t.Errorf("empty stdin: err=%v, want stdin-required", err)
++	}
++}
++
++func TestReadHandshakeErrorsNeverContainKeyOrConfig(t *testing.T) {
++	key := testKey(43)
++	keyB64 := base64.RawURLEncoding.EncodeToString(key[:])
++	valid := encodeFrame(t, key, []byte(pipeConfig))
++	badDigest := bytes.Replace(valid, []byte(sha256Hex([]byte(pipeConfig))), []byte(strings.Repeat("f", 64)), 1)
++	badDigest = append(badDigest, 'x') // force trailing-data path too
++
++	cases := [][]byte{
++		badDigest,
++		[]byte(PipeLinePrefix + " " + keyB64 + " x\n"),
++		valid[:len(valid)-3],
++	}
++	for _, frame := range cases {
++		_, err := ReadHandshake(bytes.NewReader(frame))
++		if err == nil {
++			t.Fatal("frame accepted")
++		}
++		message := err.Error()
++		if strings.Contains(message, keyB64) {
++			t.Fatalf("error leaks the session key: %v", err)
++		}
++		if strings.Contains(message, "placeholder-pass") {
++			t.Fatalf("error leaks the config: %v", err)
++		}
++	}
++}

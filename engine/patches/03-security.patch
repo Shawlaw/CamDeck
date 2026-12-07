@@ -1,0 +1,5573 @@
+diff --git a/internal/api/api.go b/internal/api/api.go
+index 73fbbb3..d7324ea 100644
+--- a/internal/api/api.go
++++ b/internal/api/api.go
+@@ -1,104 +1,79 @@
+ package api
+ 
+ import (
+-	"crypto/sha256"
+-	"crypto/subtle"
+-	"crypto/tls"
+-	"encoding/base64"
+ 	"encoding/json"
+ 	"fmt"
+ 	"net"
+ 	"net/http"
+ 	"net/url"
+ 	"os"
+-	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+-	"syscall"
+ 	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/internal/app"
++	"github.com/AlexxIT/go2rtc/internal/camdeck"
+ 	"github.com/rs/zerolog"
+ )
+ 
++// Init starts the loopback-only engine API.
++//
++// The surface is deliberately tiny (C10): only the HMAC-signed `/control/health`
++// endpoint is registered here; media/signalling routes are registered by the modules
++// that own them and every one of them enforces a per-stream capability token. The
++// upstream config-write/CRUD routes (`/api/config`, `/api/log`, `/api/restart`,
++// `/api/exit`, the static UI, the Basic-auth mode and the TLS/Unix listeners) are not
++// part of the minimal engine and are not registered at all.
+ func Init() {
+ 	var cfg struct {
+ 		Mod struct {
+-			Listen     string `yaml:"listen"`
+-			Username   string `yaml:"username"`
+-			Password   string `yaml:"password"`
+-			LocalAuth  bool   `yaml:"local_auth"`
+-			BasePath   string `yaml:"base_path"`
+-			StaticDir  string `yaml:"static_dir"`
+-			Origin     string `yaml:"origin"`
+-			TLSListen  string `yaml:"tls_listen"`
+-			TLSCert    string `yaml:"tls_cert"`
+-			TLSKey     string `yaml:"tls_key"`
+-			UnixListen string `yaml:"unix_listen"`
+-
+-			AllowPaths []string `yaml:"allow_paths"`
++			Listen string `yaml:"listen"`
++			Origin string `yaml:"origin"`
+ 		} `yaml:"api"`
+ 	}
+ 
+-	// default config
+-	cfg.Mod.Listen = ":1984"
+-
+-	// load config from YAML
++	// No default listener: the supervisor always injects a loopback api.listen and the
++	// config validator refuses a config without one.
+ 	app.LoadConfig(&cfg)
+ 
+-	if cfg.Mod.Listen == "" && cfg.Mod.UnixListen == "" && cfg.Mod.TLSListen == "" {
+-		return
+-	}
+-
+-	allowPaths = cfg.Mod.AllowPaths
+-	basePath = cfg.Mod.BasePath
+ 	log = app.GetLogger("api")
+ 
+-	initStatic(cfg.Mod.StaticDir)
+-
+-	HandleFunc("api", apiHandler)
+-	HandleFunc("api/config", configHandler)
+-	HandleFunc("api/exit", exitHandler)
+-	HandleFunc("api/restart", restartHandler)
+-	HandleFunc("api/log", logHandler)
+-
+-	Handler = http.DefaultServeMux // 4th
+-
+-	if isLoopbackListen(cfg.Mod.Listen) {
+-		Handler = middlewareLoopbackHost(Handler) // block DNS Rebinding when bound to loopback
++	if cfg.Mod.Listen == "" {
++		fmt.Fprintln(os.Stderr, "camdeck: api.listen is required")
++		os.Exit(2)
++	}
++	if !isLoopbackListen(cfg.Mod.Listen) {
++		fmt.Fprintln(os.Stderr, "camdeck: api.listen must be a loopback address")
++		os.Exit(2)
+ 	}
+-
+ 	if cfg.Mod.Origin == "*" {
+-		Handler = middlewareCORS(Handler) // 3rd
++		fmt.Fprintln(os.Stderr, "camdeck: wildcard CORS origin is not allowed")
++		os.Exit(2)
+ 	}
+ 
+-	if cfg.Mod.Username != "" {
+-		Handler = middlewareAuth(cfg.Mod.Username, cfg.Mod.Password, cfg.Mod.LocalAuth, Handler) // 2nd
+-	}
++	// The only control endpoint: signed with the session key, never bearer-token.
++	HandleFunc("/control/health", camdeck.ControlHealth)
+ 
+-	if log.Trace().Enabled() {
+-		Handler = middlewareLog(Handler) // 1st
+-	}
++	Handler = http.DefaultServeMux // 3rd
+ 
+-	if cfg.Mod.Listen != "" {
+-		_, port, _ := net.SplitHostPort(cfg.Mod.Listen)
+-		Port, _ = strconv.Atoi(port)
+-		apiListenMu.Lock()
+-		apiListenAddr = cfg.Mod.Listen
+-		apiListenMu.Unlock()
+-		go listen("tcp", cfg.Mod.Listen)
+-	}
++	// DNS-rebinding / cross-site defence is always on: the engine is loopback-only.
++	Handler = middlewareLoopbackHost(Handler)
+ 
+-	if cfg.Mod.UnixListen != "" {
+-		_ = syscall.Unlink(cfg.Mod.UnixListen)
+-		go listen("unix", cfg.Mod.UnixListen)
+-	}
++	// Exact-origin CORS + preflight (ADR-0004). With no pinned origin no CORS headers
++	// are emitted, so a browser cross-origin media request fails closed.
++	Handler = camdeck.MiddlewareCORS(cfg.Mod.Origin, Handler)
+ 
+-	// Initialize the HTTPS server
+-	if cfg.Mod.TLSListen != "" && cfg.Mod.TLSCert != "" && cfg.Mod.TLSKey != "" {
+-		go tlsListen("tcp", cfg.Mod.TLSListen, cfg.Mod.TLSCert, cfg.Mod.TLSKey)
++	if log.Trace().Enabled() {
++		Handler = middlewareLog(Handler) // 1st
+ 	}
++
++	_, port, _ := net.SplitHostPort(cfg.Mod.Listen)
++	Port, _ = strconv.Atoi(port)
++	apiListenMu.Lock()
++	apiListenAddr = cfg.Mod.Listen
++	apiListenMu.Unlock()
++	go listen("tcp", cfg.Mod.Listen)
+ }
+ 
+ var (
+@@ -131,6 +106,8 @@ func isLoopbackHostname(host string) bool {
+ 	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+ }
+ 
++// middlewareLoopbackHost keeps the upstream DNS-rebinding/cross-site defence unchanged
++// (C04/ADR-0004: it must never be weakened to make a bundled shell origin work).
+ func middlewareLoopbackHost(next http.Handler) http.Handler {
+ 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		if host := strings.TrimSpace(r.Host); host != "" && !isLoopbackHostname(host) {
+@@ -217,39 +194,6 @@ func listen(network, address string) {
+ 	}
+ }
+ 
+-func tlsListen(network, address, certFile, keyFile string) {
+-	var cert tls.Certificate
+-	var err error
+-	if strings.IndexByte(certFile, '\n') < 0 && strings.IndexByte(keyFile, '\n') < 0 {
+-		// check if file path
+-		cert, err = tls.LoadX509KeyPair(certFile, keyFile)
+-	} else {
+-		// if text file content
+-		cert, err = tls.X509KeyPair([]byte(certFile), []byte(keyFile))
+-	}
+-	if err != nil {
+-		log.Error().Err(err).Caller().Send()
+-		return
+-	}
+-
+-	ln, err := net.Listen(network, address)
+-	if err != nil {
+-		log.Error().Err(err).Msg("[api] tls listen")
+-		return
+-	}
+-
+-	log.Info().Str("addr", address).Msg("[api] tls listen")
+-
+-	server := &http.Server{
+-		Handler:           Handler,
+-		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{cert}},
+-		ReadHeaderTimeout: 5 * time.Second,
+-	}
+-	if err = server.ServeTLS(ln, "", ""); err != nil {
+-		log.Fatal().Err(err).Msg("[api] tls serve")
+-	}
+-}
+-
+ var Port int
+ 
+ const (
+@@ -266,22 +210,13 @@ func HandleFunc(pattern string, handler http.HandlerFunc) {
+ 	if len(pattern) == 0 || pattern[0] != '/' {
+ 		pattern = basePath + "/" + pattern
+ 	}
+-	if allowPaths != nil && !slices.Contains(allowPaths, pattern) {
+-		log.Trace().Str("path", pattern).Msg("[api] ignore path not in allow_paths")
+-		return
+-	}
+ 	log.Trace().Str("path", pattern).Msg("[api] register path")
+ 	http.HandleFunc(pattern, handler)
+ }
+ 
++// HandleFuncNoAuth is retained for compile compatibility with packages that are not
++// part of the minimal build; the minimal engine has no unauthenticated route.
+ func HandleFuncNoAuth(pattern string, handler http.HandlerFunc) {
+-	// TODO: rewrite to Go 1.22+
+-	// mux := http.NewServeMux()
+-	// mux.HandleFunc("GET /onvif/", ...)
+-	// private := http.NewServeMux()
+-	// mux.HandleFunc("GET /api", ...)
+-	// mux.Handle("/api/", middlewareAuth(private))
+-	noauthPrefixes = append(noauthPrefixes, pattern)
+ 	HandleFunc(pattern, handler)
+ }
+ 
+@@ -314,7 +249,6 @@ func Response(w http.ResponseWriter, body any, contentType string) {
+ 
+ const StreamNotFound = "stream not found"
+ 
+-var allowPaths []string
+ var basePath string
+ var log zerolog.Logger
+ 
+@@ -325,106 +259,6 @@ func middlewareLog(next http.Handler) http.Handler {
+ 	})
+ }
+ 
+-func isLoopback(remoteAddr string) bool {
+-	return strings.HasPrefix(remoteAddr, "127.") || strings.HasPrefix(remoteAddr, "[::1]") || remoteAddr == "@"
+-}
+-
+-var noauthPrefixes []string
+-
+-func middlewareAuth(username, password string, localAuth bool, next http.Handler) http.Handler {
+-	// We use ConstantTimeCompare and Sum256 to prevent an attacker from guessing the password length.
+-	// https://github.com/AlexxIT/go2rtc/pull/2693
+-	credentials := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
+-	wantAuthHash := sha256.Sum256([]byte("Basic " + credentials))
+-
+-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-		for _, prefix := range noauthPrefixes {
+-			if strings.HasPrefix(r.URL.Path, prefix) {
+-				next.ServeHTTP(w, r)
+-				return
+-			}
+-		}
+-
+-		if localAuth || !isLoopback(r.RemoteAddr) {
+-			gotAuthHash := sha256.Sum256([]byte(r.Header.Get("Authorization")))
+-			if subtle.ConstantTimeCompare(gotAuthHash[:], wantAuthHash[:]) != 1 {
+-				w.Header().Set("Www-Authenticate", `Basic realm="go2rtc"`)
+-				http.Error(w, "Unauthorized", http.StatusUnauthorized)
+-				return
+-			}
+-		}
+-
+-		next.ServeHTTP(w, r)
+-	})
+-}
+-func middlewareCORS(next http.Handler) http.Handler {
+-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-		w.Header().Set("Access-Control-Allow-Origin", "*")
+-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+-		next.ServeHTTP(w, r)
+-	})
+-}
+-
+-var mu sync.Mutex
+-
+-func apiHandler(w http.ResponseWriter, r *http.Request) {
+-	mu.Lock()
+-	app.Info["host"] = r.Host
+-	mu.Unlock()
+-
+-	ResponseJSON(w, app.Info)
+-}
+-
+-func exitHandler(w http.ResponseWriter, r *http.Request) {
+-	if r.Method != "POST" {
+-		http.Error(w, "", http.StatusBadRequest)
+-		return
+-	}
+-
+-	s := r.URL.Query().Get("code")
+-	code, err := strconv.Atoi(s)
+-
+-	// https://pubs.opengroup.org/onlinepubs/9699919799/utilities/V3_chap02.html#tag_18_08_02
+-	if err != nil || code < 0 || code > 125 {
+-		http.Error(w, "Code must be in the range [0, 125]", http.StatusBadRequest)
+-		return
+-	}
+-
+-	os.Exit(code)
+-}
+-
+-func restartHandler(w http.ResponseWriter, r *http.Request) {
+-	if r.Method != "POST" {
+-		http.Error(w, "", http.StatusBadRequest)
+-		return
+-	}
+-
+-	path, err := os.Executable()
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
+-		return
+-	}
+-
+-	log.Debug().Msgf("[api] restart %s", path)
+-
+-	go syscall.Exec(path, os.Args, os.Environ())
+-}
+-
+-func logHandler(w http.ResponseWriter, r *http.Request) {
+-	switch r.Method {
+-	case "GET":
+-		// Send current state of the log file immediately
+-		w.Header().Set("Content-Type", "application/jsonlines")
+-		_, _ = app.MemoryLog.WriteTo(w)
+-	case "DELETE":
+-		app.MemoryLog.Reset()
+-		Response(w, "OK", "text/plain")
+-	default:
+-		http.Error(w, "Method not allowed", http.StatusBadRequest)
+-	}
+-}
+-
+ type Source struct {
+ 	ID       string `json:"id,omitempty"`
+ 	Name     string `json:"name,omitempty"`
+diff --git a/internal/api/auth_test.go b/internal/api/auth_test.go
+deleted file mode 100644
+index e461000..0000000
+--- a/internal/api/auth_test.go
++++ /dev/null
+@@ -1,51 +0,0 @@
+-package api
+-
+-import (
+-	"net/http"
+-	"net/http/httptest"
+-	"testing"
+-
+-	"github.com/stretchr/testify/require"
+-)
+-
+-func TestMiddlewareAuth(t *testing.T) {
+-	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+-
+-	tests := []struct {
+-		name       string
+-		remoteAddr string
+-		localAuth  bool
+-		user, pass string
+-		setAuth    bool
+-		status     int
+-	}{
+-		{"lan without auth", "192.168.1.10:5000", false, "", "", false, http.StatusUnauthorized},
+-		{"lan wrong password", "192.168.1.10:5000", false, "admin", "wrong", true, http.StatusUnauthorized},
+-		{"lan password prefix", "192.168.1.10:5000", false, "admin", "secre", true, http.StatusUnauthorized},
+-		{"lan wrong user", "192.168.1.10:5000", false, "root", "secret", true, http.StatusUnauthorized},
+-		{"lan valid", "192.168.1.10:5000", false, "admin", "secret", true, http.StatusOK},
+-		{"loopback skips auth", "127.0.0.1:5000", false, "", "", false, http.StatusOK},
+-		{"loopback with local_auth", "127.0.0.1:5000", true, "", "", false, http.StatusUnauthorized},
+-		{"loopback with local_auth valid", "127.0.0.1:5000", true, "admin", "secret", true, http.StatusOK},
+-	}
+-
+-	handler := middlewareAuth("admin", "secret", false, ok)
+-	handlerLocal := middlewareAuth("admin", "secret", true, ok)
+-
+-	for _, tt := range tests {
+-		t.Run(tt.name, func(t *testing.T) {
+-			r := httptest.NewRequest("GET", "/api/streams", nil)
+-			r.RemoteAddr = tt.remoteAddr
+-			if tt.setAuth {
+-				r.SetBasicAuth(tt.user, tt.pass)
+-			}
+-			w := httptest.NewRecorder()
+-			if tt.localAuth {
+-				handlerLocal.ServeHTTP(w, r)
+-			} else {
+-				handler.ServeHTTP(w, r)
+-			}
+-			require.Equal(t, tt.status, w.Code)
+-		})
+-	}
+-}
+diff --git a/internal/api/config.go b/internal/api/config.go
+deleted file mode 100644
+index f03cec5..0000000
+--- a/internal/api/config.go
++++ /dev/null
+@@ -1,166 +0,0 @@
+-package api
+-
+-import (
+-	"io"
+-	"net/http"
+-	"os"
+-
+-	"github.com/AlexxIT/go2rtc/internal/app"
+-	"go.yaml.in/yaml/v3"
+-)
+-
+-func configHandler(w http.ResponseWriter, r *http.Request) {
+-	if app.ConfigPath == "" {
+-		http.Error(w, "", http.StatusGone)
+-		return
+-	}
+-
+-	switch r.Method {
+-	case "GET":
+-		data, err := os.ReadFile(app.ConfigPath)
+-		if err != nil {
+-			http.Error(w, "", http.StatusNotFound)
+-			return
+-		}
+-		// Never expose account pass tokens through the HTTP config route.
+-		var parsed map[string]any
+-		if err := yaml.Unmarshal(data, &parsed); err == nil && parsed != nil {
+-			if xm, ok := parsed["xiaomi"].(map[string]any); ok {
+-				redacted := make(map[string]any, len(xm))
+-				for k := range xm {
+-					redacted[k] = "***REDACTED***"
+-				}
+-				parsed["xiaomi"] = redacted
+-				if out, mErr := yaml.Marshal(&parsed); mErr == nil {
+-					data = out
+-				}
+-			}
+-		}
+-		// https://www.ietf.org/archive/id/draft-ietf-httpapi-yaml-mediatypes-00.html
+-		Response(w, data, "application/yaml")
+-
+-	case "POST", "PATCH":
+-		data, err := io.ReadAll(r.Body)
+-		if err != nil {
+-			http.Error(w, err.Error(), http.StatusBadRequest)
+-			return
+-		}
+-
+-		if r.Method == "PATCH" {
+-			// no need to validate after merge
+-			data, err = mergeYAML(app.ConfigPath, data)
+-			if err != nil {
+-				http.Error(w, err.Error(), http.StatusBadRequest)
+-				return
+-			}
+-		} else {
+-			// validate config
+-			if err = yaml.Unmarshal(data, map[string]any{}); err != nil {
+-				http.Error(w, err.Error(), http.StatusInternalServerError)
+-				return
+-			}
+-		}
+-
+-		data = restoreRedactedXiaomiTokens(app.ConfigPath, data)
+-
+-		if err = app.WriteConfigFile0600(app.ConfigPath, data); err != nil {
+-			http.Error(w, err.Error(), http.StatusInternalServerError)
+-			return
+-		}
+-	}
+-}
+-
+-func restoreRedactedXiaomiTokens(existingPath string, incoming []byte) []byte {
+-	var newCfg map[string]any
+-	if err := yaml.Unmarshal(incoming, &newCfg); err != nil || newCfg == nil {
+-		return incoming
+-	}
+-	newXm, ok := newCfg["xiaomi"].(map[string]any)
+-	if !ok || len(newXm) == 0 {
+-		return incoming
+-	}
+-	needsRestore := false
+-	for _, v := range newXm {
+-		if s, ok := v.(string); ok && s == "***REDACTED***" {
+-			needsRestore = true
+-			break
+-		}
+-	}
+-	if !needsRestore {
+-		return incoming
+-	}
+-	oldRaw, err := os.ReadFile(existingPath)
+-	if err != nil {
+-		return incoming
+-	}
+-	var oldCfg map[string]any
+-	if err := yaml.Unmarshal(oldRaw, &oldCfg); err != nil || oldCfg == nil {
+-		return incoming
+-	}
+-	oldXm, ok := oldCfg["xiaomi"].(map[string]any)
+-	if !ok {
+-		return incoming
+-	}
+-	changed := false
+-	for k, v := range newXm {
+-		if s, ok := v.(string); ok && s == "***REDACTED***" {
+-			if orig, exists := oldXm[k]; exists {
+-				newXm[k] = orig
+-				changed = true
+-			}
+-		}
+-	}
+-	if !changed {
+-		return incoming
+-	}
+-	if out, err := yaml.Marshal(&newCfg); err == nil {
+-		return out
+-	}
+-	return incoming
+-}
+-
+-func mergeYAML(file1 string, yaml2 []byte) ([]byte, error) {
+-	// Read the contents of the first YAML file
+-	data1, err := os.ReadFile(file1)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	// Unmarshal the first YAML file into a map
+-	var config1 map[string]any
+-	if err = yaml.Unmarshal(data1, &config1); err != nil {
+-		return nil, err
+-	}
+-
+-	// Unmarshal the second YAML document into a map
+-	var config2 map[string]any
+-	if err = yaml.Unmarshal(yaml2, &config2); err != nil {
+-		return nil, err
+-	}
+-
+-	// Merge the two maps
+-	config1 = merge(config1, config2)
+-
+-	// Marshal the merged map into YAML
+-	return yaml.Marshal(&config1)
+-}
+-
+-func merge(dst, src map[string]any) map[string]any {
+-	for k, v := range src {
+-		if vv, ok := dst[k]; ok {
+-			switch vv := vv.(type) {
+-			case map[string]any:
+-				v := v.(map[string]any)
+-				dst[k] = merge(vv, v)
+-			case []any:
+-				v := v.([]any)
+-				dst[k] = v
+-			default:
+-				dst[k] = v
+-			}
+-		} else {
+-			dst[k] = v
+-		}
+-	}
+-	return dst
+-}
+diff --git a/internal/api/static.go b/internal/api/static.go
+deleted file mode 100644
+index 8de4007..0000000
+--- a/internal/api/static.go
++++ /dev/null
+@@ -1,27 +0,0 @@
+-package api
+-
+-import (
+-	"net/http"
+-
+-	"github.com/AlexxIT/go2rtc/www"
+-)
+-
+-func initStatic(staticDir string) {
+-	var root http.FileSystem
+-	if staticDir != "" {
+-		log.Info().Str("dir", staticDir).Msg("[api] serve static")
+-		root = http.Dir(staticDir)
+-	} else {
+-		root = http.FS(www.Static)
+-	}
+-
+-	base := len(basePath)
+-	fileServer := http.FileServer(root)
+-
+-	HandleFunc("", func(w http.ResponseWriter, r *http.Request) {
+-		if base > 0 {
+-			r.URL.Path = r.URL.Path[base:]
+-		}
+-		fileServer.ServeHTTP(w, r)
+-	})
+-}
+diff --git a/internal/app/app.go b/internal/app/app.go
+index cbce37e..83963a9 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -4,9 +4,10 @@ import (
+ 	"flag"
+ 	"fmt"
+ 	"os"
+-	"os/exec"
+ 	"runtime"
+ 	"runtime/debug"
++
++	"github.com/AlexxIT/go2rtc/internal/camdeck"
+ )
+ 
+ var (
+@@ -17,22 +18,21 @@ var (
+ 	Info       = make(map[string]any)
+ )
+ 
+-const usage = `Usage of go2rtc:
++const usage = `Usage of go2rtc (CamDeck minimal engine):
+ 
+-  -c, --config   Path to config file or config string as YAML or JSON, support multiple
+-  -d, --daemon   Run in background
++  -c, --config   Development only: config file or config string (no session key)
+   -v, --version  Print version and exit
++
++In production the engine is started by the CamDeck supervisor with no argv: the session
++key and the engine YAML are read from stdin using the CAMDECK-PIPE/1 handshake.
+ `
+ 
+ func Init() {
+ 	var config flagConfig
+-	var daemon bool
+ 	var version bool
+ 
+ 	flag.Var(&config, "config", "")
+ 	flag.Var(&config, "c", "")
+-	flag.BoolVar(&daemon, "daemon", false, "")
+-	flag.BoolVar(&daemon, "d", false, "")
+ 	flag.BoolVar(&version, "version", false, "")
+ 	flag.BoolVar(&version, "v", false, "")
+ 
+@@ -46,38 +46,27 @@ func Init() {
+ 		os.Exit(0)
+ 	}
+ 
+-	if daemon && os.Getppid() != 1 {
+-		if runtime.GOOS == "windows" {
+-			fmt.Println("Daemon mode is not supported on Windows")
+-			os.Exit(1)
+-		}
+-
+-		// Re-run the program in background and exit
+-		cmd := exec.Command(os.Args[0], os.Args[1:]...)
+-		if err := cmd.Start(); err != nil {
+-			fmt.Println("Failed to start daemon:", err)
+-			os.Exit(1)
+-		}
+-		fmt.Println("Running in daemon mode with PID:", cmd.Process.Pid)
+-		os.Exit(0)
+-	}
+-
+ 	UserAgent = "go2rtc/" + Version
+ 
+ 	Info["version"] = Version
+ 	Info["revision"] = revision
+ 
+ 	initConfig(config)
++
++	// Fail closed before any listener is bound (C10): non-loopback listeners, external
++	// ICE servers, forbidden source schemes, a wildcard CORS origin and verbose log
++	// levels are refused. No value from the config is echoed.
++	if err := camdeck.ValidateEngineConfig(RawConfig()); err != nil {
++		fmt.Fprintln(os.Stderr, err)
++		os.Exit(2)
++	}
++
+ 	initLogger()
+ 
+ 	platform := fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH)
+ 	Logger.Info().Str("version", Version).Str("platform", platform).Str("revision", revision).Msg("go2rtc")
+ 	Logger.Debug().Str("version", runtime.Version()).Str("vcs.time", vcsTime).Msg("build")
+ 
+-	if ConfigPath != "" {
+-		Logger.Info().Str("path", ConfigPath).Msg("config")
+-	}
+-
+ 	var cfg struct {
+ 		Mod struct {
+ 			Modules []string `yaml:"modules"`
+diff --git a/internal/app/config.go b/internal/app/config.go
+index a71e389..71019e1 100644
+--- a/internal/app/config.go
++++ b/internal/app/config.go
+@@ -5,7 +5,6 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+-	"sync"
+ 
+ 	"github.com/AlexxIT/go2rtc/pkg/creds"
+ 	"github.com/AlexxIT/go2rtc/pkg/yaml"
+@@ -19,50 +18,29 @@ func LoadConfig(v any) {
+ 	}
+ }
+ 
+-var configMu sync.Mutex
+-
+-func PatchConfig(path []string, value any) error {
+-	if ConfigPath == "" {
+-		return errors.New("config file disabled")
++// RawConfig returns the in-memory engine configuration bytes for the fail-closed
++// validation in camdeck.ValidateEngineConfig.
++//
++// The engine never writes these bytes to disk (C10 / C01 D11): the configuration is
++// delivered in memory and only ever read back for validation.
++func RawConfig() []byte {
++	var size int
++	for _, data := range configs {
++		size += len(data) + 1
+ 	}
+-
+-	configMu.Lock()
+-	defer configMu.Unlock()
+-
+-	// empty config is OK
+-	b, _ := os.ReadFile(ConfigPath)
+-
+-	b, err := yaml.Patch(b, path, value)
+-	if err != nil {
+-		return err
++	out := make([]byte, 0, size)
++	for _, data := range configs {
++		out = append(out, data...)
++		out = append(out, '\n')
+ 	}
+-
+-	return WriteConfigFile0600(ConfigPath, b)
++	return out
+ }
+ 
+-// WriteConfigFile0600 atomically persists config bytes with mode 0600, also tightening
+-// permissions if an older 0644 config file already existed on disk.
+-func WriteConfigFile0600(path string, data []byte) error {
+-	dir := filepath.Dir(path)
+-	tmp, err := os.CreateTemp(dir, ".go2rtc-cfg-*.tmp")
+-	if err == nil {
+-		tmpName := tmp.Name()
+-		_ = tmp.Chmod(0600)
+-		_, wErr := tmp.Write(data)
+-		cErr := tmp.Close()
+-		if wErr == nil && cErr == nil {
+-			if rErr := os.Rename(tmpName, path); rErr == nil {
+-				_ = os.Chmod(path, 0600)
+-				return nil
+-			}
+-		}
+-		_ = os.Remove(tmpName)
+-	}
+-	if err := os.WriteFile(path, data, 0600); err != nil {
+-		return err
+-	}
+-	_ = os.Chmod(path, 0600)
+-	return nil
++// PatchConfig is retained only so packages that are not part of the minimal build still
++// compile; it is fail-closed. The engine has no config-write surface any more: the
++// C01 D1 CRUD routes are removed and the config exists in memory only (D11).
++func PatchConfig(path []string, value any) error {
++	return errors.New("camdeck: config file writes are disabled in the minimal engine")
+ }
+ 
+ type flagConfig []string
+@@ -115,7 +93,7 @@ func initConfig(confs flagConfig) {
+ 				ConfigPath = filepath.Join(cwd, ConfigPath)
+ 			}
+ 		}
+-		Info["config_path"] = ConfigPath
++		// C01 D9: never expose the local config path through any API.
+ 	}
+ }
+ 
+diff --git a/internal/app/storage.go b/internal/app/storage.go
+index cfa1ca9..4eefe7b 100644
+--- a/internal/app/storage.go
++++ b/internal/app/storage.go
+@@ -31,20 +31,18 @@ func loadEnv(data []byte) {
+ 
+ var storage *envStorage
+ 
++// envStorage keeps credential placeholders in memory only. C10 removed the config
++// write path, so SetValue can no longer persist a secret to go2rtc.yaml (C01 D11):
++// the durable copy lives in the OS secret store owned by the Rust supervisor.
+ type envStorage struct {
+ 	data map[string]string
+ 	mu   sync.Mutex
+ }
+ 
+ func (s *envStorage) SetValue(name, value string) error {
+-	if err := PatchConfig([]string{"env", name}, value); err != nil {
+-		return err
+-	}
+-
+ 	s.mu.Lock()
+ 	s.data[name] = value
+ 	s.mu.Unlock()
+-
+ 	return nil
+ }
+ 
+diff --git a/internal/camdeck/auth.go b/internal/camdeck/auth.go
+new file mode 100644
+index 0000000..71266fe
+--- /dev/null
++++ b/internal/camdeck/auth.go
+@@ -0,0 +1,129 @@
++package camdeck
++
++import (
++	"errors"
++	"net/http"
++	"strings"
++)
++
++// Header names of the media/signalling capability contract (docs/adr/0004).
++const (
++	// HeaderCapability carries a per-stream capability token on media/signalling
++	// requests. It is the frozen header name from ADR-0004.
++	HeaderCapability = "X-CamDeck-Capability"
++	// HeaderAuthorization is accepted as an equivalent transport because the Rust
++	// loopback client (crates/engine/src/client.rs) presents capability tokens as
++	// `Authorization: Bearer <token>`. Both spellings go through the same verifier.
++	HeaderAuthorization = "Authorization"
++)
++
++// ErrAmbiguousCapability is returned when a request presents two different tokens.
++var ErrAmbiguousCapability = errors.New("camdeck: ambiguous capability credentials")
++
++// CapabilityFromRequest extracts exactly one capability token from a request.
++//
++// Rules: `X-CamDeck-Capability` wins over `Authorization: Bearer`, but presenting two
++// *different* tokens is rejected instead of silently picking one.
++func CapabilityFromRequest(r *http.Request) (string, error) {
++	header := strings.TrimSpace(r.Header.Get(HeaderCapability))
++	bearer := ""
++	if value := strings.TrimSpace(r.Header.Get(HeaderAuthorization)); value != "" {
++		const prefix = "Bearer "
++		if len(value) > len(prefix) && strings.EqualFold(value[:len(prefix)], prefix) {
++			bearer = strings.TrimSpace(value[len(prefix):])
++		} else {
++			// A non-Bearer Authorization header is not a capability credential; it
++			// must not be treated as one (and is not forwarded anywhere).
++			return "", ErrCapabilityUnauthorized
++		}
++	}
++	switch {
++	case header != "" && bearer != "" && header != bearer:
++		return "", ErrAmbiguousCapability
++	case header != "":
++		return header, nil
++	case bearer != "":
++		return bearer, nil
++	default:
++		return "", ErrCapabilityUnauthorized
++	}
++}
++
++// RequireCapability enforces a capability token for one stream and one operation and
++// returns the stream id after verification. On failure it writes the response itself
++// and returns ok=false:
++//
++//   - 401 for an absent, malformed, tampered, foreign-key or expired token;
++//   - 403 for a valid token bound to another stream or lacking the operation.
++//
++// The response body is generic and never echoes the token or the key.
++func RequireCapability(w http.ResponseWriter, r *http.Request, op CapabilityOp) (string, bool) {
++	stream := RequestStream(r)
++	if !ValidateStreamID(stream) {
++		WriteUnauthorized(w)
++		return "", false
++	}
++	token, err := CapabilityFromRequest(r)
++	if err != nil {
++		WriteUnauthorized(w)
++		return "", false
++	}
++	key := sessionKey()
++	if key == nil {
++		// Fail closed: no handshake, no media.
++		WriteUnauthorized(w)
++		return "", false
++	}
++	if _, err = VerifyCapability(key, token, stream, op, nowUnix()); err != nil {
++		if errors.Is(err, ErrCapabilityForbidden) {
++			WriteForbidden(w)
++		} else {
++			WriteUnauthorized(w)
++		}
++		return "", false
++	}
++	return stream, true
++}
++
++// RequireControlAuth enforces the HMAC-signed control-API contract for a request. It
++// returns true when the request may proceed. On failure it writes a 401 response with
++// the server proof for the error status (the client only verifies proofs on success,
++// but answering consistently avoids a proof oracle difference).
++func RequireControlAuth(w http.ResponseWriter, r *http.Request) bool {
++	if !VerifyControlRequest(r) {
++		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
++		w.WriteHeader(http.StatusUnauthorized)
++		_, _ = w.Write([]byte("unauthorized\n"))
++		return false
++	}
++	w.Header().Set(HeaderServerProof, ControlServerProof(r, http.StatusOK))
++	return true
++}
++
++// RequestStream returns the stream id a media/signalling request refers to: `src` for
++// consumers (playback/snapshot/WebRTC egress), `dst` for producers (WebRTC ingress).
++func RequestStream(r *http.Request) string {
++	query := r.URL.Query()
++	if src := query.Get("src"); src != "" {
++		return src
++	}
++	return query.Get("dst")
++}
++
++// WriteUnauthorized writes the generic 401 response for an invalid capability token.
++func WriteUnauthorized(w http.ResponseWriter) {
++	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
++	w.Header().Set("Cache-Control", "no-store")
++	w.Header().Set("X-Content-Type-Options", "nosniff")
++	w.WriteHeader(http.StatusUnauthorized)
++	_, _ = w.Write([]byte("unauthorized\n"))
++}
++
++// WriteForbidden writes the generic 403 response for an out-of-scope capability token.
++func WriteForbidden(w http.ResponseWriter) {
++	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
++	w.Header().Set("Cache-Control", "no-store")
++	w.Header().Set("X-Content-Type-Options", "nosniff")
++	w.WriteHeader(http.StatusForbidden)
++	_, _ = w.Write([]byte("forbidden\n"))
++}
+diff --git a/internal/camdeck/auth_test.go b/internal/camdeck/auth_test.go
+new file mode 100644
+index 0000000..f6d730a
+--- /dev/null
++++ b/internal/camdeck/auth_test.go
+@@ -0,0 +1,121 @@
++package camdeck
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func capabilityRequest(token string, useBearer bool) *http.Request {
++	request := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4711/api/stream.mp4?src=front_door", nil)
++	if token != "" {
++		if useBearer {
++			request.Header.Set(HeaderAuthorization, "Bearer "+token)
++		} else {
++			request.Header.Set(HeaderCapability, token)
++		}
++	}
++	return request
++}
++
++func TestRequireCapabilityAcceptsBothCredentialTransports(t *testing.T) {
++	key := testKey(31)
++	withSessionKey(t, key)
++	withClock(t, testNow)
++	token := issueToken(t, key, "front_door", OpRead, testNow+60, "0011223344556677")
++
++	for name, useBearer := range map[string]bool{"header": false, "bearer": true} {
++		response := httptest.NewRecorder()
++		stream, ok := RequireCapability(response, capabilityRequest(token, useBearer), OpRead)
++		if !ok || stream != "front_door" {
++			t.Fatalf("%s: ok=%v stream=%q status=%d", name, ok, stream, response.Code)
++		}
++		if response.Code != http.StatusOK {
++			t.Fatalf("%s: status=%d", name, response.Code)
++		}
++	}
++}
++
++func TestRequireCapabilityRejectsAbsentInvalidAndScope(t *testing.T) {
++	key := testKey(32)
++	withSessionKey(t, key)
++	withClock(t, testNow)
++	read := issueToken(t, key, "front_door", OpRead, testNow+60, "0011223344556677")
++	expired := issueToken(t, key, "front_door", OpRead, testNow-1, "0011223344556677")
++	ptzOnly := issueToken(t, key, "front_door", OpPtz, testNow+60, "0011223344556677")
++
++	cases := []struct {
++		name  string
++		token string
++		op    CapabilityOp
++		want  int
++	}{
++		{"absent", "", OpRead, http.StatusUnauthorized},
++		{"garbage", "not-a-token", OpRead, http.StatusUnauthorized},
++		{"expired", expired, OpRead, http.StatusUnauthorized},
++		{"wrong-op", ptzOnly, OpRead, http.StatusForbidden},
++		{"read-token-for-ptz", read, OpPtz, http.StatusForbidden},
++	}
++	for _, tc := range cases {
++		response := httptest.NewRecorder()
++		_, ok := RequireCapability(response, capabilityRequest(tc.token, false), tc.op)
++		if ok {
++			t.Fatalf("%s: request accepted", tc.name)
++		}
++		if response.Code != tc.want {
++			t.Fatalf("%s: status=%d, want %d", tc.name, response.Code, tc.want)
++		}
++		if body := response.Body.String(); body != "unauthorized\n" && body != "forbidden\n" {
++			t.Fatalf("%s: non-generic body %q", tc.name, body)
++		}
++	}
++
++	// Wrong stream: 403 (token is valid, scope is not).
++	response := httptest.NewRecorder()
++	request := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4711/api/stream.mp4?src=back_door", nil)
++	request.Header.Set(HeaderCapability, read)
++	if _, ok := RequireCapability(response, request, OpRead); ok {
++		t.Fatal("wrong-stream request accepted")
++	}
++	if response.Code != http.StatusForbidden {
++		t.Fatalf("wrong-stream status=%d, want 403", response.Code)
++	}
++
++	// Missing key: fail closed with 401.
++	state.mu.Lock()
++	state.key = nil
++	state.mu.Unlock()
++	response = httptest.NewRecorder()
++	if _, ok := RequireCapability(response, capabilityRequest(read, false), OpRead); ok {
++		t.Fatal("request accepted without a session key")
++	}
++	if response.Code != http.StatusUnauthorized {
++		t.Fatalf("no-key status=%d, want 401", response.Code)
++	}
++}
++
++func TestCapabilityFromRequestRejectsAmbiguityAndNonBearer(t *testing.T) {
++	key := testKey(33)
++	withSessionKey(t, key)
++	withClock(t, testNow)
++	one := issueToken(t, key, "front_door", OpRead, testNow+60, "0011223344556677")
++	two := issueToken(t, key, "front_door", OpRead, testNow+61, "0011223344556677")
++
++	request := capabilityRequest(one, false)
++	request.Header.Set(HeaderAuthorization, "Bearer "+one)
++	if token, err := CapabilityFromRequest(request); err != nil || token != one {
++		t.Fatalf("same token in both headers rejected: %v", err)
++	}
++
++	request = capabilityRequest(one, false)
++	request.Header.Set(HeaderAuthorization, "Bearer "+two)
++	if _, err := CapabilityFromRequest(request); err == nil {
++		t.Fatal("two different tokens accepted")
++	}
++
++	request = capabilityRequest("", false)
++	request.Header.Set(HeaderAuthorization, "Basic dXNlcjpwYXNz")
++	if _, err := CapabilityFromRequest(request); err == nil {
++		t.Fatal("non-Bearer Authorization accepted as a capability")
++	}
++}
+diff --git a/internal/camdeck/config.go b/internal/camdeck/config.go
+new file mode 100644
+index 0000000..28bb4b9
+--- /dev/null
++++ b/internal/camdeck/config.go
+@@ -0,0 +1,389 @@
++package camdeck
++
++import (
++	"errors"
++	"fmt"
++	"net"
++	"net/http"
++	"net/url"
++	"sort"
++	"strconv"
++	"strings"
++
++	"go.yaml.in/yaml/v3"
++)
++
++// The pinned CORS origin is supplied by the supervisor (`api.origin`) and must be an
++// exact loopback http origin. A wildcard is refused: ADR-0004 explicitly forbids
++// `Access-Control-Allow-Origin: *` in production.
++const wildcardOrigin = "*"
++
++// MiddlewareCORS implements the ADR-0004 exact-origin CORS contract for media and
++// signalling endpoints:
++//
++//   - `Access-Control-Allow-Origin` is exactly the pinned app origin (never `*`);
++//   - `Vary: Origin` is always set so caches cannot mix origins;
++//   - a preflight (`OPTIONS`) from the pinned origin is answered with `204` before any
++//     media/signalling handler runs, allowing `Content-Type` and
++//     `X-CamDeck-Capability`;
++//   - an `Origin` that is not exactly the pinned origin is rejected with `403` before
++//     the handler (defence in depth on top of the loopback Host/Origin middleware).
++func MiddlewareCORS(allowedOrigin string, next http.Handler) http.Handler {
++	allowedOrigin = strings.TrimSuffix(strings.TrimSpace(allowedOrigin), "/")
++	if allowedOrigin == "" || allowedOrigin == wildcardOrigin {
++		// No pinned origin: no CORS. Browser media requests fail closed instead of
++		// being served with a wildcard grant.
++		return next
++	}
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		origin := strings.TrimSpace(r.Header.Get("Origin"))
++		if origin != "" {
++			if !strings.EqualFold(strings.TrimSuffix(origin, "/"), allowedOrigin) {
++				WriteForbidden(w)
++				return
++			}
++			header := w.Header()
++			header.Set("Access-Control-Allow-Origin", allowedOrigin)
++			header.Set("Vary", "Origin")
++			header.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
++			header.Set("Access-Control-Allow-Headers", "Content-Type, "+HeaderCapability)
++			header.Set("Access-Control-Max-Age", "600")
++			if r.Method == http.MethodOptions {
++				w.WriteHeader(http.StatusNoContent)
++				return
++			}
++		} else if r.Method == http.MethodOptions {
++			// Preflight without an Origin cannot be a browser CORS request.
++			w.WriteHeader(http.StatusNoContent)
++			return
++		}
++		next.ServeHTTP(w, r)
++	})
++}
++
++// ValidateOrigin checks that origin is an exact loopback http origin, e.g.
++// `http://127.0.0.1:4712`. Names, wildcards, userinfo, paths and non-http schemes are
++// rejected: the engine must never trust a DNS name or a remote origin.
++func ValidateOrigin(origin string) error {
++	if origin == "" || origin == wildcardOrigin {
++		return errors.New("camdeck: api.origin must be one exact loopback origin")
++	}
++	u, err := url.Parse(origin)
++	if err != nil {
++		return errors.New("camdeck: api.origin is not a valid URL")
++	}
++	if u.Scheme != "http" {
++		return errors.New("camdeck: api.origin must use http (the engine has no TLS listener)")
++	}
++	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
++		return errors.New("camdeck: api.origin must not contain userinfo, path, query or fragment")
++	}
++	host, port, err := net.SplitHostPort(u.Host)
++	if err != nil {
++		return errors.New("camdeck: api.origin must include an explicit port")
++	}
++	if port != "" {
++		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
++			return errors.New("camdeck: api.origin port is invalid")
++		}
++	} else {
++		return errors.New("camdeck: api.origin must include an explicit port")
++	}
++	ip := net.ParseIP(host)
++	if ip == nil || !ip.IsLoopback() {
++		return errors.New("camdeck: api.origin host is not a loopback IP literal")
++	}
++	return nil
++}
++
++// loopbackListen validates an empty-or-loopback `listen:` value.
++func loopbackListen(field, address string) error {
++	if address == "" {
++		return nil
++	}
++	if strings.Contains(address, "0.0.0.0") || strings.HasPrefix(address, "::") {
++		return fmt.Errorf("camdeck: %s must not be a wildcard listener", field)
++	}
++	host, port, err := net.SplitHostPort(address)
++	if err != nil {
++		return fmt.Errorf("camdeck: %s must be ip:port", field)
++	}
++	n, err := strconv.Atoi(port)
++	if err != nil || n < 1 || n > 65535 {
++		return fmt.Errorf("camdeck: %s port is invalid", field)
++	}
++	ip := net.ParseIP(host)
++	if ip == nil || !ip.IsLoopback() {
++		return fmt.Errorf("camdeck: %s must bind a loopback IP literal", field)
++	}
++	return nil
++}
++
++// allowedSourceSchemes is the entire source surface of the minimal engine: the Xiaomi
++// product protocol and RTSP/TCP pull. exec/shell, http/https/tcp URL sources, rtmp,
++// webrtc and every other upstream source are not registered and are refused here.
++var allowedSourceSchemes = map[string]bool{
++	"rtsp":   true,
++	"rtsps":  true,
++	"rtspx":  true,
++	"xiaomi": true,
++}
++
++func validateStreamSource(stream, source string) error {
++	i := strings.IndexByte(source, ':')
++	if i <= 0 {
++		return fmt.Errorf("camdeck: streams.%s has an unsupported source", stream)
++	}
++	scheme := source[:i]
++	if !allowedSourceSchemes[scheme] {
++		return fmt.Errorf("camdeck: streams.%s uses a forbidden source scheme %q", stream, scheme)
++	}
++	if strings.ContainsAny(source, " \t\r\n") {
++		return fmt.Errorf("camdeck: streams.%s source contains whitespace", stream)
++	}
++	if strings.Contains(source, "{input}") {
++		// `{input}` templates are the upstream hass/hass-style dynamic substitution.
++		return fmt.Errorf("camdeck: streams.%s must not use source templates", stream)
++	}
++	return nil
++}
++
++// ValidateEngineConfig is the fail-closed gate for the in-memory engine YAML: if the
++// configuration contains a non-loopback listener, an external ICE/STUN/TURN server, an
++// unknown module/section, a forbidden source scheme, a wildcard CORS origin or a
++// verbose log level, the engine refuses to start instead of silently opening a surface.
++//
++// The YAML may contain Xiaomi pass tokens (never written to disk and never logged); no
++// error message includes a value, only the section/field name.
++func ValidateEngineConfig(data []byte) error {
++	if len(strings.TrimSpace(string(data))) == 0 {
++		return errors.New("camdeck: empty engine config")
++	}
++	var root map[string]any
++	if err := yaml.Unmarshal(data, &root); err != nil {
++		return errors.New("camdeck: engine config is not a YAML mapping")
++	}
++	if root == nil {
++		return errors.New("camdeck: engine config is empty")
++	}
++
++	allowedTop := map[string]bool{
++		"api": true, "rtsp": true, "webrtc": true, "streams": true,
++		"xiaomi": true, "log": true, "ffmpeg": true,
++	}
++	for key := range root {
++		if !allowedTop[key] {
++			return fmt.Errorf("camdeck: config section %q is not part of the minimal engine", key)
++		}
++	}
++
++	api, err := section(root, "api")
++	if err != nil {
++		return err
++	}
++	if api == nil {
++		return errors.New("camdeck: config section \"api\" is required")
++	}
++	// The control API listener is the only mandatory listener and must be loopback.
++	listen, _ := api["listen"].(string)
++	if listen == "" {
++		return errors.New("camdeck: api.listen is required")
++	}
++	if err := loopbackListen("api.listen", listen); err != nil {
++		return err
++	}
++	for key := range api {
++		switch key {
++		case "listen":
++		case "origin":
++			origin, ok := api[key].(string)
++			if !ok {
++				return errors.New("camdeck: api.origin must be a string")
++			}
++			if err := ValidateOrigin(origin); err != nil {
++				return err
++			}
++		default:
++			return fmt.Errorf("camdeck: api.%s is not supported by the minimal engine", key)
++		}
++	}
++
++	rtsp, err := section(root, "rtsp")
++	if err != nil {
++		return err
++	}
++	if rtsp != nil {
++		rtspListen, _ := rtsp["listen"].(string)
++		if err := loopbackListen("rtsp.listen", rtspListen); err != nil {
++			return err
++		}
++		for key := range rtsp {
++			switch key {
++			case "listen", "default_query", "username", "password", "pkt_size":
++			default:
++				return fmt.Errorf("camdeck: rtsp.%s is not supported by the minimal engine", key)
++			}
++		}
++	}
++
++	webrtc, err := section(root, "webrtc")
++	if err != nil {
++		return err
++	}
++	if webrtc != nil {
++		webrtcListen, _ := webrtc["listen"].(string)
++		if err := loopbackListen("webrtc.listen", webrtcListen); err != nil {
++			return err
++		}
++		for key, value := range webrtc {
++			switch key {
++			case "listen":
++			case "candidates":
++				list, ok := value.([]any)
++				if !ok {
++					return errors.New("camdeck: webrtc.candidates must be a list")
++				}
++				for _, item := range list {
++					candidate, ok := item.(string)
++					if !ok {
++						return errors.New("camdeck: webrtc.candidates entries must be strings")
++					}
++					if strings.Contains(candidate, "stun:") || strings.Contains(candidate, "turn:") {
++						return errors.New("camdeck: external ICE servers are not allowed")
++					}
++					if err := loopbackListen("webrtc.candidates", candidate); err != nil {
++						return err
++					}
++				}
++			default:
++				return fmt.Errorf("camdeck: webrtc.%s is not supported by the minimal engine", key)
++			}
++		}
++	}
++
++	streams, err := section(root, "streams")
++	if err != nil {
++		return err
++	}
++	if streams != nil {
++		names := make([]string, 0, len(streams))
++		for name := range streams {
++			names = append(names, name)
++		}
++		sort.Strings(names)
++		for _, name := range names {
++			if !ValidateStreamID(name) {
++				return fmt.Errorf("camdeck: stream id %q is invalid", name)
++			}
++			value := streams[name]
++			switch source := value.(type) {
++			case nil:
++				// Publish-only stream: no pullable producer. Nothing can be pulled from
++				// it; an external producer can only arrive over the loopback RTSP
++				// listener (default disabled), e.g. the synthetic-camera test path.
++			case string:
++				if err := validateStreamSource(name, source); err != nil {
++					return err
++				}
++			case []any:
++				if len(source) == 0 {
++					return fmt.Errorf("camdeck: streams.%s has no source", name)
++				}
++				for _, item := range source {
++					str, ok := item.(string)
++					if !ok {
++						return fmt.Errorf("camdeck: streams.%s source must be a string", name)
++					}
++					if err := validateStreamSource(name, str); err != nil {
++						return err
++					}
++				}
++			default:
++				return fmt.Errorf("camdeck: streams.%s source must be a string or list", name)
++			}
++		}
++	}
++
++	xiaomi, err := section(root, "xiaomi")
++	if err != nil {
++		return err
++	}
++	if xiaomi != nil {
++		for userID, value := range xiaomi {
++			if strings.TrimSpace(userID) == "" {
++				return errors.New("camdeck: xiaomi user id is empty")
++			}
++			if _, ok := value.(string); !ok {
++				return errors.New("camdeck: xiaomi entries must be pass-token strings")
++			}
++		}
++	}
++
++	logSection, err := section(root, "log")
++	if err != nil {
++		return err
++	}
++	if logSection != nil {
++		for key, value := range logSection {
++			if key != "level" {
++				return fmt.Errorf("camdeck: log.%s is not supported by the minimal engine", key)
++			}
++			level, ok := value.(string)
++			if !ok {
++				return errors.New("camdeck: log.level must be a string")
++			}
++			switch strings.ToLower(level) {
++			case "info", "warn", "warning", "error":
++			default:
++				// trace/debug leak paths, device ids and account ids (C01 D9).
++				return fmt.Errorf("camdeck: log.level %q is too verbose for the minimised engine", level)
++			}
++		}
++	}
++
++	ffmpeg, err := section(root, "ffmpeg")
++	if err != nil {
++		return err
++	}
++	if ffmpeg != nil {
++		for key, value := range ffmpeg {
++			if key != "bin" {
++				return fmt.Errorf("camdeck: ffmpeg.%s is not supported by the minimal engine", key)
++			}
++			bin, ok := value.(string)
++			if !ok || bin == "" {
++				return errors.New("camdeck: ffmpeg.bin must be an absolute path")
++			}
++			if !isAbsolutePath(bin) {
++				return errors.New("camdeck: ffmpeg.bin must be an absolute path (no PATH lookup)")
++			}
++		}
++	}
++
++	return nil
++}
++
++func section(root map[string]any, name string) (map[string]any, error) {
++	value, ok := root[name]
++	if !ok {
++		return nil, nil
++	}
++	mapping, ok := value.(map[string]any)
++	if !ok {
++		return nil, fmt.Errorf("camdeck: config section %q must be a mapping", name)
++	}
++	return mapping, nil
++}
++
++// isAbsolutePath reports whether path is absolute on the running platform without
++// touching the filesystem. Windows drive and UNC roots are accepted.
++func isAbsolutePath(path string) bool {
++	if strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, "//") {
++		return true
++	}
++	if len(path) >= 3 && path[1] == ':' && (path[2] == '\\' || path[2] == '/') {
++		a := path[0]
++		return a >= 'a' && a <= 'z' || a >= 'A' && a <= 'Z'
++	}
++	return strings.HasPrefix(path, "/")
++}
+diff --git a/internal/camdeck/config_test.go b/internal/camdeck/config_test.go
+new file mode 100644
+index 0000000..dde0c1c
+--- /dev/null
++++ b/internal/camdeck/config_test.go
+@@ -0,0 +1,128 @@
++package camdeck
++
++import (
++	"strings"
++	"testing"
++)
++
++const validConfig = `
++api:
++  listen: "127.0.0.1:4711"
++  origin: "http://127.0.0.1:4712"
++rtsp:
++  listen: ""
++webrtc:
++  listen: ""
++  candidates: []
++log:
++  level: warn
++streams:
++  front_door: "xiaomi://12345:cn@192.168.1.50?did=999&model=chuangmi.camera.1"
++  nvr: "rtsp://127.0.0.1:8554/nvr#backchannel=0"
++xiaomi:
++  "12345": "placeholder-pass-token"
++ffmpeg:
++  bin: "C:\\tools\\ffmpeg.exe"
++`
++
++func TestValidateEngineConfigAcceptsMinimalConfig(t *testing.T) {
++	if err := ValidateEngineConfig([]byte(validConfig)); err != nil {
++		t.Fatalf("valid minimal config rejected: %v", err)
++	}
++	// An empty rtsp/webrtc listen is valid; so is a loopback RTSP test listener.
++	if err := ValidateEngineConfig([]byte("api:\n  listen: \"[::1]:4711\"\n")); err != nil {
++		t.Fatalf("IPv6 loopback config rejected: %v", err)
++	}
++	// A publish-only (source-less) stream is valid: it can only receive a producer over
++	// the explicitly enabled loopback RTSP server (the synthetic-camera test path).
++	if err := ValidateEngineConfig([]byte(
++		"api:\n  listen: \"127.0.0.1:4711\"\nstreams:\n  h264:\n  h265:\n")); err != nil {
++		t.Fatalf("publish-only stream rejected: %v", err)
++	}
++}
++
++func TestValidateEngineConfigRejectsNonLoopbackListeners(t *testing.T) {
++	cases := []string{
++		"api:\n  listen: \"0.0.0.0:4711\"\n",
++		"api:\n  listen: \":4711\"\n",
++		"api:\n  listen: \"192.168.1.5:4711\"\n",
++		"api:\n  listen: \"localhost:4711\"\n",
++		"api:\n  listen: \"127.0.0.1:4711\"\nrtsp:\n  listen: \"0.0.0.0:8554\"\n",
++		"api:\n  listen: \"127.0.0.1:4711\"\nrtsp:\n  listen: \"192.168.1.5:8554\"\n",
++		"api:\n  listen: \"127.0.0.1:4711\"\nwebrtc:\n  listen: \"0.0.0.0:8555\"\n",
++		"api:\n  listen: \"127.0.0.1:4711\"\nwebrtc:\n  listen: \"\"\n  candidates:\n    - \"192.168.1.5:8555\"\n",
++	}
++	for _, config := range cases {
++		if err := ValidateEngineConfig([]byte(config)); err == nil {
++			t.Fatalf("non-loopback config accepted:\n%s", config)
++		}
++	}
++	// api.listen is mandatory: there is no default listener.
++	if err := ValidateEngineConfig([]byte("log:\n  level: warn\n")); err == nil {
++		t.Fatal("config without api.listen accepted")
++	}
++}
++
++func TestValidateEngineConfigRejectsExternalIceAndWildcardCORS(t *testing.T) {
++	cases := []string{
++		"api:\n  listen: \"127.0.0.1:4711\"\n  origin: \"*\"\n",
++		"api:\n  listen: \"127.0.0.1:4711\"\n  origin: \"http://192.168.1.5:4712\"\n",
++		"api:\n  listen: \"127.0.0.1:4711\"\n  origin: \"https://127.0.0.1:4712\"\n",
++		"api:\n  listen: \"127.0.0.1:4711\"\nwebrtc:\n  ice_servers:\n    - urls: [\"stun:stun.l.google.com:19302\"]\n",
++		"api:\n  listen: \"127.0.0.1:4711\"\nstun: stun.l.google.com:19302\n",
++		"api:\n  listen: \"127.0.0.1:4711\"\nwebrtc:\n  candidates:\n    - \"stun:stun.cloudflare.com:3478\"\n",
++	}
++	for _, config := range cases {
++		if err := ValidateEngineConfig([]byte(config)); err == nil {
++			t.Fatalf("forbidden ICE/CORS config accepted:\n%s", config)
++		}
++	}
++}
++
++func TestValidateEngineConfigRejectsDangerousSurfaces(t *testing.T) {
++	base := "api:\n  listen: \"127.0.0.1:4711\"\n"
++	cases := map[string]string{
++		"exec-source":     base + "streams:\n  x: \"exec:cmd.exe /c calc\"\n",
++		"shell-source":    base + "streams:\n  x: \"shell:calc\"\n",
++		"http-source":     base + "streams:\n  x: \"http://example.com/stream\"\n",
++		"https-source":    base + "streams:\n  x: \"https://example.com/stream\"\n",
++		"tcp-source":      base + "streams:\n  x: \"tcp://example.com:1234\"\n",
++		"rtmp-source":     base + "streams:\n  x: \"rtmp://example.com/live\"\n",
++		"ffmpeg-source":   base + "streams:\n  x: \"ffmpeg:http://example.com#video=h264\"\n",
++		"hass-section":    base + "hass:\n  listen: \":8123\"\n",
++		"homekit-section": base + "homekit:\n  pin: \"12344321\"\n",
++		"onvif-section":   base + "onvif:\n  listen: \":8000\"\n",
++		"config-write":    base + "api:\n  listen: \"127.0.0.1:4711\"\n  username: admin\n",
++		"tls-listener":    base + "api:\n  tls_listen: \"0.0.0.0:443\"\n",
++		"unix-listener":   base + "api:\n  unix_listen: \"/tmp/go2rtc.sock\"\n",
++		"verbose-log":     base + "log:\n  level: trace\n",
++		"unknown-log-key": base + "log:\n  level: warn\n  format: json\n",
++		"relative-ffmpeg": base + "ffmpeg:\n  bin: \"ffmpeg\"\n",
++		"ffmpeg-extra":    base + "ffmpeg:\n  bin: \"C:\\\\tools\\\\ffmpeg.exe\"\n  timeout: 5\n",
++		"bad-stream-id":   base + "streams:\n  \"bad id\": \"rtsp://127.0.0.1/x\"\n",
++		"templated":       base + "streams:\n  x: \"rtsp://127.0.0.1/{input}\"\n",
++	}
++	for name, config := range cases {
++		if err := ValidateEngineConfig([]byte(config)); err == nil {
++			t.Fatalf("%s: dangerous config accepted:\n%s", name, config)
++		}
++	}
++}
++
++// Config errors must never echo Xiaomi pass tokens or other credential material.
++func TestValidateEngineConfigErrorsDoNotLeakSecrets(t *testing.T) {
++	secret := "leak-me-not-1234567890"
++	config := "api:\n  listen: \"0.0.0.0:4711\"\nxiaomi:\n  \"1\": \"" + secret + "\"\n"
++	err := ValidateEngineConfig([]byte(config))
++	if err == nil {
++		t.Fatal("config accepted")
++	}
++	if strings.Contains(err.Error(), secret) {
++		t.Fatalf("error leaks a credential: %v", err)
++	}
++	if err := ValidateEngineConfig([]byte("not a mapping: [")); err == nil {
++		t.Fatal("malformed YAML accepted")
++	}
++}
++
++const closingBraceOnly = "}"
+diff --git a/internal/camdeck/control.go b/internal/camdeck/control.go
+new file mode 100644
+index 0000000..75e85a8
+--- /dev/null
++++ b/internal/camdeck/control.go
+@@ -0,0 +1,92 @@
++package camdeck
++
++import (
++	"encoding/json"
++	"net/http"
++	"strconv"
++)
++
++// Control-API headers (docs/adr/0002 §4, mirrored from crates/engine/src/client.rs).
++const (
++	HeaderTimestamp   = "X-CamDeck-Timestamp"
++	HeaderNonce       = "X-CamDeck-Nonce"
++	HeaderSignature   = "X-CamDeck-Signature"
++	HeaderServerProof = "X-CamDeck-Server-Proof"
++)
++
++// MaxClockSkewSecs is the accepted clock skew for a signed control request.
++const MaxClockSkewSecs = 30
++
++// ControlNonceHexLen is the canonical lowercase hex length of the 8-byte nonce.
++const ControlNonceHexLen = 16
++
++// VerifyControlRequest checks the timestamp, nonce and request HMAC of a control-API
++// request. The signed string is `METHOD / PATH / TIMESTAMP / NONCE / HOST`, each part
++// NUL-terminated, with the request domain separator (see crates/security/src/mac.rs).
++//
++// It returns false for any mismatch. Replay inside the ±30 s window is an accepted
++// residual risk documented in ADR-0002 §4: the request is still bound to the exact
++// method, path and Host, and the session key never leaves the process.
++func VerifyControlRequest(r *http.Request) bool {
++	key := sessionKey()
++	if key == nil {
++		return false
++	}
++
++	timestamp := r.Header.Get(HeaderTimestamp)
++	nonce := r.Header.Get(HeaderNonce)
++	signature := r.Header.Get(HeaderSignature)
++	if timestamp == "" || len(nonce) != ControlNonceHexLen || signature == "" {
++		return false
++	}
++	for i := 0; i < len(nonce); i++ {
++		c := nonce[i]
++		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
++			return false
++		}
++	}
++	requestTime, err := strconv.ParseUint(timestamp, 10, 64)
++	if err != nil {
++		return false
++	}
++	now := nowUnix()
++	if requestTime > now {
++		if requestTime-now > MaxClockSkewSecs {
++			return false
++		}
++	} else if now-requestTime > MaxClockSkewSecs {
++		return false
++	}
++
++	return VerifyHex(key, DomainControlRequest, signature,
++		[]byte(r.Method), []byte(r.URL.Path), []byte(timestamp), []byte(nonce), []byte(r.Host))
++}
++
++// ControlServerProof returns the hex proof that must accompany a control response:
++// HMAC over the decimal status text and the request nonce, with the response domain.
++func ControlServerProof(r *http.Request, status int) string {
++	key := sessionKey()
++	if key == nil {
++		return ""
++	}
++	return SignHex(key, DomainControlResponse,
++		[]byte(strconv.Itoa(status)), []byte(r.Header.Get(HeaderNonce)))
++}
++
++// ControlHealth is the only control-API endpoint the CamDeck supervisor uses: the
++// readiness/liveness probe `GET /control/health`. Streaming/PTZ/snapshot operations are
++// reachable only through per-stream capability tokens, never through this API.
++func ControlHealth(w http.ResponseWriter, r *http.Request) {
++	if r.Method != http.MethodGet {
++		w.Header().Set("Allow", http.MethodGet)
++		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
++		return
++	}
++	if !RequireControlAuth(w, r) {
++		return
++	}
++	w.Header().Set("Content-Type", "application/json")
++	w.Header().Set("Cache-Control", "no-store")
++	w.Header().Set("X-Content-Type-Options", "nosniff")
++	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
++}
+diff --git a/internal/camdeck/control_test.go b/internal/camdeck/control_test.go
+new file mode 100644
+index 0000000..2ca61e0
+--- /dev/null
++++ b/internal/camdeck/control_test.go
+@@ -0,0 +1,164 @@
++package camdeck
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/hex"
++	"net/http"
++	"net/http/httptest"
++	"strconv"
++	"testing"
++)
++
++const controlNonce = "0011223344556677"
++
++func signedControlRequest(t *testing.T, key *SessionKey, method, path, timestamp, nonce, host string) *http.Request {
++	t.Helper()
++	request := httptest.NewRequest(method, "http://"+host+path, nil)
++	request.Host = host
++	request.Header.Set(HeaderTimestamp, timestamp)
++	request.Header.Set(HeaderNonce, nonce)
++	request.Header.Set(HeaderSignature, SignHex(key, DomainControlRequest,
++		[]byte(method), []byte(path), []byte(timestamp), []byte(nonce), []byte(host)))
++	return request
++}
++
++func TestControlHealthAcceptsSignedRequestAndProvesPossession(t *testing.T) {
++	key := testKey(21)
++	withSessionKey(t, key)
++	withClock(t, testNow)
++
++	request := signedControlRequest(t, key, http.MethodGet, "/control/health",
++		strconv.FormatUint(testNow, 10), controlNonce, "127.0.0.1:4711")
++	response := httptest.NewRecorder()
++	ControlHealth(response, request)
++
++	if response.Code != http.StatusOK {
++		t.Fatalf("status=%d, want 200 (body %q)", response.Code, response.Body.String())
++	}
++	proof := response.Header().Get(HeaderServerProof)
++	if proof == "" {
++		t.Fatal("server proof missing")
++	}
++	// The proof must be the response-domain MAC over the decimal status and nonce; a
++	// client that receives any other value must not trust the response.
++	if !VerifyHex(key, DomainControlResponse, proof, []byte("200"), []byte(controlNonce)) {
++		t.Fatal("server proof does not verify")
++	}
++	if VerifyHex(testKey(22), DomainControlResponse, proof, []byte("200"), []byte(controlNonce)) {
++		t.Fatal("server proof verifies under a foreign key")
++	}
++}
++
++func TestControlHealthRejectsUnsignedOrStaleRequests(t *testing.T) {
++	key := testKey(23)
++	withSessionKey(t, key)
++	withClock(t, testNow)
++
++	unsigned := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4711/control/health", nil)
++	unsigned.Host = "127.0.0.1:4711"
++	response := httptest.NewRecorder()
++	ControlHealth(response, unsigned)
++	if response.Code != http.StatusUnauthorized {
++		t.Fatalf("unsigned status=%d, want 401", response.Code)
++	}
++
++	valid := signedControlRequest(t, key, http.MethodGet, "/control/health",
++		strconv.FormatUint(testNow, 10), controlNonce, "127.0.0.1:4711")
++
++	// Stale timestamp (+/- 31 s) is rejected; the boundary (30 s) is accepted.
++	for _, delta := range []int64{-31, -300, 31, 300} {
++		request := signedControlRequest(t, key, http.MethodGet, "/control/health",
++			strconv.FormatInt(int64(testNow)+delta, 10), controlNonce, "127.0.0.1:4711")
++		response = httptest.NewRecorder()
++		ControlHealth(response, request)
++		if response.Code != http.StatusUnauthorized {
++			t.Fatalf("timestamp delta %d status=%d, want 401", delta, response.Code)
++		}
++	}
++	for _, delta := range []int64{-30, 0, 30} {
++		request := signedControlRequest(t, key, http.MethodGet, "/control/health",
++			strconv.FormatInt(int64(testNow)+delta, 10), controlNonce, "127.0.0.1:4711")
++		response = httptest.NewRecorder()
++		ControlHealth(response, request)
++		if response.Code != http.StatusOK {
++			t.Fatalf("timestamp delta %d status=%d, want 200", delta, response.Code)
++		}
++	}
++
++	// Wrong path, wrong method and wrong Host are all signature failures.
++	wrongPath := signedControlRequest(t, key, http.MethodGet, "/control/health",
++		strconv.FormatUint(testNow, 10), controlNonce, "127.0.0.1:4711")
++	wrongPath.URL.Path = "/control/exec"
++	response = httptest.NewRecorder()
++	ControlHealth(response, wrongPath)
++	if response.Code != http.StatusUnauthorized {
++		t.Fatalf("wrong path status=%d, want 401", response.Code)
++	}
++
++	valid.Method = http.MethodPost
++	response = httptest.NewRecorder()
++	ControlHealth(response, valid)
++	if response.Code != http.StatusMethodNotAllowed {
++		t.Fatalf("POST status=%d, want 405", response.Code)
++	}
++
++	wrongHost := signedControlRequest(t, key, http.MethodGet, "/control/health",
++		strconv.FormatUint(testNow, 10), controlNonce, "127.0.0.1:4711")
++	wrongHost.Host = "evil.example:4711"
++	response = httptest.NewRecorder()
++	ControlHealth(response, wrongHost)
++	if response.Code != http.StatusUnauthorized {
++		t.Fatalf("wrong Host status=%d, want 401", response.Code)
++	}
++
++	// A non-canonical nonce (uppercase or wrong length) is rejected.
++	for _, nonce := range []string{"001122334455667", "00112233445566778", "00112233445566GG", "0011223344556677"} {
++		request := signedControlRequest(t, key, http.MethodGet, "/control/health",
++			strconv.FormatUint(testNow, 10), nonce, "127.0.0.1:4711")
++		response = httptest.NewRecorder()
++		ControlHealth(response, request)
++		want := http.StatusOK
++		if nonce != "0011223344556677" {
++			want = http.StatusUnauthorized
++		}
++		if response.Code != want {
++			t.Fatalf("nonce %q status=%d, want %d", nonce, response.Code, want)
++		}
++	}
++}
++
++func TestControlHealthFailsClosedWithoutSessionKey(t *testing.T) {
++	withSessionKey(t, testKey(24))
++	withClock(t, testNow)
++	key := testKey(24)
++	// Remove the key again: the control API must answer 401, never 200.
++	state.mu.Lock()
++	state.key = nil
++	state.mu.Unlock()
++
++	request := signedControlRequest(t, key, http.MethodGet, "/control/health",
++		strconv.FormatUint(testNow, 10), controlNonce, "127.0.0.1:4711")
++	response := httptest.NewRecorder()
++	ControlHealth(response, request)
++	if response.Code != http.StatusUnauthorized {
++		t.Fatalf("no-key status=%d, want 401", response.Code)
++	}
++}
++
++// Cross-check the hex HMAC against crypto/hmac directly so a refactor of SignHex cannot
++// silently change the wire format.
++func TestSignHexMatchesHMAC(t *testing.T) {
++	key := testKey(25)
++	parts := [][]byte{[]byte("GET"), []byte("/control/health"), []byte("1700000000"), []byte(controlNonce), []byte("127.0.0.1:4711")}
++	mac := hmac.New(sha256.New, key[:])
++	mac.Write(DomainControlRequest)
++	for _, part := range parts {
++		mac.Write(part)
++		mac.Write([]byte{0})
++	}
++	want := hex.EncodeToString(mac.Sum(nil))
++	if got := SignHex(key, DomainControlRequest, parts...); got != want {
++		t.Fatalf("SignHex=%s want=%s", got, want)
++	}
++}
+diff --git a/internal/camdeck/cors_test.go b/internal/camdeck/cors_test.go
+new file mode 100644
+index 0000000..c7b3061
+--- /dev/null
++++ b/internal/camdeck/cors_test.go
+@@ -0,0 +1,154 @@
++package camdeck
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++const appOrigin = "http://127.0.0.1:4712"
++
++func corsHandler(t *testing.T) http.Handler {
++	t.Helper()
++	return MiddlewareCORS(appOrigin, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(http.StatusOK)
++		_, _ = w.Write([]byte("media"))
++	}))
++}
++
++func TestPreflightIsAnsweredBeforeTheHandler(t *testing.T) {
++	handler := corsHandler(t)
++
++	request := httptest.NewRequest(http.MethodOptions, "http://127.0.0.1:4711/api/stream.mp4?src=front_door", nil)
++	request.Header.Set("Origin", appOrigin)
++	request.Header.Set("Access-Control-Request-Method", "GET")
++	request.Header.Set("Access-Control-Request-Headers", "x-camdeck-capability")
++	response := httptest.NewRecorder()
++	handler.ServeHTTP(response, request)
++
++	if response.Code != http.StatusNoContent {
++		t.Fatalf("preflight status=%d, want 204", response.Code)
++	}
++	if got := response.Header().Get("Access-Control-Allow-Origin"); got != appOrigin {
++		t.Fatalf("ACAO=%q, want %q", got, appOrigin)
++	}
++	if got := response.Header().Get("Vary"); got != "Origin" {
++		t.Fatalf("Vary=%q, want Origin", got)
++	}
++	allowedHeaders := response.Header().Get("Access-Control-Allow-Headers")
++	for _, want := range []string{"Content-Type", HeaderCapability} {
++		if !containsHeader(allowedHeaders, want) {
++			t.Fatalf("ACAH=%q missing %q", allowedHeaders, want)
++		}
++	}
++	if response.Body.String() != "" {
++		t.Fatalf("preflight reached the handler: %q", response.Body.String())
++	}
++}
++
++func TestExactOriginOnly(t *testing.T) {
++	handler := corsHandler(t)
++
++	// The pinned origin gets the grant and the handler output.
++	request := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4711/api/stream.mp4?src=front_door", nil)
++	request.Header.Set("Origin", appOrigin)
++	response := httptest.NewRecorder()
++	handler.ServeHTTP(response, request)
++	if response.Code != http.StatusOK || response.Body.String() != "media" {
++		t.Fatalf("pinned origin status=%d body=%q", response.Code, response.Body.String())
++	}
++	if got := response.Header().Get("Access-Control-Allow-Origin"); got != appOrigin {
++		t.Fatalf("ACAO=%q, want %q", got, appOrigin)
++	}
++
++	// Any other origin (another loopback port, a LAN origin, the null origin) is
++	// rejected before the handler: never a wildcard.
++	for _, origin := range []string{
++		"http://127.0.0.1:4713",
++		"http://localhost:4712",
++		"http://192.168.1.10:4712",
++		"null",
++	} {
++		request := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4711/api/stream.mp4?src=front_door", nil)
++		request.Header.Set("Origin", origin)
++		response := httptest.NewRecorder()
++		handler.ServeHTTP(response, request)
++		if response.Code != http.StatusForbidden {
++			t.Fatalf("origin %q status=%d, want 403", origin, response.Code)
++		}
++		if response.Header().Get("Access-Control-Allow-Origin") != "" {
++			t.Fatalf("origin %q got a CORS grant", origin)
++		}
++	}
++}
++
++func TestNoPinnedOriginMeansNoCORS(t *testing.T) {
++	called := false
++	handler := MiddlewareCORS("", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		called = true
++	}))
++	request := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4711/api/stream.mp4?src=x", nil)
++	request.Header.Set("Origin", appOrigin)
++	response := httptest.NewRecorder()
++	handler.ServeHTTP(response, request)
++	if response.Header().Get("Access-Control-Allow-Origin") != "" {
++		t.Fatal("CORS grant emitted without a pinned origin")
++	}
++	if !called {
++		t.Fatal("handler not reached")
++	}
++}
++
++func TestValidateOrigin(t *testing.T) {
++	for _, ok := range []string{"http://127.0.0.1:4712", "http://[::1]:4712", "http://127.0.0.1:1"} {
++		if err := ValidateOrigin(ok); err != nil {
++			t.Fatalf("valid origin %q rejected: %v", ok, err)
++		}
++	}
++	for _, bad := range []string{
++		"", "*", "https://127.0.0.1:4712", "http://localhost:4712",
++		"http://192.168.1.5:4712", "http://127.0.0.1", "http://127.0.0.1:0",
++		"http://127.0.0.1:4712/path", "http://user@127.0.0.1:4712",
++		"http://127.0.0.1:4712/?q=1", "http://evil.example:4712",
++	} {
++		if err := ValidateOrigin(bad); err == nil {
++			t.Fatalf("invalid origin %q accepted", bad)
++		}
++	}
++}
++
++func containsHeader(list, want string) bool {
++	for _, item := range splitComma(list) {
++		if item == want {
++			return true
++		}
++	}
++	return false
++}
++
++func splitComma(value string) []string {
++	var out []string
++	current := ""
++	for _, r := range value {
++		if r == ',' {
++			out = append(out, trimSpace(current))
++			current = ""
++			continue
++		}
++		current += string(r)
++	}
++	if current != "" {
++		out = append(out, trimSpace(current))
++	}
++	return out
++}
++
++func trimSpace(s string) string {
++	for len(s) > 0 && (s[0] == ' ' || s[0] == '\t') {
++		s = s[1:]
++	}
++	for len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\t') {
++		s = s[:len(s)-1]
++	}
++	return s
++}
+diff --git a/internal/camdeck/mac.go b/internal/camdeck/mac.go
+new file mode 100644
+index 0000000..547dfe6
+--- /dev/null
++++ b/internal/camdeck/mac.go
+@@ -0,0 +1,84 @@
++// Package camdeck implements the CamDeck fork security contract on the engine side:
++// the CAMDECK-PIPE/1 handshake, the HMAC-signed loopback control API, per-stream
++// capability tokens, the exact-origin CORS/preflight middleware and the loopback-only
++// configuration validator.
++//
++// The protocol definitions are frozen by docs/adr/0002-secret-store-and-sidecar-ipc.md
++// and mirrored from crates/security (Rust): the domain separators, the hex encoding and
++// the constant-time comparisons below must stay byte-compatible with
++// crates/security/src/mac.rs and crates/security/src/token.rs.
++package camdeck
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"errors"
++)
++
++// Domain separators. The trailing NUL is part of the domain, exactly as in Rust.
++var (
++	// DomainControlRequest separates control-API request signatures.
++	DomainControlRequest = []byte("camdeck-fork/control-request/v1\x00")
++	// DomainControlResponse separates control-API server proofs.
++	DomainControlResponse = []byte("camdeck-fork/control-response/v1\x00")
++	// DomainCapabilityToken separates capability-token MACs.
++	DomainCapabilityToken = []byte("camdeck-fork/capability-token/v1\x00")
++)
++
++// SessionKeyBytes is the length of a CAMDECK-PIPE/1 session key.
++const SessionKeyBytes = 32
++
++// SessionKey is the 32-byte HMAC key delivered over the inherited stdin pipe.
++//
++// It is never logged, never written to disk, never placed in the environment and never
++// put on the wire: only HMAC tags derived from it leave the process.
++type SessionKey [SessionKeyBytes]byte
++
++// ErrNoSessionKey is returned when a signed operation is attempted before the
++// CAMDECK-PIPE/1 handshake has installed a key. Callers must fail closed.
++var ErrNoSessionKey = errors.New("camdeck: session key not installed")
++
++// SignHex returns the lowercase hex HMAC-SHA256 of the domain-separated parts, keyed
++// with the session key. Every part is followed by a NUL byte, so field boundaries are
++// unambiguous (same construction as crates/security/src/mac.rs).
++func SignHex(key *SessionKey, domain []byte, parts ...[]byte) string {
++	return hex.EncodeToString(sign(key, domain, parts...))
++}
++
++func sign(key *SessionKey, domain []byte, parts ...[]byte) []byte {
++	mac := hmac.New(sha256.New, key[:])
++	mac.Write(domain)
++	for _, part := range parts {
++		mac.Write(part)
++		mac.Write([]byte{0})
++	}
++	return mac.Sum(nil)
++}
++
++// VerifyHex verifies a hex HMAC tag in constant time.
++func VerifyHex(key *SessionKey, domain []byte, tagHex string, parts ...[]byte) bool {
++	if len(tagHex) != sha256.Size*2 {
++		return false
++	}
++	presented, err := hex.DecodeString(tagHex)
++	if err != nil || len(presented) != sha256.Size {
++		return false
++	}
++	return hmac.Equal(sign(key, domain, parts...), presented)
++}
++
++// CanonicalBase64URL decodes value as canonical unpadded base64url and reports whether
++// the encoding is the single canonical form (a non-canonical spelling of the same bytes
++// must not be accepted: it could smuggle a value past a comparison).
++func CanonicalBase64URL(value string, wantLen int) ([]byte, bool) {
++	if len(value) != base64.RawURLEncoding.EncodedLen(wantLen) {
++		return nil, false
++	}
++	decoded, err := base64.RawURLEncoding.DecodeString(value)
++	if err != nil || len(decoded) != wantLen {
++		return nil, false
++	}
++	return decoded, base64.RawURLEncoding.EncodeToString(decoded) == value
++}
+diff --git a/internal/camdeck/mac_test.go b/internal/camdeck/mac_test.go
+new file mode 100644
+index 0000000..cbf5603
+--- /dev/null
++++ b/internal/camdeck/mac_test.go
+@@ -0,0 +1,76 @@
++package camdeck
++
++import (
++	"bytes"
++	"testing"
++)
++
++func testKey(fill byte) *SessionKey {
++	var key SessionKey
++	for i := range key {
++		key[i] = fill
++	}
++	return &key
++}
++
++func TestSignHexSeparatesFieldsAndDomains(t *testing.T) {
++	key := testKey(7)
++
++	// NUL separation: "ab"+"c" must differ from "a"+"bc".
++	a := SignHex(key, DomainControlRequest, []byte("ab"), []byte("c"))
++	b := SignHex(key, DomainControlRequest, []byte("a"), []byte("bc"))
++	if a == b {
++		t.Fatal("field separation is ambiguous")
++	}
++
++	// Domains must be independent: a token MAC is not a control-request MAC.
++	request := SignHex(key, DomainControlRequest, []byte("GET"), []byte("/control/health"))
++	response := SignHex(key, DomainControlResponse, []byte("GET"), []byte("/control/health"))
++	if request == response {
++		t.Fatal("domains are not separated")
++	}
++
++	// Another key must produce another tag.
++	other := SignHex(testKey(8), DomainControlRequest, []byte("ab"), []byte("c"))
++	if a == other {
++		t.Fatal("key is not part of the MAC")
++	}
++}
++
++func TestVerifyHexRejectsTampering(t *testing.T) {
++	key := testKey(9)
++	tag := SignHex(key, DomainControlRequest, []byte("GET"), []byte("/control/health"))
++
++	if !VerifyHex(key, DomainControlRequest, tag, []byte("GET"), []byte("/control/health")) {
++		t.Fatal("valid tag rejected")
++	}
++	if VerifyHex(key, DomainControlRequest, tag, []byte("GET"), []byte("/control/health/other")) {
++		t.Fatal("tag accepted for another path")
++	}
++	if VerifyHex(testKey(10), DomainControlRequest, tag, []byte("GET"), []byte("/control/health")) {
++		t.Fatal("tag accepted for another key")
++	}
++	if VerifyHex(key, DomainControlResponse, tag, []byte("GET"), []byte("/control/health")) {
++		t.Fatal("tag accepted for another domain")
++	}
++	for _, bad := range []string{"", "zz", tag[:len(tag)-2], tag + "00"} {
++		if VerifyHex(key, DomainControlRequest, bad, []byte("GET"), []byte("/control/health")) {
++			t.Fatalf("malformed tag %q accepted", bad)
++		}
++	}
++}
++
++func TestCanonicalBase64URL(t *testing.T) {
++	raw := bytes.Repeat([]byte{0xff}, SessionKeyBytes)
++	encoded := "__________________________________________8" // 32 bytes -> 43 chars
++	decoded, ok := CanonicalBase64URL(encoded, SessionKeyBytes)
++	if !ok || !bytes.Equal(decoded, raw) {
++		t.Fatalf("canonical decoding failed: ok=%v", ok)
++	}
++	if _, ok := CanonicalBase64URL(encoded+"=", SessionKeyBytes); ok {
++		t.Fatal("padded base64url accepted")
++	}
++	if _, ok := CanonicalBase64URL("AAAA", SessionKeyBytes); ok {
++		t.Fatal("short base64url accepted")
++	}
++}
+diff --git a/internal/camdeck/state.go b/internal/camdeck/state.go
+new file mode 100644
+index 0000000..1d22a2e
+--- /dev/null
++++ b/internal/camdeck/state.go
+@@ -0,0 +1,56 @@
++package camdeck
++
++import (
++	"sync"
++	"time"
++)
++
++// state holds the process-wide session key installed by the CAMDECK-PIPE/1 handshake.
++//
++// The key lives in this variable only: it is a copy of the bytes read from stdin, it is
++// never serialised, logged or exposed (the unexported accessor returns a pointer that
++// callers must not copy out of the process).
++var state struct {
++	mu  sync.RWMutex
++	key *SessionKey
++}
++
++// InstallSessionKey stores the session key. A second install with different bytes is
++// refused so a restart cannot silently replace the key of a running engine; a repeated
++// install of the same bytes is a no-op.
++func InstallSessionKey(key *SessionKey) bool {
++	if key == nil {
++		return false
++	}
++	state.mu.Lock()
++	defer state.mu.Unlock()
++	if state.key != nil {
++		return *state.key == *key
++	}
++	var stored SessionKey
++	copy(stored[:], key[:])
++	state.key = &stored
++	return true
++}
++
++// HasSessionKey reports whether a key has been installed.
++func HasSessionKey() bool {
++	state.mu.RLock()
++	defer state.mu.RUnlock()
++	return state.key != nil
++}
++
++func sessionKey() *SessionKey {
++	state.mu.RLock()
++	defer state.mu.RUnlock()
++	return state.key
++}
++
++// nowUnix is a variable so tests can pin the clock without sleeping.
++var nowUnix = func() uint64 {
++	return uint64(time.Now().Unix())
++}
++
++// NowUnix returns the current Unix second used for capability expiry and control
++// timestamp checks.
++func NowUnix() uint64 { return nowUnix() }
+diff --git a/internal/camdeck/testsupport_test.go b/internal/camdeck/testsupport_test.go
+new file mode 100644
+index 0000000..d84870a
+--- /dev/null
++++ b/internal/camdeck/testsupport_test.go
+@@ -0,0 +1,29 @@
++package camdeck
++
++import "testing"
++
++// withSessionKey installs a fresh session key for the duration of a test and restores
++// the previous state. Tests in this package share process state, so every test that
++// needs a key must use this helper.
++func withSessionKey(t *testing.T, key *SessionKey) {
++	t.Helper()
++	state.mu.Lock()
++	previous := state.key
++	state.key = nil
++	state.mu.Unlock()
++	t.Cleanup(func() {
++		state.mu.Lock()
++		state.key = previous
++		state.mu.Unlock()
++	})
++	if !InstallSessionKey(key) {
++		t.Fatal("failed to install session key")
++	}
++}
++
++func withClock(t *testing.T, now uint64) {
++	t.Helper()
++	previous := nowUnix
++	nowUnix = func() uint64 { return now }
++	t.Cleanup(func() { nowUnix = previous })
++}
+diff --git a/internal/camdeck/token.go b/internal/camdeck/token.go
+new file mode 100644
+index 0000000..40761a7
+--- /dev/null
++++ b/internal/camdeck/token.go
+@@ -0,0 +1,178 @@
++package camdeck
++
++import (
++	"bytes"
++	"crypto/subtle"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"io"
++	"strings"
++)
++
++// Capability-token limits. These mirror crates/security/src/token.rs; a token that the
++// Rust supervisor would refuse to mint must also be refused here.
++const (
++	// TokenVersion is the only accepted capability-token version prefix.
++	TokenVersion = "c1"
++	// MaxTokenLen is the maximum accepted encoded token length.
++	MaxTokenLen = 1024
++	// MaxClaimsJSONLen is the maximum accepted claims JSON length.
++	MaxClaimsJSONLen = 512
++	// MaxStreamIDLen is the maximum accepted stream-id length.
++	MaxStreamIDLen = 128
++)
++
++// CapabilityOp is one operation a capability token can grant.
++type CapabilityOp uint8
++
++// The operation bits are exactly the Rust `CapabilityOps` bits: read=1, snapshot=2,
++// ptz=4. A token with no bits, or with unknown bits, is invalid.
++const (
++	OpRead     CapabilityOp = 1 << 0
++	OpSnapshot CapabilityOp = 1 << 1
++	OpPtz      CapabilityOp = 1 << 2
++)
++
++const knownOps = OpRead | OpSnapshot | OpPtz
++
++// ErrCapabilityUnauthorized classifies a request that must be answered with HTTP 401:
++// absent, malformed, foreign-key, tampered or expired token.
++var ErrCapabilityUnauthorized = errors.New("camdeck: capability token not authorized")
++
++// ErrCapabilityForbidden classifies a request that must be answered with HTTP 403: a
++// valid token used for the wrong stream or the wrong operation.
++var ErrCapabilityForbidden = errors.New("camdeck: capability token scope violation")
++
++// VerifiedCapability is a capability token that passed MAC, expiry and scope checks.
++type VerifiedCapability struct {
++	// Stream is the stream id the token is bound to.
++	Stream string
++	// Ops is the granted operation mask.
++	Ops CapabilityOp
++	// ExpiresAt is the Unix expiry second encoded in the token.
++	ExpiresAt uint64
++}
++
++// Allows reports whether the verified token grants op.
++func (v *VerifiedCapability) Allows(op CapabilityOp) bool { return v.Ops&op != 0 }
++
++type claims struct {
++	V uint8  `json:"v"`
++	S string `json:"s"`
++	E uint64 `json:"e"`
++	O uint8  `json:"o"`
++	N string `json:"n"`
++}
++
++// ValidateStreamID mirrors crates/security/src/token.rs::validate_stream_id: 1..=128
++// printable ASCII bytes with no space or control character.
++func ValidateStreamID(stream string) bool {
++	if stream == "" || len(stream) > MaxStreamIDLen {
++		return false
++	}
++	for i := 0; i < len(stream); i++ {
++		if stream[i] < 0x21 || stream[i] > 0x7e {
++			return false
++		}
++	}
++	return true
++}
++
++// VerifyCapability verifies a `c1.<claims-b64url>.<mac-b64url>` token against the
++// session key, the required stream id, the required operation and the caller's clock.
++//
++// Verification order is: structure -> version -> MAC (constant time) -> claims ->
++// expiry -> scope. The MAC is checked before any claim is trusted, so a forged token
++// cannot influence the decision with attacker-chosen claims. Every error wraps either
++// ErrCapabilityUnauthorized (HTTP 401) or ErrCapabilityForbidden (HTTP 403); no error
++// ever contains the token, the MAC or the session key.
++func VerifyCapability(key *SessionKey, token, requiredStream string, requiredOp CapabilityOp, nowUnix uint64) (*VerifiedCapability, error) {
++	if key == nil {
++		return nil, ErrNoSessionKey
++	}
++	if !ValidateStreamID(requiredStream) {
++		return nil, ErrCapabilityUnauthorized
++	}
++	if token == "" || len(token) > MaxTokenLen {
++		return nil, ErrCapabilityUnauthorized
++	}
++
++	parts := strings.Split(token, ".")
++	if len(parts) != 3 {
++		return nil, ErrCapabilityUnauthorized
++	}
++	if parts[0] != TokenVersion {
++		return nil, ErrCapabilityUnauthorized
++	}
++	claimsB64, macB64 := parts[1], parts[2]
++	if claimsB64 == "" || len(claimsB64) > MaxClaimsJSONLen || macB64 == "" {
++		return nil, ErrCapabilityUnauthorized
++	}
++
++	// The MAC is computed over the claims-b64 text exactly as transmitted, so the
++	// base64url spelling is authenticated as well.
++	presentedMAC, ok := CanonicalBase64URL(macB64, 32)
++	if !ok {
++		return nil, ErrCapabilityUnauthorized
++	}
++	if !VerifyHex(key, DomainCapabilityToken, hex.EncodeToString(presentedMAC), []byte(claimsB64)) {
++		return nil, ErrCapabilityUnauthorized
++	}
++
++	claimsJSON, err := base64.RawURLEncoding.DecodeString(claimsB64)
++	if err != nil || len(claimsJSON) > MaxClaimsJSONLen {
++		return nil, ErrCapabilityUnauthorized
++	}
++	// Reject a non-canonical claims encoding and any trailing/extra JSON value.
++	if base64.RawURLEncoding.EncodeToString(claimsJSON) != claimsB64 {
++		return nil, ErrCapabilityUnauthorized
++	}
++	dec := json.NewDecoder(bytes.NewReader(claimsJSON))
++	dec.DisallowUnknownFields()
++	var c claims
++	if err := dec.Decode(&c); err != nil {
++		return nil, ErrCapabilityUnauthorized
++	}
++	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
++		return nil, ErrCapabilityUnauthorized
++	}
++
++	if c.V != 1 {
++		return nil, ErrCapabilityUnauthorized
++	}
++	if !ValidateStreamID(c.S) {
++		return nil, ErrCapabilityUnauthorized
++	}
++	if len(c.N) != 16 {
++		return nil, ErrCapabilityUnauthorized
++	}
++	if _, err := hex.DecodeString(c.N); err != nil {
++		return nil, ErrCapabilityUnauthorized
++	}
++	ops := CapabilityOp(c.O)
++	// An empty or unknown op mask is a malformed token (401). A valid mask that does
++	// not cover the required operation is a scope violation (403), checked below.
++	if ops == 0 || ops&^knownOps != 0 {
++		return nil, ErrCapabilityUnauthorized
++	}
++	if nowUnix >= c.E {
++		return nil, ErrCapabilityUnauthorized
++	}
++	if !constantTimeEqualString(c.S, requiredStream) {
++		return nil, ErrCapabilityForbidden
++	}
++	if ops&requiredOp == 0 {
++		return nil, ErrCapabilityForbidden
++	}
++
++	return &VerifiedCapability{Stream: c.S, Ops: ops, ExpiresAt: c.E}, nil
++}
++
++func constantTimeEqualString(a, b string) bool {
++	if len(a) != len(b) {
++		return false
++	}
++	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
++}
+diff --git a/internal/camdeck/token_test.go b/internal/camdeck/token_test.go
+new file mode 100644
+index 0000000..a9ce2db
+--- /dev/null
++++ b/internal/camdeck/token_test.go
+@@ -0,0 +1,168 @@
++package camdeck
++
++import (
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"strings"
++	"testing"
++)
++
++const testNow = uint64(1_700_000_000)
++
++// issueToken mints a token exactly like crates/security/src/token.rs::issue:
++// compact JSON {"v":1,"s":...,"e":...,"o":...,"n":...}, base64url-no-padding, and
++// HMAC over the claims text with the capability-token domain.
++func issueToken(t *testing.T, key *SessionKey, stream string, ops CapabilityOp, expires uint64, nonce string) string {
++	t.Helper()
++	claimsJSON, err := json.Marshal(struct {
++		V uint8  `json:"v"`
++		S string `json:"s"`
++		E uint64 `json:"e"`
++		O uint8  `json:"o"`
++		N string `json:"n"`
++	}{1, stream, expires, uint8(ops), nonce})
++	if err != nil {
++		t.Fatalf("marshal claims: %v", err)
++	}
++	claimsB64 := base64.RawURLEncoding.EncodeToString(claimsJSON)
++	mac, err := hex.DecodeString(SignHex(key, DomainCapabilityToken, []byte(claimsB64)))
++	if err != nil {
++		t.Fatalf("decode mac: %v", err)
++	}
++	return TokenVersion + "." + claimsB64 + "." + base64.RawURLEncoding.EncodeToString(mac)
++}
++
++func TestVerifyCapabilityAcceptsValidToken(t *testing.T) {
++	key := testKey(3)
++	token := issueToken(t, key, "front_door", OpRead|OpPtz, testNow+60, "0011223344556677")
++
++	verified, err := VerifyCapability(key, token, "front_door", OpRead, testNow)
++	if err != nil {
++		t.Fatalf("valid token rejected: %v", err)
++	}
++	if verified.Stream != "front_door" || verified.ExpiresAt != testNow+60 {
++		t.Fatalf("unexpected claims: %+v", verified)
++	}
++	if !verified.Allows(OpPtz) || verified.Allows(OpSnapshot) {
++		t.Fatalf("op mask not preserved: %+v", verified)
++	}
++}
++
++func TestVerifyCapabilityRejectsExpiredTamperedAndForeignTokens(t *testing.T) {
++	key := testKey(4)
++	otherKey := testKey(5)
++	token := issueToken(t, key, "front_door", OpRead, testNow+30, "0011223344556677")
++
++	// Expiry is exclusive: now == e is expired.
++	if _, err := VerifyCapability(key, token, "front_door", OpRead, testNow+30); !errors.Is(err, ErrCapabilityUnauthorized) {
++		t.Fatalf("expired token: err=%v", err)
++	}
++	// One second before expiry is still valid.
++	if _, err := VerifyCapability(key, token, "front_door", OpRead, testNow+29); err != nil {
++		t.Fatalf("unexpired token rejected: %v", err)
++	}
++	// Foreign key (token minted by a different session) is a 401 classification.
++	if _, err := VerifyCapability(otherKey, token, "front_door", OpRead, testNow); !errors.Is(err, ErrCapabilityUnauthorized) {
++		t.Fatalf("foreign-key token: err=%v", err)
++	}
++	// One flipped MAC character.
++	tampered := token[:len(token)-1] + "A"
++	if tampered == token {
++		tampered = token[:len(token)-1] + "B"
++	}
++	if _, err := VerifyCapability(key, tampered, "front_door", OpRead, testNow); !errors.Is(err, ErrCapabilityUnauthorized) {
++		t.Fatalf("tampered token: err=%v", err)
++	}
++
++	// Wrong stream and wrong operation are 403 scope violations, not 401.
++	if _, err := VerifyCapability(key, token, "back_door", OpRead, testNow); !errors.Is(err, ErrCapabilityForbidden) {
++		t.Fatalf("wrong stream: err=%v", err)
++	}
++	if _, err := VerifyCapability(key, token, "front_door", OpPtz, testNow); !errors.Is(err, ErrCapabilityForbidden) {
++		t.Fatalf("wrong op: err=%v", err)
++	}
++}
++
++func TestVerifyCapabilityRejectsMalformedTokens(t *testing.T) {
++	key := testKey(6)
++	valid := issueToken(t, key, "front_door", OpRead, testNow+60, "0011223344556677")
++
++	cases := map[string]string{
++		"empty":            "",
++		"no-dots":          "c1",
++		"two-parts":        "c1.abc",
++		"four-parts":       valid + ".extra",
++		"wrong-version":    "c2" + valid[2:],
++		"empty-claims":     "c1.." + strings.Split(valid, ".")[2],
++		"padded-mac":       valid + "=",
++		"bad-claims-b64":   "c1.!!!." + strings.Split(valid, ".")[2],
++		"missing-mac":      "c1." + strings.Split(valid, ".")[1] + ".",
++		"too-long":         strings.Repeat("A", MaxTokenLen+1),
++	}
++	for name, token := range cases {
++		if _, err := VerifyCapability(key, token, "front_door", OpRead, testNow); !errors.Is(err, ErrCapabilityUnauthorized) {
++			t.Errorf("%s: err=%v, want unauthorized", name, err)
++		}
++	}
++
++	// No key installed is a fail-closed configuration error.
++	if _, err := VerifyCapability(nil, valid, "front_door", OpRead, testNow); !errors.Is(err, ErrNoSessionKey) {
++		t.Fatalf("nil key: err=%v", err)
++	}
++
++	// Invalid required stream id is refused before any MAC work.
++	if _, err := VerifyCapability(key, valid, "", OpRead, testNow); !errors.Is(err, ErrCapabilityUnauthorized) {
++		t.Fatalf("empty required stream: err=%v", err)
++	}
++}
++
++func TestVerifyCapabilityRejectsForgedClaims(t *testing.T) {
++	key := testKey(11)
++	// A token whose claims were replaced but MAC was not recomputed must fail the MAC.
++	genuine := issueToken(t, key, "front_door", OpRead, testNow+60, "0011223344556677")
++	parts := strings.Split(genuine, ".")
++	forgedClaims := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"s":"front_door","e":9999999999,"o":7,"n":"0011223344556677"}`))
++	if _, err := VerifyCapability(key, "c1."+forgedClaims+"."+parts[2], "front_door", OpRead, testNow); !errors.Is(err, ErrCapabilityUnauthorized) {
++		t.Fatalf("forged claims: err=%v", err)
++	}
++
++	// Unknown claim fields are rejected (deny_unknown_fields in Rust).
++	unknown, _ := json.Marshal(map[string]any{"v": 1, "s": "front_door", "e": testNow + 60, "o": 1, "n": "0011223344556677", "x": true})
++	cb := base64.RawURLEncoding.EncodeToString(unknown)
++	mac, _ := hex.DecodeString(SignHex(key, DomainCapabilityToken, []byte(cb)))
++	token := "c1." + cb + "." + base64.RawURLEncoding.EncodeToString(mac)
++	if _, err := VerifyCapability(key, token, "front_door", OpRead, testNow); !errors.Is(err, ErrCapabilityUnauthorized) {
++		t.Fatalf("unknown claim field: err=%v", err)
++	}
++
++	// Non-hex nonce and zero op mask are invalid claims.
++	for _, claims := range []map[string]any{
++		{"v": 1, "s": "front_door", "e": testNow + 60, "o": 1, "n": "zzzzzzzzzzzzzzzz"},
++		{"v": 1, "s": "front_door", "e": testNow + 60, "o": 0, "n": "0011223344556677"},
++		{"v": 1, "s": "front_door", "e": testNow + 60, "o": 8, "n": "0011223344556677"},
++		{"v": 1, "s": "bad stream", "e": testNow + 60, "o": 1, "n": "0011223344556677"},
++	} {
++		raw, _ := json.Marshal(claims)
++		cb := base64.RawURLEncoding.EncodeToString(raw)
++		mac, _ := hex.DecodeString(SignHex(key, DomainCapabilityToken, []byte(cb)))
++		token := "c1." + cb + "." + base64.RawURLEncoding.EncodeToString(mac)
++		if _, err := VerifyCapability(key, token, "front_door", OpRead, testNow); !errors.Is(err, ErrCapabilityUnauthorized) {
++			t.Fatalf("invalid claims %v: err=%v", claims, err)
++		}
++	}
++}
++
++func TestValidateStreamID(t *testing.T) {
++	for _, ok := range []string{"a", "front_door", "cam-1", strings.Repeat("x", MaxStreamIDLen)} {
++		if !ValidateStreamID(ok) {
++			t.Fatalf("valid stream id %q rejected", ok)
++		}
++	}
++	for _, bad := range []string{"", "bad stream", "bad\tstream", "bad\x00stream", strings.Repeat("x", MaxStreamIDLen+1)} {
++		if ValidateStreamID(bad) {
++			t.Fatalf("invalid stream id %q accepted", bad)
++		}
++	}
++}
+diff --git a/internal/ffmpeg/ffmpeg.go b/internal/ffmpeg/ffmpeg.go
+index ffe797a..ae9ae43 100644
+--- a/internal/ffmpeg/ffmpeg.go
++++ b/internal/ffmpeg/ffmpeg.go
+@@ -4,7 +4,6 @@ import (
+ 	"net/url"
+ 	"strings"
+ 
+-	"github.com/AlexxIT/go2rtc/internal/api"
+ 	"github.com/AlexxIT/go2rtc/internal/app"
+ 	"github.com/AlexxIT/go2rtc/internal/ffmpeg/device"
+ 	"github.com/AlexxIT/go2rtc/internal/ffmpeg/hardware"
+@@ -16,21 +15,27 @@ import (
+ 	"github.com/rs/zerolog"
+ )
+ 
++// Init configures the helper used by the still-snapshot endpoint only.
++//
++// C10 restrictions (C01 D14): the `ffmpeg:` source, the `/api/ffmpeg` route, the device
++// and hardware probing (`ffmpeg -devices`/`-hwaccels` shell-outs) and the implicit PATH
++// lookup of an `ffmpeg` binary are removed. A binary is used only when the supervisor
++// pins an absolute path in `ffmpeg.bin` (the config validator refuses relative paths);
++// with no pin the snapshot endpoint fails closed instead of executing a binary found on
++// PATH.
+ func Init() {
++	log = app.GetLogger("ffmpeg")
++
+ 	var cfg struct {
+ 		Mod map[string]string `yaml:"ffmpeg"`
+ 		Log struct {
+ 			Level string `yaml:"ffmpeg"`
+ 		} `yaml:"log"`
+ 	}
+-
+-	cfg.Mod = defaults // will be overriden from yaml
+ 	cfg.Log.Level = "error"
+ 
+ 	app.LoadConfig(&cfg)
+ 
+-	log = app.GetLogger("ffmpeg")
+-
+ 	// zerolog levels: trace debug         info warn    error fatal panic disabled
+ 	// FFmpeg  levels: trace debug verbose info warning error fatal panic quiet
+ 	if cfg.Log.Level == "warn" {
+@@ -38,23 +43,12 @@ func Init() {
+ 	}
+ 	defaults["global"] += " -v " + cfg.Log.Level
+ 
+-	streams.RedirectFunc("ffmpeg", func(url string) (string, error) {
+-		if _, err := Version(); err != nil {
+-			return "", err
+-		}
+-		args := parseArgs(url[7:])
+-		if core.Contains(args.Codecs, "auto") {
+-			return "", nil // force call streams.HandleFunc("ffmpeg")
+-		}
+-		return "exec:" + args.String(), nil
+-	})
+-
+-	streams.HandleFunc("ffmpeg", NewProducer)
+-
+-	api.HandleFunc("api/ffmpeg", apiFFmpeg)
+-
+-	device.Init(defaults["bin"])
+-	hardware.Init(defaults["bin"])
++	// Never inherit the upstream `bin: ffmpeg` PATH lookup; only an explicit absolute
++	// path from the in-memory supervisor config enables the helper.
++	defaults["bin"] = ""
++	if bin := strings.TrimSpace(cfg.Mod["bin"]); bin != "" {
++		defaults["bin"] = bin
++	}
+ }
+ 
+ var defaults = map[string]string{
+diff --git a/internal/mjpeg/mjpeg.go b/internal/mjpeg/mjpeg.go
+index 19ce5c0..1361727 100644
+--- a/internal/mjpeg/mjpeg.go
++++ b/internal/mjpeg/mjpeg.go
+@@ -14,6 +14,7 @@ import (
+ 	"github.com/AlexxIT/go2rtc/internal/api"
+ 	"github.com/AlexxIT/go2rtc/internal/api/ws"
+ 	"github.com/AlexxIT/go2rtc/internal/app"
++	"github.com/AlexxIT/go2rtc/internal/camdeck"
+ 	"github.com/AlexxIT/go2rtc/internal/ffmpeg"
+ 	"github.com/AlexxIT/go2rtc/internal/streams"
+ 	"github.com/AlexxIT/go2rtc/pkg/ascii"
+@@ -25,13 +26,11 @@ import (
+ 	"github.com/rs/zerolog"
+ )
+ 
++// Init registers only the still-snapshot endpoint. The upstream MJPEG/ASCII/Y4M
++// streams and the WebSocket handler are not part of the minimal player contract; the
++// snapshot endpoint requires a `snapshot` capability token (ADR-0004, VID-14).
+ func Init() {
+ 	api.HandleFunc("api/frame.jpeg", handlerKeyframe)
+-	api.HandleFunc("api/stream.mjpeg", handlerStream)
+-	api.HandleFunc("api/stream.ascii", handlerStream)
+-	api.HandleFunc("api/stream.y4m", apiStreamY4M)
+-
+-	ws.HandleFunc("mjpeg", handlerWS)
+ 
+ 	log = app.GetLogger("mjpeg")
+ }
+@@ -42,8 +41,18 @@ const keyframeTimeout = 15 * time.Second
+ 
+ // noinspection DuplicatedCode
+ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
++	if r.Method != http.MethodGet && r.Method != http.MethodHead {
++		w.Header().Set("Allow", "GET, HEAD")
++		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
++		return
++	}
++	// Snapshot is a distinct capability operation (never granted by a read token).
++	streamID, ok := camdeck.RequireCapability(w, r, camdeck.OpSnapshot)
++	if !ok {
++		return
++	}
+ 	query := r.URL.Query()
+-	stream, _ := streams.GetOrPatch(query)
++	stream := streams.Get(streamID)
+ 	if stream == nil {
+ 		http.Error(w, api.StreamNotFound, http.StatusNotFound)
+ 		return
+diff --git a/internal/mp4/mp4.go b/internal/mp4/mp4.go
+index bd5c00a..d7cfe47 100644
+--- a/internal/mp4/mp4.go
++++ b/internal/mp4/mp4.go
+@@ -8,20 +8,20 @@ import (
+ 	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/internal/api"
+-	"github.com/AlexxIT/go2rtc/internal/api/ws"
+ 	"github.com/AlexxIT/go2rtc/internal/app"
++	"github.com/AlexxIT/go2rtc/internal/camdeck"
+ 	"github.com/AlexxIT/go2rtc/internal/streams"
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+ 	"github.com/AlexxIT/go2rtc/pkg/mp4"
+ 	"github.com/rs/zerolog"
+ )
+ 
++// Init registers the only two fMP4 endpoints the player needs. The upstream WebSocket
++// MSE/MP4 handlers are not registered: the frozen player contract uses a preflighted
++// `GET /api/stream.mp4` with a `X-CamDeck-Capability` header (ADR-0004).
+ func Init() {
+ 	log = app.GetLogger("mp4")
+ 
+-	ws.HandleFunc("mse", handlerWSMSE)
+-	ws.HandleFunc("mp4", handlerWSMP4)
+-
+ 	api.HandleFunc("api/frame.mp4", handlerKeyframe)
+ 	api.HandleFunc("api/stream.mp4", handlerMP4)
+ }
+@@ -30,12 +30,29 @@ var log zerolog.Logger
+ 
+ const keyframeTimeout = 15 * time.Second
+ 
++func setNoStore(w http.ResponseWriter) {
++	header := w.Header()
++	header.Set("Cache-Control", "no-store")
++	header.Set("X-Content-Type-Options", "nosniff")
++}
++
+ // noinspection DuplicatedCode
+ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
++	if r.Method != http.MethodGet && r.Method != http.MethodHead {
++		w.Header().Set("Allow", "GET, HEAD")
++		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
++		return
++	}
++	// Snapshot is a separate, narrower capability than live playback.
++	if _, ok := camdeck.RequireCapability(w, r, camdeck.OpSnapshot); !ok {
++		return
++	}
++
+ 	// Chrome 105 does two requests: without Range and with `Range: bytes=0-`
+ 	ua := r.UserAgent()
+ 	if strings.Contains(ua, " Chrome/") {
+ 		if r.Header.Values("Range") == nil {
++			setNoStore(w)
+ 			w.Header().Set("Content-Type", "video/mp4")
+ 			w.WriteHeader(http.StatusOK)
+ 			return
+@@ -81,6 +98,7 @@ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
+ 
+ 	// Apple Safari won't show frame without length
+ 	header := w.Header()
++	setNoStore(w)
+ 	header.Set("Content-Length", strconv.Itoa(once.Len()))
+ 	header.Set("Content-Type", mp4.ContentType(cons.Codecs()))
+ 
+@@ -94,23 +112,23 @@ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ func handlerMP4(w http.ResponseWriter, r *http.Request) {
++	if r.Method != http.MethodGet && r.Method != http.MethodHead {
++		w.Header().Set("Allow", "GET, HEAD")
++		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
++		return
++	}
++	// One capability token, one stream, read-only (ADR-0004). The token is verified
++	// before the stream lookup so an unauthenticated request cannot probe stream ids.
++	streamID, ok := camdeck.RequireCapability(w, r, camdeck.OpRead)
++	if !ok {
++		return
++	}
++
+ 	log.Trace().Msgf("[mp4] %s %+v", r.Method, r.Header)
+ 
+ 	query := r.URL.Query()
+ 
+-	ua := r.UserAgent()
+-	if strings.Contains(ua, " Safari/") && !strings.Contains(ua, " Chrome/") && !query.Has("duration") {
+-		// auto redirect to HLS/fMP4 format, because Safari not support MP4 stream
+-		url := "stream.m3u8?" + r.URL.RawQuery
+-		if !query.Has("mp4") {
+-			url += "&mp4"
+-		}
+-
+-		http.Redirect(w, r, url, http.StatusMovedPermanently)
+-		return
+-	}
+-
+-	stream, _ := streams.GetOrPatch(query)
++	stream := streams.Get(streamID)
+ 	if stream == nil {
+ 		http.Error(w, api.StreamNotFound, http.StatusNotFound)
+ 		return
+@@ -140,6 +158,7 @@ func handlerMP4(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	header := w.Header()
++	setNoStore(w)
+ 	header.Set("Content-Type", mp4.ContentType(cons.Codecs()))
+ 
+ 	if filename := query.Get("filename"); filename != "" {
+diff --git a/internal/rtsp/rtsp.go b/internal/rtsp/rtsp.go
+index c77cb23..4eb3717 100644
+--- a/internal/rtsp/rtsp.go
++++ b/internal/rtsp/rtsp.go
+@@ -28,16 +28,18 @@ func Init() {
+ 		} `yaml:"rtsp"`
+ 	}
+ 
+-	// default config
+-	conf.Mod.Listen = ":8554"
++	// No default RTSP listener (C01 D13: the upstream default `:8554` was an
++	// unauthenticated network listener). The supervisor pins `rtsp.listen: ""` for the
++	// product; a loopback listener is still available for tests and must be requested
++	// explicitly. The config validator refuses a non-loopback address.
++	conf.Mod.Listen = ""
+ 	conf.Mod.DefaultQuery = "video&audio"
+ 
+ 	app.LoadConfig(&conf)
+-	app.Info["rtsp"] = conf.Mod
+ 
+ 	log = app.GetLogger("rtsp")
+ 
+-	// RTSP client support
++	// RTSP client support (product path: pull a camera over RTSP/TCP).
+ 	streams.HandleFunc("rtsp", rtspHandler)
+ 	streams.HandleFunc("rtsps", rtspHandler)
+ 	streams.HandleFunc("rtspx", rtspHandler)
+@@ -48,6 +50,12 @@ func Init() {
+ 		return
+ 	}
+ 
++	host, _, err := net.SplitHostPort(address)
++	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
++		log.Error().Str("addr", address).Msg("[rtsp] refusing non-loopback listener")
++		return
++	}
++
+ 	rtspListenMu.Lock()
+ 	rtspListenAddr = address
+ 	rtspPacketSize = conf.Mod.PacketSize
+@@ -94,8 +102,9 @@ func serveRTSP(ln net.Listener) {
+ 
+ 		c := rtsp.NewServer(conn)
+ 		c.PacketSize = rtspPacketSize
+-		// skip check auth for localhost
+-		if rtspUsername != "" && !conn.RemoteAddr().(*net.TCPAddr).IP.IsLoopback() {
++		// When credentials are configured they apply to every peer, including
++		// loopback: no anonymous RTSP consumer (C01 D13).
++		if rtspUsername != "" {
+ 			c.Auth(rtspUsername, rtspPassword)
+ 		}
+ 		go tcpHandler(c)
+diff --git a/internal/streams/api.go b/internal/streams/api.go
+deleted file mode 100644
+index fb621b3..0000000
+--- a/internal/streams/api.go
++++ /dev/null
+@@ -1,181 +0,0 @@
+-package streams
+-
+-import (
+-	"net/http"
+-
+-	"github.com/AlexxIT/go2rtc/internal/api"
+-	"github.com/AlexxIT/go2rtc/internal/app"
+-	"github.com/AlexxIT/go2rtc/pkg/core"
+-	"github.com/AlexxIT/go2rtc/pkg/creds"
+-	"github.com/AlexxIT/go2rtc/pkg/probe"
+-)
+-
+-func apiStreams(w http.ResponseWriter, r *http.Request) {
+-	w = creds.SecretResponse(w)
+-
+-	query := r.URL.Query()
+-	src := query.Get("src")
+-
+-	// without source - return all streams list
+-	if src == "" && r.Method != "POST" {
+-		api.ResponseJSON(w, Snapshot())
+-		return
+-	}
+-
+-	// Not sure about all this API. Should be rewrited...
+-	switch r.Method {
+-	case "GET":
+-		stream := Get(src)
+-		if stream == nil {
+-			http.Error(w, "", http.StatusNotFound)
+-			return
+-		}
+-
+-		cons := probe.Create("probe", query)
+-		if len(cons.Medias) != 0 {
+-			cons.WithRequest(r)
+-			if err := stream.AddConsumer(cons); err != nil {
+-				http.Error(w, err.Error(), http.StatusInternalServerError)
+-				return
+-			}
+-
+-			api.ResponsePrettyJSON(w, stream)
+-
+-			stream.RemoveConsumer(cons)
+-		} else {
+-			api.ResponsePrettyJSON(w, stream)
+-		}
+-
+-	case "PUT":
+-		name := query.Get("name")
+-		if name == "" {
+-			name = src
+-		}
+-
+-		if _, err := New(name, query["src"]...); err != nil {
+-			http.Error(w, err.Error(), http.StatusBadRequest)
+-			return
+-		}
+-
+-		if err := app.PatchConfig([]string{"streams", name}, query["src"]); err != nil {
+-			http.Error(w, err.Error(), http.StatusBadRequest)
+-		}
+-
+-	case "PATCH":
+-		name := query.Get("name")
+-		if name == "" {
+-			http.Error(w, "", http.StatusBadRequest)
+-			return
+-		}
+-
+-		// support {input} templates: https://github.com/AlexxIT/go2rtc#module-hass
+-		if _, err := Patch(name, src); err != nil {
+-			http.Error(w, err.Error(), http.StatusBadRequest)
+-		}
+-
+-	case "POST":
+-		// with dst - redirect source to dst
+-		if dst := query.Get("dst"); dst != "" {
+-			if stream := Get(dst); stream != nil {
+-				if err := Validate(src); err != nil {
+-					http.Error(w, err.Error(), http.StatusBadRequest)
+-				} else if err = stream.Play(src); err != nil {
+-					http.Error(w, err.Error(), http.StatusInternalServerError)
+-				} else {
+-					api.ResponseJSON(w, stream)
+-				}
+-			} else if stream = Get(src); stream != nil {
+-				if err := Validate(dst); err != nil {
+-					http.Error(w, err.Error(), http.StatusBadRequest)
+-				} else if err = stream.Publish(dst); err != nil {
+-					http.Error(w, err.Error(), http.StatusInternalServerError)
+-				}
+-			} else {
+-				http.Error(w, "", http.StatusNotFound)
+-			}
+-		} else {
+-			http.Error(w, "", http.StatusBadRequest)
+-		}
+-
+-	case "DELETE":
+-		Delete(src)
+-
+-		if err := app.PatchConfig([]string{"streams", src}, nil); err != nil {
+-			http.Error(w, err.Error(), http.StatusBadRequest)
+-		}
+-	}
+-}
+-
+-func apiStreamsDOT(w http.ResponseWriter, r *http.Request) {
+-	query := r.URL.Query()
+-
+-	dot := make([]byte, 0, 1024)
+-	dot = append(dot, "digraph {\n"...)
+-	if query.Has("src") {
+-		for _, name := range query["src"] {
+-			if stream := Get(name); stream != nil {
+-				dot = AppendDOT(dot, stream)
+-			}
+-		}
+-	} else {
+-		for _, stream := range Snapshot() {
+-			dot = AppendDOT(dot, stream)
+-		}
+-	}
+-	dot = append(dot, '}')
+-
+-	dot = []byte(creds.SecretString(string(dot)))
+-
+-	api.Response(w, dot, "text/vnd.graphviz")
+-}
+-
+-func apiPreload(w http.ResponseWriter, r *http.Request) {
+-	// GET - return all preloads
+-	if r.Method == "GET" {
+-		api.ResponseJSON(w, GetPreloads())
+-		return
+-	}
+-
+-	query := r.URL.Query()
+-	src := query.Get("src")
+-
+-	switch r.Method {
+-	case "PUT":
+-		// it's safe to delete from map while iterating
+-		for k := range query {
+-			switch k {
+-			case core.KindVideo, core.KindAudio, "microphone":
+-			default:
+-				delete(query, k)
+-			}
+-		}
+-
+-		rawQuery := query.Encode()
+-
+-		if err := AddPreload(src, rawQuery); err != nil {
+-			http.Error(w, err.Error(), http.StatusInternalServerError)
+-			return
+-		}
+-
+-		if err := app.PatchConfig([]string{"preload", src}, rawQuery); err != nil {
+-			http.Error(w, err.Error(), http.StatusInternalServerError)
+-		}
+-
+-	case "DELETE":
+-		if err := DelPreload(src); err != nil {
+-			http.Error(w, err.Error(), http.StatusInternalServerError)
+-			return
+-		}
+-
+-		if err := app.PatchConfig([]string{"preload", src}, nil); err != nil {
+-			http.Error(w, err.Error(), http.StatusInternalServerError)
+-		}
+-
+-	default:
+-		http.Error(w, "", http.StatusMethodNotAllowed)
+-	}
+-}
+-
+-func apiSchemes(w http.ResponseWriter, r *http.Request) {
+-	api.ResponseJSON(w, SupportedSchemes())
+-}
+diff --git a/internal/streams/api_race_test.go b/internal/streams/api_race_test.go
+deleted file mode 100644
+index 0ff8340..0000000
+--- a/internal/streams/api_race_test.go
++++ /dev/null
+@@ -1,90 +0,0 @@
+-package streams
+-
+-import (
+-	"encoding/json"
+-	"fmt"
+-	"net/http/httptest"
+-	"os"
+-	"path/filepath"
+-	"sync"
+-	"testing"
+-
+-	"github.com/AlexxIT/go2rtc/internal/app"
+-	"github.com/AlexxIT/go2rtc/pkg/core"
+-)
+-
+-func TestAPIStreamsConcurrentMutationsNoRace(t *testing.T) {
+-	HandleFunc("mockrace", func(url string) (core.Producer, error) {
+-		return nil, nil
+-	})
+-	var wg sync.WaitGroup
+-	for g := 0; g < 8; g++ {
+-		wg.Add(1)
+-		go func(id int) {
+-			defer wg.Done()
+-			for i := 0; i < 40; i++ {
+-				name := fmt.Sprintf("cam_%d_%d", id, i%5)
+-				reqPatch := httptest.NewRequest("PATCH", "/api/streams?name="+name+"&src=mockrace://host", nil)
+-				apiStreams(httptest.NewRecorder(), reqPatch)
+-
+-				reqList := httptest.NewRequest("GET", "/api/streams", nil)
+-				apiStreams(httptest.NewRecorder(), reqList)
+-
+-				reqGet := httptest.NewRequest("GET", "/api/streams?src="+name, nil)
+-				apiStreams(httptest.NewRecorder(), reqGet)
+-
+-				reqDel := httptest.NewRequest("DELETE", "/api/streams?src="+name, nil)
+-				apiStreams(httptest.NewRecorder(), reqDel)
+-			}
+-		}(g)
+-	}
+-	wg.Wait()
+-}
+-
+-type mockConnectedProducer struct {
+-	core.Connection
+-}
+-
+-func (*mockConnectedProducer) Start() error { return nil }
+-
+-func TestProducerMarshalJSONPreservesURLWhileConnected(t *testing.T) {
+-	p := &Producer{
+-		url:  "xiaomi://12345:cn@192.168.1.50?did=999&subtype=4",
+-		conn: &mockConnectedProducer{Connection: core.Connection{ID: 7, FormatName: "xiaomi/miss"}},
+-	}
+-	raw, err := json.Marshal(p)
+-	if err != nil {
+-		t.Fatalf("marshal failed: %v", err)
+-	}
+-	var out map[string]any
+-	if err := json.Unmarshal(raw, &out); err != nil {
+-		t.Fatalf("unmarshal failed: %v", err)
+-	}
+-	if got := out["url"]; got != p.url {
+-		t.Fatalf("connected producer url=%v, want %q", got, p.url)
+-	}
+-	if got := out["format_name"]; got != "xiaomi/miss" {
+-		t.Fatalf("connected producer format_name=%v, want xiaomi/miss", got)
+-	}
+-}
+-
+-func TestWriteConfigFile0600TightensExisting0644(t *testing.T) {
+-	dir := t.TempDir()
+-	path := filepath.Join(dir, "go2rtc.yaml")
+-	if err := os.WriteFile(path, []byte("old: 1\n"), 0644); err != nil {
+-		t.Fatalf("seed write failed: %v", err)
+-	}
+-	if err := os.Chmod(path, 0644); err != nil {
+-		t.Fatalf("chmod failed: %v", err)
+-	}
+-	if err := app.WriteConfigFile0600(path, []byte("xiaomi:\n  '1': 'secret'\n")); err != nil {
+-		t.Fatalf("WriteConfigFile0600 failed: %v", err)
+-	}
+-	st, err := os.Stat(path)
+-	if err != nil {
+-		t.Fatalf("stat failed: %v", err)
+-	}
+-	if perm := st.Mode().Perm(); perm != 0600 {
+-		t.Fatalf("file mode = %04o, want 0600", perm)
+-	}
+-}
+diff --git a/internal/streams/api_test.go b/internal/streams/api_test.go
+deleted file mode 100644
+index 2cb93d2..0000000
+--- a/internal/streams/api_test.go
++++ /dev/null
+@@ -1,66 +0,0 @@
+-package streams
+-
+-import (
+-	"encoding/json"
+-	"net/http"
+-	"net/http/httptest"
+-	"testing"
+-
+-	"github.com/AlexxIT/go2rtc/pkg/core"
+-	"github.com/stretchr/testify/require"
+-)
+-
+-func TestApiSchemes(t *testing.T) {
+-	// Setup: Register some test handlers and redirects
+-	HandleFunc("rtsp", func(url string) (core.Producer, error) { return nil, nil })
+-	HandleFunc("rtmp", func(url string) (core.Producer, error) { return nil, nil })
+-	RedirectFunc("http", func(url string) (string, error) { return "", nil })
+-
+-	t.Run("GET request returns schemes", func(t *testing.T) {
+-		req := httptest.NewRequest("GET", "/api/schemes", nil)
+-		w := httptest.NewRecorder()
+-
+-		apiSchemes(w, req)
+-
+-		require.Equal(t, http.StatusOK, w.Code)
+-		require.Equal(t, "application/json", w.Header().Get("Content-Type"))
+-
+-		var schemes []string
+-		err := json.Unmarshal(w.Body.Bytes(), &schemes)
+-		require.NoError(t, err)
+-		require.NotEmpty(t, schemes)
+-
+-		// Check that our test schemes are in the response
+-		require.Contains(t, schemes, "rtsp")
+-		require.Contains(t, schemes, "rtmp")
+-		require.Contains(t, schemes, "http")
+-	})
+-}
+-
+-func TestApiSchemesNoDuplicates(t *testing.T) {
+-	// Setup: Register a scheme in both handlers and redirects
+-	HandleFunc("duplicate", func(url string) (core.Producer, error) { return nil, nil })
+-	RedirectFunc("duplicate", func(url string) (string, error) { return "", nil })
+-
+-	req := httptest.NewRequest("GET", "/api/schemes", nil)
+-	w := httptest.NewRecorder()
+-
+-	apiSchemes(w, req)
+-
+-	require.Equal(t, http.StatusOK, w.Code)
+-
+-	var schemes []string
+-	err := json.Unmarshal(w.Body.Bytes(), &schemes)
+-	require.NoError(t, err)
+-
+-	// Count occurrences of "duplicate"
+-	count := 0
+-	for _, scheme := range schemes {
+-		if scheme == "duplicate" {
+-			count++
+-		}
+-	}
+-
+-	// Should only appear once
+-	require.Equal(t, 1, count, "scheme 'duplicate' should appear exactly once")
+-}
+diff --git a/internal/streams/dot.go b/internal/streams/dot.go
+deleted file mode 100644
+index d6d1682..0000000
+--- a/internal/streams/dot.go
++++ /dev/null
+@@ -1,176 +0,0 @@
+-package streams
+-
+-import (
+-	"encoding/json"
+-	"fmt"
+-	"strings"
+-)
+-
+-func AppendDOT(dot []byte, stream *Stream) []byte {
+-	for _, prod := range stream.producers {
+-		if prod.conn == nil {
+-			continue
+-		}
+-		c, err := marshalConn(prod.conn)
+-		if err != nil {
+-			continue
+-		}
+-		dot = c.appendDOT(dot, "producer")
+-	}
+-	for _, cons := range stream.consumers {
+-		c, err := marshalConn(cons)
+-		if err != nil {
+-			continue
+-		}
+-		dot = c.appendDOT(dot, "consumer")
+-	}
+-	return dot
+-}
+-
+-func marshalConn(v any) (*conn, error) {
+-	b, err := json.Marshal(v)
+-	if err != nil {
+-		return nil, err
+-	}
+-	var c conn
+-	if err = json.Unmarshal(b, &c); err != nil {
+-		return nil, err
+-	}
+-	return &c, nil
+-}
+-
+-const bytesK = "KMGTP"
+-
+-func humanBytes(i int) string {
+-	if i < 1000 {
+-		return fmt.Sprintf("%d B", i)
+-	}
+-
+-	f := float64(i) / 1000
+-	var n uint8
+-	for f >= 1000 && n < 5 {
+-		f /= 1000
+-		n++
+-	}
+-	return fmt.Sprintf("%.2f %cB", f, bytesK[n])
+-}
+-
+-type node struct {
+-	ID     uint32         `json:"id"`
+-	Codec  map[string]any `json:"codec"`
+-	Parent uint32         `json:"parent"`
+-	Childs []uint32       `json:"childs"`
+-	Bytes  int            `json:"bytes"`
+-	//Packets uint32         `json:"packets"`
+-	//Drops   uint32         `json:"drops"`
+-}
+-
+-var codecKeys = []string{"codec_name", "sample_rate", "channels", "profile", "level"}
+-
+-func (n *node) name() string {
+-	if name, ok := n.Codec["codec_name"].(string); ok {
+-		return name
+-	}
+-	return "unknown"
+-}
+-
+-func (n *node) codec() []byte {
+-	b := make([]byte, 0, 128)
+-	for _, k := range codecKeys {
+-		if v := n.Codec[k]; v != nil {
+-			b = fmt.Appendf(b, "%s=%v\n", k, v)
+-		}
+-	}
+-	if l := len(b); l > 0 {
+-		return b[:l-1]
+-	}
+-	return b
+-}
+-
+-func (n *node) appendDOT(dot []byte, group string) []byte {
+-	dot = fmt.Appendf(dot, "%d [group=%s, label=%q, title=%q];\n", n.ID, group, n.name(), n.codec())
+-	//for _, sink := range n.Childs {
+-	//	dot = fmt.Appendf(dot, "%d -> %d;\n", n.ID, sink)
+-	//}
+-	return dot
+-}
+-
+-type conn struct {
+-	ID         uint32 `json:"id"`
+-	FormatName string `json:"format_name"`
+-	Protocol   string `json:"protocol"`
+-	RemoteAddr string `json:"remote_addr"`
+-	Source     string `json:"source"`
+-	URL        string `json:"url"`
+-	UserAgent  string `json:"user_agent"`
+-	Receivers  []node `json:"receivers"`
+-	Senders    []node `json:"senders"`
+-	BytesRecv  int    `json:"bytes_recv"`
+-	BytesSend  int    `json:"bytes_send"`
+-}
+-
+-func (c *conn) appendDOT(dot []byte, group string) []byte {
+-	host := c.host()
+-	dot = fmt.Appendf(dot, "%q [group=host];\n", host)
+-	dot = fmt.Appendf(dot, "%d [group=%s, label=%q, title=%q];\n", c.ID, group, c.FormatName, c.label())
+-	if group == "producer" {
+-		dot = fmt.Appendf(dot, "%q -> %d [label=%q];\n", host, c.ID, humanBytes(c.BytesRecv))
+-	} else {
+-		dot = fmt.Appendf(dot, "%d -> %q [label=%q];\n", c.ID, host, humanBytes(c.BytesSend))
+-	}
+-
+-	for _, recv := range c.Receivers {
+-		dot = fmt.Appendf(dot, "%d -> %d [label=%q];\n", c.ID, recv.ID, humanBytes(recv.Bytes))
+-		dot = recv.appendDOT(dot, "node")
+-	}
+-	for _, send := range c.Senders {
+-		dot = fmt.Appendf(dot, "%d -> %d [label=%q];\n", send.Parent, c.ID, humanBytes(send.Bytes))
+-		//dot = fmt.Appendf(dot, "%d -> %d [label=%q];\n", send.ID, c.ID, humanBytes(send.Bytes))
+-		//dot = send.appendDOT(dot, "node")
+-	}
+-	return dot
+-}
+-
+-func (c *conn) host() (s string) {
+-	if c.Protocol == "pipe" {
+-		return "127.0.0.1"
+-	}
+-
+-	if s = c.RemoteAddr; s == "" {
+-		return "unknown"
+-	}
+-
+-	if i := strings.Index(s, "forwarded"); i > 0 {
+-		s = s[i+10:]
+-	}
+-
+-	if s[0] == '[' {
+-		if i := strings.Index(s, "]"); i > 0 {
+-			return s[1:i]
+-		}
+-	}
+-
+-	if i := strings.IndexAny(s, " ,:"); i > 0 {
+-		return s[:i]
+-	}
+-	return
+-}
+-
+-func (c *conn) label() string {
+-	var sb strings.Builder
+-	sb.WriteString("format_name=" + c.FormatName)
+-	if c.Protocol != "" {
+-		sb.WriteString("\nprotocol=" + c.Protocol)
+-	}
+-	if c.Source != "" {
+-		sb.WriteString("\nsource=" + c.Source)
+-	}
+-	if c.URL != "" {
+-		sb.WriteString("\nurl=" + c.URL)
+-	}
+-	if c.UserAgent != "" {
+-		sb.WriteString("\nuser_agent=" + c.UserAgent)
+-	}
+-	// escape quotes https://github.com/AlexxIT/go2rtc/issues/1603
+-	return strings.ReplaceAll(sb.String(), `"`, `'`)
+-}
+diff --git a/internal/streams/dot_test.go b/internal/streams/dot_test.go
+deleted file mode 100644
+index e49e6c1..0000000
+--- a/internal/streams/dot_test.go
++++ /dev/null
+@@ -1,34 +0,0 @@
+-package streams
+-
+-import (
+-	"testing"
+-
+-	"github.com/stretchr/testify/require"
+-)
+-
+-func TestAppendDOTQuotesHost(t *testing.T) {
+-	tests := []struct {
+-		name string
+-		conn conn
+-		host string
+-	}{
+-		{"ipv4", conn{ID: 1, Protocol: "rtsp", RemoteAddr: "192.168.1.50:554"}, `"192.168.1.50"`},
+-		{"ipv6", conn{ID: 1, Protocol: "rtsp", RemoteAddr: "[fe80::1]:554"}, `"fe80::1"`},
+-		{"hostname", conn{ID: 1, Protocol: "rtsp", RemoteAddr: "cam.example.com:554"}, `"cam.example.com"`},
+-		{"pipe", conn{ID: 1, Protocol: "pipe"}, `"127.0.0.1"`},
+-		{"unknown", conn{ID: 1, Protocol: "rtsp"}, `"unknown"`},
+-	}
+-
+-	for _, tt := range tests {
+-		t.Run(tt.name, func(t *testing.T) {
+-			c := tt.conn
+-
+-			dot := string(c.appendDOT(nil, "producer"))
+-			require.Contains(t, dot, tt.host+" [group=host];\n")
+-			require.Contains(t, dot, tt.host+" -> 1 [label=")
+-
+-			dot = string(c.appendDOT(nil, "consumer"))
+-			require.Contains(t, dot, "1 -> "+tt.host+" [label=")
+-		})
+-	}
+-}
+diff --git a/internal/streams/preload.go b/internal/streams/preload.go
+deleted file mode 100644
+index ac4403d..0000000
+--- a/internal/streams/preload.go
++++ /dev/null
+@@ -1,69 +0,0 @@
+-package streams
+-
+-import (
+-	"fmt"
+-	"maps"
+-	"net/url"
+-	"sync"
+-
+-	"github.com/AlexxIT/go2rtc/pkg/probe"
+-)
+-
+-type Preload struct {
+-	stream *Stream      // Don't include the stream in JSON to avoid leaking secrets.
+-	Cons   *probe.Probe `json:"consumer"`
+-	Query  string       `json:"query"`
+-}
+-
+-var preloads = map[string]*Preload{}
+-var preloadsMu sync.Mutex
+-
+-func AddPreload(name, rawQuery string) error {
+-	if rawQuery == "" {
+-		rawQuery = "video&audio"
+-	}
+-
+-	query, err := url.ParseQuery(rawQuery)
+-	if err != nil {
+-		return err
+-	}
+-
+-	preloadsMu.Lock()
+-	defer preloadsMu.Unlock()
+-
+-	if p := preloads[name]; p != nil {
+-		p.stream.RemoveConsumer(p.Cons)
+-	}
+-
+-	stream := Get(name)
+-	if stream == nil {
+-		return fmt.Errorf("streams: stream not found: %s", name)
+-	}
+-	cons := probe.Create("preload", query)
+-
+-	if err = stream.AddConsumer(cons); err != nil {
+-		return err
+-	}
+-
+-	preloads[name] = &Preload{stream: stream, Cons: cons, Query: rawQuery}
+-	return nil
+-}
+-
+-func DelPreload(name string) error {
+-	preloadsMu.Lock()
+-	defer preloadsMu.Unlock()
+-
+-	if p := preloads[name]; p != nil {
+-		p.stream.RemoveConsumer(p.Cons)
+-		delete(preloads, name)
+-		return nil
+-	}
+-
+-	return fmt.Errorf("streams: preload not found: %s", name)
+-}
+-
+-func GetPreloads() map[string]*Preload {
+-	preloadsMu.Lock()
+-	defer preloadsMu.Unlock()
+-	return maps.Clone(preloads)
+-}
+diff --git a/internal/streams/stream_test.go b/internal/streams/stream_test.go
+index ae5c035..48f0e52 100644
+--- a/internal/streams/stream_test.go
++++ b/internal/streams/stream_test.go
+@@ -1,6 +1,7 @@
+ package streams
+ 
+ import (
++	"encoding/json"
+ 	"net/url"
+ 	"testing"
+ 
+@@ -8,40 +9,60 @@ import (
+ 	"github.com/stretchr/testify/require"
+ )
+ 
+-func TestRecursion(t *testing.T) {
++// The minimal engine never creates a stream from a request. Only registered stream ids
++// resolve; an arbitrary URL (the C01 D2 surface) is refused.
++func TestGetOrPatchOnlyResolvesRegisteredStreams(t *testing.T) {
+ 	streams = map[string]*Stream{}
+-	HandleFunc("rtsp", func(url string) (core.Producer, error) { return nil, nil }) // bypass HasProducer
++	HandleFunc("rtsp", func(url string) (core.Producer, error) { return nil, nil })
+ 
+-	// create stream with some source
+-	stream1, err := New("from_yaml", "rtsp://example.com/does_not_matter")
++	registered, err := New("front_door", "rtsp://127.0.0.1:8554/cam")
+ 	require.NoError(t, err)
+-	require.Len(t, streams, 1)
+ 
+-	// ask another unnamed stream that links go2rtc
+-	query, err := url.ParseQuery("src=rtsp://localhost:8554/from_yaml?video")
++	query, err := url.ParseQuery("src=front_door")
+ 	require.NoError(t, err)
+-	stream2, err := GetOrPatch(query)
++	got, err := GetOrPatch(query)
+ 	require.NoError(t, err)
++	require.Same(t, registered, got)
+ 
+-	// check stream is same
+-	require.Equal(t, stream1, stream2)
+-	// check stream urls is same
+-	require.Equal(t, stream1.producers[0].url, stream2.producers[0].url)
+-	require.Len(t, streams, 2)
++	arbitrary, err := url.ParseQuery("src=rtsp://127.0.0.1:8554/cam")
++	require.NoError(t, err)
++	_, err = GetOrPatch(arbitrary)
++	require.Error(t, err, "an unregistered URL must never be registered")
++	require.Len(t, streams, 1)
+ }
+ 
+-func TestTempate(t *testing.T) {
++// Runtime patching of a stream source would be the D1/D3 arbitrary-URL surface; the
++// minimal engine has no such operation.
++func TestPatchAndDeleteAreNotDynamicSurface(t *testing.T) {
+ 	streams = map[string]*Stream{}
+-	HandleFunc("rtsp", func(url string) (core.Producer, error) { return nil, nil })   // bypass HasProducer
+-	HandleFunc("ffmpeg", func(url string) (core.Producer, error) { return nil, nil }) // bypass HasProducer
++	_, err := Patch("new_camera", "exec:cmd.exe /c calc")
++	require.Error(t, err)
++	require.Empty(t, streams)
++}
+ 
+-	// config from yaml
+-	stream1, err := New("camera.from_hass", "ffmpeg:{input}#video=copy")
+-	require.NoError(t, err)
+-	// request from hass
+-	stream2, err := Patch("camera.from_hass", "rtsp://example.com")
+-	require.NoError(t, err)
++func TestProducerMarshalJSONPreservesURLWhileConnected(t *testing.T) {
++	p := &Producer{
++		url:  "xiaomi://12345:cn@192.168.1.50?did=999&subtype=4",
++		conn: &mockConnectedProducer{Connection: core.Connection{ID: 7, FormatName: "xiaomi/miss"}},
++	}
++	raw, err := json.Marshal(p)
++	if err != nil {
++		t.Fatalf("marshal failed: %v", err)
++	}
++	var out map[string]any
++	if err := json.Unmarshal(raw, &out); err != nil {
++		t.Fatalf("unmarshal failed: %v", err)
++	}
++	if got := out["url"]; got != p.url {
++		t.Fatalf("connected producer url=%v, want %q", got, p.url)
++	}
++	if got := out["format_name"]; got != "xiaomi/miss" {
++		t.Fatalf("connected producer format_name=%v, want xiaomi/miss", got)
++	}
++}
+ 
+-	require.Equal(t, stream1, stream2)
+-	require.Equal(t, "ffmpeg:rtsp://example.com#video=copy", stream1.producers[0].url)
++type mockConnectedProducer struct {
++	core.Connection
+ }
++
++func (*mockConnectedProducer) Start() error { return nil }
+diff --git a/internal/streams/streams.go b/internal/streams/streams.go
+index 654234b..08acfa6 100644
+--- a/internal/streams/streams.go
++++ b/internal/streams/streams.go
+@@ -4,18 +4,14 @@ import (
+ 	"errors"
+ 	"net/url"
+ 	"sync"
+-	"time"
+ 
+-	"github.com/AlexxIT/go2rtc/internal/api"
+ 	"github.com/AlexxIT/go2rtc/internal/app"
+ 	"github.com/rs/zerolog"
+ )
+ 
+ func Init() {
+ 	var cfg struct {
+-		Streams map[string]any    `yaml:"streams"`
+-		Publish map[string]any    `yaml:"publish"`
+-		Preload map[string]string `yaml:"preload"`
++		Streams map[string]any `yaml:"streams"`
+ 	}
+ 
+ 	app.LoadConfig(&cfg)
+@@ -26,28 +22,10 @@ func Init() {
+ 		streams[name] = NewStream(item)
+ 	}
+ 
+-	api.HandleFunc("api/streams", apiStreams)
+-	api.HandleFunc("api/streams.dot", apiStreamsDOT)
+-	api.HandleFunc("api/preload", apiPreload)
+-	api.HandleFunc("api/schemes", apiSchemes)
+-
+-	if cfg.Publish == nil && cfg.Preload == nil {
+-		return
+-	}
+-
+-	time.AfterFunc(time.Second, func() {
+-		// range for nil map is OK
+-		for name, dst := range cfg.Publish {
+-			if stream := Get(name); stream != nil {
+-				Publish(stream, dst)
+-			}
+-		}
+-		for name, rawQuery := range cfg.Preload {
+-			if err := AddPreload(name, rawQuery); err != nil {
+-				log.Error().Err(err).Caller().Send()
+-			}
+-		}
+-	})
++	// C10: the upstream config/CRUD routes (api/streams GET+PUT+PATCH+DELETE,
++	// api/streams.dot, api/preload, api/schemes) are removed. The stream registry is
++	// immutable at runtime: it is created from the in-memory supervisor config and can
++	// only be read. Dynamic stream registration was an arbitrary-URL surface (C01 D1/D2).
+ }
+ 
+ func New(name string, sources ...string) (*Stream, error) {
+@@ -70,70 +48,42 @@ func New(name string, sources ...string) (*Stream, error) {
+ 	return stream, nil
+ }
+ 
++// Patch is retained for compile compatibility with packages that are not part of the
++// minimal build. Runtime patching of a stream source is disabled: it is the D1/D2
++// arbitrary-URL surface.
+ func Patch(name string, source string) (*Stream, error) {
+-	streamsMu.Lock()
+-	defer streamsMu.Unlock()
+-
+-	// check if source links to some stream name from go2rtc
+-	if u, err := url.Parse(source); err == nil && u.Scheme == "rtsp" && len(u.Path) > 1 {
+-		rtspName := u.Path[1:]
+-		if stream, ok := streams[rtspName]; ok {
+-			if streams[name] != stream {
+-				// link (alias) streams[name] to streams[rtspName]
+-				streams[name] = stream
+-			}
+-			return stream, nil
+-		}
+-	}
+-
+-	if stream, ok := streams[source]; ok {
+-		if name != source {
+-			// link (alias) streams[name] to streams[source]
+-			streams[name] = stream
+-		}
+-		return stream, nil
+-	}
+-
+-	// check if src has supported scheme
+-	if !HasProducer(source) {
+-		return nil, errors.New("streams: source not supported")
+-	}
+-
+-	if err := Validate(source); err != nil {
+-		return nil, err
+-	}
+-
+-	// check an existing stream with this name
+-	if stream, ok := streams[name]; ok {
+-		stream.SetSource(source)
+-		return stream, nil
+-	}
+-
+-	// create new stream with this name
+-	stream := NewStream(source)
+-	streams[name] = stream
+-	return stream, nil
++	return nil, errors.New("streams: dynamic source patching is disabled")
+ }
+ 
++// GetOrPatch only resolves an already registered stream id. It never creates a stream
++// from a caller-supplied URL, so `?src=rtsp://attacker/...` or `?src=exec:...` cannot
++// add a producer (C01 D2/D3). Callers must reject the nil stream with a 404.
+ func GetOrPatch(query url.Values) (*Stream, error) {
+-	// check if src param exists
+ 	source := query.Get("src")
+ 	if source == "" {
+ 		return nil, errors.New("streams: source empty")
+ 	}
+ 
+-	// check if src is stream name
+ 	if stream := Get(source); stream != nil {
+ 		return stream, nil
+ 	}
+ 
+-	// check if name param provided
+-	if name := query.Get("name"); name != "" {
+-		return Patch(name, source)
+-	}
++	return nil, errors.New("streams: stream is not registered")
++}
+ 
+-	// return new stream with src as name
+-	return Patch(source, source)
++// Source returns the first configured source URL of a registered stream. It is used by
++// the Xiaomi playback endpoints to resolve the camera from a trusted stream id instead
++// of accepting a client-supplied URL (C01 D3).
++func Source(name string) (string, bool) {
++	stream := Get(name)
++	if stream == nil {
++		return "", false
++	}
++	sources := stream.Sources()
++	if len(sources) == 0 || sources[0] == "" {
++		return "", false
++	}
++	return sources[0], true
+ }
+ 
+ var log zerolog.Logger
+diff --git a/internal/webrtc/server.go b/internal/webrtc/server.go
+index 48bd538..cf60b02 100644
+--- a/internal/webrtc/server.go
++++ b/internal/webrtc/server.go
+@@ -5,57 +5,34 @@ import (
+ 	"encoding/json"
+ 	"io"
+ 	"net/http"
+-	"strconv"
+ 	"strings"
+-	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/internal/api"
++	"github.com/AlexxIT/go2rtc/internal/camdeck"
+ 	"github.com/AlexxIT/go2rtc/internal/streams"
+-	"github.com/AlexxIT/go2rtc/pkg/core"
+-	"github.com/AlexxIT/go2rtc/pkg/webrtc"
+ 	pion "github.com/pion/webrtc/v4"
+ )
+ 
+ const MimeSDP = "application/sdp"
+ 
+-var sessions = map[string]*webrtc.Conn{}
+-
++// syncHandler serves WebRTC egress only: `POST /api/webrtc?src=<stream>` with a
++// `read` capability token. The upstream WHIP ingest (`dst=`), the PATCH/DELETE session
++// lifecycle and the unauthenticated OPTIONS branch are removed; the exact-origin CORS
++// middleware answers preflights before this handler (ADR-0004).
+ func syncHandler(w http.ResponseWriter, r *http.Request) {
+-	switch r.Method {
+-	case "POST":
+-		query := r.URL.Query()
+-		if query.Get("src") != "" {
+-			// WHEP or JSON SDP or raw SDP exchange
+-			outputWebRTC(w, r)
+-		} else if query.Get("dst") != "" {
+-			// WHIP SDP exchange
+-			inputWebRTC(w, r)
+-		} else {
+-			http.Error(w, "", http.StatusBadRequest)
+-		}
+-
+-	case "PATCH":
+-		// TODO: WHEP/WHIP
+-		http.Error(w, "", http.StatusMethodNotAllowed)
+-
+-	case "DELETE":
+-		if id := r.URL.Query().Get("id"); id != "" {
+-			if conn, ok := sessions[id]; ok {
+-				delete(sessions, id)
+-				_ = conn.Close()
+-			} else {
+-				http.Error(w, "", http.StatusNotFound)
+-			}
+-		} else {
+-			http.Error(w, "", http.StatusBadRequest)
+-		}
+-
+-	case "OPTIONS":
+-		w.WriteHeader(http.StatusNoContent)
+-
+-	default:
+-		http.Error(w, "", http.StatusMethodNotAllowed)
++	if r.Method != http.MethodPost {
++		w.Header().Set("Allow", "POST")
++		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
++		return
++	}
++	if r.URL.Query().Get("src") == "" {
++		http.Error(w, "", http.StatusBadRequest)
++		return
+ 	}
++	if _, ok := camdeck.RequireCapability(w, r, camdeck.OpRead); !ok {
++		return
++	}
++	outputWebRTC(w, r)
+ }
+ 
+ // outputWebRTC support API depending on Content-Type:
+@@ -163,73 +140,3 @@ func outputWebRTC(w http.ResponseWriter, r *http.Request) {
+ 	}
+ }
+ 
+-func inputWebRTC(w http.ResponseWriter, r *http.Request) {
+-	dst := r.URL.Query().Get("dst")
+-	stream := streams.Get(dst)
+-	if stream == nil {
+-		http.Error(w, api.StreamNotFound, http.StatusNotFound)
+-		return
+-	}
+-
+-	// 1. Get offer
+-	offer, err := io.ReadAll(r.Body)
+-	if err != nil {
+-		log.Error().Err(err).Caller().Send()
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
+-		return
+-	}
+-
+-	log.Trace().Msgf("[webrtc] WHIP offer\n%s", offer)
+-
+-	pc, err := PeerConnection(false)
+-	if err != nil {
+-		log.Error().Err(err).Caller().Send()
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
+-		return
+-	}
+-
+-	// create new webrtc instance
+-	prod := webrtc.NewConn(pc)
+-	prod.Mode = core.ModePassiveProducer
+-	prod.Protocol = "http"
+-	prod.UserAgent = r.UserAgent()
+-
+-	if err = prod.SetOffer(string(offer)); err != nil {
+-		log.Warn().Err(err).Caller().Send()
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
+-		return
+-	}
+-
+-	answer, err := prod.GetCompleteAnswer(GetCandidates(), FilterCandidate)
+-	if err != nil {
+-		log.Warn().Err(err).Caller().Send()
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
+-		return
+-	}
+-
+-	log.Trace().Msgf("[webrtc] WHIP answer\n%s", answer)
+-
+-	id := strconv.FormatInt(time.Now().UnixNano(), 36)
+-	sessions[id] = prod
+-
+-	prod.Listen(func(msg any) {
+-		switch msg := msg.(type) {
+-		case pion.PeerConnectionState:
+-			if msg == pion.PeerConnectionStateClosed {
+-				stream.RemoveProducer(prod)
+-				delete(sessions, id)
+-			}
+-		}
+-	})
+-
+-	stream.AddProducer(prod)
+-
+-	w.Header().Set("Content-Type", MimeSDP)
+-	w.Header().Set("Location", "webrtc?id="+id)
+-	w.WriteHeader(http.StatusCreated)
+-
+-	if _, err = w.Write([]byte(answer)); err != nil {
+-		log.Warn().Err(err).Caller().Send()
+-		return
+-	}
+-}
+diff --git a/internal/webrtc/webrtc.go b/internal/webrtc/webrtc.go
+index 90d4f79..e6068c5 100644
+--- a/internal/webrtc/webrtc.go
++++ b/internal/webrtc/webrtc.go
+@@ -25,16 +25,20 @@ func Init() {
+ 		} `yaml:"webrtc"`
+ 	}
+ 
+-	cfg.Mod.Listen = ":8555"
+-	cfg.Mod.IceServers = []pion.ICEServer{
+-		{URLs: []string{"stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"}},
+-	}
++	cfg.Mod.Listen = ""
++	// No default ICE servers: external STUN/TURN is forbidden (C04/ADR-0004). The
++	// config validator also refuses a config that mentions stun:/turn:/ice_servers.
++	cfg.Mod.IceServers = nil
+ 
+ 	app.LoadConfig(&cfg)
+ 
+ 	log = app.GetLogger("webrtc")
+ 
+ 	filters = cfg.Mod.Filters
++	// The engine is loopback-only: always include the loopback candidate. Without this
++	// pion would either gather LAN/IPv6-link-local host candidates or (with a loopback
++	// mux) omit the only candidate the player can use (C04/ADR-0004).
++	filters.Loopback = true
+ 
+ 	if log.Debug().Enabled() {
+ 		itfs, _ := net.Interfaces()
+@@ -47,16 +51,16 @@ func Init() {
+ 	address, network, _ := strings.Cut(cfg.Mod.Listen, "/")
+ 	for _, candidate := range cfg.Mod.Candidates {
+ 		AddCandidate(network, candidate)
++	}
+ 
+-		if strings.HasPrefix(candidate, "stun:") && stuns == nil {
+-			for _, ice := range cfg.Mod.IceServers {
+-				for _, url := range ice.URLs {
+-					if strings.HasPrefix(url, "stun:") {
+-						stuns = append(stuns, url[5:])
+-					}
+-				}
+-			}
+-		}
++	if address == "" {
++		// No configured listener. Bind an ephemeral loopback UDP mux instead of letting
++		// pion gather host candidates on every interface: without a mux the SDP would
++		// leak LAN/IPv6 link-local addresses and ICE would open sockets bound to them
++		// (measured by the C10 media matrix; C02 only saw this because its test config
++		// used a loopback webrtc listener). The engine must never expose a non-loopback
++		// ICE endpoint (C04/ADR-0004, C01 D10/D13).
++		network, address = "udp", "127.0.0.1:0"
+ 	}
+ 
+ 	webrtc.OnNewListener = func(ln any) {
+@@ -77,37 +81,20 @@ func Init() {
+ 		return
+ 	}
+ 
+-	// use same API for WebRTC server and client if no address
+-	clientAPI = serverAPI
+-
+-	if address != "" {
+-		clientAPI, _ = webrtc.NewAPI()
+-	}
+-
+ 	pionConf := pion.Configuration{
+ 		ICEServers:   cfg.Mod.IceServers,
+ 		SDPSemantics: pion.SDPSemanticsUnifiedPlanWithFallback,
+ 	}
+ 
+ 	PeerConnection = func(active bool) (*pion.PeerConnection, error) {
+-		// active - client, passive - server
+-		if active {
+-			return clientAPI.NewPeerConnection(pionConf)
+-		} else {
+-			return serverAPI.NewPeerConnection(pionConf)
+-		}
++		// The minimal engine is a WebRTC egress server only: no active/client API.
++		return serverAPI.NewPeerConnection(pionConf)
+ 	}
+ 
+-	// async WebRTC server (two API versions)
+-	ws.HandleFunc("webrtc", asyncHandler)
+-	ws.HandleFunc("webrtc/offer", asyncHandler)
+-	ws.HandleFunc("webrtc/candidate", candidateHandler)
+-
+-	// sync WebRTC server (two API versions)
++	// Sync WebRTC egress (WHEP-style `POST /api/webrtc?src=<stream>`), capability-gated.
++	// The upstream WebSocket signalling endpoints and the `webrtc:` pull source are not
++	// registered: the frozen player contract uses this preflighted POST (ADR-0004).
+ 	api.HandleFunc("api/webrtc", syncHandler)
+-
+-	// WebRTC client
+-	streams.HandleFunc("webrtc", streamsHandler)
+ }
+ 
+ var serverAPI, clientAPI *pion.API
+diff --git a/internal/xiaomi/events.go b/internal/xiaomi/events.go
+deleted file mode 100644
+index 7a6f8d4..0000000
+--- a/internal/xiaomi/events.go
++++ /dev/null
+@@ -1,933 +0,0 @@
+-package xiaomi
+-
+-import (
+-	"bytes"
+-	"crypto/aes"
+-	"crypto/cipher"
+-	"crypto/rand"
+-	"encoding/base64"
+-	"encoding/binary"
+-	"encoding/hex"
+-	"encoding/json"
+-	"fmt"
+-	"io"
+-	"net/http"
+-	"net/url"
+-	"regexp"
+-	"sort"
+-	"strconv"
+-	"strings"
+-	"sync"
+-	"time"
+-
+-	"github.com/AlexxIT/go2rtc/internal/api"
+-	"github.com/AlexxIT/go2rtc/pkg/xiaomi"
+-)
+-
+-type cloudEventItem struct {
+-	FileID     string  `json:"file_id"`
+-	CreateTime int64   `json:"create_time"`
+-	Day        string  `json:"day"`
+-	TimeStr    string  `json:"time_str"`
+-	Duration   float64 `json:"duration"`
+-	EventType  string  `json:"event_type"`
+-	Label      string  `json:"label"`
+-	IsAlarm    bool    `json:"is_alarm"`
+-	ImgStoreID string  `json:"img_store_id"`
+-	ImgURL     string  `json:"img_url"`
+-	ClipURL    string  `json:"clip_url"`
+-}
+-
+-type cloudSegEntry struct {
+-	URL       string
+-	Key       []byte
+-	IV        []byte
+-	Cookies   string
+-	UserID    string
+-	CreatedAt time.Time
+-	Decrypted []byte
+-}
+-
+-var (
+-	eventSegMu   sync.Mutex
+-	eventSegMap  = make(map[string]*cloudSegEntry)
+-	eventSegKeys []string
+-
+-	eventImgMu    sync.Mutex
+-	eventImgCache = make(map[string][]byte)
+-	eventImgOrder []string
+-)
+-
+-const (
+-	maxCachedSegs       = 128
+-	maxCachedDecs       = 12
+-	maxCachedImgs       = 64
+-	maxXiaomiEventLimit = 50
+-	maxEventListPages   = 4
+-)
+-
+-func refreshCloud(userID string) (*xiaomi.Cloud, error) {
+-	cloudsMu.Lock()
+-	delete(clouds, userID)
+-	cloudsMu.Unlock()
+-	return getCloud(userID)
+-}
+-
+-// patchMP4HEV1ToHVC1 rewrites HEVC sample entry FourCC tags from "hev1" to "hvc1"
+-// strictly inside moov/trak/mdia/minf/stbl/stsd boxes without touching mdat payloads.
+-// Apple AVFoundation (iOS/iPadOS/macOS AVPlayer & Photos) requires "hvc1" for HEVC MP4s.
+-func patchMP4HEV1ToHVC1(data []byte) int {
+-	return patchMP4Boxes(data, 0, len(data), 0)
+-}
+-
+-func patchMP4Boxes(buf []byte, start, end, depth int) int {
+-	if depth > 8 || end-start < 8 {
+-		return 0
+-	}
+-	patched := 0
+-	pos := start
+-	for pos+8 <= end {
+-		size := int64(binary.BigEndian.Uint32(buf[pos : pos+4]))
+-		hdr := 8
+-		if size == 1 {
+-			if pos+16 > end {
+-				break
+-			}
+-			size = int64(binary.BigEndian.Uint64(buf[pos+8 : pos+16]))
+-			hdr = 16
+-		} else if size == 0 {
+-			size = int64(end - pos)
+-		}
+-		if size < int64(hdr) || int64(pos)+size > int64(end) {
+-			break
+-		}
+-		boxEnd := pos + int(size)
+-		boxType := string(buf[pos+4 : pos+8])
+-		switch boxType {
+-		case "moov", "trak", "mdia", "minf", "stbl":
+-			patched += patchMP4Boxes(buf, pos+hdr, boxEnd, depth+1)
+-		case "stsd":
+-			// FullBox: 4-byte version/flags + 4-byte entry_count, followed by sample entry boxes.
+-			entryPos := pos + hdr + 8
+-			for entryPos+8 <= boxEnd {
+-				eSize := int64(binary.BigEndian.Uint32(buf[entryPos : entryPos+4]))
+-				eHdr := 8
+-				if eSize == 1 {
+-					if entryPos+16 > boxEnd {
+-						break
+-					}
+-					eSize = int64(binary.BigEndian.Uint64(buf[entryPos+8 : entryPos+16]))
+-					eHdr = 16
+-				} else if eSize == 0 {
+-					eSize = int64(boxEnd - entryPos)
+-				}
+-				if eSize < int64(eHdr) || int64(entryPos)+eSize > int64(boxEnd) {
+-					break
+-				}
+-				if string(buf[entryPos+4:entryPos+8]) == "hev1" {
+-					copy(buf[entryPos+4:entryPos+8], "hvc1")
+-					patched++
+-				}
+-				entryPos += int(eSize)
+-			}
+-		}
+-		pos = boxEnd
+-	}
+-	return patched
+-}
+-
+-func smartCameraHost(region, sub string) string {
+-	r := strings.ToLower(strings.TrimSpace(region))
+-	if r != "" && r != "cn" {
+-		return "https://" + r + "." + sub + ".smartcamera.api.io.mi.com"
+-	}
+-	return "https://" + sub + ".smartcamera.api.io.mi.com"
+-}
+-
+-func isDoorbellModel(model string) bool {
+-	m := strings.ToLower(model)
+-	return strings.Contains(m, ".cateye.") || strings.Contains(m, ".lock.") || strings.Contains(m, "doorbell")
+-}
+-
+-func translateEventType(ev string) string {
+-	if ev == "" {
+-		return "门前动态"
+-	}
+-	tokenMap := map[string]string{
+-		"pass":         "有人经过",
+-		"stay":         "有人逗留",
+-		"ring":         "有人按铃",
+-		"doorbell":     "有人按铃",
+-		"bell":         "有人按铃",
+-		"call":         "有人呼叫",
+-		"peoplemotion": "有人出现",
+-		"people":       "有人出现",
+-		"person":       "有人出现",
+-		"human":        "有人出现",
+-		"face":         "人脸识别",
+-		"knownface":    "熟人来访",
+-		"stranger":     "陌生人",
+-		"objectmotion": "画面变动",
+-		"motion":       "画面变动",
+-		"package":      "快递动态",
+-		"delivery":     "快递动态",
+-		"pet":          "宠物出现",
+-		"babycry":      "宝宝哭声",
+-		"loudsound":    "异常声响",
+-		"tamper":       "强拆告警",
+-		"forceopen":    "门被撬动",
+-		"dooropen":     "门已打开",
+-		"doorclose":    "门已关闭",
+-	}
+-	parts := strings.FieldsFunc(ev, func(r rune) bool {
+-		return r == ':' || r == ',' || r == '|' || r == ' '
+-	})
+-	var labels []string
+-	seen := make(map[string]struct{}, len(parts))
+-	for _, p := range parts {
+-		low := strings.ToLower(strings.TrimSpace(p))
+-		if low == "" {
+-			continue
+-		}
+-		lbl, ok := tokenMap[low]
+-		if !ok {
+-			lbl = p
+-		}
+-		if _, dup := seen[lbl]; !dup {
+-			seen[lbl] = struct{}{}
+-			labels = append(labels, lbl)
+-		}
+-	}
+-	if len(labels) == 0 {
+-		return "门前动态"
+-	}
+-	return strings.Join(labels, " · ")
+-}
+-
+-func aesCBCDecryptPKCS7(key, iv, ciphertext []byte) ([]byte, error) {
+-	if len(key) != 16 || len(iv) != 16 {
+-		return nil, fmt.Errorf("invalid aes key/iv len")
+-	}
+-	if len(ciphertext) == 0 || len(ciphertext)%aes.BlockSize != 0 {
+-		return nil, fmt.Errorf("invalid ciphertext len %d", len(ciphertext))
+-	}
+-	blk, err := aes.NewCipher(key)
+-	if err != nil {
+-		return nil, err
+-	}
+-	out := make([]byte, len(ciphertext))
+-	cipher.NewCBCDecrypter(blk, iv).CryptBlocks(out, ciphertext)
+-	pad := int(out[len(out)-1])
+-	if pad > 0 && pad <= aes.BlockSize && pad <= len(out) {
+-		valid := true
+-		for i := len(out) - pad; i < len(out); i++ {
+-			if int(out[i]) != pad {
+-				valid = false
+-				break
+-			}
+-		}
+-		if valid {
+-			out = out[:len(out)-pad]
+-		}
+-	}
+-	return out, nil
+-}
+-
+-func apiCloudEvents(w http.ResponseWriter, r *http.Request) {
+-	q := r.URL.Query()
+-	userID := strings.TrimSpace(q.Get("id"))
+-	region := strings.TrimSpace(q.Get("region"))
+-	did := strings.TrimSpace(q.Get("did"))
+-	model := strings.TrimSpace(q.Get("model"))
+-	if userID == "" || did == "" {
+-		http.Error(w, "missing id or did", http.StatusBadRequest)
+-		return
+-	}
+-	days := 7
+-	if d, err := strconv.Atoi(q.Get("days")); err == nil && d >= 1 && d <= 30 {
+-		days = d
+-	}
+-	limit := maxXiaomiEventLimit
+-	if l, err := strconv.Atoi(q.Get("limit")); err == nil && l >= 1 {
+-		if l > 200 {
+-			l = 200
+-		}
+-		limit = l
+-	}
+-
+-	cloud, err := getCloud(userID)
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusBadGateway)
+-		return
+-	}
+-
+-	regUpper := strings.ToUpper(region)
+-	if regUpper == "" {
+-		regUpper = "CN"
+-	}
+-	nowMs := time.Now().UnixMilli()
+-	beginMs := nowMs - int64(days)*86400*1000
+-	doorbell := isDoorbellModel(model)
+-
+-	type playUnit struct {
+-		FileID          string  `json:"fileId"`
+-		ImgStoreID      string  `json:"imgStoreId"`
+-		VideoStoreID    string  `json:"videoStoreId"`
+-		IsAlarm         bool    `json:"isAlarm"`
+-		CreateTime      int64   `json:"createTime"`
+-		Duration        float64 `json:"duration"`
+-		EventType       string  `json:"eventType"`
+-		EventTypeDetail []struct {
+-			Event      string `json:"event"`
+-			ImgStoreID string `json:"imgStoreId"`
+-		} `json:"eventTypeDetail"`
+-	}
+-	type eventListResp struct {
+-		Code        int    `json:"code"`
+-		Description string `json:"description"`
+-		Data        struct {
+-			ThirdPartPlayUnits []playUnit `json:"thirdPartPlayUnits"`
+-			NextTime           int64      `json:"nextTime"`
+-			IsContinue         bool       `json:"isContinue"`
+-		} `json:"data"`
+-	}
+-
+-	fetchPage := func(isDoorBell bool, endMs int64, pageLimit int) (*eventListResp, error) {
+-		if pageLimit > maxXiaomiEventLimit {
+-			pageLimit = maxXiaomiEventLimit
+-		}
+-		if pageLimit < 1 {
+-			pageLimit = 1
+-		}
+-		ep := smartCameraHost(region, "business") + "/common/app/get/eventlist"
+-		payload, _ := json.Marshal(map[string]any{
+-			"did":       did,
+-			"model":     model,
+-			"doorBell":  isDoorBell,
+-			"eventType": "Default",
+-			"needMerge": true,
+-			"sortType":  "DESC",
+-			"region":    regUpper,
+-			"language":  "zh_CN",
+-			"beginTime": beginMs,
+-			"endTime":   endMs,
+-			"limit":     pageLimit,
+-		})
+-		res, rerr := cloud.SmartCameraGET(ep, string(payload))
+-		if rerr != nil {
+-			if strings.Contains(rerr.Error(), "401") {
+-				if refreshed, refErr := refreshCloud(userID); refErr == nil {
+-					cloud = refreshed
+-				}
+-			} else {
+-				cloud.CloseIdleConnections()
+-			}
+-			res, rerr = cloud.SmartCameraGET(ep, string(payload))
+-		}
+-		if rerr != nil {
+-			return nil, rerr
+-		}
+-		var parsed eventListResp
+-		if jerr := json.Unmarshal(res, &parsed); jerr != nil {
+-			return nil, fmt.Errorf("invalid eventlist json: %w", jerr)
+-		}
+-		if parsed.Code != 0 {
+-			return nil, fmt.Errorf("xiaomi eventlist error %d: %s", parsed.Code, parsed.Description)
+-		}
+-		return &parsed, nil
+-	}
+-
+-	fetchAllPages := func(isDoorBell bool) ([]playUnit, error) {
+-		var collected []playUnit
+-		seen := make(map[string]struct{})
+-		curEnd := nowMs + 999
+-		for page := 0; page < maxEventListPages && len(collected) < limit; page++ {
+-			need := limit - len(collected)
+-			if need > maxXiaomiEventLimit {
+-				need = maxXiaomiEventLimit
+-			}
+-			resp, ferr := fetchPage(isDoorBell, curEnd, need)
+-			if ferr != nil {
+-				if page == 0 {
+-					return nil, ferr
+-				}
+-				break
+-			}
+-			added := 0
+-			for _, u := range resp.Data.ThirdPartPlayUnits {
+-				if u.FileID == "" {
+-					continue
+-				}
+-				if _, dup := seen[u.FileID]; dup {
+-					continue
+-				}
+-				seen[u.FileID] = struct{}{}
+-				collected = append(collected, u)
+-				added++
+-			}
+-			if !resp.Data.IsContinue || added == 0 || resp.Data.NextTime <= beginMs || resp.Data.NextTime >= curEnd {
+-				break
+-			}
+-			curEnd = resp.Data.NextTime - 1
+-		}
+-		return collected, nil
+-	}
+-
+-	units, err := fetchAllPages(doorbell)
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusBadGateway)
+-		return
+-	}
+-	if len(units) == 0 && !doorbell {
+-		if units2, err2 := fetchAllPages(true); err2 == nil && len(units2) > 0 {
+-			units = units2
+-		}
+-	}
+-
+-	items := make([]cloudEventItem, 0, len(units))
+-	daySet := make(map[string]struct{})
+-	for _, u := range units {
+-		if u.FileID == "" {
+-			continue
+-		}
+-		imgSto := u.ImgStoreID
+-		if imgSto == "" && len(u.EventTypeDetail) > 0 {
+-			imgSto = u.EventTypeDetail[0].ImgStoreID
+-		}
+-		evType := u.EventType
+-		if evType == "" && len(u.EventTypeDetail) > 0 {
+-			evType = u.EventTypeDetail[0].Event
+-		}
+-		tm := time.UnixMilli(u.CreateTime)
+-		dayStr := tm.Format("2006-01-02")
+-		daySet[dayStr] = struct{}{}
+-
+-		imgQ := url.Values{
+-			"id":     {userID},
+-			"region": {region},
+-			"did":    {did},
+-			"fileId": {u.FileID},
+-			"stoId":  {imgSto},
+-		}
+-		isAlarmVal := "0"
+-		if u.IsAlarm {
+-			isAlarmVal = "1"
+-		}
+-		clipQ := url.Values{
+-			"id":      {userID},
+-			"region":  {region},
+-			"did":     {did},
+-			"model":   {model},
+-			"fileId":  {u.FileID},
+-			"isAlarm": {isAlarmVal},
+-		}
+-		imgURL := ""
+-		if imgSto != "" {
+-			imgURL = "/api/xiaomi/events/img?" + imgQ.Encode()
+-		}
+-		items = append(items, cloudEventItem{
+-			FileID:     u.FileID,
+-			CreateTime: u.CreateTime,
+-			Day:        dayStr,
+-			TimeStr:    tm.Format("15:04:05"),
+-			Duration:   u.Duration,
+-			EventType:  evType,
+-			Label:      translateEventType(evType),
+-			IsAlarm:    u.IsAlarm,
+-			ImgStoreID: imgSto,
+-			ImgURL:     imgURL,
+-			ClipURL:    "/api/xiaomi/events/clip?" + clipQ.Encode(),
+-		})
+-	}
+-
+-	dayList := make([]string, 0, len(daySet))
+-	for d := range daySet {
+-		dayList = append(dayList, d)
+-	}
+-	sort.Sort(sort.Reverse(sort.StringSlice(dayList)))
+-
+-	api.ResponseJSON(w, map[string]any{
+-		"did":    did,
+-		"model":  model,
+-		"days":   dayList,
+-		"events": items,
+-	})
+-}
+-
+-func apiCloudEventImg(w http.ResponseWriter, r *http.Request) {
+-	q := r.URL.Query()
+-	userID := strings.TrimSpace(q.Get("id"))
+-	region := strings.TrimSpace(q.Get("region"))
+-	did := strings.TrimSpace(q.Get("did"))
+-	fileID := strings.TrimSpace(q.Get("fileId"))
+-	stoID := strings.TrimSpace(q.Get("stoId"))
+-	if userID == "" || did == "" || fileID == "" || stoID == "" {
+-		http.Error(w, "missing params", http.StatusBadRequest)
+-		return
+-	}
+-
+-	cacheKey := did + ":" + fileID + ":" + stoID
+-	eventImgMu.Lock()
+-	if cached, ok := eventImgCache[cacheKey]; ok {
+-		eventImgMu.Unlock()
+-		w.Header().Set("Content-Type", "image/jpeg")
+-		w.Header().Set("Cache-Control", "private, max-age=3600")
+-		_, _ = w.Write(cached)
+-		return
+-	}
+-	eventImgMu.Unlock()
+-
+-	cloud, err := getCloud(userID)
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusBadGateway)
+-		return
+-	}
+-
+-	iv := make([]byte, 16)
+-	_, _ = rand.Read(iv)
+-	ep := smartCameraHost(region, "processor") + "/miot/camera/app/v1/img"
+-	payload, _ := json.Marshal(map[string]any{
+-		"did":       did,
+-		"fileId":    fileID,
+-		"stoId":     stoID,
+-		"segmentIv": base64.StdEncoding.EncodeToString(iv),
+-	})
+-	signedURL, _, err := cloud.SmartCameraSignedURL(ep, string(payload), true)
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
+-		return
+-	}
+-
+-	req, err := http.NewRequest("GET", signedURL, nil)
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
+-		return
+-	}
+-	req.Header.Set("Cookie", cloud.Cookies())
+-
+-	res, err := cloud.HTTPClient().Do(req)
+-	if err != nil {
+-		cloud.CloseIdleConnections()
+-		res, err = cloud.HTTPClient().Do(req)
+-		if err != nil {
+-			http.Error(w, err.Error(), http.StatusBadGateway)
+-			return
+-		}
+-	}
+-	defer res.Body.Close()
+-
+-	raw, err := io.ReadAll(res.Body)
+-	if err != nil || res.StatusCode != http.StatusOK || len(raw) < 16 {
+-		http.Error(w, "thumbnail fetch failed", http.StatusBadGateway)
+-		return
+-	}
+-
+-	jpg := raw
+-	if !(len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xD8) {
+-		dec, derr := aesCBCDecryptPKCS7(cloud.Ssecurity(), iv, raw)
+-		if derr != nil {
+-			http.Error(w, "thumbnail decrypt failed", http.StatusBadGateway)
+-			return
+-		}
+-		jpg = dec
+-	}
+-
+-	eventImgMu.Lock()
+-	if _, exists := eventImgCache[cacheKey]; !exists {
+-		if len(eventImgOrder) >= maxCachedImgs {
+-			evict := eventImgOrder[0]
+-			eventImgOrder = eventImgOrder[1:]
+-			delete(eventImgCache, evict)
+-		}
+-		eventImgOrder = append(eventImgOrder, cacheKey)
+-		eventImgCache[cacheKey] = jpg
+-	}
+-	eventImgMu.Unlock()
+-
+-	w.Header().Set("Content-Type", "image/jpeg")
+-	w.Header().Set("Cache-Control", "private, max-age=3600")
+-	_, _ = w.Write(jpg)
+-}
+-
+-var (
+-	m3u8KeyRe = regexp.MustCompile(`URI="([^"]+)"(?:.*IV=0x([0-9A-Fa-f]+))?`)
+-	m3u8InfRe = regexp.MustCompile(`#EXTINF:([0-9.]+)`)
+-)
+-
+-func registerEventSegment(entry *cloudSegEntry) string {
+-	var raw [12]byte
+-	_, _ = rand.Read(raw[:])
+-	tok := hex.EncodeToString(raw[:])
+-
+-	eventSegMu.Lock()
+-	defer eventSegMu.Unlock()
+-	for len(eventSegKeys) >= maxCachedSegs {
+-		old := eventSegKeys[0]
+-		eventSegKeys = eventSegKeys[1:]
+-		delete(eventSegMap, old)
+-	}
+-	eventSegKeys = append(eventSegKeys, tok)
+-	eventSegMap[tok] = entry
+-	return tok
+-}
+-
+-func apiCloudEventClip(w http.ResponseWriter, r *http.Request) {
+-	q := r.URL.Query()
+-	userID := strings.TrimSpace(q.Get("id"))
+-	region := strings.TrimSpace(q.Get("region"))
+-	did := strings.TrimSpace(q.Get("did"))
+-	model := strings.TrimSpace(q.Get("model"))
+-	fileID := strings.TrimSpace(q.Get("fileId"))
+-	isAlarm := q.Get("isAlarm") != "0" && strings.ToLower(q.Get("isAlarm")) != "false"
+-	codec := strings.TrimSpace(q.Get("codec"))
+-	if codec == "" {
+-		codec = "H265"
+-	}
+-	if userID == "" || did == "" || fileID == "" {
+-		http.Error(w, "missing params", http.StatusBadRequest)
+-		return
+-	}
+-
+-	cloud, err := getCloud(userID)
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusBadGateway)
+-		return
+-	}
+-
+-	ep := smartCameraHost(region, "business") + "/common/app/m3u8"
+-	payload, _ := json.Marshal(map[string]any{
+-		"did":        did,
+-		"model":      model,
+-		"fileId":     fileID,
+-		"isAlarm":    isAlarm,
+-		"videoCodec": codec,
+-	})
+-	signedURL, _, err := cloud.SmartCameraSignedURL(ep, string(payload), true)
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
+-		return
+-	}
+-
+-	req, err := http.NewRequest("GET", signedURL, nil)
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
+-		return
+-	}
+-	req.Header.Set("Cookie", cloud.Cookies())
+-
+-	res, err := cloud.HTTPClient().Do(req)
+-	if err != nil {
+-		cloud.CloseIdleConnections()
+-		res, err = cloud.HTTPClient().Do(req)
+-		if err != nil {
+-			http.Error(w, err.Error(), http.StatusBadGateway)
+-			return
+-		}
+-	}
+-	defer res.Body.Close()
+-
+-	body, err := io.ReadAll(res.Body)
+-	if err != nil || res.StatusCode != http.StatusOK {
+-		http.Error(w, "m3u8 fetch failed", http.StatusBadGateway)
+-		return
+-	}
+-
+-	type segResp struct {
+-		URL      string  `json:"url"`
+-		Duration float64 `json:"duration"`
+-	}
+-
+-	var curKey []byte
+-	var curIV []byte
+-	var curDur float64
+-	var totalDur float64
+-	var segs []segResp
+-	keyCache := make(map[string][]byte)
+-
+-	lines := strings.Split(string(body), "\n")
+-	for _, rawLine := range lines {
+-		line := strings.TrimSpace(rawLine)
+-		if line == "" {
+-			continue
+-		}
+-		if strings.HasPrefix(line, "#EXT-X-KEY:") {
+-			m := m3u8KeyRe.FindStringSubmatch(line)
+-			if len(m) >= 2 {
+-				keyURI := m[1]
+-				if len(m) >= 3 && m[2] != "" {
+-					curIV, _ = hex.DecodeString(m[2])
+-				}
+-				if kb, ok := keyCache[keyURI]; ok {
+-					curKey = kb
+-				} else {
+-					kr, _ := http.NewRequest("GET", keyURI, nil)
+-					kr.Header.Set("Cookie", cloud.Cookies())
+-					if kres, kerr := cloud.HTTPClient().Do(kr); kerr == nil {
+-						kb, _ := io.ReadAll(kres.Body)
+-						kres.Body.Close()
+-						if len(kb) == 16 {
+-							keyCache[keyURI] = kb
+-							curKey = kb
+-						}
+-					}
+-				}
+-			}
+-			continue
+-		}
+-		if strings.HasPrefix(line, "#EXTINF:") {
+-			if m := m3u8InfRe.FindStringSubmatch(line); len(m) == 2 {
+-				curDur, _ = strconv.ParseFloat(m[1], 64)
+-			}
+-			continue
+-		}
+-		if strings.HasPrefix(line, "https://") || strings.HasPrefix(line, "http://") {
+-			tok := registerEventSegment(&cloudSegEntry{
+-				URL:       line,
+-				Key:       append([]byte(nil), curKey...),
+-				IV:        append([]byte(nil), curIV...),
+-				Cookies:   cloud.Cookies(),
+-				UserID:    userID,
+-				CreatedAt: time.Now(),
+-			})
+-			segs = append(segs, segResp{
+-				URL:      "/api/xiaomi/events/seg?tok=" + tok,
+-				Duration: curDur,
+-			})
+-			totalDur += curDur
+-			curDur = 0
+-		}
+-	}
+-
+-	if len(segs) == 0 {
+-		http.Error(w, "no video segments in playlist", http.StatusNotFound)
+-		return
+-	}
+-
+-	api.ResponseJSON(w, map[string]any{
+-		"file_id":  fileID,
+-		"duration": totalDur,
+-		"segments": segs,
+-	})
+-}
+-
+-func apiCloudEventM3U8(w http.ResponseWriter, r *http.Request) {
+-	q := r.URL.Query()
+-	userID := strings.TrimSpace(q.Get("id"))
+-	region := strings.TrimSpace(q.Get("region"))
+-	did := strings.TrimSpace(q.Get("did"))
+-	model := strings.TrimSpace(q.Get("model"))
+-	fileID := strings.TrimSpace(q.Get("fileId"))
+-	isAlarm := q.Get("isAlarm") != "0" && strings.ToLower(q.Get("isAlarm")) != "false"
+-	codec := strings.TrimSpace(q.Get("codec"))
+-	if codec == "" {
+-		codec = "H265"
+-	}
+-	if userID == "" || did == "" || fileID == "" {
+-		http.Error(w, "missing params", http.StatusBadRequest)
+-		return
+-	}
+-
+-	cloud, err := getCloud(userID)
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusBadGateway)
+-		return
+-	}
+-
+-	ep := smartCameraHost(region, "business") + "/common/app/m3u8"
+-	payload, _ := json.Marshal(map[string]any{
+-		"did":        did,
+-		"model":      model,
+-		"fileId":     fileID,
+-		"isAlarm":    isAlarm,
+-		"videoCodec": codec,
+-	})
+-	signedURL, _, err := cloud.SmartCameraSignedURL(ep, string(payload), true)
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
+-		return
+-	}
+-
+-	req, err := http.NewRequest("GET", signedURL, nil)
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
+-		return
+-	}
+-	req.Header.Set("Cookie", cloud.Cookies())
+-
+-	res, err := cloud.HTTPClient().Do(req)
+-	if err != nil {
+-		cloud.CloseIdleConnections()
+-		res, err = cloud.HTTPClient().Do(req)
+-		if err != nil {
+-			http.Error(w, err.Error(), http.StatusBadGateway)
+-			return
+-		}
+-	}
+-	defer res.Body.Close()
+-
+-	body, err := io.ReadAll(res.Body)
+-	if err != nil || res.StatusCode != http.StatusOK {
+-		http.Error(w, "m3u8 fetch failed", http.StatusBadGateway)
+-		return
+-	}
+-
+-	host := r.Host
+-	if host == "" {
+-		host = "127.0.0.1:1984"
+-	}
+-
+-	var curKey []byte
+-	var curIV []byte
+-	keyCache := make(map[string][]byte)
+-	var out strings.Builder
+-	segCount := 0
+-
+-	for _, rawLine := range strings.Split(string(body), "\n") {
+-		line := strings.TrimSpace(rawLine)
+-		if line == "" {
+-			continue
+-		}
+-		if strings.HasPrefix(line, "#EXT-X-KEY:") {
+-			m := m3u8KeyRe.FindStringSubmatch(line)
+-			if len(m) >= 2 {
+-				keyURI := m[1]
+-				if len(m) >= 3 && m[2] != "" {
+-					curIV, _ = hex.DecodeString(m[2])
+-				}
+-				if kb, ok := keyCache[keyURI]; ok {
+-					curKey = kb
+-				} else {
+-					kr, _ := http.NewRequest("GET", keyURI, nil)
+-					kr.Header.Set("Cookie", cloud.Cookies())
+-					if kres, kerr := cloud.HTTPClient().Do(kr); kerr == nil {
+-						kb, _ := io.ReadAll(kres.Body)
+-						kres.Body.Close()
+-						if len(kb) == 16 {
+-							keyCache[keyURI] = kb
+-							curKey = kb
+-						}
+-					}
+-				}
+-			}
+-			// Omit EXT-X-KEY because /api/xiaomi/events/seg decrypts server-side to clean MP4.
+-			continue
+-		}
+-		if strings.HasPrefix(line, "https://") || strings.HasPrefix(line, "http://") {
+-			tok := registerEventSegment(&cloudSegEntry{
+-				URL:       line,
+-				Key:       append([]byte(nil), curKey...),
+-				IV:        append([]byte(nil), curIV...),
+-				Cookies:   cloud.Cookies(),
+-				UserID:    userID,
+-				CreatedAt: time.Now(),
+-			})
+-			out.WriteString("http://")
+-			out.WriteString(host)
+-			out.WriteString("/api/xiaomi/events/seg?tok=")
+-			out.WriteString(tok)
+-			out.WriteString("&ext=.mp4\n")
+-			segCount++
+-			continue
+-		}
+-		out.WriteString(line)
+-		out.WriteByte('\n')
+-	}
+-
+-	if segCount == 0 {
+-		http.Error(w, "no video segments in playlist", http.StatusNotFound)
+-		return
+-	}
+-
+-	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+-	_, _ = w.Write([]byte(out.String()))
+-}
+-
+-func apiCloudEventSeg(w http.ResponseWriter, r *http.Request) {
+-	tok := strings.TrimSpace(r.URL.Query().Get("tok"))
+-	if tok == "" {
+-		http.Error(w, "missing tok", http.StatusBadRequest)
+-		return
+-	}
+-
+-	eventSegMu.Lock()
+-	entry, ok := eventSegMap[tok]
+-	var cached []byte
+-	if ok {
+-		cached = entry.Decrypted
+-	}
+-	eventSegMu.Unlock()
+-
+-	if !ok {
+-		http.Error(w, "segment expired", http.StatusNotFound)
+-		return
+-	}
+-
+-	if len(cached) == 0 {
+-		cloud, err := getCloud(entry.UserID)
+-		if err != nil {
+-			http.Error(w, err.Error(), http.StatusBadGateway)
+-			return
+-		}
+-		req, err := http.NewRequest("GET", entry.URL, nil)
+-		if err != nil {
+-			http.Error(w, err.Error(), http.StatusInternalServerError)
+-			return
+-		}
+-		req.Header.Set("Cookie", entry.Cookies)
+-		res, err := cloud.HTTPClient().Do(req)
+-		if err != nil {
+-			cloud.CloseIdleConnections()
+-			res, err = cloud.HTTPClient().Do(req)
+-			if err != nil {
+-				http.Error(w, err.Error(), http.StatusBadGateway)
+-				return
+-			}
+-		}
+-		raw, rerr := io.ReadAll(res.Body)
+-		res.Body.Close()
+-		if rerr != nil || res.StatusCode != http.StatusOK || len(raw) == 0 {
+-			http.Error(w, "segment download failed", http.StatusBadGateway)
+-			return
+-		}
+-
+-		data := raw
+-		if len(entry.Key) == 16 && len(entry.IV) == 16 && len(raw)%aes.BlockSize == 0 {
+-			if !(len(raw) >= 8 && string(raw[4:8]) == "ftyp") {
+-				dec, derr := aesCBCDecryptPKCS7(entry.Key, entry.IV, raw)
+-				if derr != nil {
+-					http.Error(w, "segment decrypt failed", http.StatusBadGateway)
+-					return
+-				}
+-				data = dec
+-			}
+-		}
+-		// Rewrite HEVC sample entry FourCC "hev1" -> "hvc1" in stsd so Apple AVPlayer/Photos play it natively.
+-		patchMP4HEV1ToHVC1(data)
+-
+-		// Bound memory by keeping decrypted bytes on at most maxCachedDecs recent segments.
+-		eventSegMu.Lock()
+-		decCount := 0
+-		for _, k := range eventSegKeys {
+-			if e := eventSegMap[k]; e != nil && len(e.Decrypted) > 0 {
+-				decCount++
+-			}
+-		}
+-		if decCount >= maxCachedDecs {
+-			for _, k := range eventSegKeys {
+-				if e := eventSegMap[k]; e != nil && len(e.Decrypted) > 0 {
+-					e.Decrypted = nil
+-					decCount--
+-					if decCount < maxCachedDecs {
+-						break
+-					}
+-				}
+-			}
+-		}
+-		entry.Decrypted = data
+-		cached = data
+-		eventSegMu.Unlock()
+-	}
+-
+-	w.Header().Set("Content-Type", "video/mp4")
+-	http.ServeContent(w, r, "clip.mp4", entry.CreatedAt, bytes.NewReader(cached))
+-}
+diff --git a/internal/xiaomi/events_test.go b/internal/xiaomi/events_test.go
+deleted file mode 100644
+index 7cd4201..0000000
+--- a/internal/xiaomi/events_test.go
++++ /dev/null
+@@ -1,95 +0,0 @@
+-package xiaomi
+-
+-import (
+-	"bytes"
+-	"crypto/aes"
+-	"crypto/cipher"
+-	"encoding/binary"
+-	"testing"
+-)
+-
+-func TestTranslateEventType(t *testing.T) {
+-	if got := translateEventType("Pass"); got != "有人经过" {
+-		t.Fatalf("Pass -> %q", got)
+-	}
+-	if got := translateEventType("Pass:Stay"); got != "有人经过 · 有人逗留" {
+-		t.Fatalf("Pass:Stay -> %q", got)
+-	}
+-	if got := translateEventType("Ring"); got != "有人按铃" {
+-		t.Fatalf("Ring -> %q", got)
+-	}
+-	if got := translateEventType(""); got != "门前动态" {
+-		t.Fatalf("empty -> %q", got)
+-	}
+-}
+-
+-func TestIsDoorbellModel(t *testing.T) {
+-	if !isDoorbellModel("madv.cateye.dlc5jz") {
+-		t.Fatal("expected madv.cateye.dlc5jz to be doorbell")
+-	}
+-	if isDoorbellModel("chuangmi.camera.079ac1") {
+-		t.Fatal("expected chuangmi.camera.079ac1 not to be doorbell")
+-	}
+-}
+-
+-func TestAESCBCDecryptPKCS7(t *testing.T) {
+-	key := []byte("0123456789abcdef")
+-	iv := []byte("fedcba9876543210")
+-	plain := []byte("hello doorbell video clip!")
+-	padLen := aes.BlockSize - (len(plain) % aes.BlockSize)
+-	padded := append(append([]byte(nil), plain...), bytes.Repeat([]byte{byte(padLen)}, padLen)...)
+-	blk, _ := aes.NewCipher(key)
+-	ct := make([]byte, len(padded))
+-	cipher.NewCBCEncrypter(blk, iv).CryptBlocks(ct, padded)
+-
+-	got, err := aesCBCDecryptPKCS7(key, iv, ct)
+-	if err != nil {
+-		t.Fatalf("decrypt error: %v", err)
+-	}
+-	if !bytes.Equal(got, plain) {
+-		t.Fatalf("got %q, want %q", got, plain)
+-	}
+-}
+-
+-func makeMP4Box(typ string, payload []byte) []byte {
+-	out := make([]byte, 8+len(payload))
+-	binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
+-	copy(out[4:8], typ)
+-	copy(out[8:], payload)
+-	return out
+-}
+-
+-func TestPatchMP4HEV1ToHVC1(t *testing.T) {
+-	hev1Entry := makeMP4Box("hev1", []byte("sample-entry-body"))
+-	mp4aEntry := makeMP4Box("mp4a", []byte("audio-body"))
+-	stsdPayload := make([]byte, 8)
+-	binary.BigEndian.PutUint32(stsdPayload[4:8], 2)
+-	stsdPayload = append(stsdPayload, hev1Entry...)
+-	stsdPayload = append(stsdPayload, mp4aEntry...)
+-
+-	stsd := makeMP4Box("stsd", stsdPayload)
+-	stbl := makeMP4Box("stbl", stsd)
+-	minf := makeMP4Box("minf", stbl)
+-	mdia := makeMP4Box("mdia", minf)
+-	trak := makeMP4Box("trak", mdia)
+-	moov := makeMP4Box("moov", trak)
+-	// Put literal "hev1" inside mdat to confirm mdat is never modified.
+-	mdat := makeMP4Box("mdat", []byte("raw-video-bytes-hev1-keep-me"))
+-	ftyp := makeMP4Box("ftyp", []byte("isom\x00\x00\x02\x00"))
+-
+-	mp4 := append(append(ftyp, moov...), mdat...)
+-	n := patchMP4HEV1ToHVC1(mp4)
+-	if n != 1 {
+-		t.Fatalf("patched = %d, want 1", n)
+-	}
+-	if !bytes.Contains(mp4, []byte("hvc1sample-entry-body")) {
+-		t.Fatal("expected stsd hev1 to be patched to hvc1")
+-	}
+-	if !bytes.Contains(mp4, []byte("raw-video-bytes-hev1-keep-me")) {
+-		t.Fatal("expected mdat payload containing hev1 to remain untouched")
+-	}
+-	// Truncated / malformed input must be safe.
+-	if got := patchMP4HEV1ToHVC1([]byte{0, 0, 0, 99, 'm', 'o', 'o', 'v'}); got != 0 {
+-		t.Fatalf("malformed input patched = %d, want 0", got)
+-	}
+-}
+diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
+index e4e5702..1599117 100644
+--- a/internal/xiaomi/xiaomi.go
++++ b/internal/xiaomi/xiaomi.go
+@@ -3,7 +3,6 @@ package xiaomi
+ import (
+ 	"encoding/hex"
+ 	"encoding/json"
+-	"errors"
+ 	"fmt"
+ 	"net/http"
+ 	"net/url"
+@@ -15,6 +14,7 @@ import (
+ 
+ 	"github.com/AlexxIT/go2rtc/internal/api"
+ 	"github.com/AlexxIT/go2rtc/internal/app"
++	"github.com/AlexxIT/go2rtc/internal/camdeck"
+ 	"github.com/AlexxIT/go2rtc/internal/streams"
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+ 	"github.com/AlexxIT/go2rtc/pkg/xiaomi"
+@@ -51,15 +51,16 @@ func Init() {
+ 		return xiaomi.Dial(rawURL)
+ 	})
+ 
+-	api.HandleFunc("api/xiaomi", apiXiaomi)
++	// C10: the upstream `/api/xiaomi` credential CRUD route (login with username/password
++	// or pass token over HTTP, delete a stored token) is removed: credentials are
++	// delivered in memory by the Rust supervisor and never written by the engine (C01
++	// D11/D12). The cloud-event/HLS-clip endpoints are also removed (VID-18 undecided).
++	// The three remaining control endpoints are capability-gated:
++	//   - timeline/playback: `read` capability on the stream (VID-16/17);
++	//   - ptz: the narrower `ptz` capability (VID-11).
+ 	api.HandleFunc("api/xiaomi/timeline", apiTimeline)
+ 	api.HandleFunc("api/xiaomi/playback", apiPlayback)
+ 	api.HandleFunc("api/xiaomi/ptz", apiPTZ)
+-	api.HandleFunc("api/xiaomi/events", apiCloudEvents)
+-	api.HandleFunc("api/xiaomi/events/img", apiCloudEventImg)
+-	api.HandleFunc("api/xiaomi/events/clip", apiCloudEventClip)
+-	api.HandleFunc("api/xiaomi/events/m3u8", apiCloudEventM3U8)
+-	api.HandleFunc("api/xiaomi/events/seg", apiCloudEventSeg)
+ }
+ 
+ var log zerolog.Logger
+@@ -248,170 +249,34 @@ func wakeUpCamera(url *url.URL) error {
+ 	return err
+ }
+ 
+-func apiXiaomi(w http.ResponseWriter, r *http.Request) {
+-	switch r.Method {
+-	case "GET":
+-		apiDeviceList(w, r)
+-	case "POST":
+-		apiAuth(w, r)
+-	case "DELETE":
+-		uid := strings.TrimSpace(r.URL.Query().Get("id"))
+-		if uid == "" {
+-			http.Error(w, "missing id", http.StatusBadRequest)
+-			return
+-		}
+-		cloudsMu.Lock()
+-		delete(tokens, uid)
+-		delete(clouds, uid)
+-		cloudsMu.Unlock()
+-		_ = app.PatchConfig([]string{"xiaomi", uid}, nil)
+-		api.ResponseJSON(w, map[string]any{"ok": true, "id": uid})
+-	}
+-}
+-
+-func apiDeviceList(w http.ResponseWriter, r *http.Request) {
+-	query := r.URL.Query()
+-
+-	user := query.Get("id")
+-	if user == "" {
+-		cloudsMu.Lock()
+-		users := make([]string, 0, len(tokens))
+-		for s := range tokens {
+-			users = append(users, s)
+-		}
+-		cloudsMu.Unlock()
+-
+-		api.ResponseJSON(w, users)
+-		return
+-	}
+-
+-	err := func() error {
+-		region := query.Get("region")
+-		res, err := cloudRequest(user, region, "/v2/home/device_list_page", "{}")
+-		if err != nil {
+-			return err
+-		}
+-		var v struct {
+-			List []*Device `json:"list"`
+-		}
+-
+-		log.Trace().Str("user", user).Msgf("[xiaomi] devices list: %s", res)
+-
+-		if err = json.Unmarshal(res, &v); err != nil {
+-			return err
+-		}
+ 
+-		var items []*api.Source
+-
+-		for _, device := range v.List {
+-			if !device.HasCamera() {
+-				continue
+-			}
+-			items = append(items, &api.Source{
+-				Name: device.Name,
+-				Info: fmt.Sprintf("ip: %s, mac: %s", device.IP, device.MAC),
+-				URL:  fmt.Sprintf("xiaomi://%s:%s@%s?did=%s&model=%s", user, region, device.IP, device.Did, device.Model),
+-			})
+-		}
+-
+-		api.ResponseSources(w, items)
+-		return nil
+-	}()
+-
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
+-	}
+-}
+-
+-type Device struct {
+-	Did   string `json:"did"`
+-	Name  string `json:"name"`
+-	Model string `json:"model"`
+-	MAC   string `json:"mac"`
+-	IP    string `json:"localip"`
+-}
+-
+-func (d *Device) HasCamera() bool {
+-	return strings.Contains(d.Model, ".camera.") ||
+-		strings.Contains(d.Model, ".cateye.") ||
+-		strings.Contains(d.Model, ".feeder.")
+-}
+-
+-var auth *xiaomi.Cloud
+-
+-func apiAuth(w http.ResponseWriter, r *http.Request) {
+-	if err := r.ParseForm(); err != nil {
+-		http.Error(w, err.Error(), http.StatusBadRequest)
+-		return
+-	}
+-
+-	username := r.Form.Get("username")
+-	password := r.Form.Get("password")
+-	captcha := r.Form.Get("captcha")
+-	verify := r.Form.Get("verify")
+-	tokenUID := strings.TrimSpace(r.Form.Get("userId"))
+-	passToken := strings.TrimSpace(r.Form.Get("passToken"))
+-
+-	if tokenUID != "" && passToken != "" {
+-		cloudsMu.Lock()
+-		if tokens == nil {
+-			tokens = map[string]string{tokenUID: passToken}
+-		} else {
+-			tokens[tokenUID] = passToken
+-		}
+-		delete(clouds, tokenUID)
+-		cloudsMu.Unlock()
+-
+-		if err := app.PatchConfig([]string{"xiaomi", tokenUID}, passToken); err != nil {
+-			http.Error(w, err.Error(), http.StatusInternalServerError)
+-			return
+-		}
+-		api.ResponseJSON(w, map[string]any{"ok": true, "userId": tokenUID})
+-		return
+-	}
+-
+-	var err error
+-
+-	switch {
+-	case username != "" || password != "":
+-		auth = xiaomi.NewCloud(AppXiaomiHome)
+-		err = auth.Login(username, password)
+-	case captcha != "":
+-		err = auth.LoginWithCaptcha(captcha)
+-	case verify != "":
+-		err = auth.LoginWithVerify(verify)
+-	default:
+-		http.Error(w, "wrong request", http.StatusBadRequest)
+-		return
+-	}
+-
+-	if err == nil {
+-		userID, token := auth.UserToken()
+-		auth = nil
+-
+-		cloudsMu.Lock()
+-		if tokens == nil {
+-			tokens = map[string]string{userID: token}
+-		} else {
+-			tokens[userID] = token
+-		}
+-		delete(clouds, userID)
+-		cloudsMu.Unlock()
+-
+-		err = app.PatchConfig([]string{"xiaomi", userID}, token)
+-	}
+-
+-	if err != nil {
+-		var login *xiaomi.LoginError
+-		if errors.As(err, &login) {
+-			w.Header().Set("Content-Type", api.MimeJSON)
+-			w.WriteHeader(http.StatusUnauthorized)
+-			_ = json.NewEncoder(w).Encode(err)
+-			return
+-		}
+-
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
+-	}
++// resolveCamera maps a capability-gated request to a *registered* Xiaomi stream.
++//
++// The client never supplies a URL: `src` must be an id from the supervisor's in-memory
++// stream config, and the optional `did` parameter must match that stream's configured
++// device id. This removes the C01 D3 surface where a renderer-supplied
++// `xiaomi://...` URL was handed to the engine.
++func resolveCamera(w http.ResponseWriter, r *http.Request, op camdeck.CapabilityOp) (source, did, streamID string, ok bool) {
++	streamID, ok = camdeck.RequireCapability(w, r, op)
++	if !ok {
++		return "", "", "", false
++	}
++	source, ok = streams.Source(streamID)
++	if !ok {
++		http.Error(w, api.StreamNotFound, http.StatusNotFound)
++		return "", "", streamID, false
++	}
++	u, err := url.Parse(source)
++	if err != nil || u.Scheme != "xiaomi" {
++		http.Error(w, "stream is not a xiaomi stream", http.StatusBadRequest)
++		return "", "", streamID, false
++	}
++	did = u.Query().Get("did")
++	if requested := strings.TrimSpace(r.URL.Query().Get("did")); requested != "" && requested != did {
++		http.Error(w, "forbidden device", http.StatusForbidden)
++		return "", "", streamID, false
++	}
++	return source, did, streamID, true
+ }
+ 
+ const AppXiaomiHome = "xiaomiio"
+@@ -422,22 +287,19 @@ type timelineRun struct {
+ 	Duration uint32 `json:"duration"`
+ 	Type     uint8  `json:"type"`
+ }
+-
+ func apiTimeline(w http.ResponseWriter, r *http.Request) {
+-	src := r.URL.Query().Get("src")
+-	if src == "" {
+-		http.Error(w, "missing src parameter", http.StatusBadRequest)
++	source, did, _, ok := resolveCamera(w, r, camdeck.OpRead)
++	if !ok {
+ 		return
+ 	}
+ 
+-	u, err := url.Parse(src)
++	u, err := url.Parse(source)
+ 	if err != nil {
+ 		http.Error(w, err.Error(), http.StatusBadRequest)
+ 		return
+ 	}
+ 
+ 	t0 := time.Now()
+-	did := u.Query().Get("did")
+ 	channel := u.Query().Get("channel")
+ 
+ 	// Fast path: reuse an already-connected live MISS session's RDT channel (~60ms, ZERO extra camera slot!)
+@@ -447,7 +309,7 @@ func apiTimeline(w http.ResponseWriter, r *http.Request) {
+ 		segs = liveSegs
+ 		proto = liveProto + "+reuse"
+ 	} else {
+-		resolved := src
++		resolved := source
+ 		if u.User != nil {
+ 			resolved, err = getCameraURL(u)
+ 			if err != nil {
+@@ -523,13 +385,12 @@ func apiTimeline(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ func apiPlayback(w http.ResponseWriter, r *http.Request) {
+-	q := r.URL.Query()
+-	did := q.Get("did")
+-	channel := q.Get("channel")
+-	if did == "" {
+-		http.Error(w, "missing did parameter", http.StatusBadRequest)
++	_, did, _, ok := resolveCamera(w, r, camdeck.OpRead)
++	if !ok {
+ 		return
+ 	}
++	channel := r.URL.Query().Get("channel")
++	q := r.URL.Query()
+ 
+ 	if r.Method == "POST" {
+ 		action := q.Get("action")
+@@ -575,12 +436,11 @@ func apiPlayback(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ func apiPTZ(w http.ResponseWriter, r *http.Request) {
+-	q := r.URL.Query()
+-	did := strings.TrimSpace(q.Get("did"))
+-	if did == "" {
+-		http.Error(w, "missing did parameter", http.StatusBadRequest)
++	_, did, _, ok := resolveCamera(w, r, camdeck.OpPtz)
++	if !ok {
+ 		return
+ 	}
++	q := r.URL.Query()
+ 	if r.Method == "GET" {
+ 		pos := miss.GetPlaybackPos(did)
+ 		api.ResponseJSON(w, map[string]any{"did": did, "active": pos.Active})
+diff --git a/main.go b/main.go
+index 8e915ae..fa34842 100644
+--- a/main.go
++++ b/main.go
+@@ -5,23 +5,15 @@ import (
+ 
+ 	"github.com/AlexxIT/go2rtc/internal/alsa"
+ 	"github.com/AlexxIT/go2rtc/internal/api"
+-	"github.com/AlexxIT/go2rtc/internal/api/ws"
+ 	"github.com/AlexxIT/go2rtc/internal/app"
+ 	"github.com/AlexxIT/go2rtc/internal/bubble"
+-	"github.com/AlexxIT/go2rtc/internal/debug"
+ 	"github.com/AlexxIT/go2rtc/internal/doorbird"
+ 	"github.com/AlexxIT/go2rtc/internal/dvrip"
+-	"github.com/AlexxIT/go2rtc/internal/echo"
+ 	"github.com/AlexxIT/go2rtc/internal/eseecloud"
+-	"github.com/AlexxIT/go2rtc/internal/exec"
+-	"github.com/AlexxIT/go2rtc/internal/expr"
+ 	"github.com/AlexxIT/go2rtc/internal/ffmpeg"
+ 	"github.com/AlexxIT/go2rtc/internal/flussonic"
+ 	"github.com/AlexxIT/go2rtc/internal/gopro"
+-	"github.com/AlexxIT/go2rtc/internal/hass"
+ 	"github.com/AlexxIT/go2rtc/internal/hls"
+-	"github.com/AlexxIT/go2rtc/internal/homekit"
+-	"github.com/AlexxIT/go2rtc/internal/http"
+ 	"github.com/AlexxIT/go2rtc/internal/isapi"
+ 	"github.com/AlexxIT/go2rtc/internal/ivideon"
+ 	"github.com/AlexxIT/go2rtc/internal/kasa"
+@@ -30,21 +22,14 @@ import (
+ 	"github.com/AlexxIT/go2rtc/internal/mpeg"
+ 	"github.com/AlexxIT/go2rtc/internal/multitrans"
+ 	"github.com/AlexxIT/go2rtc/internal/nest"
+-	"github.com/AlexxIT/go2rtc/internal/ngrok"
+-	"github.com/AlexxIT/go2rtc/internal/onvif"
+-	"github.com/AlexxIT/go2rtc/internal/pinggy"
+ 	"github.com/AlexxIT/go2rtc/internal/ring"
+ 	"github.com/AlexxIT/go2rtc/internal/roborock"
+-	"github.com/AlexxIT/go2rtc/internal/rtmp"
+ 	"github.com/AlexxIT/go2rtc/internal/rtsp"
+-	"github.com/AlexxIT/go2rtc/internal/srtp"
+ 	"github.com/AlexxIT/go2rtc/internal/streams"
+ 	"github.com/AlexxIT/go2rtc/internal/tapo"
+ 	"github.com/AlexxIT/go2rtc/internal/tuya"
+ 	"github.com/AlexxIT/go2rtc/internal/v4l2"
+ 	"github.com/AlexxIT/go2rtc/internal/webrtc"
+-	"github.com/AlexxIT/go2rtc/internal/webtorrent"
+-	"github.com/AlexxIT/go2rtc/internal/wyoming"
+ 	"github.com/AlexxIT/go2rtc/internal/wyze"
+ 	"github.com/AlexxIT/go2rtc/internal/xiaomi"
+ 	"github.com/AlexxIT/go2rtc/internal/yandex"
+@@ -60,35 +45,28 @@ func main() {
+ 		init func()
+ 	}
+ 
++	// C10 security layer: the process/exec, arbitrary-URL, WebSocket-control,
++	// tunnel, diagnostics and third-party server modules are not compiled into the
++	// minimal engine any more. What remains is the CamDeck product path: Xiaomi
++	// local/cloud protocol, RTSP pull, fMP4 (MSE), WebRTC egress and still snapshots.
+ 	modules := []module{
+ 		{"", app.Init},    // init config and logs
+ 		{"api", api.Init}, // init API before all others
+-		{"ws", ws.Init},   // init WS API endpoint
+ 		{"", streams.Init},
+ 		// Main sources and servers
+-		{"http", http.Init},     // rtsp source, HTTP server
+-		{"rtsp", rtsp.Init},     // rtsp source, RTSP server
+-		{"webrtc", webrtc.Init}, // webrtc source, WebRTC server
++		{"rtsp", rtsp.Init},     // rtsp source, optional loopback RTSP server
++		{"webrtc", webrtc.Init}, // WebRTC egress server
+ 		// Main API
+-		{"mp4", mp4.Init},     // MP4 API
+-		{"hls", hls.Init},     // HLS API
+-		{"mjpeg", mjpeg.Init}, // MJPEG API
+-		// Other sources and servers
+-		{"hass", hass.Init},             // hass source, Hass API server
+-		{"homekit", homekit.Init},       // homekit source, HomeKit server
+-		{"onvif", onvif.Init},           // onvif source, ONVIF API server
+-		{"rtmp", rtmp.Init},             // rtmp source, RTMP server
+-		{"webtorrent", webtorrent.Init}, // webtorrent source, WebTorrent module
+-		{"wyoming", wyoming.Init},
+-		// Exec and script sources
+-		{"echo", echo.Init},
+-		{"exec", exec.Init},
+-		{"expr", expr.Init},
++		{"mp4", mp4.Init},     // fMP4 API (MSE) + MP4 frame
++		{"mjpeg", mjpeg.Init}, // JPEG snapshot API
++		// Xiaomi product protocol
++		{"xiaomi", xiaomi.Init},
++		// Snapshot helper (no source, no device probing; absolute bin only)
+ 		{"ffmpeg", ffmpeg.Init},
+-		// Hardware sources
++		// Realms that stay in the layered build until 04-minimal; see that patch.
++		{"hls", hls.Init},
+ 		{"alsa", alsa.Init},
+ 		{"v4l2", v4l2.Init},
+-		// Other sources
+ 		{"bubble", bubble.Init},
+ 		{"doorbird", doorbird.Init},
+ 		{"dvrip", dvrip.Init},
+@@ -106,13 +84,7 @@ func main() {
+ 		{"tapo", tapo.Init},
+ 		{"tuya", tuya.Init},
+ 		{"wyze", wyze.Init},
+-		{"xiaomi", xiaomi.Init},
+ 		{"yandex", yandex.Init},
+-		// Helper modules
+-		{"debug", debug.Init},
+-		{"ngrok", ngrok.Init},
+-		{"pinggy", pinggy.Init},
+-		{"srtp", srtp.Init},
+ 	}
+ 
+ 	for _, m := range modules {
+diff --git a/pkg/webrtc/api.go b/pkg/webrtc/api.go
+index 53b4419..6e6a39f 100644
+--- a/pkg/webrtc/api.go
++++ b/pkg/webrtc/api.go
+@@ -132,6 +132,12 @@ func NewServerAPI(network, address string, filters *Filters) (*webrtc.API, error
+ 
+ 	s := webrtc.SettingEngine{}
+ 
++	// C10: pion's ICE agent otherwise opens wildcard UDP sockets on 0.0.0.0/[::]
++	// for mDNS candidate discovery, which breaks the "everything binds loopback"
++	// invariant (C02 finding, C01 network surface). mDNS is useless here: the engine
++	// never uses mDNS candidates and every consumer is loopback.
++	s.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
++
+ 	// fix https://github.com/pion/webrtc/pull/2407
+ 	s.SetDTLSInsecureSkipHelloVerify(true)
+ 
