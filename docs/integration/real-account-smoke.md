@@ -103,10 +103,76 @@ Stop here if no camera shows a frame — capture step 5 evidence instead of retr
 
 If the app cannot sign out, remove the entry manually with Credential Manager
 (Control Panel → User Accounts → Credential Manager → Windows Credentials) and delete
-`%APPDATA%\io.camdeckfork.desktop\` (settings/layout/ui-origin only — no tokens are stored
-there). Then restart the app and confirm it shows the login panel (signed out).
+`%APPDATA%\io.camdeckfork.desktop\` (settings/layout/ui-origin and the redacted
+`login-diagnostics.log` — no tokens are stored there). Then restart the app and confirm it
+shows the login panel (signed out).
 
 ## 5. If it fails: exactly what to capture
+
+Capture the following into `.agent-local/evidence/C16/manual/` (git-ignored) or paste into
+the task report. **Redact anything that looks like a token, cookie or 16+ character
+alphanumeric string; never capture the QR login URL parameters.**
+
+### 5.0 Start here: the redacted login diagnostics line (C16c)
+
+The build writes one **names-only** line per login failure to
+
+```
+%APPDATA%\io.camdeckfork.desktop\login-diagnostics.log
+```
+
+(rotated once to `login-diagnostics.log.1` at 256 KiB). It is safe to paste: it holds a UTC
+timestamp, the failing stage, the typed error class/message and a shape report built only
+from allowlisted field/parameter/cookie **names** — never a token, cookie value or account id.
+
+```powershell
+# Print the last few diagnostic lines (safe to share verbatim).
+Get-Content "$env:APPDATA\io.camdeckfork.desktop\login-diagnostics.log" -Tail 5
+```
+
+Sample (synthetic values, real format):
+
+```
+2026-12-08T14:41:07.512Z stage=confirm_payload class=protocol missing=passToken,ssecurity body_keys=[code,cUserId,location,desc] location_query=[ssecurity] cookies=[serviceToken,cUserId,deviceId] error="cloud protocol violation: incomplete QR login payload: missing passToken,ssecurity"
+```
+
+How to read it:
+
+| Field | Meaning |
+|---|---|
+| `stage=confirm_payload` | The long-poll returned `code:0` but the payload did not yield a usable token set. This is a **cloud response shape** issue for this client to handle, not a broken local component. |
+| `stage=confirm_status` | The long-poll returned a non-zero, non-transient `code` (see `class`). |
+| `stage=session_lifecycle` `class=timeout` | The polled session had already ended (expired/finished). The UI shows "the login session expired — scan a new QR code"; this is never a broken local component. |
+| `stage=credentials` | The extracted values could not be stored (e.g. over the 32 KiB secret cap). |
+| `missing=…` | Required login fields that were absent from every source. |
+| `body_keys=[…]` | Expected body keys that were present (names only). |
+| `location_query=[…]` | Expected `location` query parameter names that were present. |
+| `cookies=[…]` | Allowlisted cookie names the jar held after following `location`. |
+
+The same shape summary is shown in the login panel under the failure text (`diagnostic
+(field names only, no tokens): …`) and in `account_qr_poll`'s `detail` field.
+
+### 5.0b If the next scan still fails: send exactly this
+
+Nothing else is needed, and none of it can carry a token (C16c guarantees the line is
+names-only and the panel text is an enum):
+
+1. the last `login-diagnostics.log` line(s) — copy them verbatim:
+   ```powershell
+   Get-Content "$env:APPDATA\io.camdeckfork.desktop\login-diagnostics.log" -Tail 3
+   ```
+2. the panel screenshot (the failure text plus the `diagnostic (field names only, no
+   tokens):` line is enough; the QR code may be visible);
+3. these values only:
+   ```powershell
+   git rev-parse HEAD                               # build under test
+   (Get-FileHash -Algorithm SHA256 dist\try\camdeck-engine.exe).Hash   # engine build
+   ```
+   plus the timestamp of the failed scan (the diagnostic line already carries it).
+
+Explicitly **do not** send: a token, `ssecurity`, `passToken`, `serviceToken`, an account
+id, a cookie, Credential Manager contents, or the QR login URL with its parameters. The
+diagnostic line never contains them, so there is no reason to capture anything else.
 
 Capture the following into `.agent-local/evidence/C16/manual/` (git-ignored) or paste into
 the task report. **Redact anything that looks like a token, cookie or 16+ character
@@ -149,6 +215,8 @@ Interpretation guide:
 | QR panel error immediately | `cloud`/`network` or `timeout` | SSO unreachable/firewall; retry, then check proxy |
 | Stuck in `pending` | — | not confirmed on the phone; QR expired → start again |
 | `failed` + `rejected` | `cloud`/`rejected` | account refused the login (wrong region/risk control) |
+| `failed` + `protocol` with a detail line | `protocol` | **the cloud's confirm payload did not carry a required login field** (C16c). Read `missing=` in `login-diagnostics.log` and send that one line. |
+| `failed` + `not_configured` | `not_configured` | genuinely unconfigured local component (missing transport/store). C16c reserves this reason for that case only; a payload problem can no longer produce it. |
 | Confirmed, device list fails | `cloud`/`auth_expired` | token unusable → sign out, sign in again |
 | Confirmed, device list fails or looks empty | `cloud`/`rejected` (also `client`/`protocol`) | **region mismatch is the first thing to check**: this build is fixed to `cn`. A non-`cn` account can sign in but cannot list its devices; the enforced test `wrong_region_is_a_typed_error_not_an_empty_device_list` proves the UI gets a typed error, never a silent empty list. Sign out, record the typed code, and report it (a region selector is follow-up work). |
 | Confirmed, device list fails | `cloud`/`rate_limited` | wait, retry later |

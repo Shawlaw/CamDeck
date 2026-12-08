@@ -41,6 +41,7 @@
 //!   list, RPC, PTZ, MIoT actions.
 //! - [`device`] — device-list parsing, `device_profiles.json` catalog, capability
 //!   derivation, dual-lens expansion.
+//! - [`diagnostics`] — redacted, names-only login-failure diagnostics (C16c).
 //! - [`qr`] — QR login state machine.
 //! - [`sso_login`] — username/credential login with captcha/two-factor states.
 //! - [`sso`] — shared SSO request plumbing.
@@ -54,6 +55,7 @@
 
 pub mod client;
 pub mod device;
+pub mod diagnostics;
 pub mod error;
 pub mod http;
 pub mod qr;
@@ -73,6 +75,7 @@ pub use device::{
     CameraSlot, CloudDevice, CodecFamily, DeviceProfile, DeviceProfileCatalog,
     KNOWN_DUAL_LENS_MODELS, LensRole, expand_dual_lens, is_dual_lens_camera, ptz_slot,
 };
+pub use diagnostics::{LoginDiagnostics, NoLoginDiagnostics, PayloadShape};
 pub use error::{CloudError, ErrorClass};
 pub use http::{
     HttpRequest, HttpResponse, HttpTransport, RetryPolicy, Timeouts, TransportError,

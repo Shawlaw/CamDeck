@@ -1823,6 +1823,20 @@ kbd {
   line-height: 1.4;
 }
 
+/* C16c: redacted, names-only confirm-payload detail (never a token). */
+.login__detail {
+  margin: -8px 0 16px;
+  color: var(--text-faint, #62768a);
+  font-size: 0.72rem;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.login__detail code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.7rem;
+}
+
 .login__actions {
   display: flex;
   justify-content: center;

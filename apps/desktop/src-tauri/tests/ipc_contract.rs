@@ -205,16 +205,22 @@ fn build_fixture() -> Value {
             "accountQrPollPending": AccountQrPoll {
                 state: QrLoginState::Pending,
                 failure: None,
+                detail: None,
                 account: None,
             },
             "accountQrPollConfirmed": AccountQrPoll {
                 state: QrLoginState::Confirmed,
                 failure: None,
+                detail: None,
                 account: Some(sample_account()),
             },
             "accountQrPollFailed": AccountQrPoll {
                 state: QrLoginState::Failed,
-                failure: Some(QrFailureReason::SecretStore),
+                failure: Some(QrFailureReason::Protocol),
+                detail: Some(
+                    "missing=passToken,ssecurity; body_keys=[code,cUserId,location] location_query=[ssecurity] cookies=[serviceToken]"
+                        .to_string(),
+                ),
                 account: None,
             },
             "accountSessionStatus": AccountSessionStatus {

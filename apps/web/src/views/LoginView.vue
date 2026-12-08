@@ -27,6 +27,14 @@ const failureText = computed(() => {
   if (code) return store.describeFailure({ code, detail: {} } as never);
   return store.t("login.failure_generic");
 });
+/**
+ * C16c: the redacted, names-only confirm-payload detail (which expected fields were
+ * present/missing). It never contains a token or account id; show it as a secondary line so
+ * the owner can report the exact shape without leaking anything.
+ */
+const failureDetail = computed(() =>
+  store.state.login.phase === "error" ? store.state.login.detail : null,
+);
 </script>
 
 <template>
@@ -57,6 +65,15 @@ const failureText = computed(() => {
         <template v-else-if="phase === 'confirmed'">{{ store.t("login.confirmed") }}</template>
         <template v-else-if="phase === 'error'">{{ failureText }}</template>
         <template v-else>{{ store.t("login.idle") }}</template>
+      </p>
+
+      <p
+        v-if="failureDetail"
+        class="login__detail"
+        data-testid="login-detail"
+        :aria-label="store.t('login.detailLabel')"
+      >
+        {{ store.t("login.detailLabel") }} <code>{{ failureDetail }}</code>
       </p>
 
       <div class="login__actions">

@@ -40,10 +40,11 @@ fn new_session(mock: &MockCloud, store: Arc<dyn SecretStore>) -> AccountSession 
 }
 
 fn qr_mock(long_poll: Vec<LongPollOutcome>) -> MockConfig {
-    let mut config = MockConfig::default();
-    config.qr_image_url = Some("loopback".to_string());
-    config.long_poll = long_poll.into();
-    config
+    MockConfig {
+        qr_image_url: Some("loopback".to_string()),
+        long_poll: long_poll.into(),
+        ..Default::default()
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -180,24 +181,30 @@ async fn qr_expiry_is_enforced_by_poll_not_only_by_the_image_route() {
         0,
         "no long-poll after expiry"
     );
-    let error = session
-        .poll_qr(&start.session_id)
-        .await
-        .expect_err("expired session is terminal");
-    assert_eq!(error.class(), camdeck_micloud::ErrorClass::NotConfigured);
+    let after = session.poll_qr(&start.session_id).await.expect("poll");
+    // C16c: a session that has already ended is `expired` + `timeout`, not an error and
+    // never `not_configured` (that reason is reserved for missing local components).
+    assert_eq!(after.state, QrLoginState::Expired);
+    assert_eq!(after.failure, Some(QrFailureReason::Timeout));
+    assert_eq!(after.detail, None);
     mock.assert_no_violations();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn poll_rejects_an_unknown_session_without_contacting_the_cloud() {
+async fn poll_reports_an_unknown_session_as_expired_timeout_without_contacting_the_cloud() {
     let mock = MockCloud::start(qr_mock(vec![LongPollOutcome::Success])).await;
     let session = new_session(&mock, new_store());
-    let error = session.poll_qr("not-a-session").await.expect_err("unknown");
-    assert_eq!(error.class(), camdeck_micloud::ErrorClass::NotConfigured);
+    let poll = session.poll_qr("not-a-session").await.expect("typed poll");
+    // C16c: "unknown QR session" used to be `Err(NotConfigured)`, which the UI rendered as
+    // "本机登录组件未就绪". A finished session must read as "scan again".
+    assert_eq!(poll.state, QrLoginState::Expired);
+    assert_eq!(poll.failure, Some(QrFailureReason::Timeout));
+    assert_eq!(poll.detail, None);
     let error = session
         .qr_png("not-a-session")
         .await
         .expect_err("unknown png");
+    // The asset route keeps its typed NotConfigured (it is a 404-style local lookup).
     assert_eq!(error.class(), camdeck_micloud::ErrorClass::NotConfigured);
     assert_eq!(mock.count_requests("/sso/longPolling/loginUrl"), 0);
 }
@@ -359,7 +366,36 @@ fn typed_failure_reasons_cover_every_class() {
             QrFailureReason::RateLimited,
         ),
         (CloudError::QrExpired, QrFailureReason::Rejected),
+        // C16c: a session-lifecycle message is an expired session, not a broken component.
+        (
+            CloudError::NotConfigured("unknown QR session"),
+            QrFailureReason::Timeout,
+        ),
+        (
+            CloudError::NotConfigured("no QR session is pending"),
+            QrFailureReason::Timeout,
+        ),
+        (
+            CloudError::NotConfigured("QR session was not started"),
+            QrFailureReason::Timeout,
+        ),
+        // A genuinely unconfigured local component keeps the old reason.
+        (
+            CloudError::NotConfigured("no account is signed in"),
+            QrFailureReason::NotConfigured,
+        ),
+        (
+            CloudError::NotConfigured("cloud transport is unavailable"),
+            QrFailureReason::NotConfigured,
+        ),
     ] {
         assert_eq!(QrFailureReason::from_error(&error), expected, "{error:?}");
     }
+    // The lifecycle discriminator never matches a genuine configuration message.
+    assert!(camdeck_micloud::session::is_qr_session_lifecycle_error(
+        "no QR session is pending"
+    ));
+    assert!(!camdeck_micloud::session::is_qr_session_lifecycle_error(
+        "no account is signed in"
+    ));
 }

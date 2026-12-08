@@ -689,6 +689,19 @@ the implemented channel).
      (account pass token rendered only into the in-memory engine YAML on the inherited
      stdin pipe) and the existing `issue_capability` per-stream token; there is still no
      media proxy and no second capability source.
+   - **C16c amendment (login-payload repair, 2026-12-08).** `account_qr_poll` gains one
+     optional field: `{state, failure?, detail?, account?}`. `detail` is a short,
+     **redacted, names-only** summary of the confirm-response shape (`missing=<required
+     field names> body_keys=[…] location_query=[…] cookies=[…]`) and is `null` on every
+     non-failure state. It carries allowlisted field/parameter/cookie *names* only — no
+     token, cookie value or account id — so it can be shown in the panel and pasted into a
+     report. The same line is appended to
+     `%APPDATA%\io.camdeckfork.desktop\login-diagnostics.log` (bounded, rotated once at
+     256 KiB). Reason mapping: an incomplete confirm payload is `protocol` (not
+     `not_configured`, which is henceforth reserved for a genuinely unconfigured local
+     component such as a missing transport/store), and a finished QR session maps to
+     `expired` + `timeout`. No command, argument, capability or CSP source changes; the
+     command count stays 28.
    - **Window-creation order is constrained.** Tauri 2.13's `app::setup` creates every
      `tauri.conf.json` window with `create: true` *before* the user setup closure runs. The production
      config therefore keeps `app.windows` empty (or `create: false`), binds the app port/control

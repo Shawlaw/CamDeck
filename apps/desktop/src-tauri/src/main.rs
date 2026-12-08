@@ -121,7 +121,8 @@ fn main() {
 
             // 3. Device + engine services (feature/env gated synthetic data; otherwise the
             //    real Xiaomi cloud account service on top of `crates/micloud`).
-            let (devices, engine, cloud_account) = build_services(&origin.origin);
+            let (devices, engine, cloud_account) =
+                build_services(&origin.origin, config_dir.as_deref());
             let engine_origin = SharedEngineOrigin::default();
             let (players, lifecycle) = build_players(Arc::clone(&engine));
 
@@ -367,6 +368,7 @@ impl WindowControl for TauriWindowControl {
 ///   from the developer environment (debug).
 fn build_services(
     ui_origin: &str,
+    config_dir: Option<&std::path::Path>,
 ) -> (
     Arc<dyn DeviceService>,
     Arc<dyn EngineControl>,
@@ -401,7 +403,7 @@ fn build_services(
             let devices = Arc::new(MockDeviceService::new(scenario)) as Arc<dyn DeviceService>;
             return (devices, build_engine(ui_origin), None);
         }
-        let cloud = build_cloud_account();
+        let cloud = build_cloud_account(config_dir);
         let devices: Arc<dyn DeviceService> = match &cloud {
             Some(service) => Arc::clone(service) as Arc<dyn DeviceService>,
             None => {
@@ -415,7 +417,12 @@ fn build_services(
 }
 
 /// Builds the real Xiaomi cloud account service (production transport + OS secret store).
-fn build_cloud_account() -> Option<Arc<CloudAccountService>> {
+///
+/// C16c: the session also gets the bounded, rotated, redacted login-diagnostics file sink in
+/// the app config directory, so a failed real scan leaves a names-only artefact the owner can
+/// paste without leaking a token.
+fn build_cloud_account(config_dir: Option<&std::path::Path>) -> Option<Arc<CloudAccountService>> {
+    use camdeck_desktop::services::login_diagnostics::FileLoginDiagnostics;
     use camdeck_micloud::device::DeviceProfileCatalog;
     use camdeck_micloud::http::ReqwestTransport;
     use camdeck_micloud::{AccountSession, SystemClock, Timeouts};
@@ -433,13 +440,21 @@ fn build_cloud_account() -> Option<Arc<CloudAccountService>> {
     };
     // Tokens persist only in the OS secret store; a failure is closed (no plaintext path).
     let store = camdeck_security::open_default_store(None);
-    let session = AccountSession::new(
+    let mut session = AccountSession::new(
         store,
         transport,
         Arc::new(SystemClock),
         camdeck_micloud::Region::Cn,
         catalog,
     );
+    if let Some(dir) = config_dir {
+        let diagnostics = FileLoginDiagnostics::in_config_dir(dir);
+        eprintln!(
+            "camdeck-desktop: login diagnostics at {}",
+            diagnostics.path().display()
+        );
+        session = session.with_login_diagnostics(Arc::new(diagnostics));
+    }
     match CloudAccountService::new(session) {
         Ok(service) => Some(Arc::new(service)),
         Err(error) => {

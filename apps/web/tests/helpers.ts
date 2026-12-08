@@ -47,6 +47,11 @@ export interface FakeIpcOptions {
   settings?: Settings;
   engine?: typeof fixtureEngine;
   about?: typeof fixtureAbout;
+  /**
+   * C16c: scripted `account_qr_poll` answers, consumed in order (the last one repeats).
+   * Default: the historical confirmed answer.
+   */
+  qrPolls?: AccountQrPoll[];
   /** Inject a failure for the next N calls of a command. */
   failures?: Partial<Record<CommandName, IpcFailure[]>>;
 }
@@ -126,13 +131,25 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
           qrPngUrl: "/api/qr/fixture-qr-session.png",
           expiresAtMs: Date.now() + 240_000,
         } satisfies AccountQrStart;
-      case "account_qr_poll":
-        state.account = { ...state.account, authState: "valid", displayName: "Fixture account" };
+      case "account_qr_poll": {
+        const scripted = options.qrPolls?.length ? options.qrPolls : [];
+        const answer: AccountQrPoll =
+          scripted.length > 1
+            ? scripted.shift()!
+            : (scripted[0] ?? {
+                state: "confirmed",
+                failure: null,
+                detail: null,
+                account: clone(state.account),
+              });
+        if (answer.state === "confirmed") {
+          state.account = { ...state.account, authState: "valid", displayName: "Fixture account" };
+        }
         return {
-          state: "confirmed",
-          failure: null,
-          account: clone(state.account),
+          ...answer,
+          account: answer.state === "confirmed" ? clone(state.account) : null,
         } satisfies AccountQrPoll;
+      }
       case "engine_status":
         return clone(state.engine);
       case "layout_get":

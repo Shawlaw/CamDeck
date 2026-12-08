@@ -111,6 +111,11 @@ export interface LoginState {
   qrUrl: string | null;
   expiresAtMs: number | null;
   failure: QrFailureReason | null;
+  /**
+   * C16c: redacted, names-only confirm-payload detail shown under the failure text.
+   * Allowlisted field names only (no token/user-id value); `null` when not applicable.
+   */
+  detail: string | null;
   errorCode: string | null;
 }
 
@@ -318,6 +323,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       qrUrl: null,
       expiresAtMs: null,
       failure: null,
+      detail: null,
       errorCode: null,
     },
   });
@@ -1010,6 +1016,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       qrUrl: null,
       expiresAtMs: null,
       failure: null,
+      detail: null,
       errorCode: null,
     };
   }
@@ -1026,6 +1033,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       qrUrl: null,
       expiresAtMs: null,
       failure: null,
+      detail: null,
       errorCode: null,
     };
     const response = await safeCall("account_qr_start", {});
@@ -1041,6 +1049,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       qrUrl: start.qrPngUrl,
       expiresAtMs: start.expiresAtMs,
       failure: null,
+      detail: null,
       errorCode: null,
     };
     // Poll immediately: the backend long-polls, so waiting one interval first only adds
@@ -1069,6 +1078,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       stopLoginPoll();
       state.login.phase = "error";
       state.login.failure = "timeout";
+      state.login.detail = null;
       return;
     }
     const response = await safeCall("account_qr_poll", { sessionId });
@@ -1076,6 +1086,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       stopLoginPoll();
       state.login.phase = "error";
       state.login.errorCode = response.error.code;
+      state.login.detail = null;
       return;
     }
     const poll: AccountQrPoll = response.value;
@@ -1083,6 +1094,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       stopLoginPoll();
       state.login.phase = "confirmed";
       state.login.qrUrl = null;
+      state.login.detail = null;
       state.account = poll.account;
       await loadDevices(true);
       reconcileCurrentLayout();
@@ -1093,9 +1105,11 @@ export function createAppStore(options: StoreOptions): AppStore {
       stopLoginPoll();
       state.login.phase = "error";
       state.login.failure = poll.failure;
+      state.login.detail = poll.detail;
       return;
     }
     state.login.failure = poll.failure;
+    state.login.detail = poll.detail;
   }
 
   function cancelLogin(): void {

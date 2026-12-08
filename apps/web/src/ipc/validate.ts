@@ -551,6 +551,7 @@ export const accountQrStartSchema: Schema<AccountQrStart> = object({
 export const accountQrPollSchema: Schema<AccountQrPoll> = object({
   state: qrLoginState,
   failure: nullable(qrFailureReason),
+  detail: nullable(string),
   account: nullable(accountSchema),
 });
 

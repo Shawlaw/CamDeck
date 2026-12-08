@@ -59,6 +59,9 @@ use camdeck_security::{AccountId, SecretBytes, SecretError, SecretStore};
 
 use crate::client::{CloudClient, MiCloudClient, MiCloudClientBuilder};
 use crate::device::{CameraSlot, CloudDevice, DeviceProfileCatalog, expand_dual_lens};
+use crate::diagnostics::{
+    LoginDiagnostics, NoLoginDiagnostics, PayloadShape, format_login_event_line,
+};
 use crate::error::{CloudError, ErrorClass};
 use crate::http::{EndpointSet, HttpRequest, HttpTransport, Timeouts};
 use crate::qr::{QR_SESSION_LIFETIME, QrLoginSession, QrPollOutcome};
@@ -116,7 +119,7 @@ impl QrLoginState {
 pub enum QrFailureReason {
     /// No HTTP response (DNS/connect/reset).
     Network,
-    /// Deadline elapsed.
+    /// Deadline elapsed, or the QR session ended and must be restarted.
     Timeout,
     /// Cloud refused (auth/permission/credentials).
     Rejected,
@@ -124,11 +127,11 @@ pub enum QrFailureReason {
     RateLimited,
     /// Cloud server error.
     Upstream,
-    /// Malformed response.
+    /// Malformed response, including an incomplete confirm payload (C16c).
     Protocol,
     /// The OS secret store refused to persist the session.
     SecretStore,
-    /// Local configuration problem.
+    /// Local configuration problem (missing transport/store). Never used for a payload.
     NotConfigured,
 }
 
@@ -148,6 +151,11 @@ impl QrFailureReason {
     }
 
     /// Classifies a cloud error into the typed QR failure vocabulary.
+    ///
+    /// C16c: [`ErrorClass::NotConfigured`] now reaches this function only for genuinely
+    /// unconfigured local components; a session-lifecycle message is mapped to
+    /// [`Self::Timeout`] (the session ended and the user must scan again) and a payload
+    /// shape problem is already [`ErrorClass::Protocol`].
     pub fn from_error(error: &CloudError) -> Self {
         match error.class() {
             ErrorClass::Network => Self::Network,
@@ -155,13 +163,13 @@ impl QrFailureReason {
             ErrorClass::RateLimited => Self::RateLimited,
             ErrorClass::Server | ErrorClass::Tls => Self::Upstream,
             ErrorClass::Protocol => Self::Protocol,
-            ErrorClass::NotConfigured => {
-                if matches!(error, CloudError::Secret(_)) {
-                    Self::SecretStore
-                } else {
-                    Self::NotConfigured
+            ErrorClass::NotConfigured => match error {
+                CloudError::Secret(_) => Self::SecretStore,
+                CloudError::NotConfigured(message) if is_qr_session_lifecycle_error(message) => {
+                    Self::Timeout
                 }
-            }
+                _ => Self::NotConfigured,
+            },
             ErrorClass::AuthExpired
             | ErrorClass::InvalidCredentials
             | ErrorClass::PermissionDenied
@@ -172,6 +180,18 @@ impl QrFailureReason {
             | ErrorClass::QrExpired => Self::Rejected,
         }
     }
+}
+
+/// Whether a `NotConfigured` message is the QR session lifecycle talking, not a missing
+/// local component (C16c).
+///
+/// These strings are internal, fixed and produced by [`crate::qr`] / [`AccountSession`]; a
+/// finished session ("unknown QR session", "no QR session is pending", "QR session was not
+/// started") must map to an expired session (`timeout`), never to `not_configured`.
+pub fn is_qr_session_lifecycle_error(message: &str) -> bool {
+    message == "unknown QR session"
+        || message == "no QR session is pending"
+        || message == "QR session was not started"
 }
 
 /// Public projection of the active account (never a token).
@@ -212,6 +232,12 @@ pub struct QrLoginPoll {
     pub state: QrLoginState,
     /// Typed failure reason when `state == Failed`.
     pub failure: Option<QrFailureReason>,
+    /// Redacted, names-only detail when the confirm payload was unusable (C16c).
+    ///
+    /// Carries the allowlisted field/parameter/cookie *names* that were present plus the
+    /// required fields that were missing — never a token or account-id value. `None` for
+    /// every state other than a failed confirm.
+    pub detail: Option<String>,
     /// Account when `state == Confirmed`.
     pub account: Option<SessionAccount>,
 }
@@ -302,6 +328,7 @@ pub struct AccountSession {
     clock: Arc<dyn Clock>,
     region: Region,
     catalog: DeviceProfileCatalog,
+    login_diagnostics: Arc<dyn LoginDiagnostics>,
     active: Mutex<Option<ActiveAccount>>,
     cache: Mutex<Option<DeviceCache>>,
     qr: tokio::sync::Mutex<Option<QrLoginSession>>,
@@ -337,6 +364,7 @@ impl AccountSession {
             clock,
             region,
             catalog,
+            login_diagnostics: Arc::new(NoLoginDiagnostics),
             active: Mutex::new(None),
             cache: Mutex::new(None),
             qr: tokio::sync::Mutex::new(None),
@@ -344,6 +372,15 @@ impl AccountSession {
             qr_png: Mutex::new(None),
             qr_lifetime: QR_SESSION_LIFETIME,
         }
+    }
+
+    /// Installs the redacted login-diagnostics sink (C16c).
+    ///
+    /// The shell supplies a bounded, rotated `%APPDATA%` file sink; tests supply a capture.
+    /// Every QR session created after this call records its confirm failures there.
+    pub fn with_login_diagnostics(mut self, diagnostics: Arc<dyn LoginDiagnostics>) -> Self {
+        self.login_diagnostics = diagnostics;
+        self
     }
 
     /// Overrides the endpoint policy (tests use [`EndpointSet::loopback_test`]).
@@ -510,7 +547,8 @@ impl AccountSession {
 
     /// Creates a QR login session. Replaces any pending session.
     pub async fn start_qr(&self) -> Result<QrLoginStart, CloudError> {
-        let mut session = QrLoginSession::new(self.sso_context())?;
+        let mut session = QrLoginSession::new(self.sso_context())?
+            .with_diagnostics(Arc::clone(&self.login_diagnostics));
         let start = session.start().await?;
         let expires_at_ms = u64::try_from(
             session
@@ -544,9 +582,14 @@ impl AccountSession {
     ///
     /// On `confirmed` the credential set is persisted in the OS secret store and the
     /// signed client is installed. A persistence failure leaves no in-memory session.
+    ///
+    /// C16c: a session that has already ended (`unknown QR session`, `no QR session is
+    /// pending`, `QR session was not started`) is reported as `expired` + `timeout`, never as
+    /// `failed` + `not_configured`; a confirm payload that cannot produce a usable token set
+    /// is reported as `failed` + `protocol` with the redacted `detail`.
     pub async fn poll_qr(&self, session_id: &str) -> Result<QrLoginPoll, CloudError> {
         if !self.qr_matches(session_id) {
-            return Err(CloudError::NotConfigured("unknown QR session"));
+            return Ok(self.session_ended_poll("unknown QR session"));
         }
         // C16-R1-04: enforce the advertised `expiresAtMs` in the poll state machine. The
         // asset route already 404s after expiry; the poll must not keep saying `pending`.
@@ -556,15 +599,16 @@ impl AccountSession {
             return Ok(QrLoginPoll {
                 state: QrLoginState::Expired,
                 failure: Some(QrFailureReason::Timeout),
+                detail: None,
                 account: None,
             });
         }
         let mut guard = self.qr.lock().await;
         let Some(session) = guard.as_mut() else {
-            return Err(CloudError::NotConfigured("no QR session is pending"));
+            return Ok(self.session_ended_poll("no QR session is pending"));
         };
         if session.id() != session_id {
-            return Err(CloudError::NotConfigured("unknown QR session"));
+            return Ok(self.session_ended_poll("unknown QR session"));
         }
         let outcome = session.poll_once().await;
         match outcome {
@@ -576,12 +620,14 @@ impl AccountSession {
                     return Ok(QrLoginPoll {
                         state: QrLoginState::Expired,
                         failure: Some(QrFailureReason::Timeout),
+                        detail: None,
                         account: None,
                     });
                 }
                 Ok(QrLoginPoll {
                     state: QrLoginState::Pending,
                     failure: None,
+                    detail: None,
                     account: None,
                 })
             }
@@ -590,6 +636,7 @@ impl AccountSession {
                 Ok(QrLoginPoll {
                     state: QrLoginState::Expired,
                     failure: None,
+                    detail: None,
                     account: None,
                 })
             }
@@ -603,6 +650,7 @@ impl AccountSession {
                         Ok(QrLoginPoll {
                             state: QrLoginState::Confirmed,
                             failure: None,
+                            detail: None,
                             account: Some(account),
                         })
                     }
@@ -613,11 +661,30 @@ impl AccountSession {
                     }
                 }
             }
+            Err(error)
+                if matches!(
+                    &error,
+                    CloudError::NotConfigured(message)
+                        if is_qr_session_lifecycle_error(message)
+                ) =>
+            {
+                // A finished session is a normal end of the flow: `expired` + `timeout` so
+                // the UI says "scan again", not "the local login component is broken".
+                self.finish_qr();
+                Ok(QrLoginPoll {
+                    state: QrLoginState::Expired,
+                    failure: Some(QrFailureReason::Timeout),
+                    detail: None,
+                    account: None,
+                })
+            }
             Err(error) => {
                 // Transient transport/HTTP failures are swallowed by `poll_once` as
                 // `Waiting`; anything that surfaces here set the session's terminal error
-                // state, so the UI sees a typed `failed` (never a silent hang).
+                // state, so the UI sees a typed `failed` (never a silent hang). An
+                // incomplete confirm payload is `protocol` with the redacted detail.
                 let failure = QrFailureReason::from_error(&error);
+                let detail = session.failure_detail().map(str::to_string);
                 let expired = matches!(error.class(), ErrorClass::QrExpired);
                 self.finish_qr();
                 Ok(QrLoginPoll {
@@ -627,9 +694,36 @@ impl AccountSession {
                         QrLoginState::Failed
                     },
                     failure: Some(failure),
+                    detail,
                     account: None,
                 })
             }
+        }
+    }
+
+    /// Builds the `expired` + `timeout` poll for a session that no longer exists.
+    ///
+    /// C16c: this used to be `Err(NotConfigured(..))`, which the UI rendered as "本机登录组件
+    /// 未就绪" (local component not ready) even though nothing was misconfigured. It also
+    /// records one redacted diagnostic line naming the lifecycle stage and the wire reason
+    /// (`timeout`), so a finished session cannot read as a broken local component in the log
+    /// either.
+    fn session_ended_poll(&self, message: &'static str) -> QrLoginPoll {
+        let reason = QrFailureReason::Timeout;
+        let line = format_login_event_line(
+            self.clock.now_ms(),
+            "session_lifecycle",
+            reason.as_str(),
+            message,
+            &PayloadShape::default(),
+            &[],
+        );
+        self.login_diagnostics.record(&line);
+        QrLoginPoll {
+            state: QrLoginState::Expired,
+            failure: Some(reason),
+            detail: None,
+            account: None,
         }
     }
 

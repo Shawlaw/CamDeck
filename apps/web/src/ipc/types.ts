@@ -320,10 +320,15 @@ export interface AccountQrStart {
   expiresAtMs: number;
 }
 
-/** C16: `account_qr_poll` response. */
+/** C16c: `account_qr_poll` response. */
 export interface AccountQrPoll {
   state: QrLoginState;
   failure: QrFailureReason | null;
+  /**
+   * C16c: redacted, names-only confirm-payload detail when `state === "failed"`.
+   * Allowlisted field/parameter/cookie names only — no token, cookie value or user id.
+   */
+  detail: string | null;
   account: Account | null;
 }
 

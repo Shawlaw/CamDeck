@@ -87,16 +87,19 @@
         "region": "cn",
         "sharedDeviceCount": 1
       },
+      "detail": null,
       "failure": null,
       "state": "confirmed"
     },
     "accountQrPollFailed": {
       "account": null,
-      "failure": "secret_store",
+      "detail": "missing=passToken,ssecurity; body_keys=[code,cUserId,location] location_query=[ssecurity] cookies=[serviceToken]",
+      "failure": "protocol",
       "state": "failed"
     },
     "accountQrPollPending": {
       "account": null,
+      "detail": null,
       "failure": null,
       "state": "pending"
     },
