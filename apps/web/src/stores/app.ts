@@ -150,6 +150,8 @@ export interface DeviceFailure {
   cloudCode: number | null;
   /** Bounded, sanitized server message for that rejection. */
   message: string | null;
+}
+
 /** C09b: one active recording joined to its grid tile. */
 export interface RecordingUiState {
   streamId: string;
