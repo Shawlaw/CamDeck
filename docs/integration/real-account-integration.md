@@ -45,11 +45,15 @@ Hard properties:
 * **CSP unchanged.** The served policy is still the frozen list with `img-src 'self'`
   (no `data:`, no wildcard, no `ipc.localhost`).
 * **Region.** C16's frozen command shapes carry no region argument, so this build uses
-  `cn` (upstream's default, `server.py:318`). A non-`cn` account surfaces as a typed cloud
-  error on `device_list` rather than a silent empty list — enforced by
+  `cn` (upstream's default, `server.py:318`). The enforced test
   `crates/micloud/tests/account_session.rs::wrong_region_is_a_typed_error_not_an_empty_device_list`
-  (the request targets `/us/app/...`, the cloud refuses it, the caller gets `Err`; no
-  `Ok(empty)` path exists); a region selector is follow-up work.
+  sends `device_list` to the `/us/app/...` endpoint against the verifying mock cloud; the
+  mock refuses, and the test requires `Err` from the client, so a cloud **refusal** cannot be
+  silently swallowed into an empty list. What the test does not cover is how a real non-`cn`
+  account's cloud answers: a `200` response with an empty device list would still be surfaced
+  as an empty list. That live behaviour is an owner-manual smoke observation (the runbook
+  names a region mismatch as the first thing to check), and a region selector is follow-up
+  work.
 
 ## 2. Media path (implemented, engine-native)
 
@@ -73,9 +77,10 @@ supported path; a media proxy was rejected by ADR-0004 §4 #13/#14 and is not ad
 What this build does:
 
 * `crates/engine` gained `StreamRegistration::xiaomi` (validated scheme/authority/query)
-  and `EngineConfig::with_xiaomi_account` (pass token rendered only into the **in-memory**
-  YAML sent to the child's inherited stdin, never a file/argv/env/log; values that cannot
-  be rendered safely are refused).
+  and `EngineConfig::with_xiaomi_secret` (pass token accepted only as a zeroizing
+  `camdeck_security::SecretBytes` and rendered only into the **in-memory** YAML sent to the
+  child's inherited stdin, never a file/argv/env/log; values that cannot be rendered safely
+  are refused).
 * On `confirmed` (and at startup after `restore()`), the shell builds the plan from the
   cached device list and calls `EngineControl::configure_account`, then restarts the engine
   (bounded, its own loop is unchanged) so the new in-memory YAML is delivered at spawn.

@@ -17,8 +17,10 @@
 //!   `xiaomi:` section because the engine's native Xiaomi source resolves the camera with
 //!   it (upstream CamDeck stores it in `go2rtc.yaml`; here it exists only in the in-memory
 //!   YAML on the inherited stdin pipe, which is the same channel that carries the session
-//!   key). It is never written to disk, argv, the environment or a log, and
-//!   [`EngineConfig::with_xiaomi_account`] refuses values that cannot be rendered safely.
+//!   key). It is never written to disk, argv, the environment or a log, and the token is
+//!   only accepted as a zeroizing [`camdeck_security::SecretBytes`] (see
+//!   [`EngineConfig::with_xiaomi_secret`]); values that cannot be rendered safely are
+//!   refused at configuration time.
 //! - **C08 additive requirement (ADR-0004 §3.8.2, C10 §9.3):** the exact loopback app
 //!   origin is rendered as `api.origin`, the registered synthetic/real stream ids are
 //!   rendered under `streams:` and — only when a snapshot path is requested — an
@@ -45,6 +47,18 @@ pub const LOOPBACK_HOST: &str = "127.0.0.1";
 /// clone of the token — only [`Self::expose_pass_token`], which borrows it for the single
 /// render step that writes the in-memory YAML. `Clone` clones the [`Arc`] to the same
 /// zeroizing buffer, never a plaintext copy.
+///
+/// # Construction (C16b)
+///
+/// The only constructor is [`XiaomiAccount::from_secret`], which takes an owned
+/// `Arc<SecretBytes>`. The former `String` overload was removed on purpose: accepting a
+/// plaintext `String` created a transient copy outside the zeroizing buffer. This must stay
+/// unconstructible from a bare string:
+///
+/// ```compile_fail
+/// use camdeck_engine::config::XiaomiAccount;
+/// let _ = XiaomiAccount::new("12345", "V1:plaintext-token");
+/// ```
 #[derive(Clone)]
 pub struct XiaomiAccount {
     user_id: String,
@@ -52,26 +66,12 @@ pub struct XiaomiAccount {
 }
 
 impl XiaomiAccount {
-    /// Validates a numeric account id and a renderable pass token.
-    pub fn new(
-        user_id: impl Into<String>,
-        pass_token: impl Into<String>,
-    ) -> Result<Self, ConfigError> {
-        let user_id = user_id.into();
-        let pass_token = pass_token.into();
-        validate_xiaomi_account(&user_id, &pass_token)?;
-        let secret =
-            SecretBytes::from_utf8(&pass_token).map_err(|_| ConfigError::InvalidXiaomiToken)?;
-        Ok(Self {
-            user_id,
-            pass_token: Arc::new(secret),
-        })
-    }
-
-    /// Wraps an already-zeroizing pass token without copying it into a `String`.
+    /// The only constructor: wraps an already-zeroizing pass token.
     ///
-    /// This is the path the desktop shell uses: the token stays in the `Secret` it received
-    /// from the account session and is only borrowed for the YAML render.
+    /// This is the path the desktop shell uses: the token stays in the `SecretBytes` it
+    /// received from the account session and is only borrowed for the YAML render. There is
+    /// deliberately no `String` overload (C16b): accepting one would create a transient
+    /// plaintext copy outside the zeroizing buffer.
     pub fn from_secret(
         user_id: impl Into<String>,
         pass_token: Arc<SecretBytes>,
@@ -374,17 +374,9 @@ impl EngineConfig {
     /// The token is kept inside [`XiaomiAccount`] (zeroizing, redacted `Debug`) and is only
     /// borrowed for the **in-memory** YAML that the supervisor sends over the inherited
     /// pipe. It is never written to disk, argv, the environment or a log. Values that cannot
-    /// be rendered safely are refused.
-    pub fn with_xiaomi_account(
-        mut self,
-        user_id: impl Into<String>,
-        pass_token: impl Into<String>,
-    ) -> Result<Self, ConfigError> {
-        self.xiaomi_account = Some(XiaomiAccount::new(user_id, pass_token)?);
-        Ok(self)
-    }
-
-    /// Installs an already-zeroizing pass token (desktop shell path; no `String` copy).
+    /// be rendered safely are refused. The parameter is an `Arc<SecretBytes>`; there is no
+    /// `String`/`impl Into<String>` overload (C16b), so no plaintext copy of the token is
+    /// created on the way in.
     pub fn with_xiaomi_secret(
         mut self,
         user_id: impl Into<String>,
@@ -560,14 +552,6 @@ pub fn validate_app_origin(origin: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// Validates an account id + pass-token pair for the engine `xiaomi:` section.
-///
-/// Used by [`crate::supervisor::SupervisorConfig::with_xiaomi_account`] so an invalid value
-/// is refused when it is configured, not only when the engine is about to spawn.
-pub fn engine_config_account(user_id: &str, pass_token: &str) -> Result<(), ConfigError> {
-    XiaomiAccount::new(user_id.to_string(), pass_token.to_string()).map(|_| ())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,7 +721,8 @@ mod tests {
     fn xiaomi_account_and_engine_config_debug_never_print_the_token() {
         // C16-R1-03: derived Debug on the configs used to print the raw pass token.
         let secret_text = "V1:probe-account-token-value";
-        let account = XiaomiAccount::new("12345", secret_text).expect("account");
+        let secret = Arc::new(SecretBytes::from_utf8(secret_text).expect("secret"));
+        let account = XiaomiAccount::from_secret("12345", Arc::clone(&secret)).expect("account");
         let debug = format!("{account:?}");
         let display = format!("{account}");
         assert!(debug.contains("<redacted>"), "{debug}");
@@ -747,7 +732,7 @@ mod tests {
 
         let config = EngineConfig::new(4711)
             .expect("port")
-            .with_xiaomi_account("12345", secret_text)
+            .with_xiaomi_secret("12345", Arc::clone(&secret))
             .expect("account");
         let config_debug = format!("{config:?}");
         assert!(config_debug.contains("<redacted>"), "{config_debug}");
@@ -774,7 +759,10 @@ mod tests {
         let config = EngineConfig::new(4711)
             .expect("port")
             .with_streams(vec![stream])
-            .with_xiaomi_account("12345", "V1:placeholder-token")
+            .with_xiaomi_secret(
+                "12345",
+                Arc::new(SecretBytes::from_utf8("V1:placeholder-token").expect("secret")),
+            )
             .expect("account");
         let yaml = config.render_validated_yaml().expect("valid config");
         assert!(
@@ -813,30 +801,65 @@ mod tests {
                 "must reject {bad:?}"
             );
         }
-        for token in [
-            "",
-            "has space",
-            "with\"quote",
-            "with\\backslash",
-            "line\nbreak",
-        ] {
+        for token in ["has space", "with\"quote", "with\\backslash", "line\nbreak"] {
+            let secret = SecretBytes::from_utf8(token).expect("non-empty token");
             assert!(
                 EngineConfig::new(4711)
                     .expect("port")
-                    .with_xiaomi_account("12345", token)
+                    .with_xiaomi_secret("12345", Arc::new(secret))
                     .is_err(),
                 "must reject token {token:?}"
             );
         }
+        // An empty token cannot even be wrapped in the zeroizing type, so there is no way
+        // to hand it to the config: that is the fail-closed outcome for the empty value.
+        assert!(SecretBytes::from_utf8("").is_err());
+        let valid_secret = Arc::new(SecretBytes::from_utf8("token").expect("secret"));
         for uid in ["", "12a", "user-1"] {
             assert!(
                 EngineConfig::new(4711)
                     .expect("port")
-                    .with_xiaomi_account(uid, "token")
+                    .with_xiaomi_secret(uid, Arc::clone(&valid_secret))
                     .is_err(),
                 "must reject account id {uid:?}"
             );
         }
+    }
+
+    #[test]
+    fn xiaomi_account_is_constructible_only_from_a_zeroizing_secret() {
+        // C16b-01: the `String` constructor and the `impl Into<String>` config setters are
+        // gone. The only way in is a `SecretBytes`, which owns and wipes its bytes.
+        let secret_text = "V1:secret-only-construction-token";
+        let secret = Arc::new(SecretBytes::from_utf8(secret_text).expect("secret"));
+        let account = XiaomiAccount::from_secret("12345", Arc::clone(&secret)).expect("account");
+
+        // The exposed token borrows the zeroizing buffer (identical pointer, no copy).
+        let exposed = account.expose_pass_token().expect("token");
+        assert_eq!(exposed, secret_text);
+        assert_eq!(exposed.as_ptr(), secret.expose_secret().as_ptr());
+        assert_eq!(exposed.len(), secret.expose_secret().len());
+
+        // `Clone` shares the same `Arc<SecretBytes>`; it does not copy the token.
+        let cloned = account.clone();
+        assert_eq!(
+            cloned.expose_pass_token().expect("token").as_ptr(),
+            exposed.as_ptr()
+        );
+        let cloned_debug = format!("{cloned:?}");
+        assert!(cloned_debug.contains("<redacted>"), "{cloned_debug}");
+        assert!(!cloned_debug.contains(secret_text), "{cloned_debug}");
+
+        // The config setter takes the same zeroizing handle and redacts it in Debug.
+        let config = EngineConfig::new(4711)
+            .expect("port")
+            .with_xiaomi_secret("12345", Arc::clone(&secret))
+            .expect("account");
+        let config_debug = format!("{config:?}");
+        assert!(!config_debug.contains(secret_text), "{config_debug}");
+        // The single intended exposure is the in-memory YAML handed to the engine.
+        let yaml = config.render_validated_yaml().expect("yaml");
+        assert!(yaml.contains(secret_text), "{yaml}");
     }
 
     #[test]
