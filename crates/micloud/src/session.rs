@@ -691,22 +691,21 @@ impl AccountSession {
             };
             Arc::clone(&active.client)
         };
-        if !refresh {
-            if let Some(cached) = self
+        if !refresh
+            && let Some(cached) = self
                 .cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .as_ref()
-            {
-                let age = self.clock.now_ms().saturating_sub(cached.fetched_at_ms);
-                if age < DEVICE_CACHE_TTL_MS {
-                    return Ok(DeviceSnapshot {
-                        slots: cached.slots.clone(),
-                        devices: cached.devices.clone(),
-                        fetched_at_ms: cached.fetched_at_ms,
-                        from_cache: true,
-                    });
-                }
+        {
+            let age = self.clock.now_ms().saturating_sub(cached.fetched_at_ms);
+            if age < DEVICE_CACHE_TTL_MS {
+                return Ok(DeviceSnapshot {
+                    slots: cached.slots.clone(),
+                    devices: cached.devices.clone(),
+                    fetched_at_ms: cached.fetched_at_ms,
+                    from_cache: true,
+                });
             }
         }
         let devices = match client.device_list().await {
@@ -782,10 +781,10 @@ impl AccountSession {
     pub async fn logout(&self) -> Result<(), CloudError> {
         let snapshot = self.lock_active().take();
         let mut first_error = None;
-        if let Some(active) = snapshot {
-            if let Err(error) = active.client.sign_out().await {
-                first_error = Some(error);
-            }
+        if let Some(active) = snapshot
+            && let Err(error) = active.client.sign_out().await
+        {
+            first_error = Some(error);
         }
         if let Err(error) = self.clear_marker().await {
             first_error.get_or_insert(error);
@@ -876,10 +875,9 @@ impl AccountSession {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
+            && cached_id == session_id
         {
-            if cached_id == session_id {
-                return Ok(bytes.clone());
-            }
+            return Ok(bytes.clone());
         }
         if self.endpoints.is_test() {
             self.endpoints.validate_server_url(&record)?;

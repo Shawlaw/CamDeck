@@ -38,9 +38,7 @@
 //!   terminated and the last job handle close is a second kill switch.
 
 use crate::client::{HttpClient, HttpClientError, HttpTimeouts, LoopbackEndpoint};
-use crate::config::{
-    ConfigError, EngineConfig, LOOPBACK_HOST, StreamRegistration, XiaomiAccount,
-};
+use crate::config::{ConfigError, EngineConfig, LOOPBACK_HOST, StreamRegistration, XiaomiAccount};
 use crate::job::{CHILD_CREATION_FLAGS, JobError, JobHandle, resume_primary_thread};
 use async_trait::async_trait;
 use camdeck_security::SessionKey;
@@ -177,21 +175,11 @@ impl SupervisorConfig {
         self
     }
 
-    /// Installs the signed-in account's pass token for the engine `xiaomi:` section.
+    /// Installs an already-zeroizing pass token (desktop shell path; no `String` copy).
     ///
     /// It is rendered into the in-memory YAML that is written to the child's inherited
     /// stdin and then closed; it is never written to a file, argv, the environment or a log.
-    pub fn with_xiaomi_account(
-        mut self,
-        user_id: impl Into<String>,
-        pass_token: impl Into<String>,
-    ) -> Result<Self, SupervisorError> {
-        let account = XiaomiAccount::new(user_id, pass_token).map_err(SupervisorError::Config)?;
-        self.xiaomi_account = Some(account);
-        Ok(self)
-    }
-
-    /// Installs an already-zeroizing pass token (desktop shell path; no `String` copy).
+    /// There is deliberately no `String` overload (C16b).
     pub fn with_xiaomi_secret(
         mut self,
         user_id: impl Into<String>,
@@ -906,11 +894,14 @@ async fn abort_child(child: &mut Child, job: &JobHandle, grace: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use camdeck_security::SecretBytes;
 
     #[test]
     fn supervisor_config_debug_never_prints_the_pass_token() {
         // C16-R1-03: SupervisorConfig derives Debug; the account wrapper must redact.
+        // C16b: the token can only arrive as a zeroizing `SecretBytes`, never a `String`.
         let secret_text = "V1:supervisor-config-secret";
+        let secret = Arc::new(SecretBytes::from_utf8(secret_text).expect("secret"));
         let key = Arc::new(SessionKey::generate().expect("key"));
         let config = SupervisorConfig::new(
             PathBuf::from(if cfg!(windows) {
@@ -921,7 +912,7 @@ mod tests {
             key,
         )
         .expect("config")
-        .with_xiaomi_account("12345", secret_text)
+        .with_xiaomi_secret("12345", secret)
         .expect("account");
         let debug = format!("{config:?}");
         assert!(debug.contains("<redacted>"), "{debug}");

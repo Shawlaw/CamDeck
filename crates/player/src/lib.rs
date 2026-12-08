@@ -451,7 +451,6 @@ struct Session {
     phase: SessionPhase,
     transport: TransportPolicy,
     muted: bool,
-    codec: CodecHint,
     opened_at: Instant,
     first_frame_ms: Option<u64>,
     deadline_ms: u64,
@@ -477,7 +476,11 @@ impl Session {
             } else {
                 self.sample.audio_state
             },
-            audio_energy: if self.muted { 0.0 } else { self.sample.audio_energy },
+            audio_energy: if self.muted {
+                0.0
+            } else {
+                self.sample.audio_energy
+            },
             capability_expires_at_ms: self.capability.expires_at_ms(),
             fallback_count: self.fallback_count,
             last_error: self.last_error.clone(),
@@ -528,7 +531,11 @@ impl MediaSessionRegistry {
     ///
     /// Opening a tile that already has a session closes the previous one first (layout
     /// change / stream switch), which keeps the engine consumer count exact.
-    pub fn open(&mut self, session: MediaSession, now_ms: u64) -> Result<SessionHandle, PlayerError> {
+    pub fn open(
+        &mut self,
+        session: MediaSession,
+        now_ms: u64,
+    ) -> Result<SessionHandle, PlayerError> {
         if !session.capability.is_valid_at(now_ms) {
             return Err(PlayerError::CapabilityExpired);
         }
@@ -558,7 +565,9 @@ impl MediaSessionRegistry {
         if let Some(existing) = self
             .sessions
             .iter()
-            .find(|(_, entry)| entry.tile == session.tile_index && entry.phase != SessionPhase::Closed)
+            .find(|(_, entry)| {
+                entry.tile == session.tile_index && entry.phase != SessionPhase::Closed
+            })
             .map(|(handle, _)| *handle)
         {
             let _ = self.close(existing);
@@ -573,7 +582,6 @@ impl MediaSessionRegistry {
                 phase: SessionPhase::Opening,
                 transport: session.transport_policy,
                 muted: session.muted,
-                codec: session.codec_hint,
                 opened_at: Instant::now(),
                 first_frame_ms: None,
                 deadline_ms: session.first_frame_deadline_ms,
@@ -593,7 +601,8 @@ impl MediaSessionRegistry {
         if session.first_frame_ms.is_none() {
             let elapsed = session.opened_at.elapsed().as_millis();
             session.first_frame_ms = Some(u64::try_from(elapsed).unwrap_or(u64::MAX));
-            if session.phase == SessionPhase::Opening || session.phase == SessionPhase::Reconnecting {
+            if session.phase == SessionPhase::Opening || session.phase == SessionPhase::Reconnecting
+            {
                 session.phase = SessionPhase::Playing;
             }
         }
@@ -606,8 +615,7 @@ impl MediaSessionRegistry {
             Some(session) => {
                 session.first_frame_ms.is_none()
                     && session.phase != SessionPhase::Closed
-                    && session.opened_at.elapsed().as_millis()
-                        > u128::from(session.deadline_ms)
+                    && session.opened_at.elapsed().as_millis() > u128::from(session.deadline_ms)
             }
             None => false,
         }
@@ -709,7 +717,10 @@ impl MediaSessionRegistry {
         }
         if session.reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
             session.phase = SessionPhase::Failed;
-            let error = session.last_error.clone().unwrap_or(PlayerError::EngineUnreachable);
+            let error = session
+                .last_error
+                .clone()
+                .unwrap_or(PlayerError::EngineUnreachable);
             return Ok(Recovery::Terminal(error));
         }
         session.reconnect_attempts += 1;
@@ -803,7 +814,9 @@ impl MediaSessionRegistry {
 
     /// Stream id of a session (needed by the core to mint the next token).
     pub fn stream_id(&self, handle: SessionHandle) -> Option<&str> {
-        self.sessions.get(&handle).map(|session| session.stream_id.as_str())
+        self.sessions
+            .get(&handle)
+            .map(|session| session.stream_id.as_str())
     }
 
     /// Tile of a session.
@@ -878,7 +891,9 @@ impl EngineOrigin {
         {
             return Err(PlayerError::ControlApiDenied);
         }
-        let port: u16 = port_text.parse().map_err(|_| PlayerError::ControlApiDenied)?;
+        let port: u16 = port_text
+            .parse()
+            .map_err(|_| PlayerError::ControlApiDenied)?;
         if port == 0 {
             return Err(PlayerError::ControlApiDenied);
         }
@@ -982,7 +997,9 @@ mod tests {
     fn open_tracks_phase_first_frame_and_close_is_idempotent() {
         let mut registry = MediaSessionRegistry::new();
         let now = now_ms();
-        let handle = registry.open(session("stream-1", 0, now), now).expect("open");
+        let handle = registry
+            .open(session("stream-1", 0, now), now)
+            .expect("open");
         assert_eq!(registry.phase(handle), Some(SessionPhase::Opening));
         assert_eq!(registry.active_count(), 1);
         registry.first_frame(handle).expect("first frame");
@@ -1007,24 +1024,28 @@ mod tests {
             PlayerError::CapabilityExpired
         );
         let mut wrong_scope = session("stream-1", 0, now);
-        wrong_scope.capability = binding(
-            &SessionKey::generate().expect("csprng"),
-            "stream-2",
-            now,
-        );
+        wrong_scope.capability = binding(&SessionKey::generate().expect("csprng"), "stream-2", now);
         assert_eq!(
             registry.open(wrong_scope, now).unwrap_err(),
             PlayerError::CapabilityScope
         );
-        let handle = registry.open(session("stream-1", 0, now), now).expect("open");
+        let handle = registry
+            .open(session("stream-1", 0, now), now)
+            .expect("open");
         assert_eq!(
             registry
-                .refresh_capability(handle, binding(&SessionKey::generate().unwrap(), "stream-9", now), now)
+                .refresh_capability(
+                    handle,
+                    binding(&SessionKey::generate().unwrap(), "stream-9", now),
+                    now
+                )
                 .unwrap_err(),
             PlayerError::CapabilityScope
         );
         let fresh = binding(&SessionKey::generate().unwrap(), "stream-1", now);
-        registry.refresh_capability(handle, fresh, now).expect("refresh");
+        registry
+            .refresh_capability(handle, fresh, now)
+            .expect("refresh");
     }
 
     #[test]
@@ -1060,7 +1081,9 @@ mod tests {
     fn mse_failure_uses_the_single_fallback_then_goes_terminal() {
         let mut registry = MediaSessionRegistry::new();
         let now = now_ms();
-        let handle = registry.open(session("stream-1", 0, now), now).expect("open");
+        let handle = registry
+            .open(session("stream-1", 0, now), now)
+            .expect("open");
         let recovery = registry
             .on_error(handle, PlayerError::MseRejected { status: 500 }, now)
             .expect("error");
@@ -1071,14 +1094,14 @@ mod tests {
             }
         );
         assert_eq!(registry.stats(handle).unwrap().fallback_count, 1);
-        assert_eq!(registry.stats(handle).unwrap().transport, TransportPolicy::WebRtc);
+        assert_eq!(
+            registry.stats(handle).unwrap().transport,
+            TransportPolicy::WebRtc
+        );
         let recovery = registry
             .on_error(handle, PlayerError::SignallingRejected { status: 500 }, now)
             .expect("error");
-        assert_eq!(
-            recovery,
-            Recovery::Terminal(PlayerError::FallbackExhausted)
-        );
+        assert_eq!(recovery, Recovery::Terminal(PlayerError::FallbackExhausted));
         assert_eq!(registry.phase(handle), Some(SessionPhase::Failed));
     }
 
@@ -1094,7 +1117,9 @@ mod tests {
             let handle = registry
                 .open(session("stream-1", 0, now), now)
                 .expect("open");
-            let recovery = registry.on_error(handle, error.clone(), now).expect("error");
+            let recovery = registry
+                .on_error(handle, error.clone(), now)
+                .expect("error");
             assert_eq!(recovery, Recovery::Terminal(error));
         }
     }
@@ -1110,7 +1135,9 @@ mod tests {
 
         let mut registry = MediaSessionRegistry::new();
         let now = now_ms();
-        let handle = registry.open(session("stream-1", 0, now), now).expect("open");
+        let handle = registry
+            .open(session("stream-1", 0, now), now)
+            .expect("open");
         for attempt in 1..=MAX_RECONNECT_ATTEMPTS {
             let recovery = registry.reconnect_plan(handle, now).expect("plan");
             assert_eq!(
@@ -1131,7 +1158,9 @@ mod tests {
     fn stats_are_bounded_and_mute_controls_audio_state() {
         let mut registry = MediaSessionRegistry::new();
         let now = now_ms();
-        let handle = registry.open(session("stream-1", 0, now), now).expect("open");
+        let handle = registry
+            .open(session("stream-1", 0, now), now)
+            .expect("open");
         let mut sample = RendererSample {
             presented_frames: 120,
             decoded_frames: 121,
@@ -1141,7 +1170,9 @@ mod tests {
             audio_energy: 0.4,
             audio_state: AudioState::Playing,
         };
-        registry.update_sample(handle, sample.clone()).expect("sample");
+        registry
+            .update_sample(handle, sample.clone())
+            .expect("sample");
         let stats = registry.stats(handle).expect("stats");
         assert_eq!(stats.presented_frames, 120);
         assert_eq!(stats.audio_state, AudioState::Muted);
@@ -1161,7 +1192,9 @@ mod tests {
     fn media_request_is_path_plus_header_and_never_leaks_the_token_in_debug() {
         let mut registry = MediaSessionRegistry::new();
         let now = now_ms();
-        let handle = registry.open(session("stream-1", 0, now), now).expect("open");
+        let handle = registry
+            .open(session("stream-1", 0, now), now)
+            .expect("open");
         let origin = EngineOrigin::parse("http://127.0.0.1:39201").expect("origin");
         let request = registry.media_request(handle, &origin).expect("request");
         assert_eq!(request.method, "GET");
@@ -1178,7 +1211,10 @@ mod tests {
         assert!(!request.path.contains(&token));
         let debug = format!("{request:?}");
         assert!(!debug.contains(token.as_str()), "{debug}");
-        assert_eq!(request.header_names(), vec![CAPABILITY_HEADER, "Content-Type"]);
+        assert_eq!(
+            request.header_names(),
+            vec![CAPABILITY_HEADER, "Content-Type"]
+        );
         // WebRTC request shape switches method/path.
         registry
             .set_transport(handle, TransportPolicy::WebRtc)
@@ -1217,7 +1253,9 @@ mod tests {
     fn expired_capabilities_are_reported() {
         let mut registry = MediaSessionRegistry::new();
         let now = now_ms();
-        let handle = registry.open(session("stream-1", 0, now), now).expect("open");
+        let handle = registry
+            .open(session("stream-1", 0, now), now)
+            .expect("open");
         assert!(registry.expired_capabilities(now).is_empty());
         assert_eq!(registry.expired_capabilities(now + 120_000), vec![handle]);
         // Closing removes it from the expiry list.

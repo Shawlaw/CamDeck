@@ -20,7 +20,14 @@ Security rules for everyone involved:
 * Windows 10/11 x64 with WebView2 (already present on current Windows).
 * The pinned engine binary. Its SHA-256 is the last `binary_sha256` in
   `engine/upstream.lock.toml`; the try script verifies the hash. The engine is a local/CI
-  artifact and is not committed — build it with `py -3 scripts/engine/build_engine.py`.
+  artifact and is not committed — build it with `scripts/engine/build_engine.py` (it requires
+  `--work` and `--output`; see its `--help`), e.g. from the repository root:
+
+  ```powershell
+  py -3 scripts/engine/build_engine.py --work .agent-local/build/c10/build-a `
+      --output .agent-local/build/c10/bin/go2rtc-min.exe `
+      --provenance .agent-local/build/c10/provenance-a.json
+  ```
 * The CamDeck Fork try build: `dist/try/camdeck-desktop.exe` with `camdeck-engine.exe`
   next to it (produced by step 1).
 * The camera powered on and reachable from this machine on the same LAN as the phone that

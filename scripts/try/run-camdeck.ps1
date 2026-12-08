@@ -14,9 +14,10 @@
   docs/integration/real-account-smoke.md).
 
   The engine binary is NOT committed (engine builds are CI/local artifacts). Provide it via
-  -EngineBin, or build it with `py -3 scripts/engine/build_engine.py` and let the script find
-  it in `.agent-local/build`, `dist/engine` or `engine/`. The script verifies its SHA-256
-  against the last `binary_sha256` pin in `engine/upstream.lock.toml`.
+  -EngineBin, or build it with `scripts/engine/build_engine.py` (it requires `--work` and
+  `--output`; see its `--help`) and let the script find it in `.agent-local/build`,
+  `dist/engine` or `engine/`. The script verifies its SHA-256 against the last
+  `binary_sha256` pin in `engine/upstream.lock.toml`.
 
   From a clean checkout the script also generates the gitignored
   `apps/desktop/src-tauri/icons/icon.ico` with `scripts/ui/make_icon.py` (tauri-build needs
@@ -115,17 +116,30 @@ if ($EngineBin) {
         if ($resolved) { $EngineBin = $resolved; break }
     }
     if (-not $EngineBin) {
-        Fail @"
+        # Single-quoted here-string: backticks stay literal. In a double-quoted here-string
+        # `` `b `` in `binary_sha256` would expand to a backspace character; every backtick
+        # below is PowerShell line continuation and is meant to be copy-pasted.
+        $message = @'
 engine binary not found (or no candidate matches the pin).
 The try build needs the pinned C10c engine with sha256:
-  $expectedEngineSha
+  __EXPECTED_SHA__
 Options:
   * pass -EngineBin <absolute path to go2rtc-min.exe>, or
-  * build the engine first and re-run this script:
-        py -3 scripts/engine/build_engine.py
-    (this script searches .agent-local/build, dist/engine and engine/ in the repository)
+  * build the engine first (pinned Go toolchain required) and re-run this script:
+        py -3 scripts/engine/build_engine.py --target windows/amd64 `
+            --clone .agent-local/build/c02/src/upstream-clone `
+            --work .agent-local/build/c10/build-a `
+            --output .agent-local/build/c10/bin/go2rtc-min.exe `
+            --provenance .agent-local/build/c10/provenance-a.json
+    (omit --clone to let the builder clone the pinned remote; this script searches
+    .agent-local/build, dist/engine and engine/ in the repository)
 The pin is recorded in engine/upstream.lock.toml (`binary_sha256`).
-"@
+'@
+        # Write to stderr directly: `Write-Error` collapses a multi-line message into one
+        # line in PowerShell's default concise error view, which would put a space after
+        # each backtick and make the build command impossible to copy-paste.
+        [Console]::Error.WriteLine("run-camdeck: $($message.Replace('__EXPECTED_SHA__', $expectedEngineSha))")
+        exit 1
     }
 }
 $actualEngineSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $EngineBin).Hash.ToLowerInvariant()
