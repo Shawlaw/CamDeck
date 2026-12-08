@@ -67,12 +67,12 @@ const STREAM_READ_TIMEOUT: Duration = Duration::from_millis(400);
 /// Maximum time `start`/`stop` waits for a worker transition.
 const START_TIMEOUT: Duration = Duration::from_secs(12);
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
-/// Only `.part` recordings older than this are recovered (C09B-R03).
+/// Only `.part` recordings older than this are considered for recovery (C09B-R03).
 ///
-/// A live recorder writes continuously, so a file untouched for this long cannot belong
-/// to a live writer in this process; a previous process that was hard-killed leaves one
-/// behind. The window is deliberately generous to avoid stealing a stalled-but-live
-/// recording from another app instance sharing the directory.
+/// This is a first-pass filter, not a liveness proof: a stalled upstream can leave a live
+/// recording's file untouched for longer than this. `camdeck_storage::recover_interrupted`
+/// separately verifies that no live writer still owns the temporary (open handle/lock,
+/// C09B-R2-02) before renaming it, so a stalled-but-live recording is never stolen.
 pub const RECOVERY_STALE_AFTER_MS: u64 = 5 * 60 * 1000;
 
 /// A recording-control failure while opening the engine stream (fixed codes only).
@@ -863,6 +863,12 @@ mod tests {
                 while !stop_flag.load(TestOrdering::SeqCst) && Instant::now() < deadline {
                     match listener.accept() {
                         Ok((socket, _)) => {
+                            // Windows makes an accepted socket inherit the listener's
+                            // non-blocking mode. Restore blocking mode before the connection
+                            // thread treats a `WouldBlock` race as EOF (C09B-R2-01).
+                            if socket.set_nonblocking(false).is_err() {
+                                continue;
+                            }
                             let key = Arc::clone(&key);
                             let streams = streams.clone();
                             let stop = Arc::clone(&stop_flag);
@@ -918,6 +924,12 @@ mod tests {
                     if request.windows(4).any(|window| window == b"\r\n\r\n") {
                         break;
                     }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    // Defensive: an accepted socket should be blocking, but retry briefly
+                    // instead of treating a transient race as an EOF (C09B-R2-01).
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
                 }
                 Err(_) => return,
             }

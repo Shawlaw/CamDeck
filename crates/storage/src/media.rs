@@ -419,11 +419,48 @@ impl Drop for RecordingWriter {
     }
 }
 
+/// Proves no live writer still owns a `.part` before recovery renames it (C09B-R2-02).
+///
+/// The writer keeps its temporary handle for the whole recording: on Windows the handle
+/// denies sharing, on other platforms it holds an advisory exclusive lock (see
+/// [`crate::atomic`]). Recovery only proceeds when it can acquire that same handle/lock
+/// itself; any failure (sharing violation, lock held, permission) is treated as "live" and
+/// the temporary is skipped. An old mtime alone is never used as a liveness proof.
+fn has_no_live_writer(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(path)
+        {
+            Ok(handle) => {
+                drop(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let Ok(handle) = fs::OpenOptions::new().read(true).write(true).open(path) else {
+            return false;
+        };
+        match handle.try_lock() {
+            Ok(()) => true,
+            Err(_) => false,
+        }
+    }
+}
+
 /// Recovers `.part` recordings left behind by a process that died.
 ///
-/// Only temporaries older than `stale_after_ms` are touched, so a concurrently running
-/// recorder is never stolen. The recovered file is named `...-incomplete.mp4` and its
-/// sidecar records [`StopReason::Interrupted`] with `complete: false`.
+/// A temporary is considered only when older than `stale_after_ms`, and is renamed only
+/// after [`has_no_live_writer`] proves the writer's handle/lock is gone (C09B-R2-02). The
+/// recovered file is named `...-incomplete.mp4` and its sidecar records
+/// [`StopReason::Interrupted`] with `complete: false`.
 pub fn recover_interrupted(
     root: &StorageRoot,
     stale_after_ms: u64,
@@ -456,6 +493,12 @@ pub fn recover_interrupted(
             .map(|duration| duration.as_millis() as u64)
             .unwrap_or(0);
         if now_ms.saturating_sub(modified_ms) < stale_after_ms {
+            continue;
+        }
+        // C09B-R2-02: an old mtime is not proof the writer is dead — a stalled upstream can
+        // leave the file untouched for hours while its handle/lock stays open. Never rename
+        // a temporary that still has a live writer; skip it and try again on a later sweep.
+        if !has_no_live_writer(&temp) {
             continue;
         }
         let progress = read_progress(&append_extension(&temp, "json"));
@@ -825,27 +868,24 @@ mod tests {
     #[test]
     fn interrupted_part_file_is_recovered_as_incomplete() {
         let (_dir, root) = root();
-        let policy = StoragePolicy::default();
-        let writer = RecordingWriter::start(root.clone(), policy, probe(), None, "cam_123", 1_000)
-            .expect("start");
-        // Simulate a crash: leak the writer without finalizing and age the temporary.
-        let temp = writer
-            .atomic
-            .as_ref()
-            .expect("atomic")
-            .temp_path()
-            .to_path_buf();
-        std::mem::forget(writer);
+        // Simulate a process that died: no live handle/lock exists on the temporary.
+        let temp = root
+            .path()
+            .join(".recording-cam_123-20260101T000000Z.a1b2c3d4.part");
         let payload = synthetic_fmp4();
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .open(&temp)
-            .expect("open");
-        use std::io::Write;
-        file.write_all(&payload).expect("write");
-        file.sync_all().expect("sync");
-        drop(file);
-        // Backdate the temporary far beyond the stale window.
+        fs::write(&temp, &payload).expect("write part");
+        let progress = RecordingProgress {
+            schema_version: SCHEMA_VERSION,
+            stream_id: "cam_123".to_string(),
+            device: None,
+            started_at_ms: 1_000,
+        };
+        fs::write(
+            append_extension(&temp, "json"),
+            serde_json::to_vec(&progress).expect("progress json"),
+        )
+        .expect("write progress");
+        // Only the stale window gates a no-writer temporary.
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3_600);
         set_modified(&temp, old);
         let now = crate::now_ms();
@@ -866,6 +906,41 @@ mod tests {
     }
 
     #[test]
+    fn stalled_live_writer_is_never_stolen_even_after_the_stale_window() {
+        let (_dir, root) = root();
+        let mut writer = RecordingWriter::start(
+            root.clone(),
+            StoragePolicy::default(),
+            probe(),
+            None,
+            "cam_live",
+            0,
+        )
+        .expect("start");
+        writer.write(&synthetic_fmp4(), 10).expect("first chunk");
+        // A stalled upstream (socket open, no bytes) ages the mtime beyond the stale
+        // window; mtime is not a liveness proof (C09B-R2-02). The writer still holds the
+        // `.part` handle, so recovery must skip it.
+        let now = crate::now_ms() + 3_600_000;
+        let recovered = recover_interrupted(&root, 60_000, now).expect("recover");
+        assert!(
+            recovered.is_empty(),
+            "a live (stalled) writer's temporary was stolen"
+        );
+        // The live writer can still append and finalize, and the sidecar agrees with the
+        // file bytes (no rename-under-a-live-handle corruption).
+        writer.write(&synthetic_fmp4(), 20).expect("second chunk");
+        let finalized = writer
+            .finalize(StopReason::CleanStop, 30)
+            .expect("finalize");
+        assert!(finalized.metadata.complete);
+        assert_eq!(
+            finalized.metadata.bytes,
+            fs::metadata(&finalized.file.path).expect("stat").len()
+        );
+    }
+
+    #[test]
     fn fresh_part_file_is_not_stolen() {
         let (_dir, root) = root();
         let writer = RecordingWriter::start(
@@ -877,17 +952,10 @@ mod tests {
             0,
         )
         .expect("start");
-        let temp = writer
-            .atomic
-            .as_ref()
-            .expect("atomic")
-            .temp_path()
-            .to_path_buf();
-        std::mem::forget(writer);
         let now = crate::now_ms();
         let recovered = recover_interrupted(&root, 60_000, now).expect("recover");
         assert!(recovered.is_empty());
-        assert!(temp.exists());
+        assert!(writer.atomic.is_some());
     }
 
     #[test]

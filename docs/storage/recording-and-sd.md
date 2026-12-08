@@ -21,9 +21,14 @@ the app that writes media files.
 Writes are atomic (hidden `.part`, fsync, rename). A recording that is interrupted by a
 process crash leaves a `.part` plus a progress sidecar; the next app start recovers it as
 `...-incomplete.mp4` with `reason: "interrupted"` (C09B-R03). Recovery runs at startup for
-the trusted recording directory and again before every `recording_start`; only temporaries
-older than `RECOVERY_STALE_AFTER_MS` (5 minutes) are touched, so a live writer is never
-stolen.
+the trusted recording directory and again before every `recording_start`.
+
+Recovery only renames a temporary after **proving the writer is gone**, not merely because
+its mtime is old (C09B-R2-02): a live `RecordingWriter` keeps the `.part` handle open for
+the whole recording (Windows: sharing denied; other platforms: advisory exclusive lock), and
+recovery skips any file whose handle/lock it cannot acquire. The 5-minute stale window is a
+first-pass filter so fresh files are not even probed; a socket-stalled writer whose file is
+hours old is still preserved and can finalize normally later.
 
 A directory restored from settings is re-trusted only while it is still exactly the
 canonical directory the native picker returned. If it was replaced between sessions by a

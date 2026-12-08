@@ -13,6 +13,32 @@ use std::path::{Path, PathBuf};
 use crate::error::StorageError;
 use crate::naming;
 
+/// Opens a fresh temporary file that can be proven dead before recovery renames it.
+///
+/// Windows: the handle denies all sharing, so a concurrent `recover_interrupted` open of
+/// the same `.part` fails while the writer is alive (including a writer whose upstream
+/// stalled with the file still open). The handle is closed before commit/abandon, which
+/// releases the deny-share.
+///
+/// Unix: an advisory exclusive lock is taken; recovery uses `try_lock` on its own handle
+/// and skips the file when the lock is held.
+fn open_temp_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_* = 0: no other process may open this `.part` while it is live.
+        options.share_mode(0);
+    }
+    let file = options.open(path)?;
+    #[cfg(not(windows))]
+    {
+        file.try_lock()?;
+    }
+    Ok(file)
+}
+
 /// A committed file: the final path and the exact number of bytes written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedFile {
@@ -45,7 +71,7 @@ impl AtomicFile {
         for _ in 0..32 {
             let token = naming::random_token();
             let temp = dir.join(format!(".{stem}.{token}.part"));
-            match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            match open_temp_file(&temp) {
                 Ok(file) => {
                     return Ok(Self {
                         dir: dir.to_path_buf(),
@@ -69,7 +95,7 @@ impl AtomicFile {
         for _ in 0..32 {
             let token = naming::random_token();
             let temp = dir.join(format!(".{final_name}.{token}.part"));
-            match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            match open_temp_file(&temp) {
                 Ok(file) => {
                     return Ok(Self {
                         dir: dir.to_path_buf(),
