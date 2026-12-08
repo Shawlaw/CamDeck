@@ -163,13 +163,26 @@ onMounted(ensurePlayer);
 onBeforeUnmount(teardown);
 
 function runCapability(action: TileAction): void {
+  // Snapshot/recording/SD are core commands that do not depend on a renderer playback
+  // session (the core owns the engine consumer), so they stay available even when the
+  // synthetic preview cannot play video.
+  if (action.key === "snapshot") {
+    void store.takeSnapshot(props.index);
+    return;
+  }
+  if (action.key === "recording") {
+    void store.toggleRecording(props.index);
+    return;
+  }
+  if (action.key === "sd") {
+    void store.openSd(props.index);
+    return;
+  }
   if (!store.state.playbackEnabled) {
     store.deferredFeature(action.featureKey);
     return;
   }
-  if (action.key === "snapshot") {
-    void store.takeSnapshot(props.index);
-  } else if (action.key === "ptz") {
+  if (action.key === "ptz") {
     void store.ptzMove(props.index, 0, 0, 0.1);
   } else if (action.key === "dual") {
     // Toggle the selected sensor: request the *other* lens so the second stream opens.
@@ -263,7 +276,7 @@ function remove(): void {
 <template>
   <article
     class="tile"
-    :class="[`tile--${tile.phase}`, { 'tile--empty': !device, 'tile--busy': busy, 'tile--playing': tile.playing }]"
+    :class="[`tile--${tile.phase}`, { 'tile--empty': !device, 'tile--busy': busy, 'tile--playing': tile.playing, 'tile--recording': tile.recording }]"
     :data-testid="`tile-${index}`"
     tabindex="0"
     role="group"
@@ -297,6 +310,14 @@ function remove(): void {
       >{{ tile.transport.toUpperCase() }}</span>
       <span v-if="device" class="state-chip" :class="`state-chip--${tile.phase}`" :data-testid="`tile-phase-${index}`">
         {{ phaseLabel }}
+      </span>
+      <span
+        v-if="tile.recording"
+        class="chip chip--rec"
+        :data-testid="`tile-recording-badge-${index}`"
+        :title="`${store.t('grid.tile.recordingA11y')} · ${(tile.recordingBytes / 1024).toFixed(0)} KiB`"
+      >
+        <span class="rec-dot" aria-hidden="true" />{{ store.t('grid.tile.recordingBadge') }}
       </span>
     </header>
 

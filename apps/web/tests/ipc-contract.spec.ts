@@ -52,12 +52,13 @@ const fixture = JSON.parse(
 };
 
 describe("Rust ↔ TypeScript IPC contract", () => {
-  it("exposes exactly the same 28 command names on both sides", () => {
+  it("exposes exactly the same 34 command names on both sides", () => {
     expect(fixture.schemaVersion).toBe(1);
     expect(fixture.commands).toEqual([...COMMAND_NAMES]);
-    // 25 frozen C07/C08 commands + the 3 C16 account/login commands. The length and the
-    // name set are both asserted so a deletion or an accidental addition fails here.
-    expect(fixture.commands).toHaveLength(28);
+    // 25 frozen C07/C08 commands + 3 C16 account/login commands + 6 C09b recording/SD
+    // commands. The length and the name set are both asserted so a deletion or an
+    // accidental addition fails here.
+    expect(fixture.commands).toHaveLength(34);
     expect(new Set(fixture.commands)).toEqual(new Set([...COMMAND_NAMES]));
     for (const command of [
       "account_qr_start",
@@ -266,6 +267,12 @@ describe("Rust ↔ TypeScript IPC contract", () => {
       stream_close: { tile: 0 },
       stream_reconnect: { tile: 0 },
       snapshot_take: { streamId: "demo-cam-01" },
+      recording_start: { streamId: "demo-cam-01" },
+      recording_stop: { streamId: "demo-cam-01" },
+      recording_status: {},
+      sd_timeline: { streamId: "demo-cam-01" },
+      sd_seek: { streamId: "demo-cam-01", timestampMs: 1_700_000_000_000, speed: 1 },
+      sd_live: { streamId: "demo-cam-01" },
       ptz_move: { streamId: "demo-cam-01", pan: 0, tilt: 0, zoom: 0.2 },
       dual_lens_switch: { streamId: "demo-cam-01", lens: 0 },
       events_poll: { afterSeq: 0 },

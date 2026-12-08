@@ -30,6 +30,9 @@ camdeck-security = { path = "../../../crates/security" }
 camdeck-core = { path = "../../../crates/core" }
 camdeck-engine = { path = "../../../crates/engine" }
 camdeck-player = { path = "../../../crates/player" }
+# C09b: owner-picked storage (atomic snapshot/recording writes, limits, sidecars). This
+# crate is the only code in the product that writes media files.
+camdeck-storage = { path = "../../../crates/storage" }
 # C16: real Xiaomi cloud login/device list. The crate ships the production reqwest/rustls
 # transport by default; the desktop shell never builds a second cloud path.
 camdeck-micloud = { path = "../../../crates/micloud" }
@@ -40,7 +43,7 @@ qrcode = { version = "0.15", default-features = false, features = ["std", "image
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Blocking lifecycle waits for the async supervisor (start/stop/snapshot) run on a small
 # private runtime owned by the shell; no renderer code is async.
-tokio = { version = "1.48", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1.48", features = ["rt-multi-thread", "time", "net", "io-util", "sync"] }
 # Native folder picker for the snapshot/recording directory settings. It runs in the
 # Rust process, not in the WebView: the renderer can never pass an arbitrary path, only
 # ask for a picker and receive the user's selection. Default features pull in the Linux

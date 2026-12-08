@@ -173,6 +173,83 @@ export interface SnapshotTaken {
   takenAtMs: number;
 }
 
+// --------------------------------------------- C09b recording / SD playback extension
+
+/** Why a recording stopped (stable wire vocabulary, mirrors the sidecar). */
+export type RecordingStopReason =
+  | "clean_stop"
+  | "tile_closed"
+  | "app_exit"
+  | "engine_crash"
+  | "size_limit"
+  | "duration_limit"
+  | "disk_full"
+  | "write_error"
+  | "interrupted"
+  | "shutdown";
+
+/** Result of `recording_start` (also declares the enforced consumer budget). */
+export interface RecordingStarted {
+  streamId: string;
+  startedAtMs: number;
+  maxConcurrent: number;
+}
+
+/** One active recording in `recording_status`. */
+export interface RecordingActive {
+  streamId: string;
+  startedAtMs: number;
+  bytes: number;
+}
+
+/** One finalized recording (result of `recording_stop` and `recording_status.last`). */
+export interface RecordingResult {
+  streamId: string;
+  path: string;
+  bytes: number;
+  durationMs: number;
+  complete: boolean;
+  reason: RecordingStopReason;
+}
+
+/** `recording_status` response: the declared budget plus the live ledger. */
+export interface RecordingStatus {
+  maxConcurrent: number;
+  active: RecordingActive[];
+  last: RecordingResult | null;
+}
+
+/** One recorded run on the device SD card (merged contiguous segments). */
+export interface SdSegment {
+  startMs: number;
+  endMs: number;
+  durationMs: number;
+  kind: number;
+}
+
+/** `sd_timeline` response. */
+export interface SdTimeline {
+  streamId: string;
+  segments: SdSegment[];
+  days: string[];
+}
+
+/** `sd_seek` response: the engine acknowledged a recorded position/speed. */
+export interface SdPlayback {
+  streamId: string;
+  timestampMs: number;
+  speed: number;
+  fileStartMs: number;
+  offsetMs: number;
+  accepted: boolean;
+}
+
+/** `sd_live` response: playback returned to live. */
+export interface SdLive {
+  streamId: string;
+  accepted: boolean;
+}
+
 /** Result of `ptz_move`. */
 export interface PtzMoved {
   streamId: string;
@@ -414,6 +491,13 @@ export interface IpcCommands {
   stream_close: { args: { tile: number }; result: StreamClosed };
   stream_reconnect: { args: { tile: number }; result: StreamReconnect };
   snapshot_take: { args: { streamId: string }; result: SnapshotTaken };
+  // C09b recording / SD playback extension (same control API, same envelope).
+  recording_start: { args: { streamId: string }; result: RecordingStarted };
+  recording_stop: { args: { streamId: string }; result: RecordingResult };
+  recording_status: { args: Record<string, never>; result: RecordingStatus };
+  sd_timeline: { args: { streamId: string }; result: SdTimeline };
+  sd_seek: { args: { streamId: string; timestampMs: number; speed: number }; result: SdPlayback };
+  sd_live: { args: { streamId: string }; result: SdLive };
   ptz_move: { args: { streamId: string; pan: number; tilt: number; zoom: number }; result: PtzMoved };
   dual_lens_switch: { args: { streamId: string; lens: number }; result: DualLensSwitched };
   events_poll: { args: { afterSeq: number }; result: EventsPoll };
@@ -443,7 +527,13 @@ export const COMMAND_NAMES: readonly CommandName[] = [
   "layout_get",
   "layout_set",
   "ptz_move",
+  "recording_start",
+  "recording_status",
+  "recording_stop",
   "report_player_stats",
+  "sd_live",
+  "sd_seek",
+  "sd_timeline",
   "settings_get",
   "settings_set",
   "shutdown",

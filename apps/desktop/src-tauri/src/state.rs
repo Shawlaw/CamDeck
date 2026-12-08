@@ -12,14 +12,17 @@ use std::sync::{Arc, Mutex};
 use crate::buildinfo;
 use crate::engine::{EngineAccountConfig, EngineControl};
 use crate::ipc::types::{
-    validate_layout, validate_player_stats, validate_settings_shape, AboutInfo, Account,
-    AccountQrPoll, AccountQrStart, AccountSessionStatus, AppOrigin, CapabilityGrant,
-    CapabilityScope, DataSource, Device, DeviceList, DualLensSwitched, EngineStatus, EventsPoll,
-    IpcError, IpcResult, Layout, PersistOperation, PickKind, PickedDir, PlaybackTransport,
-    PlayerStatsDto, PtzMoved, QrLoginState, Settings, ShutdownState, SnapshotTaken, StatsAccepted,
-    StreamClosed, StreamOpened, StreamReconnect,
+    AboutInfo, Account, AccountQrPoll, AccountQrStart, AccountSessionStatus, AppOrigin,
+    CapabilityGrant, CapabilityScope, DataSource, Device, DeviceList, DualLensSwitched,
+    EngineStatus, EventsPoll, IpcError, IpcResult, Layout, PersistOperation, PickKind, PickedDir,
+    PlaybackTransport, PlayerStatsDto, PtzMoved, QrLoginState, RecordingResult, RecordingStarted,
+    RecordingStatus, SdLive, SdPlayback, SdTimeline, Settings, ShutdownState, SnapshotTaken,
+    StatsAccepted, StreamClosed, StreamOpened, StreamReconnect, validate_layout,
+    validate_player_stats, validate_settings_shape,
 };
 use crate::player::{PlayerBridge, PlayerLifecycle, UnintegratedPlayer};
+use crate::recording::{RecordingControl, UnavailableRecording};
+use crate::sd::{SdControl, UnavailableSd};
 use crate::services::device::DeviceService;
 use crate::services::store::JsonStore;
 
@@ -40,6 +43,8 @@ struct AppStateInner {
     engine: Arc<dyn EngineControl>,
     players: Arc<dyn PlayerBridge>,
     lifecycle: Arc<dyn PlayerLifecycle>,
+    recording: Arc<dyn RecordingControl>,
+    sd: Arc<dyn SdControl>,
     settings: JsonStore<Settings>,
     layout: JsonStore<Layout>,
     picked_dirs: Mutex<BTreeSet<PathBuf>>,
@@ -77,6 +82,8 @@ impl AppState {
                 engine,
                 players,
                 lifecycle: Arc::new(UnintegratedPlayer),
+                recording: Arc::new(UnavailableRecording),
+                sd: Arc::new(UnavailableSd),
                 settings,
                 layout,
                 picked_dirs: Mutex::new(picked),
@@ -95,6 +102,32 @@ impl AppState {
     /// The player lifecycle seam (C08 inventory extension).
     pub fn lifecycle(&self) -> &Arc<dyn PlayerLifecycle> {
         &self.inner.lifecycle
+    }
+
+    /// Installs the C09b recording service (real engine wiring).
+    pub fn with_recording(mut self, recording: Arc<dyn RecordingControl>) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("state is not shared while it is being configured")
+            .recording = recording;
+        self
+    }
+
+    /// The recording seam (C09b control-API extension).
+    pub fn recording(&self) -> &Arc<dyn RecordingControl> {
+        &self.inner.recording
+    }
+
+    /// Installs the C09b SD playback service (real engine wiring).
+    pub fn with_sd(mut self, sd: Arc<dyn SdControl>) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("state is not shared while it is being configured")
+            .sd = sd;
+        self
+    }
+
+    /// The SD playback seam (C09b control-API extension).
+    pub fn sd(&self) -> &Arc<dyn SdControl> {
+        &self.inner.sd
     }
 
     /// Creates a fully in-memory state (tests, previews, screenshot harness).
@@ -147,6 +180,10 @@ impl AppState {
     pub fn account_switch(&self, account_id: &str) -> IpcResult<Account> {
         crate::ipc::types::validate_id("accountId", account_id)?;
         let account = self.inner.devices.switch_account(account_id)?;
+        // Recordings own engine consumers: finalize them before the session is revoked.
+        self.inner
+            .recording
+            .stop_all(camdeck_storage::StopReason::Shutdown);
         self.inner
             .lifecycle
             .session_revoked(camdeck_player::events::RevokeReason::AccountSwitched);
@@ -158,6 +195,9 @@ impl AppState {
     /// `session-revoked` event); a server-side revocation cannot be proven here.
     pub fn account_logout(&self) -> IpcResult<Account> {
         let account = self.inner.devices.logout()?;
+        self.inner
+            .recording
+            .stop_all(camdeck_storage::StopReason::Shutdown);
         self.inner
             .lifecycle
             .session_revoked(camdeck_player::events::RevokeReason::Logout);
@@ -382,6 +422,12 @@ impl AppState {
 
     /// Releases the engine and child processes. Idempotent; C08 replaces the placeholder.
     pub fn shutdown(&self) -> IpcResult<()> {
+        // App exit path: finalize every recording (the sidecar records pp_exit) and
+        // release player consumers before the engine process is torn down.
+        self.inner
+            .recording
+            .stop_all(camdeck_storage::StopReason::AppExit);
+        self.inner.lifecycle.on_shutdown();
         self.inner.engine.shutdown()
     }
 
@@ -418,6 +464,9 @@ impl AppState {
 
     /// Stops the engine supervisor and every child process.
     pub fn engine_stop(&self) -> IpcResult<EngineStatus> {
+        self.inner
+            .recording
+            .stop_all(camdeck_storage::StopReason::AppExit);
         self.inner.lifecycle.on_shutdown();
         let status = self.inner.engine.stop()?;
         crate::ipc::types::validate_engine_status(&status)?;
@@ -444,9 +493,19 @@ impl AppState {
             .stream_open(stream_id, tile, transport, muted)
     }
 
-    /// Closes one tile session (idempotent).
+    /// Closes one tile session (idempotent) and finalizes a recording owned by that tile.
     pub fn stream_close(&self, tile: u32) -> IpcResult<StreamClosed> {
-        self.inner.lifecycle.stream_close(tile)
+        let stream_id = self.inner.lifecycle.stream_id_for_tile(tile);
+        let closed = self.inner.lifecycle.stream_close(tile)?;
+        if let Some(stream_id) = stream_id {
+            // A closed tile must never leave an engine recording consumer behind. The
+            // storage writer finalizes the file with the `tile_closed` sidecar reason.
+            let _ = self
+                .inner
+                .recording
+                .stop_for_stream(&stream_id, camdeck_storage::StopReason::TileClosed);
+        }
+        Ok(closed)
     }
 
     /// Bounded reconnect plan for one tile.
@@ -479,6 +538,62 @@ impl AppState {
             });
         }
         self.inner.lifecycle.snapshot_take(stream_id, &canonical)
+    }
+
+    /// Starts a local recording into the picked recording directory (C09b).
+    ///
+    /// The path authority matches `snapshot_take`: only the current settings value that the
+    /// native picker returned (or that was restored from an earlier picked value) is used.
+    pub fn recording_start(&self, stream_id: &str) -> IpcResult<RecordingStarted> {
+        crate::ipc::types::validate_id("streamId", stream_id)?;
+        let settings = self.inner.settings.get();
+        let Some(raw) = settings.recording_dir.as_deref() else {
+            return Err(IpcError::NotPicked {
+                kind: PickKind::Recording,
+            });
+        };
+        let canonical = canonical_dir("settings.recordingDir", raw)?;
+        let picked = self
+            .inner
+            .picked_dirs
+            .lock()
+            .expect("picker allowlist lock")
+            .contains(&canonical);
+        if !picked {
+            return Err(IpcError::NotPicked {
+                kind: PickKind::Recording,
+            });
+        }
+        self.inner.recording.start(stream_id, &canonical)
+    }
+
+    /// Stops one recording and returns the finalized result (C09b).
+    pub fn recording_stop(&self, stream_id: &str) -> IpcResult<RecordingResult> {
+        crate::ipc::types::validate_id("streamId", stream_id)?;
+        self.inner.recording.stop(stream_id)
+    }
+
+    /// Current recording budget/ledger snapshot (C09b).
+    pub fn recording_status(&self) -> IpcResult<RecordingStatus> {
+        Ok(self.inner.recording.status())
+    }
+
+    /// SD recorded-run timeline for one stream (C09b). Never takes a URL or device id.
+    pub fn sd_timeline(&self, stream_id: &str) -> IpcResult<SdTimeline> {
+        crate::ipc::types::validate_id("streamId", stream_id)?;
+        self.inner.sd.timeline(stream_id)
+    }
+
+    /// Seeks SD playback to a recorded position at a supported speed (C09b).
+    pub fn sd_seek(&self, stream_id: &str, timestamp_ms: u64, speed: u8) -> IpcResult<SdPlayback> {
+        crate::ipc::types::validate_id("streamId", stream_id)?;
+        self.inner.sd.seek(stream_id, timestamp_ms, speed)
+    }
+
+    /// Leaves SD playback and returns to live (C09b).
+    pub fn sd_live(&self, stream_id: &str) -> IpcResult<SdLive> {
+        crate::ipc::types::validate_id("streamId", stream_id)?;
+        self.inner.sd.live(stream_id)
     }
 
     /// PTZ pass-through to the core-owned cloud seam (never a renderer URL).

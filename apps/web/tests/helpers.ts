@@ -66,6 +66,15 @@ export interface FakeIpc {
     settings: Settings;
     engine: typeof fixtureEngine;
     pickedDirs: Set<string>;
+    recordings: Map<string, { startedAtMs: number; bytes: number }>;
+    lastRecording: {
+      streamId: string;
+      path: string;
+      bytes: number;
+      durationMs: number;
+      complete: boolean;
+      reason: string;
+    } | null;
   };
   failNext: (command: CommandName, error: IpcFailure) => void;
   callsFor: (command: CommandName) => unknown[];
@@ -85,6 +94,8 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
     settings: clone(options.settings ?? fixtureSettings),
     engine: clone(options.engine ?? fixtureEngine),
     pickedDirs: new Set<string>(),
+    recordings: new Map<string, { startedAtMs: number; bytes: number }>(),
+    lastRecording: null as FakeIpc["state"]["lastRecording"],
   };
   const calls: RecordedCall[] = [];
 
@@ -241,6 +252,90 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
           takenAtMs: 1_765_000_000_000,
         };
       }
+      case "recording_start": {
+        const streamId = String(args.streamId);
+        if (!state.settings.recordingDir) {
+          throw IpcFailure.fromUnknown({ code: "not_picked", detail: { kind: "recording" } });
+        }
+        if (state.recordings.has(streamId)) {
+          throw IpcFailure.fromUnknown({
+            code: "invalid_argument",
+            detail: { field: "streamId", reason: "already_recording" },
+          });
+        }
+        if (state.recordings.size >= 2) {
+          throw IpcFailure.fromUnknown({
+            code: "invalid_argument",
+            detail: { field: "recording", reason: "budget_exhausted" },
+          });
+        }
+        state.recordings.set(streamId, { startedAtMs: 1_765_000_000_000, bytes: 0 });
+        return {
+          streamId,
+          startedAtMs: 1_765_000_000_000,
+          maxConcurrent: 2,
+        };
+      }
+      case "recording_stop": {
+        const streamId = String(args.streamId);
+        if (!state.recordings.has(streamId)) {
+          throw IpcFailure.fromUnknown({
+            code: "invalid_argument",
+            detail: { field: "streamId", reason: "not_recording" },
+          });
+        }
+        state.recordings.delete(streamId);
+        const dir = state.settings.recordingDir ?? "C:\\Fixture\\recordings";
+        state.lastRecording = {
+          streamId,
+          path: `${dir}\\fixture-${streamId}.mp4`,
+          bytes: 262144,
+          durationMs: 5000,
+          complete: true,
+          reason: "clean_stop",
+        };
+        return { ...state.lastRecording };
+      }
+      case "recording_status": {
+        const active = [...state.recordings.entries()].map(([streamId, entry]) => ({
+          streamId,
+          startedAtMs: entry.startedAtMs,
+          bytes: entry.bytes,
+        }));
+        return {
+          maxConcurrent: 2,
+          active,
+          last: state.lastRecording ? { ...state.lastRecording } : null,
+        };
+      }
+      case "sd_timeline":
+        return {
+          streamId: String(args.streamId),
+          days: ["2023-11-14"],
+          segments: [
+            { startMs: 1_700_000_000_000, endMs: 1_700_000_060_000, durationMs: 60_000, kind: 1 },
+            { startMs: 1_700_000_120_000, endMs: 1_700_000_180_000, durationMs: 60_000, kind: 1 },
+          ],
+        };
+      case "sd_seek": {
+        const speed = Number(args.speed);
+        if (speed !== 1 && speed !== 4 && speed !== 16) {
+          throw IpcFailure.fromUnknown({
+            code: "invalid_argument",
+            detail: { field: "speed", reason: "unsupported" },
+          });
+        }
+        return {
+          streamId: String(args.streamId),
+          timestampMs: Number(args.timestampMs),
+          speed,
+          fileStartMs: 1_700_000_000_000,
+          offsetMs: 1200,
+          accepted: true,
+        };
+      }
+      case "sd_live":
+        return { streamId: String(args.streamId), accepted: true };
       case "ptz_move":
         return { streamId: String(args.streamId), accepted: true };
       case "dual_lens_switch": {
@@ -297,6 +392,7 @@ export interface MountOptions {
   tileDelayMs?: number;
   enginePollMs?: number;
   toastMs?: number;
+  recordingPollMs?: number;
 }
 
 export interface MountedApp {
@@ -315,6 +411,7 @@ export async function mountApp(
     tileDelayMs: options.tileDelayMs ?? 0,
     enginePollMs: options.enginePollMs ?? 0,
     toastMs: options.toastMs ?? 0,
+    recordingPollMs: options.recordingPollMs ?? 0,
   });
   const wrapper = mount(App, {
     global: {

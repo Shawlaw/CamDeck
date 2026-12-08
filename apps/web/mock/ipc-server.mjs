@@ -269,6 +269,10 @@ export function createMockBackend(options = {}) {
     shutdownCalls: 0,
     statsSamples: 0,
     qrPolls: 0,
+    // C09b: active recordings by stream id, plus the last finalized result.
+    recordings: new Map(),
+    lastRecording: null,
+    sdSeeks: 0,
   };
 
   function applyScenario(name) {
@@ -346,6 +350,11 @@ export function createMockBackend(options = {}) {
     stream_close: ["tile"],
     stream_reconnect: ["tile"],
     snapshot_take: ["streamId"],
+    recording_start: ["streamId"],
+    recording_stop: ["streamId"],
+    sd_timeline: ["streamId"],
+    sd_seek: ["streamId", "timestampMs", "speed"],
+    sd_live: ["streamId"],
     ptz_move: ["streamId", "pan", "tilt", "zoom"],
     dual_lens_switch: ["streamId", "lens"],
     events_poll: ["afterSeq"],
@@ -361,6 +370,7 @@ export function createMockBackend(options = {}) {
     "engine_stop",
     "layout_get",
     "settings_get",
+    "recording_status",
     "shutdown",
   ]);
 
@@ -573,6 +583,93 @@ export function createMockBackend(options = {}) {
             takenAtMs: 1_765_000_000_000,
           },
         };
+      }
+      case "recording_start": {
+        const failure = validateId("streamId", payload?.streamId);
+        if (failure) return failure;
+        const dir =
+          state.settings.recordingDir ??
+          [...state.pickedDirs].find((entry) => entry.toLowerCase().includes("recording")) ??
+          // The synthetic preview has no native picker; use a clearly synthetic default.
+          "C:\\CamDeckDemo\\recordings";
+        if (state.recordings.has(payload.streamId)) return invalid("streamId", "already_recording");
+        if (state.recordings.size >= 2) return invalid("recording", "budget_exhausted");
+        state.recordings.set(payload.streamId, { startedAtMs: 1_765_000_000_000, bytes: 0 });
+        return {
+          ok: true,
+          data: { streamId: payload.streamId, startedAtMs: 1_765_000_000_000, maxConcurrent: 2 },
+        };
+      }
+      case "recording_stop": {
+        const failure = validateId("streamId", payload?.streamId);
+        if (failure) return failure;
+        const active = state.recordings.get(payload.streamId);
+        if (!active) return invalid("streamId", "not_recording");
+        state.recordings.delete(payload.streamId);
+        const dir =
+          state.settings.recordingDir ??
+          [...state.pickedDirs].find((entry) => entry.toLowerCase().includes("recording")) ??
+          "C:\\\\Fixture\\\\recordings";
+        state.lastRecording = {
+          streamId: payload.streamId,
+          path: `${dir}\\\\mock-${payload.streamId}.mp4`,
+          bytes: 262144,
+          durationMs: 5000,
+          complete: true,
+          reason: "clean_stop",
+        };
+        return { ok: true, data: clone(state.lastRecording) };
+      }
+      case "recording_status": {
+        const active = [...state.recordings.entries()].map(([streamId, entry]) => ({
+          streamId,
+          startedAtMs: entry.startedAtMs,
+          bytes: entry.bytes,
+        }));
+        return {
+          ok: true,
+          data: { maxConcurrent: 2, active, last: state.lastRecording ? clone(state.lastRecording) : null },
+        };
+      }
+      case "sd_timeline": {
+        const failure = validateId("streamId", payload?.streamId);
+        if (failure) return failure;
+        return {
+          ok: true,
+          data: {
+            streamId: payload.streamId,
+            days: ["2023-11-14"],
+            segments: [
+              { startMs: 1_700_000_000_000, endMs: 1_700_000_060_000, durationMs: 60_000, kind: 1 },
+              { startMs: 1_700_000_120_000, endMs: 1_700_000_180_000, durationMs: 60_000, kind: 1 },
+            ],
+          },
+        };
+      }
+      case "sd_seek": {
+        const failure = validateId("streamId", payload?.streamId);
+        if (failure) return failure;
+        if (![1, 4, 16].includes(payload?.speed)) return invalid("speed", "unsupported");
+        if (!Number.isInteger(payload?.timestampMs) || payload.timestampMs <= 0) {
+          return invalid("timestampMs", "out_of_range");
+        }
+        state.sdSeeks += 1;
+        return {
+          ok: true,
+          data: {
+            streamId: payload.streamId,
+            timestampMs: payload.timestampMs,
+            speed: payload.speed,
+            fileStartMs: 1_700_000_000_000,
+            offsetMs: 1200,
+            accepted: true,
+          },
+        };
+      }
+      case "sd_live": {
+        const failure = validateId("streamId", payload?.streamId);
+        if (failure) return failure;
+        return { ok: true, data: { streamId: payload.streamId, accepted: true } };
       }
       case "ptz_move": {
         const failure = validateId("streamId", payload?.streamId);

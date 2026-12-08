@@ -36,16 +36,18 @@ use camdeck_desktop::control::IpcControl;
 use camdeck_desktop::engine::{
     EngineControl, EngineLaunchConfig, SupervisorEngine, UnintegratedEngine,
 };
+use camdeck_desktop::ipc::WindowControl;
 use camdeck_desktop::ipc::types::{
     AppOrigin, IpcError, IpcResult, Layout, PickKind, Settings, WindowState,
 };
-use camdeck_desktop::ipc::WindowControl;
 use camdeck_desktop::player::{DesktopPlayer, PlayerBridge, PlayerLifecycle, UnintegratedPlayer};
+use camdeck_desktop::recording::{DesktopRecording, RecordingControl};
+use camdeck_desktop::sd::{DesktopSd, SdControl};
 use camdeck_desktop::server::{BoundUiServer, QrImageProvider, SharedEngineOrigin, UiServer};
 use camdeck_desktop::services::account::CloudAccountService;
 use camdeck_desktop::services::device::DeviceService;
-use camdeck_desktop::services::store::{state_file, JsonStore};
-use camdeck_desktop::state::{default_layout, AppState};
+use camdeck_desktop::services::store::{JsonStore, state_file};
+use camdeck_desktop::state::{AppState, default_layout};
 
 /// Holds the UI server so it can be stopped on window close / app exit.
 struct ServerHandle(Mutex<Option<UiServer>>);
@@ -128,6 +130,14 @@ fn main() {
                 build_services(&origin.origin, config_dir.as_deref());
             let engine_origin = SharedEngineOrigin::default();
             let (players, lifecycle) = build_players(Arc::clone(&engine));
+            // C09b: recording capture and SD playback are core services over the same
+            // engine seam. They fail closed with typed errors when the engine placeholder
+            // (no origin/session key) is in use.
+            let recording: Arc<dyn RecordingControl> =
+                Arc::new(DesktopRecording::new(Arc::clone(&engine)));
+            let sd: Option<Arc<dyn SdControl>> = DesktopSd::new(Arc::clone(&engine))
+                .ok()
+                .map(|service| Arc::new(service) as Arc<dyn SdControl>);
 
             // 4. Build the state first, restore the stored account session, apply it to the
             //    engine and only then start the engine: the account pass token and the
@@ -143,6 +153,10 @@ fn main() {
             );
             if let Some(lifecycle) = lifecycle {
                 state = state.with_lifecycle(lifecycle);
+            }
+            state = state.with_recording(recording);
+            if let Some(sd) = sd {
+                state = state.with_sd(sd);
             }
             if let Some(account) = &cloud_account {
                 match account.restore() {

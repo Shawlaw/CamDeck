@@ -17,7 +17,7 @@
 //!   picker in this session (see [`crate::state::AppState`]);
 //! * no command accepts a URL, an arbitrary path, a shell string or a file name.
 
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 /// Maximum length of an opaque identifier accepted over IPC.
@@ -54,7 +54,13 @@ pub const COMMANDS: &[&str] = &[
     "layout_get",
     "layout_set",
     "ptz_move",
+    "recording_start",
+    "recording_status",
+    "recording_stop",
     "report_player_stats",
+    "sd_live",
+    "sd_seek",
+    "sd_timeline",
     "settings_get",
     "settings_set",
     "shutdown",
@@ -591,6 +597,177 @@ pub struct SnapshotTaken {
     pub bytes: u64,
     /// Unix milliseconds when the snapshot was taken.
     pub taken_at_ms: u64,
+}
+
+/// Why a recording stopped (stable wire vocabulary; mirrors the storage sidecar code).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingStopReason {
+    /// The user pressed stop.
+    CleanStop,
+    /// The tile was closed or replaced while recording.
+    TileClosed,
+    /// The application is exiting and finalized the file first.
+    AppExit,
+    /// The engine connection failed mid-recording.
+    EngineCrash,
+    /// The per-file size cap was reached.
+    SizeLimit,
+    /// The per-file duration cap was reached.
+    DurationLimit,
+    /// The volume reserve was reached.
+    DiskFull,
+    /// A write failed.
+    WriteError,
+    /// A previous process left the file behind.
+    Interrupted,
+    /// A bounded shutdown timeout elapsed.
+    Shutdown,
+}
+
+impl RecordingStopReason {
+    /// Stable machine-readable code (matches the JSON sidecar).
+    pub fn code(self) -> &'static str {
+        match self {
+            RecordingStopReason::CleanStop => "clean_stop",
+            RecordingStopReason::TileClosed => "tile_closed",
+            RecordingStopReason::AppExit => "app_exit",
+            RecordingStopReason::EngineCrash => "engine_crash",
+            RecordingStopReason::SizeLimit => "size_limit",
+            RecordingStopReason::DurationLimit => "duration_limit",
+            RecordingStopReason::DiskFull => "disk_full",
+            RecordingStopReason::WriteError => "write_error",
+            RecordingStopReason::Interrupted => "interrupted",
+            RecordingStopReason::Shutdown => "shutdown",
+        }
+    }
+}
+
+impl From<camdeck_storage::StopReason> for RecordingStopReason {
+    fn from(reason: camdeck_storage::StopReason) -> Self {
+        match reason {
+            camdeck_storage::StopReason::CleanStop => RecordingStopReason::CleanStop,
+            camdeck_storage::StopReason::TileClosed => RecordingStopReason::TileClosed,
+            camdeck_storage::StopReason::AppExit => RecordingStopReason::AppExit,
+            camdeck_storage::StopReason::EngineCrash => RecordingStopReason::EngineCrash,
+            camdeck_storage::StopReason::SizeLimit => RecordingStopReason::SizeLimit,
+            camdeck_storage::StopReason::DurationLimit => RecordingStopReason::DurationLimit,
+            camdeck_storage::StopReason::DiskFull => RecordingStopReason::DiskFull,
+            camdeck_storage::StopReason::WriteError => RecordingStopReason::WriteError,
+            camdeck_storage::StopReason::Interrupted => RecordingStopReason::Interrupted,
+            camdeck_storage::StopReason::Shutdown => RecordingStopReason::Shutdown,
+        }
+    }
+}
+
+/// Result of `recording_start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingStarted {
+    /// Engine stream id.
+    pub stream_id: String,
+    /// Unix milliseconds when the recording started.
+    pub started_at_ms: u64,
+    /// Maximum concurrent recordings this core enforces (budget declaration).
+    pub max_concurrent: u32,
+}
+
+/// One recording that is currently active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingActive {
+    /// Engine stream id.
+    pub stream_id: String,
+    /// Unix milliseconds when the recording started.
+    pub started_at_ms: u64,
+    /// Bytes written so far (progress; the final size is in [`RecordingResult`]).
+    pub bytes: u64,
+}
+
+/// Result of `recording_stop` (and the last finalized recording in [`RecordingStatus`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingResult {
+    /// Engine stream id.
+    pub stream_id: String,
+    /// Absolute path of the finalized MP4 (inside the picked recording directory).
+    pub path: String,
+    /// File size in bytes.
+    pub bytes: u64,
+    /// Recorded duration, milliseconds.
+    pub duration_ms: u64,
+    /// True only for a cleanly stopped, structurally complete fMP4 file.
+    pub complete: bool,
+    /// Why the recording stopped.
+    pub reason: RecordingStopReason,
+}
+
+/// `recording_status` response: the explicit budget accounting visible to the renderer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingStatus {
+    /// Maximum concurrent recordings this core enforces.
+    pub max_concurrent: u32,
+    /// Active recordings (at most `max_concurrent` entries).
+    pub active: Vec<RecordingActive>,
+    /// Most recently finalized recording, if any.
+    pub last: Option<RecordingResult>,
+}
+
+// ------------------------------------------------- C09b SD playback (timeline/seek/live)
+
+/// One recorded run on the device's SD card (merged contiguous segments).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdSegment {
+    /// Run start, Unix milliseconds.
+    pub start_ms: u64,
+    /// Run end, Unix milliseconds.
+    pub end_ms: u64,
+    /// Run duration, milliseconds.
+    pub duration_ms: u64,
+    /// Raw Xiaomi event type byte (kept verbatim; the UI only groups by it).
+    pub kind: u8,
+}
+
+/// `sd_timeline` response: the recorded runs the device reports for one stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdTimeline {
+    /// Engine stream id.
+    pub stream_id: String,
+    /// Chronological recorded runs.
+    pub segments: Vec<SdSegment>,
+    /// Calendar days that contain media (`YYYY-MM-DD`).
+    pub days: Vec<String>,
+}
+
+/// `sd_seek` response: the engine acknowledged a playback position/speed change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdPlayback {
+    /// Engine stream id.
+    pub stream_id: String,
+    /// Requested position, Unix milliseconds.
+    pub timestamp_ms: u64,
+    /// Playback speed (`1`, `4` or `16`).
+    pub speed: u8,
+    /// Start of the SD file the engine is playing, Unix milliseconds.
+    pub file_start_ms: u64,
+    /// Offset into that file, milliseconds.
+    pub offset_ms: u64,
+    /// Accepted by the engine.
+    pub accepted: bool,
+}
+
+/// `sd_live` response: playback left the SD card and returned to live.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdLive {
+    /// Engine stream id.
+    pub stream_id: String,
+    /// Accepted by the engine.
+    pub accepted: bool,
 }
 
 /// Result of `ptz_move`. The cloud PTZ path is a core-owned seam (ADR-0004 §3.8.4): the
@@ -1230,7 +1407,7 @@ mod tests {
                 "command {command} is not snake_case"
             );
         }
-        assert_eq!(COMMANDS.len(), 28);
+        assert_eq!(COMMANDS.len(), 34);
         for command in [
             "account_qr_start",
             "account_qr_poll",
