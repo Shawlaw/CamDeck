@@ -468,15 +468,15 @@ impl EngineConfig {
     pub fn render_validated_yaml(&self) -> Result<String, ConfigError> {
         let yaml = self.render_yaml()?;
         validate_yaml(&yaml)?;
-        if let Some(origin) = &self.app_origin {
-            if !yaml.contains(&format!("origin: \"{origin}\"")) {
-                return Err(ConfigError::MissingOrigin);
-            }
+        if let Some(origin) = &self.app_origin
+            && !yaml.contains(&format!("origin: \"{origin}\""))
+        {
+            return Err(ConfigError::MissingOrigin);
         }
-        if let Some(ffmpeg) = &self.ffmpeg_bin {
-            if !yaml.contains(&ffmpeg.replace('\\', "/")) {
-                return Err(ConfigError::MissingFfmpeg);
-            }
+        if let Some(ffmpeg) = &self.ffmpeg_bin
+            && !yaml.contains(&ffmpeg.replace('\\', "/"))
+        {
+            return Err(ConfigError::MissingFfmpeg);
         }
         Ok(yaml)
     }

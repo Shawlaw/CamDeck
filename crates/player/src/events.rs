@@ -260,11 +260,10 @@ impl EventQueue {
 
     /// Pushes an engine status, coalescing consecutively unchanged statuses.
     pub fn push_engine_status(&mut self, payload: EngineStatusPayload) -> u64 {
-        if let Some(last) = self.events.last() {
-            if matches!(&last.payload, EventPayload::EngineStatus(previous) if *previous == payload)
-            {
-                return last.seq;
-            }
+        if let Some(last) = self.events.last()
+            && matches!(&last.payload, EventPayload::EngineStatus(previous) if *previous == payload)
+        {
+            return last.seq;
         }
         self.assign(EventPayload::EngineStatus(payload))
     }
@@ -273,14 +272,14 @@ impl EventQueue {
     /// coalesce into the retained entry (original seq, latest payload).
     pub fn push_player_directive(&mut self, payload: PlayerDirectivePayload) -> u64 {
         let candidate = EventPayload::PlayerDirective(payload);
-        if let Some((tile, op)) = candidate.directive_key() {
-            if let Some(existing) = self.events.iter_mut().find(|event| {
+        if let Some((tile, op)) = candidate.directive_key()
+            && let Some(existing) = self.events.iter_mut().find(|event| {
                 matches!(&event.payload, EventPayload::PlayerDirective(directive)
                     if directive.tile == tile && directive.op == op && !event.payload.is_terminal())
-            }) {
-                existing.payload = candidate;
-                return existing.seq;
-            }
+            })
+        {
+            existing.payload = candidate;
+            return existing.seq;
         }
         self.assign(candidate)
     }
@@ -309,7 +308,11 @@ impl EventQueue {
     /// terminal events remain, keep them and remember that a resync is required.
     fn enforce_bounds(&mut self) {
         while self.events.len() > MAX_QUEUE_EVENTS {
-            match self.events.iter().position(|event| !event.payload.is_terminal()) {
+            match self
+                .events
+                .iter()
+                .position(|event| !event.payload.is_terminal())
+            {
                 Some(index) => {
                     self.events.remove(index);
                     self.overflowed = true;
@@ -343,12 +346,12 @@ impl EventQueue {
         }
 
         let mut resync = false;
-        if let Some(oldest_seq) = oldest {
-            if after_seq + 1 < oldest_seq {
-                // Events between the cursor and the retained window were evicted or
-                // coalesced away.
-                resync = true;
-            }
+        if let Some(oldest_seq) = oldest
+            && after_seq + 1 < oldest_seq
+        {
+            // Events between the cursor and the retained window were evicted or
+            // coalesced away.
+            resync = true;
         }
         if self.overflowed {
             resync = true;
@@ -434,7 +437,10 @@ mod tests {
         let seqs: Vec<u64> = poll.events.iter().map(|event| event.seq).collect();
         assert_eq!(seqs, vec![1, 2, 3]);
         let kinds: Vec<&str> = poll.events.iter().map(event_kind).collect();
-        assert_eq!(kinds, vec!["engine-status", "player-directive", "session-revoked"]);
+        assert_eq!(
+            kinds,
+            vec!["engine-status", "player-directive", "session-revoked"]
+        );
     }
 
     #[test]
@@ -453,7 +459,8 @@ mod tests {
     #[test]
     fn non_terminal_directives_coalesce_by_tile_and_op() {
         let mut queue = EventQueue::new();
-        let first = queue.push_player_directive(directive(0, DirectiveOpKind::SetMuted, Some(true)));
+        let first =
+            queue.push_player_directive(directive(0, DirectiveOpKind::SetMuted, Some(true)));
         let second =
             queue.push_player_directive(directive(0, DirectiveOpKind::SetMuted, Some(false)));
         assert_eq!(first, second, "same (tile, op) keeps the original seq");
@@ -467,8 +474,8 @@ mod tests {
         let poll = queue.poll(0);
         assert_eq!(poll.events.len(), 3);
         let muted = poll.events.iter().find_map(|event| match &event.payload {
-            EventPayload::PlayerDirective(directive) if directive.tile == 0
-                && directive.op == DirectiveOpKind::SetMuted =>
+            EventPayload::PlayerDirective(directive)
+                if directive.tile == 0 && directive.op == DirectiveOpKind::SetMuted =>
             {
                 Some(directive.muted)
             }
@@ -495,16 +502,14 @@ mod tests {
         queue.push_player_directive(directive(0, DirectiveOpKind::SetMuted, Some(true)));
         // The SetMuted is a separate retained entry; the Close is still retained.
         let poll = queue.poll(0);
-        assert!(poll
-            .events
-            .iter()
-            .any(|event| event.seq == close && event.payload.is_terminal()));
+        assert!(
+            poll.events
+                .iter()
+                .any(|event| event.seq == close && event.payload.is_terminal())
+        );
         // Deliver and acknowledge the close; it disappears only after the cursor passes it.
         let after_close = queue.poll(close);
-        assert!(!after_close
-            .events
-            .iter()
-            .any(|event| event.seq == close));
+        assert!(!after_close.events.iter().any(|event| event.seq == close));
     }
 
     #[test]
@@ -512,11 +517,7 @@ mod tests {
         let mut queue = EventQueue::new();
         let terminal = queue.push_close_directive(directive(9, DirectiveOpKind::Close, None));
         for tile in 0..(MAX_QUEUE_EVENTS as u32 + 10) {
-            queue.push_player_directive(directive(
-                tile,
-                DirectiveOpKind::SetMuted,
-                Some(true),
-            ));
+            queue.push_player_directive(directive(tile, DirectiveOpKind::SetMuted, Some(true)));
         }
         assert!(queue.len() <= MAX_QUEUE_EVENTS);
         let poll = queue.poll(0);
@@ -551,12 +552,17 @@ mod tests {
     #[test]
     fn older_cursor_reports_gap_resync() {
         let mut queue = EventQueue::new();
-        let first = queue.push_player_directive(directive(0, DirectiveOpKind::SetMuted, Some(true)));
+        let first =
+            queue.push_player_directive(directive(0, DirectiveOpKind::SetMuted, Some(true)));
         queue.acknowledge(first);
-        let second = queue.push_player_directive(directive(1, DirectiveOpKind::SetMuted, Some(true)));
+        let second =
+            queue.push_player_directive(directive(1, DirectiveOpKind::SetMuted, Some(true)));
         assert_eq!(second, first + 1);
         let poll = queue.poll(0);
-        assert!(poll.resync_required, "cursor older than the retained window");
+        assert!(
+            poll.resync_required,
+            "cursor older than the retained window"
+        );
         assert_eq!(poll.oldest_seq, Some(second));
         assert_eq!(poll.events.len(), 1);
     }
@@ -601,8 +607,14 @@ mod tests {
             .collect();
         event_keys.sort_unstable();
         assert_eq!(event_keys, vec!["kind", "payload", "seq"]);
-        assert!(value["events"][0]["state"].is_null(), "payload must not be flattened");
-        assert!(value["events"][1]["tile"].is_null(), "payload must not be flattened");
+        assert!(
+            value["events"][0]["state"].is_null(),
+            "payload must not be flattened"
+        );
+        assert!(
+            value["events"][1]["tile"].is_null(),
+            "payload must not be flattened"
+        );
     }
 
     #[test]
@@ -618,7 +630,10 @@ mod tests {
         let second = queue.poll(terminal);
         assert_eq!(second.events.len(), 1);
         assert_eq!(second.next_seq, terminal + 1);
-        assert!(!second.resync_required, "acknowledged cursor must not churn");
+        assert!(
+            !second.resync_required,
+            "acknowledged cursor must not churn"
+        );
         queue.acknowledge(terminal + 1);
         assert!(queue.is_empty());
     }
@@ -636,9 +651,15 @@ mod tests {
             });
         }
         let first = queue.poll(0);
-        assert!(first.events.len() < MAX_EVENTS_PER_POLL, "byte cap must truncate first");
+        assert!(
+            first.events.len() < MAX_EVENTS_PER_POLL,
+            "byte cap must truncate first"
+        );
         let bytes = serde_json::to_vec(&first).expect("serialize");
-        assert!(bytes.len() <= MAX_RESPONSE_BYTES + 64, "response exceeds the 64 KiB bound");
+        assert!(
+            bytes.len() <= MAX_RESPONSE_BYTES + 64,
+            "response exceeds the 64 KiB bound"
+        );
         // Truncation happens only at event boundaries: the cursor is the last included seq.
         assert_eq!(first.next_seq, first.events.last().expect("event").seq);
         let second = queue.poll(first.next_seq);
