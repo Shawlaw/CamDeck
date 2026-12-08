@@ -1,6 +1,6 @@
 [package]
 name = "camdeck-storage"
-description = "Snapshots, recordings and local cache layout"
+description = "Owner-picked local storage: snapshot/recording files, atomic writes, limits and retention"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,3 +9,11 @@ publish.workspace = true
 
 [dependencies]
 camdeck-core = { path = "../core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
