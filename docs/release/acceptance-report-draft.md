@@ -4,8 +4,8 @@
 Prepared by the lead agent from the repository's own evidence. Where a task is **complete**,
 its claim is backed by a merged pull request, an independent review verdict bound to a
 base/head SHA, and an artifact under `.agent-local/evidence/` (gitignored, retained outside
-the public history). Tasks that are **not** complete — C09 (parked), C09b and C16b (in flight),
-C14 (blocked), C15 (this draft) — are marked as such in the task matrix and must not be read
+the public history). Tasks that are **not** complete — C09 (parked), C09b (in flight),
+C14 (blocked) and C15 (this draft) — are marked as such in the task matrix and must not be read
 as accepted.
 
 - Repository: `Shawlaw/CamDeck` (public fork of `lovemelong1/CamDeck`, MIT)
@@ -59,7 +59,8 @@ the owner's own account.
 ### DAG deviations and follow-ups (recorded, not hidden)
 
 1. C10 (engine) ran before C08 (integration) by lead decision; C08 then re-validated the
-   engine, and C10c was created after C08's evidence exposed a real fan-out defect.
+   engine, and C10c was created after C08's evidence showed a multi-tile failure whose probe
+   refuted the engine hypothesis and exposed two latent fan-out defects worth fixing anyway.
 2. Five follow-up tasks exist, for different reasons: **C08b** (C08's review failed with 10
    findings; its last blocker moved here after 3 repair rounds), **C10b** (defects the C10 gate
    review recorded as observations even though it passed with zero findings), **C10c** (it
@@ -147,8 +148,9 @@ separately against the running release build in the C16 evidence. Runbook: `docs
 Per **completed** task, under `.agent-local/evidence/<TASK>/`: the raw logs/JSON and usually a
 summary or manifest. The prose form varies — at the time of writing only a minority of tasks
 have a `verification.md` or `SUMMARY.md` (C07, C08, C08b, C10c, C13b, C16b), while the rest
-carry `99_summary.json`/manifests/logs; C00's verdict lives under `evidence/C00/`. Incomplete
-tasks have partial or no such bundle. Per completed task review, under
+carry `99_summary.json`/manifests/logs (C01 uses `EVIDENCE.md`, and C04's decision evidence is
+its ADR plus the C04 review rather than a bundle of its own); C00's verdict lives under
+`evidence/C00/`. Incomplete tasks have partial or no such bundle. Per completed task review, under
 `.agent-local/evidence/<TASK>-review/`: the schema-valid verdict JSON bound to `base_sha` /
 `head_sha`, the reviewer's notes, and the attack scripts. Verdicts are validated against
 `contracts/issue-task/v1/verdict.schema.json`.
