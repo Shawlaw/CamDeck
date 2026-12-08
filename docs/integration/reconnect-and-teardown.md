@@ -171,7 +171,11 @@ connections per origin** (measured with 12 concurrent real `/api/stream.mp4` req
 connections per engine origin (`MSE_MAX_SESSIONS_PER_ORIGIN`) and opens the 9-up overflow on
 the permitted WebRTC transport; the sixth connection stays free for `POST /api/webrtc`,
 reader reconnects and teardown. Without the reservation, six readers starve signalling and
-fallback tiles never play (reproduced in C08b run 1).
+fallback tiles never play (reproduced in C08b run 1). The resulting transport mix
+(1-up/4-up all-MSE, 9-up 5×MSE + 4×WebRTC) is **approved by the owner** and recorded as
+**ADR-0004 Amendment 1** (main `607330f`, PR #17, owner-authorized 2026-12-08); the same
+exact-origin CORS/CSP/token/event contracts apply to both transports and the decode cost of
+nine simultaneous streams on target hardware stays with C14/Q1.
 
 
 

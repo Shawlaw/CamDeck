@@ -188,8 +188,10 @@ synchronously in `TileController.open()` (deterministic slot order), released on
 path (close, fallback, reconnect, terminal) and never re-created while held. 1-up and 4-up grids
 are therefore all-MSE; a 9-up grid is 5×MSE + 4×WebRTC. This is a platform constraint of the
 frozen GET-stream contract (the minimal engine exposes no WebSocket MSE endpoint, and ADR-0004
-rejects a media proxy) — recorded for the reviewer/C14 as a capacity decision, not a silent
-fallback.
+rejects a media proxy). The mix is **approved by the owner** and recorded as **ADR-0004
+Amendment 1** (main `607330f`, PR #17, owner-authorized 2026-12-08); it is a transport decision,
+not a capacity/parity claim, and the decode cost of nine simultaneous streams on target
+hardware remains with C14/Q1.
 
 The capability token is still verified by the engine at request start; a long-lived request is
 not re-verified, so the core's `RefreshCapability` directive keeps minting fresh tokens for the
@@ -346,17 +348,20 @@ rVFC/frame counters in the same window, are non-black and decode 640×360. Full 
 | **R06 engine assertion could pass on the mock sentinel** | The E2E now rejects `http://127.0.0.1:39201` as evidence, ties the origin port to the supervisor-spawned child (exact binary path + parent pid), looks up the port owner by port (`Get-NetTCPConnection -State Listen` does not reliably report the engine listener), retries the bind, and probes the engine HTTP API (204) | `scripts/integration/c08_e2e.mjs` (`portRows`, engine identity block, `12_engine_identity.json`) | `e2e_final/run6/12_engine_identity.json` (`childPid=owner`, `probeStatus=204`, `portRows` recorded); assertion PASS in all six runs |
 | **R02/R03 evidence/docs accuracy** | `verification.md` regenerated from the actual final campaign; every cited file exists; the unsupported “231 CSP-blocked MSE attempts” and “isolation 5/5” claims are removed (the CSP failure is described as the reproduced stale-policy symptom with its log; the Rust flake is documented as a single pre-fix occurrence with its log plus a clean repeat, not as 5/5); docs now use one run identifier (final campaign, 64/64, run 6 as the canonical sample) and the repair commands/exit codes are recorded | `docs/integration/player-integration.md` §6/§8.2; `docs/integration/reconnect-and-teardown.md`; `.agent-local/evidence/C08b/verification.md`, `99_exit_codes.txt` | `.agent-local/evidence/C08b/` (campaign logs, `57_e2e_final_campaign.json`, command logs) |
 
-## 9. BLOCKED / open decisions (not claimed)
+## 9. BLOCKED / open items (not claimed)
 
 - **Real device/account acceptance** — no authorized device/account in this environment;
   C14 must measure real codecs, latency, 9-up on real cameras, audio audibility and
   macOS/WebKit. 16-up remains deferred/placeholder-only by design.
-- **9-up all-MSE transport** — not achievable in WebView2: Chromium allows 6 concurrent
-  HTTP/1.1 connections per origin (measured, §4.2), so a nine-tile MSE grid is impossible
-  under the frozen `GET /api/stream.mp4` contract. The renderer deliberately runs 5 MSE + 4
-  WebRTC on 9-up and this is proven by the E2E; whether the ADR/owner accepts that transport
-  mix (or wants a WebSocket/loopback media proxy instead, both currently rejected by
-  ADR-0004) is an **open decision for the reviewer/owner**, not a claim of 9×MSE.
+- **9-up transport mix is APPROVED, not open** — the owner explicitly accepted the measured
+  mix (`5×MSE + 4×WebRTC` on a 9-up grid; 1-up/4-up stay all-MSE) and it is recorded as
+  **ADR-0004 Amendment 1** (main `607330f`, PR #17, owner-authorized 2026-12-08). The
+  amendment cites the measured justification below (WebView2 per-origin connection cap 6;
+  renderer budget 5 MSE per engine origin; 12 concurrent engine reads → 6 answered, 6 queued)
+  and states that the same exact-origin CORS, exact CSP source list,
+  `issue_capability`-only token path and `events_poll` contract apply to both transports; it
+  is not a capacity or parity claim. The decode cost of 9 simultaneous streams on target
+  hardware and 16-up remain open for C14 / Q1 (not claimed here).
 
 
 
