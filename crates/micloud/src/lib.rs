@@ -77,7 +77,8 @@ pub use device::{
 };
 pub use diagnostics::{LoginDiagnostics, NoLoginDiagnostics, PayloadShape};
 pub use error::{
-    CloudError, CloudRejection, ErrorClass, MAX_CLOUD_MESSAGE_CHARS, sanitize_cloud_message,
+    CloudError, CloudRejection, ErrorClass, MAX_CLOUD_MESSAGE_CHARS, MIN_REDACTABLE_SECRET_LEN,
+    REDACTED, SecretValues, sanitize_cloud_message, sanitize_cloud_message_with_secrets,
 };
 pub use http::{
     HttpRequest, HttpResponse, HttpTransport, RetryPolicy, Timeouts, TransportError,

@@ -244,6 +244,25 @@ is **no documented meaning** for a device-list business code yet (the only prove
 byte-identical to upstream v0.4.4 (§8.3), so a refusal is a server-side decision about the
 account/session/region, not an encoding bug in this client.
 
+### 5.2 C16d: what the Live view shows, and what it never tears down
+
+The Live view has one explicit state at a time. Two of the rules matter while testing by hand:
+
+| Situation | What you see |
+|---|---|
+| first load, nothing yet | a **loading** state ("正在读取设备…"), never an empty grid |
+| signed in, zero cameras | the styled "no cameras found" panel with refresh + sign out |
+| first load failed (nothing ever loaded) | the styled full-page error panel with the code, retry, sign in again |
+| **refresh failed while cameras are playing** | **the live wall keeps playing**; a dismissible banner says the refresh failed and offers retry |
+| stopped token (`invalid_credentials`) | the panel leads with **重新登录 / Sign in again** (retry cannot fix a dead token) |
+
+**A transient refresh failure must never blank a live wall.** Check this explicitly: with
+cameras playing, make the next `device_list` fail (e.g. disconnect the network for one
+refresh) — the tiles must keep playing and only a banner may appear. Unmounting the grid would
+close every tile session (`stream_close`), which is the regression the C16d repair fixed; the
+guard test is
+`apps/web/tests/home-state.spec.ts` → *"home screen: a refresh failure preserves the live wall (R1)"*.
+
 ## 6. What this build can and cannot do (set expectations)
 
 Can:

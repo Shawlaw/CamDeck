@@ -299,6 +299,27 @@ export function createMockBackend(options = {}) {
     };
   }
 
+  /**
+   * C16d R1: make the next N `device_list` calls fail without changing the loaded data.
+   *
+   * The refresh-failure path is the one that must NOT tear the wall down, so the harness needs
+   * a way to fail a refresh while the grid is already up — switching to a scenario would
+   * replace the device list and defeat the test.
+   */
+  let deviceListFailures = 0;
+
+  function takeDeviceListFailure() {
+    if (deviceListFailures <= 0) return null;
+    deviceListFailures -= 1;
+    return {
+      ok: false,
+      error: {
+        code: "cloud",
+        detail: { reason: "network", cloudClass: "network" },
+      },
+    };
+  }
+
   function engineStatus() {
     if (scenario === "engine_down") {
       return { state: "error", reason: "unreachable", port: null };
@@ -402,6 +423,9 @@ export function createMockBackend(options = {}) {
       }
       case "device_list": {
         if (scenario === "loading") await sleep(1500);
+        // C16d R1: a scripted *refresh* failure that leaves the loaded list intact.
+        const injected = takeDeviceListFailure();
+        if (injected) return injected;
         // C16d: a refused list is a typed cloud error with the Xiaomi business code, never
         // a silent empty list. Synthetic code/message only.
         if (scenario === "cloud_rejected") {
@@ -610,6 +634,10 @@ export function createMockBackend(options = {}) {
     setScenario(name) {
       if (!SCENARIOS.has(name)) throw new Error(`unknown mock scenario ${name}`);
       applyScenario(name);
+    },
+    /** C16d R1 harness hook: fail the next `count` device-list calls, keeping the data. */
+    failNextDeviceLists(count = 1) {
+      deviceListFailures = Math.max(0, count);
     },
     getScenario() {
       return scenario;

@@ -581,6 +581,143 @@ async function main() {
   check("the error state offers retry and sign-out", Boolean(errorInfo?.retry && errorInfo?.signOut));
   await screenshot("32_home_error_state.png");
 
+  // ---- 4. R1: a failed *refresh* keeps the live wall mounted --------------------------
+  // The high-gate regression: a transient `network` blip on a refresh unmounted the grid,
+  // whose tile teardown closed every stream. A real browser is the only place that proves
+  // the tiles and their <video> elements survive, so this drives a refresh failure over a
+  // wall that is already up.
+  backend.setScenario("ready");
+  await navigate(
+    `${origin}/`,
+    `document.querySelectorAll('[data-testid^="device-row-"]').length > 0 && Boolean(document.querySelector('[data-testid="camera-grid"]'))`,
+    "grid before refresh failure",
+  );
+  const beforeRefresh = await cdp.evaluate(`(() => {
+    const tiles = [...document.querySelectorAll('[data-testid^="tile-"]')]
+      .filter((node) => /^tile-\\d+$/.test(node.getAttribute('data-testid') || ''));
+    return {
+      tiles: tiles.length,
+      videos: document.querySelectorAll('video').length,
+      rows: document.querySelectorAll('[data-testid^="device-row-"]').length,
+    };
+  })()`);
+
+  // Fail the next device-list call (the Refresh button path) while keeping the loaded data.
+  await cdp.evaluate(`window.__C16D_IPCS__ = window.__C16D_IPCS__ || 0; true`);
+  backend.failNextDeviceLists(1);
+  const clicked = await cdp.evaluate(`(() => {
+    const button = document.querySelector('[data-testid="refresh-devices"]');
+    if (!button) return false;
+    button.click();
+    return true;
+  })()`);
+  check("the refresh button exists on the live grid", clicked);
+  await sleep(1200);
+
+  const afterRefresh = await cdp.evaluate(`(() => {
+    const tiles = [...document.querySelectorAll('[data-testid^="tile-"]')]
+      .filter((node) => /^tile-\\d+$/.test(node.getAttribute('data-testid') || ''));
+    const banner = document.querySelector('[data-testid="banner-devices"]');
+    return {
+      tiles: tiles.length,
+      videos: document.querySelectorAll('video').length,
+      rows: document.querySelectorAll('[data-testid^="device-row-"]').length,
+      gridPresent: Boolean(document.querySelector('[data-testid="camera-grid"]')),
+      fullPageError: Boolean(document.querySelector('[data-testid="home-error"]')),
+      bannerPresent: Boolean(banner),
+      bannerText: banner ? banner.textContent.replace(/\\s+/g, ' ').trim() : null,
+      bannerDismissible: Boolean(document.querySelector('[data-testid="banner-dismiss"]')),
+      bannerRetry: Boolean(document.querySelector('[data-testid="banner-action-retry_devices"]')),
+    };
+  })()`);
+  evidence.refreshFailure = { beforeRefresh, afterRefresh };
+
+  check(
+    "a failed refresh keeps the camera grid mounted (R1)",
+    afterRefresh.gridPresent === true && afterRefresh.fullPageError === false,
+    JSON.stringify(afterRefresh),
+  );
+  check(
+    "a failed refresh keeps every tile and its <video> element (no teardown)",
+    afterRefresh.tiles === beforeRefresh.tiles &&
+      afterRefresh.tiles > 0 &&
+      afterRefresh.videos >= beforeRefresh.videos,
+    JSON.stringify({ before: beforeRefresh, after: afterRefresh }),
+  );
+  check(
+    "a failed refresh keeps the device list on screen",
+    afterRefresh.rows === beforeRefresh.rows && afterRefresh.rows > 0,
+    JSON.stringify({ before: beforeRefresh.rows, after: afterRefresh.rows }),
+  );
+  check(
+    "a failed refresh is reported as a dismissible banner with retry",
+    afterRefresh.bannerPresent === true &&
+      afterRefresh.bannerDismissible === true &&
+      afterRefresh.bannerRetry === true,
+    JSON.stringify(afterRefresh.bannerText != null ? { text: afterRefresh.bannerText } : afterRefresh),
+  );
+  await screenshot("36_refresh_failure_keeps_wall.png");
+
+  // Dismissing it must not disturb the wall either.
+  const dismissed = await cdp.evaluate(`(() => {
+    const button = document.querySelector('[data-testid="banner-dismiss"]');
+    if (!button) return false;
+    button.click();
+    return true;
+  })()`);
+  await sleep(400);
+  const afterDismiss = await cdp.evaluate(`(() => ({
+    gridPresent: Boolean(document.querySelector('[data-testid="camera-grid"]')),
+    bannerPresent: Boolean(document.querySelector('[data-testid="banner-devices"]')),
+    tiles: [...document.querySelectorAll('[data-testid^="tile-"]')]
+      .filter((node) => /^tile-\\d+$/.test(node.getAttribute('data-testid') || '')).length,
+  }))()`);
+  evidence.refreshFailure.afterDismiss = afterDismiss;
+  check("the refresh banner can be dismissed", dismissed);
+  check(
+    "dismissing the banner leaves the wall playing",
+    afterDismiss.gridPresent === true &&
+      afterDismiss.bannerPresent === false &&
+      afterDismiss.tiles === beforeRefresh.tiles,
+    JSON.stringify(afterDismiss),
+  );
+
+  // ---- 5. R2: the loading state is real ----------------------------------------------
+  backend.setScenario("loading");
+  await cdp.send("Page.navigate", { url: `${origin}/` });
+  await waitPage(
+    cdp,
+    `Boolean(document.querySelector('[data-testid="home-loading"]'))`,
+    15000,
+    "loading state",
+  );
+  const loadingInfo = await cdp.evaluate(`(() => {
+    const panel = document.querySelector('[data-testid="home-loading"]');
+    const style = panel ? getComputedStyle(panel) : null;
+    return {
+      present: Boolean(panel),
+      text: panel ? panel.textContent.replace(/\\s+/g, ' ').trim() : null,
+      busy: panel ? panel.getAttribute('aria-busy') : null,
+      radius: style ? style.borderRadius : null,
+      gridPresent: Boolean(document.querySelector('[data-testid="camera-grid"]')),
+    };
+  })()`);
+  evidence.loadingState = loadingInfo;
+  check("the loading state renders (R2)", loadingInfo.present === true, JSON.stringify(loadingInfo));
+  check(
+    "the loading state uses the documented copy and is styled",
+    /正在读取设备/.test(loadingInfo.text ?? "") &&
+      loadingInfo.busy === "true" &&
+      loadingInfo.radius !== "0px",
+    JSON.stringify({ text: loadingInfo.text, busy: loadingInfo.busy, radius: loadingInfo.radius }),
+  );
+  check(
+    "the loading state does not render an empty grid",
+    loadingInfo.gridPresent === false,
+    JSON.stringify(loadingInfo),
+  );
+  await screenshot("37_home_loading_state.png");
+
   check("no console error escaped a state change", evidence.console.errors.length === 0, JSON.stringify(evidence.console.errors));
   check("no CSP violation was reported", evidence.console.cspViolations.length === 0, JSON.stringify(evidence.console.cspViolations));
 

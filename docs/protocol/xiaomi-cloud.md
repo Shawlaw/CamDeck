@@ -410,8 +410,8 @@ Cancellation: no per-request task is spawned; dropping the future aborts the req
 
 `CloudError::Rejected { code, message }` and `DeviceRejected { code, message }` carry the
 Xiaomi business code. `CloudError::rejection()` returns it as a `CloudRejection { code,
-message }` with the message **bounded and control-free**
-(`error::MAX_CLOUD_MESSAGE_CHARS = 200`, `sanitize_cloud_message`).
+message }` with the message **bounded, control-free and secret-redacted**
+(`error::MAX_CLOUD_MESSAGE_CHARS = 200`, `SecretValues`, `sanitize_cloud_message_with_secrets`).
 
 Why this exists: the owner's live run answered `device_list {refresh:true}` with
 `{"code":"cloud","detail":{"reason":"rejected"}}` and the number was dropped in the desktop
@@ -425,9 +425,35 @@ mapping, so nobody could see why Xiaomi refused. The desktop layer now forwards 
 | renderer | generic "cloud rejected" | styled state with the code, retry and sign-out |
 
 The sanitizer strips control characters (a hostile server message cannot forge a log line),
-trims, and bounds to 200 characters. No token, `ssecurity`, `passToken`, `serviceToken`,
-cookie or account id is on this path: the server cannot echo them (they are not in the body
-it answers), and nothing here formats a credential.
+trims, bounds to 200 characters, and **redacts the session's secret values**.
+
+#### 8.1.1 Secret redaction (C16d repair R3)
+
+An earlier version of this section claimed no token or `ssecurity` could appear because "the
+server cannot echo them (they are not in the body it answers)". **That premise was false:**
+`ssecurity` is a form field of the signed request itself, so a server — or anything that
+rewrote the response — can echo it back. The guarantee is now enforced instead of argued:
+
+- `MiCloudClient::secret_values()` collects the values of the session actually in use:
+  account id, `passToken`, `serviceToken`, `ssecurity`, and the `data` JSON of the request in
+  flight (`inflight_data_json`, held only for the duration of the attempt);
+- `SecretValues::redact` replaces each occurrence with `[redacted]`, longest value first (so a
+  shorter secret that is a prefix of a longer one cannot leave the longer value's tail);
+- values shorter than `MIN_REDACTABLE_SECRET_LEN` (6) are ignored, so ordinary words are not
+  mangled;
+- redaction runs **before** the length bound, so a truncated message cannot leave a secret
+  prefix behind;
+- the client applies it at the `validate_envelope` boundary
+  (`MiCloudClient::redact_cloud_error`) for `device_list`, RPC and MIoT calls, so the scrubbed
+  message is the one that reaches the IPC detail, `Display`, and the diagnostics log.
+
+Proof: `crates/micloud/tests/c16d_refusal_mapping.rs::a_server_echoed_secret_is_redacted_from_the_refusal_message`
+(mock echoes the real `ssecurity`/`serviceToken` values in its refusal; the test fails without
+the redaction call) and `apps/desktop/src-tauri/src/services/account.rs::an_echoed_secret_never_reaches_the_ipc_detail_or_the_log_line`.
+
+**What is still not guaranteed:** a secret this crate never knows about (e.g. one the server
+invents) cannot be redacted by value. The message is therefore also treated as untrusted
+text — shown to the local user only, never parsed, never interpreted.
 
 ### 8.2 There is no recorded meaning for a device-list business code
 

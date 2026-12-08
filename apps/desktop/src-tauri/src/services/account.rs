@@ -599,6 +599,44 @@ mod tests {
         assert!(token.contains("message=\"\""), "{token}");
     }
 
+    /// C16d R3: a secret that a server echoed into its refusal never reaches the IPC detail.
+    ///
+    /// The client redacts the raw session values before the rejection leaves `crates/micloud`,
+    /// so this layer only has to forward the already-scrubbed message. This test pins that the
+    /// forwarding path does not reintroduce anything and that the wire detail is clean.
+    #[test]
+    fn an_echoed_secret_never_reaches_the_ipc_detail_or_the_log_line() {
+        // A realistic echoed secret and the message as it arrives *after* client-side
+        // redaction (the raw value was replaced in place by the `REDACTED` marker).
+        const ECHOED_SECRET: &str = "c3ludGhldGljLXNzZWN1cml0eS12YWx1ZS0wMDAx";
+        let scrubbed = CloudError::Rejected {
+            code: 70016,
+            message: format!("denied: ssecurity={} reason=risk", camdeck_micloud::REDACTED),
+        };
+        let value = serde_json::to_value(ipc_from_cloud(scrubbed.clone())).expect("json");
+        let wire = value.to_string();
+        assert!(
+            !wire.contains(ECHOED_SECRET),
+            "the secret value must not reach the renderer: {wire}"
+        );
+        assert_eq!(value["detail"]["cloudCode"], 70016, "{value}");
+        assert!(
+            value["detail"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(camdeck_micloud::REDACTED)),
+            "{value}"
+        );
+
+        // The diagnostics line carries the same scrubbed text and the same guarantee.
+        let line = format_device_failure_line(&scrubbed);
+        assert!(
+            !line.contains(ECHOED_SECRET),
+            "no secret value may reach the log: {line}"
+        );
+        assert!(line.contains(camdeck_micloud::REDACTED), "{line}");
+        assert!(!line.contains('\n'), "one line, always");
+    }
+
     #[test]
     fn qr_failures_map_to_typed_codes() {
         assert_eq!(

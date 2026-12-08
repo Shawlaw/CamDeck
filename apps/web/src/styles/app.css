@@ -1972,3 +1972,11 @@ kbd {
   font-family: var(--sans, sans-serif);
   word-break: break-word;
 }
+.homestate--loading {
+  border-color: color-mix(in srgb, var(--accent, #35c9e8) 35%, var(--border, #233243));
+}
+
+.homestate__icon--loading {
+  background: var(--accent-soft, rgb(53 201 232 / 14%));
+  color: var(--accent, #35c9e8);
+}

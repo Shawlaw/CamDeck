@@ -250,23 +250,98 @@ pub const MAX_CLOUD_MESSAGE_CHARS: usize = 200;
 /// # Safety
 ///
 /// * `code` is a number.
-/// * `message` never contains a token, `ssecurity`, cookie or account id: the cloud cannot
-///   echo those back (they are not in the request body it answers), the sanitizer strips
-///   control characters and bounds the length, and no caller builds it from credentials.
+/// * `message` is bounded, stripped of control characters and has every **known secret
+///   value** of the call replaced by [`REDACTED`] (see [`SecretValues`]).
+///
+/// The earlier version of this note claimed the cloud "cannot echo" `ssecurity`/cookies
+/// because they are "not in the request body it answers". That was wrong: `ssecurity` **is**
+/// a form field of the signed request, so a server (or a middlebox) *can* echo it back. The
+/// guarantee is therefore no longer argued from server behaviour — it is enforced: callers
+/// pass the values they used ([`SecretValues`]) and any occurrence is redacted before the
+/// message is bounded. What is *not* guaranteed is redaction of a secret this crate never
+/// knows about; that is why the message is also only ever shown to the local user and never
+/// treated as content.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CloudRejection {
     /// Xiaomi business code (`res["code"]`, or `res["result"]["code"]` for a device error).
     pub code: i64,
-    /// Bounded, control-free server message (`""` when the server sent none).
+    /// Bounded, control-free, secret-redacted server message (`""` when none).
     pub message: String,
 }
 
+/// Replacement text for a redacted secret value.
+pub const REDACTED: &str = "[redacted]";
+
+/// Secret values that must never appear in a diagnostic, log line or IPC payload (C16d R3).
+///
+/// The cloud can echo any request field back in an error message, and `ssecurity` is a form
+/// field of the signed request itself. Rather than assuming the server will not do that, the
+/// caller hands over the values it actually used so they can be scrubbed from the message.
+///
+/// Only values that are long enough to be meaningful are kept: redacting a one-character
+/// string would turn ordinary words into noise, while every real credential here (base64
+/// `ssecurity`, tokens, a numeric account id) is at least [`MIN_REDACTABLE_SECRET_LEN`] long.
+#[derive(Debug, Clone, Default)]
+pub struct SecretValues {
+    values: Vec<String>,
+}
+
+/// Shortest secret value worth redacting, so a short value cannot mangle ordinary words.
+pub const MIN_REDACTABLE_SECRET_LEN: usize = 6;
+
+impl SecretValues {
+    /// Collects the non-empty, long-enough secret strings from `values`.
+    pub fn new<I, S>(values: I) -> Self
+    where
+        I: IntoIterator<Item = Option<S>>,
+        S: AsRef<str>,
+    {
+        let mut values: Vec<String> = values
+            .into_iter()
+            .flatten()
+            .map(|value| value.as_ref().to_string())
+            .filter(|value| value.chars().count() >= MIN_REDACTABLE_SECRET_LEN)
+            .collect();
+        // Longest first: redacting a shorter secret that is a substring of a longer one would
+        // leave the tail of the longer value behind.
+        values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        values.dedup();
+        Self { values }
+    }
+
+    /// Whether no secret values were supplied (the redaction is then a no-op).
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Replaces every occurrence of each known secret with [`REDACTED`].
+    pub fn redact(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for value in &self.values {
+            if out.contains(value.as_str()) {
+                out = out.replace(value.as_str(), REDACTED);
+            }
+        }
+        out
+    }
+}
+
 impl CloudRejection {
-    /// Builds a rejection, sanitizing the message.
+    /// Builds a rejection from already-trusted text (bounding + control stripping only).
+    ///
+    /// Use [`Self::redacted`] on any path that derives the message from a server response.
     pub fn new(code: i64, message: &str) -> Self {
         Self {
             code,
             message: sanitize_cloud_message(message),
+        }
+    }
+
+    /// Builds a rejection with the caller's secret values scrubbed from the message.
+    pub fn redacted(code: i64, message: &str, secrets: &SecretValues) -> Self {
+        Self {
+            code,
+            message: sanitize_cloud_message_with_secrets(message, secrets),
         }
     }
 }
@@ -275,8 +350,20 @@ impl CloudRejection {
 ///
 /// Control characters are removed (they could forge log lines), the text is trimmed and the
 /// result is capped at [`MAX_CLOUD_MESSAGE_CHARS`] characters on a UTF-8 boundary.
+///
+/// This variant knows no secret values; use [`sanitize_cloud_message_with_secrets`] wherever
+/// the message came from a server response.
 pub fn sanitize_cloud_message(message: &str) -> String {
-    let filtered: String = message
+    sanitize_cloud_message_with_secrets(message, &SecretValues::default())
+}
+
+/// Bounds and sanitizes a cloud-supplied message, redacting `secrets` first.
+///
+/// Order matters: redaction runs **before** the bound, so a truncated message cannot leave a
+/// secret prefix behind, and before trimming so a value cannot survive as whitespace padding.
+pub fn sanitize_cloud_message_with_secrets(message: &str, secrets: &SecretValues) -> String {
+    let redacted = secrets.redact(message);
+    let filtered: String = redacted
         .chars()
         .filter(|character| !character.is_control())
         .take(MAX_CLOUD_MESSAGE_CHARS)

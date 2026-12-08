@@ -401,6 +401,12 @@ pub struct MiCloudClient {
     stats: Arc<ClientStats>,
     catalog: DeviceProfileCatalog,
     sso: SsoContext,
+    /// `data` JSON of the request currently in flight (C16d R3).
+    ///
+    /// Held only so a server-echoed error message can have the signed payload scrubbed from
+    /// it before the message reaches the UI or a log. It is a plain request field, never a
+    /// credential, and it is cleared as soon as the call returns.
+    inflight_data_json: RwLock<Option<String>>,
 }
 
 impl std::fmt::Debug for MiCloudClient {
@@ -539,6 +545,7 @@ impl MiCloudClientBuilder {
             stats: Arc::new(ClientStats::default()),
             catalog: self.catalog.unwrap_or_default(),
             sso,
+            inflight_data_json: RwLock::new(None),
         })
     }
 
@@ -751,8 +758,70 @@ impl MiCloudClient {
         let response = self
             .signed_post_json(&format!("/home/rpc/{did}"), &data_json)
             .await?;
-        validate_envelope(&response, &payload.method)?;
+        validate_envelope(&response, &payload.method)
+            .map_err(|error| self.redact_cloud_error(error))?;
         Ok(response)
+    }
+
+    /// The secret values of the current session, for redacting server-supplied text (C16d R3).
+    ///
+    /// `ssecurity` is a form field of every signed request, so a response *can* echo it back.
+    /// This collects the values the session actually uses — user id, `passToken`,
+    /// `serviceToken`, `ssecurity`, and the request's own `data` JSON — so a server message
+    /// can be scrubbed before it reaches the IPC detail or the diagnostics log.
+    pub fn secret_values(&self) -> crate::error::SecretValues {
+        let credentials = self.credentials_snapshot();
+        let (user_id, pass_token, service_token, ssecurity) = match credentials.as_deref() {
+            Some(credentials) => (
+                Some(credentials.user_id().to_string()),
+                credentials.expose_pass_token().map(str::to_string),
+                credentials.expose_service_token().map(str::to_string),
+                credentials.expose_ssecurity_b64().map(str::to_string),
+            ),
+            None => (None, None, None, None),
+        };
+        crate::error::SecretValues::new([
+            user_id,
+            pass_token,
+            service_token,
+            ssecurity,
+            self.current_data_json(),
+        ])
+    }
+
+    /// The `data` JSON of the request currently in flight (the signed payload), if known.
+    ///
+    /// It is a request field too, so it is redactable for the same reason as `ssecurity`.
+    fn current_data_json(&self) -> Option<String> {
+        self.inflight_data_json
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Redacts the session's secrets from any server-supplied text inside `error` (C16d R3).
+    ///
+    /// Applied at the client boundary, where the credentials are in scope; the message is
+    /// re-bounded and re-stripped after redaction by the `error` module.
+    fn redact_cloud_error(&self, error: CloudError) -> CloudError {
+        use crate::error::sanitize_cloud_message_with_secrets;
+        let secrets = self.secret_values();
+        if secrets.is_empty() {
+            return error;
+        }
+        let scrub = |message: String| sanitize_cloud_message_with_secrets(&message, &secrets);
+        match error {
+            CloudError::Rejected { code, message } => CloudError::Rejected {
+                code,
+                message: scrub(message),
+            },
+            CloudError::DeviceRejected { code, message } => CloudError::DeviceRejected {
+                code,
+                message: scrub(message),
+            },
+            CloudError::Protocol(detail) => CloudError::Protocol(scrub(detail)),
+            other => other,
+        }
     }
 
     /// Core signed request loop shared by `POST` and `GET`.
@@ -780,8 +849,17 @@ impl MiCloudClient {
             let signed = sign_request(method, path, ssecurity, &nonce, data_json)?;
             let request = self.build_request(method, url, &signed, &user_id, &service_token);
 
+            // C16d R3: remember the signed payload for this attempt so a server-echoed error
+            // message can be scrubbed of it. Cleared explicitly after the attempt below.
+            if let Ok(mut slot) = self.inflight_data_json.write() {
+                *slot = Some(data_json.to_string());
+            }
+
             self.stats.requests.fetch_add(1, Ordering::Relaxed);
             let outcome = self.execute(request).await;
+            if let Ok(mut slot) = self.inflight_data_json.write() {
+                *slot = None;
+            }
 
             let error = match outcome {
                 Ok(response) => match response.status {
@@ -1180,7 +1258,10 @@ impl CloudClient for MiCloudClient {
             let response = self
                 .signed_post_json("/v2/home/device_list_page", &data_json)
                 .await?;
-            validate_envelope(&response, "device_list")?;
+            // C16d R3: scrub any session secret the server echoed back in its error text
+            // before the rejection can reach the IPC detail or the diagnostics log.
+            validate_envelope(&response, "device_list")
+                .map_err(|error| self.redact_cloud_error(error))?;
             let page: DeviceListResponse = serde_json::from_value(response)
                 .map_err(|error| CloudError::Protocol(format!("device list response: {error}")))?;
             let result = page.result.unwrap_or_default();
@@ -1214,7 +1295,8 @@ impl CloudClient for MiCloudClient {
         let response = self
             .signed_post_json("/miotspec/action", &data_json)
             .await?;
-        validate_envelope(&response, "miot_action")?;
+        validate_envelope(&response, "miot_action")
+            .map_err(|error| self.redact_cloud_error(error))?;
         Ok(response)
     }
 }

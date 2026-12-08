@@ -156,6 +156,13 @@ export interface AppStoreState {
   deviceError: string | null;
   /** C16d: structured form of `deviceError` (code + cloud code + message). */
   deviceFailure: DeviceFailure | null;
+  /**
+   * C16d R1: the refresh-failure banner was dismissed by the user.
+   *
+   * Only the banner is dismissible (the wall stays up); a *later* failure after a successful
+   * refresh re-arms it, so a new problem is never silently hidden.
+   */
+  deviceBannerDismissed: boolean;
   account: DeviceList["account"] | null;
   layout: Layout;
   tiles: TileState[];
@@ -293,6 +300,8 @@ export interface AppStore {
   loginRequired: ComputedRef<boolean>;
   /** C16d: explicit Live-view content state (never an empty grid that looks broken). */
   liveState: ComputedRef<"login" | "loading" | "error" | "empty" | "grid">;
+  /** C16d R1: a device-list failure is a banner over a live grid (not a full-page panel). */
+  deviceFailureIsBanner: ComputedRef<boolean>;
   /** C16: starts the QR login flow and polls until confirmed/expired. */
   startLogin: () => Promise<void>;
   /** C16: one poll step (also driven by the internal poll timer). */
@@ -310,7 +319,7 @@ export interface AppStore {
   resetZoom: () => Promise<void>;
   pickDir: (kind: PickKind) => Promise<void>;
   deferredFeature: (featureKey: MessageKey) => void;
-  dismissBanner: () => void;
+  dismissBanner: (id: string) => void;
   dismissToast: (id: number) => void;
   describeFailure: (failure: unknown) => string;
   dispose: () => void;
@@ -331,6 +340,7 @@ export function createAppStore(options: StoreOptions): AppStore {
     devicePhase: "loading",
     deviceError: null,
     deviceFailure: null,
+    deviceBannerDismissed: false,
     account: null,
     layout: { ...DEFAULT_LAYOUT, slots: [...DEFAULT_LAYOUT.slots] },
     tiles: [emptyTile(0, true), emptyTile(1, true), emptyTile(2, true), emptyTile(3, true)],
@@ -393,21 +403,37 @@ export function createAppStore(options: StoreOptions): AppStore {
    * selects an explicit state instead:
    *
    *  * `login`   — no usable session (the QR panel, C16);
-   *  * `loading` — the first device list is still in flight;
-   *  * `error`   — the list failed (styled explanation + retry + sign-in/sign-out);
-   *  * `empty`   — signed in, list succeeded, zero cameras (styled explanation + retry);
-   *  * `grid`    — at least one camera.
+   *  * `loading` — the first device list is still in flight (nothing to show yet);
+   *  * `error`   — nothing is on screen and the list failed (full-page explanation);
+   *  * `empty`   — signed in, list succeeded, zero cameras (styled explanation + refresh);
+   *  * `grid`    — at least one camera (or a wall that is already up).
    *
-   * `error` wins over `empty`: a failed load must never masquerade as "no cameras", which is
-   * exactly the confusion the owner hit.
+   * Two rules are load-bearing (R1/R2, C16d repair):
+   *
+   * 1. **A failed *refresh* must never tear down a working wall.** `CameraTile` closes its
+   *    controller on unmount (`stream_close`), so unmounting the grid to show a full-page
+   *    error blanks live cameras over a transient `network` blip. Therefore `error` only wins
+   *    when there is **nothing loaded to protect**; otherwise the state stays `grid` and the
+   *    failure is surfaced as a dismissible banner on top of it (see `banners`).
+   * 2. **A failed load must not masquerade as "no cameras"** (the owner's confusion), so
+   *    `error` still wins over `empty` when the list is empty.
    */
   const liveState = computed<"login" | "loading" | "error" | "empty" | "grid">(() => {
     if (loginRequired.value) return "login";
-    if (state.devicePhase === "loading" && state.devices.length === 0) return "loading";
+    // A wall that is already up stays up, whatever the last refresh did (rule 1).
+    if (state.devices.length > 0) return "grid";
+    // Nothing to protect from here on: pick the state that explains the empty screen.
+    if (state.devicePhase === "loading") return "loading";
     if (state.devicePhase === "error") return "error";
-    if (state.devices.length === 0) return "empty";
-    return "grid";
+    return "empty";
   });
+  /**
+   * C16d R1: whether the device list failure should be a banner over a live grid rather than
+   * a full-page panel. True only when a wall is up — the failure of a *refresh*.
+   */
+  const deviceFailureIsBanner = computed(
+    () => state.devicePhase === "error" && state.devices.length > 0,
+  );
   const engineLabelKey = computed<MessageKey>(() => {
     switch (state.engine.state) {
       case "ready":
@@ -425,14 +451,20 @@ export function createAppStore(options: StoreOptions): AppStore {
   const banners = computed<BannerState[]>(() => {
     const list: BannerState[] = [];
     if (!loginRequired.value && state.devicePhase === "error" && state.deviceError) {
-      list.push({
-        id: "devices",
-        kind: "error",
-        title: t("deviceList.error"),
-        message: state.deviceError,
-        action: { label: t("action.retry"), action: "retry_devices" },
-        dismissible: false,
-      });
+      // C16d R1: with a wall already up, the failure is a *refresh* failure. It must not
+      // take the grid down (see `liveState`), so it is announced in a banner that keeps the
+      // retry action and can be dismissed once the user has seen it. With nothing on screen
+      // the full-page panel owns the explanation, so no banner is duplicated there.
+      if (deviceFailureIsBanner.value && !state.deviceBannerDismissed) {
+        list.push({
+          id: "devices",
+          kind: "error",
+          title: t("deviceList.refreshFailed"),
+          message: t("deviceList.refreshFailedHint"),
+          action: { label: t("action.retry"), action: "retry_devices" },
+          dismissible: true,
+        });
+      }
     }
     if (!loginRequired.value && state.account?.authState === "expired") {
       list.push({
@@ -766,6 +798,9 @@ export function createAppStore(options: StoreOptions): AppStore {
       state.devicePhase = "error";
       state.deviceError = describeFailure(response.error);
       state.deviceFailure = describeDeviceFailure(response.error);
+      // C16d R1: keep `state.devices` exactly as it was. A failed load/refresh must never
+      // empty the list — an emptied list would unmount the grid, which closes every tile
+      // controller (`stream_close`) and blanks a working camera wall.
       return;
     }
     state.devices = response.value.devices;
@@ -773,6 +808,9 @@ export function createAppStore(options: StoreOptions): AppStore {
     state.devicePhase = "ready";
     state.deviceError = null;
     state.deviceFailure = null;
+    // A successful load re-arms the dismissible refresh-failure banner (a new problem must
+    // never be hidden by a dismissal from an earlier one).
+    state.deviceBannerDismissed = false;
     knownDeviceCount = state.devices.length;
     syncTiles();
   }
@@ -783,6 +821,9 @@ export function createAppStore(options: StoreOptions): AppStore {
       state.devicePhase = "error";
       state.deviceError = describeFailure(response.error);
       state.deviceFailure = describeDeviceFailure(response.error);
+      // C16d R1: deliberately no `state.devices = []` and no `syncTiles()`/`applyLayout()`
+      // here. The wall stays mounted and its controllers stay open; the failure is reported
+      // by the dismissible banner on top of the grid (see `banners`).
       return;
     }
     state.devices = response.value.devices;
@@ -790,6 +831,7 @@ export function createAppStore(options: StoreOptions): AppStore {
     state.devicePhase = "ready";
     state.deviceError = null;
     state.deviceFailure = null;
+    state.deviceBannerDismissed = false;
     reconcileCurrentLayout();
   }
 
@@ -1217,6 +1259,7 @@ export function createAppStore(options: StoreOptions): AppStore {
     t,
     loginRequired,
     liveState,
+    deviceFailureIsBanner,
     startLogin,
     pollLogin,
     cancelLogin,
@@ -1630,8 +1673,11 @@ export function createAppStore(options: StoreOptions): AppStore {
     deferredFeature(featureKey) {
       pushToast("info", t("toast.deferred", { feature: t(featureKey) }));
     },
-    dismissBanner() {
-      state.engineBannerDismissed = true;
+    dismissBanner(id) {
+      // C16d R1: dismiss only the banner the user closed. The engine notice keeps its
+      // existing (id-less) contract; the refresh-failure banner is the new per-id case.
+      if (id === "devices") state.deviceBannerDismissed = true;
+      else state.engineBannerDismissed = true;
     },
     dismissToast,
     describeFailure,

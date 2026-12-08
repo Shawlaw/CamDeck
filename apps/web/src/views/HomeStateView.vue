@@ -70,6 +70,14 @@ const guidanceKey = computed(() => {
 /** The account signed in but has no cameras: refresh, or sign out and pair them. */
 const showEmpty = computed(() => state.value === "empty");
 const showError = computed(() => state.value === "error");
+/**
+ * C16d R2: the first device list is still in flight.
+ *
+ * Before this, `liveState === "loading"` was computed but nothing rendered it: the grid plus
+ * four placeholder cells appeared instead, so `home.loading` was dead copy and the
+ * documented state did not exist. This branch makes the state machine honest.
+ */
+const showLoading = computed(() => state.value === "loading");
 
 async function retry(): Promise<void> {
   await store.refreshDevices();
@@ -81,8 +89,28 @@ async function signOut(): Promise<void> {
 </script>
 
 <template>
+  <!-- C16d R2: a real first-load state (the grid is not rendered while nothing is loaded). -->
   <section
-    v-if="showEmpty || showError"
+    v-if="showLoading"
+    class="homestate homestate--loading"
+    data-testid="home-loading"
+    :aria-label="store.t('home.loading')"
+    role="status"
+    aria-busy="true"
+  >
+    <header class="homestate__head">
+      <span class="homestate__icon homestate__icon--loading">
+        <Icon name="refresh" :size="26" class="spinning" />
+      </span>
+      <div class="homestate__titles">
+        <h2 class="homestate__title" data-testid="home-title">{{ store.t('home.loading') }}</h2>
+        <p class="homestate__body" data-testid="home-body">{{ store.t('home.loadingHint') }}</p>
+      </div>
+    </header>
+  </section>
+
+  <section
+    v-else-if="showEmpty || showError"
     class="homestate"
     :class="showError ? 'homestate--error' : 'homestate--empty'"
     :data-testid="showError ? 'home-error' : 'home-empty'"
