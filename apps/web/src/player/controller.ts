@@ -47,7 +47,10 @@ export type TileDiagnostics = {
   lastError: string | null;
   /** HTTP reader reopens inside one MSE session (a MediaSource is never re-created). */
   readerReopens: number;
+  /** `open()` attempts (every retry counts; a failed attempt never creates a MediaSource). */
   opens: number;
+  /** Open attempts that ended with a live session (MSE `start()` resolved or WebRTC started). */
+  opensOk: number;
   videoWidth: number;
   videoHeight: number;
   /** Largest decoded frame size seen by this controller (survives element rebinds). */
@@ -128,6 +131,7 @@ export class TileController {
   private terminated = false;
   private readerReopens = 0;
   private opens = 0;
+  private opensOk = 0;
   private maxVideoWidth = 0;
   private maxVideoHeight = 0;
   private mediaSourceCreations = 0;
@@ -201,6 +205,7 @@ export class TileController {
       lastError: this.lastError,
       readerReopens: this.readerReopens,
       opens: this.opens,
+      opensOk: this.opensOk,
       videoWidth: this.video.videoWidth,
       videoHeight: this.video.videoHeight,
       maxVideoWidth: this.maxVideoWidth,
@@ -504,6 +509,10 @@ export class TileController {
       token,
       mint: () => this.mint("playback"),
     });
+    // A successful session start is the only thing that may legitimately create a MediaSource;
+    // failed `open()` attempts (origin/mint/stream_open) must never inflate this counter
+    // (C08b-R2-01: the invariant is `mediaSourceCreations === opensOk`, not `=== opens`).
+    this.opensOk += 1;
   }
 
   private async startWebRtc(token: string): Promise<void> {
@@ -526,6 +535,7 @@ export class TileController {
     });
     this.rtc = rtc;
     await rtc.start(this.originOrFail(), this.options.streamId, token, ["video"]);
+    this.opensOk += 1;
   }
 
   private async onMseError(stage: string, status?: number): Promise<void> {

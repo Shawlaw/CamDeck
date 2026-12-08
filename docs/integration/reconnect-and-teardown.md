@@ -1,4 +1,7 @@
-# C08 — reconnect, restart and teardown
+# C08b — reconnect, restart and teardown
+
+- Task: **C08b**, branch **`task/c08b-mse-session`**, base **`c9f61e8`** (C08 final head);
+  tested head recorded in `.agent-local/evidence/C08b/01_provenance.json`; not pushed/merged.
 
 Measured on the loopback E2E (`scripts/integration/c08_e2e.mjs`, synthetic media only,
 C10c-merged engine, **64/64 assertions × 6 consecutive runs, exit 0**; C08b repair-round head).
@@ -19,6 +22,14 @@ Raw evidence: `.agent-local/evidence/C08b/e2e_final/run1..run6/` and the campaig
 - **Inside** one MSE session a dropped response is retried with a bounded reader backoff
   (250/500/1000/2000 ms, fresh capability per reopen) and **without** replacing the
   MediaSource; only an exhausted reader reports `mse_read_exhausted` to the reconnect path.
+- Attempt vs success accounting (C08b-R2-01): `opens` counts every `open()` attempt, while
+  `opensOk` counts attempts that ended with a live session (MSE `start()` or WebRTC start
+  resolved) and is the only counter a MediaSource creation may track. A tile whose first
+  attempt fails before the session exists (origin/mint/`stream_open`) records
+  `opens 2 / opensOk 1 / mediaSourceCreations 1` after a successful bounded reconnect; the E2E
+  asserts `creations === opensOk` and, for the 40 s window, zero delta of `creations`,
+  `opensOk` and `opens` plus `readerReopens === 0`, so a genuine per-segment re-creation still
+  fails the assertion.
 
 ## 2. MSE session lifetime (C08b)
 
@@ -161,5 +172,6 @@ connections per engine origin (`MSE_MAX_SESSIONS_PER_ORIGIN`) and opens the 9-up
 the permitted WebRTC transport; the sixth connection stays free for `POST /api/webrtc`,
 reader reconnects and teardown. Without the reservation, six readers starve signalling and
 fallback tiles never play (reproduced in C08b run 1).
+
 
 

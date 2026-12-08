@@ -1184,6 +1184,7 @@ async function main() {
         mediaSourceCreations: tile.mediaSourceCreations,
         readerReopens: tile.readerReopens,
         opens: tile.opens,
+        opensOk: tile.opensOk,
       })),
       mediaSourceCreations: creations,
     };
@@ -1198,12 +1199,16 @@ async function main() {
     );
   }
   const nineTiles = evidence.matrix.nine?.perTile ?? [];
-  const reopened = nineTiles.filter((tile) => tile.mediaSourceCreations > (tile.opens ?? 1));
+  const reopened = nineTiles.filter(
+    (tile) => tile.mediaSourceCreations > (tile.opensOk ?? 1),
+  );
   const sessionAccountingOk =
     nineTiles.length === 9 &&
     nineTiles.every((tile) =>
       tile.transport === "mse"
-        ? tile.mediaSourceCreations === (tile.opens ?? 1) && (tile.opens ?? 1) >= 1
+        ? tile.mediaSourceCreations === (tile.opensOk ?? 1) &&
+          (tile.opensOk ?? 1) >= 1 &&
+          (tile.opens ?? 0) >= (tile.opensOk ?? 1)
         : tile.transport === "webrtc" && tile.mediaSourceCreations === 0,
     );
   const mseTiles = nineTiles.filter((tile) => tile.transport === "mse").length;
@@ -1213,6 +1218,7 @@ async function main() {
       nineTiles.map((tile) => [tile.tile, tile.mediaSourceCreations]),
     ),
     opens: Object.fromEntries(nineTiles.map((tile) => [tile.tile, tile.opens])),
+    opensOk: Object.fromEntries(nineTiles.map((tile) => [tile.tile, tile.opensOk])),
     transport: Object.fromEntries(nineTiles.map((tile) => [tile.tile, tile.transport])),
     reopened: reopened.map((tile) => tile.tile),
     mseTiles,
@@ -1225,7 +1231,7 @@ async function main() {
     ),
   };
   check(
-    "each live MSE session owns exactly one MediaSource across the 1→4→9 grid change (creations == opens, no silent re-creation)",
+    "each live MSE session owns exactly one MediaSource across the 1→4→9 grid change (creations == successful opens, no silent re-creation)",
     reopened.length === 0 && sessionAccountingOk,
     JSON.stringify(evidence.gridSessionLifetime),
   );
@@ -1425,6 +1431,7 @@ async function main() {
           streamId: tile.streamId,
           creations: tile.mediaSourceCreations,
           opens: tile.opens,
+          opensOk: tile.opensOk,
           readerReopens: tile.readerReopens,
           frames: tile.frames,
           bufferedSeconds: tile.bufferedSeconds,
@@ -1456,13 +1463,15 @@ async function main() {
     ([, value]) => value.transport === "webrtc",
   );
   // Every live MSE tile keeps its single MediaSource for the whole window: no re-creation, no
-  // reader reopen (one continuous response), no new `open()` (a bounded reconnect would open a
-  // new session), a running decode and a continuously fed buffer.
+  // reader reopen (one continuous response), no new successful `open()` (a bounded reconnect
+  // that succeeds opens a new session and would legitimately create a new MediaSource), a
+  // running decode and a continuously fed buffer.
   const mseLongLived =
     mseEntries.length >= 4 &&
     mseEntries.every(
       ([tile, value]) =>
         value.creations === creationsBefore[tile] &&
+        value.opensOk === (sessionBefore[tile]?.opensOk ?? -1) &&
         value.opens === (sessionBefore[tile]?.opens ?? -1) &&
         value.readerReopens === 0 &&
         value.bufferedSeconds >= 3 &&
@@ -1482,6 +1491,12 @@ async function main() {
     ),
     readerReopens: Object.fromEntries(
       Object.entries(sessionAfter).map(([tile, value]) => [tile, value.readerReopens]),
+    ),
+    opensOk: Object.fromEntries(
+      Object.entries(sessionAfter).map(([tile, value]) => [tile, value.opensOk]),
+    ),
+    opens: Object.fromEntries(
+      Object.entries(sessionAfter).map(([tile, value]) => [tile, value.opens]),
     ),
     bufferedSeconds: Object.fromEntries(
       Object.entries(sessionAfter).map(([tile, value]) => [tile, value.bufferedSeconds]),
@@ -1534,6 +1549,7 @@ async function main() {
               transport: tile.transport,
               creations: tile.mediaSourceCreations,
               opens: tile.opens,
+              opensOk: tile.opensOk,
               frames: tile.frames,
               currentTime: 0,
             },
