@@ -690,6 +690,12 @@ pub struct AccountQrPoll {
     pub state: QrLoginState,
     /// Typed failure reason when `state == failed`.
     pub failure: Option<QrFailureReason>,
+    /// Redacted, names-only confirm-payload detail when `state == failed` (C16c).
+    ///
+    /// Recorded as part of the C16c repair: it lets the UI show *which* expected fields
+    /// were present/missing. It contains allowlisted field/parameter/cookie names only —
+    /// never a token, cookie value or account id.
+    pub detail: Option<String>,
     /// Account when `state == confirmed`.
     pub account: Option<Account>,
 }
@@ -1216,6 +1222,33 @@ mod tests {
                 "qrPngUrl": "/api/qr/abc123.png",
                 "expiresAtMs": 1_765_000_240_000u64
             })
+        );
+        // C16c: the failed poll carries a redacted, names-only detail (or null).
+        let failed = AccountQrPoll {
+            state: QrLoginState::Failed,
+            failure: Some(QrFailureReason::Protocol),
+            detail: Some(
+                "missing=ssecurity body_keys=[code] location_query=[] cookies=[serviceToken]"
+                    .to_string(),
+            ),
+            account: None,
+        };
+        let value = serde_json::to_value(&failed).expect("json");
+        assert_eq!(value["state"], "failed");
+        assert_eq!(value["failure"], "protocol");
+        assert_eq!(
+            value["detail"],
+            "missing=ssecurity body_keys=[code] location_query=[] cookies=[serviceToken]"
+        );
+        let clean = AccountQrPoll {
+            state: QrLoginState::Pending,
+            failure: None,
+            detail: None,
+            account: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&clean).expect("json")["detail"],
+            serde_json::Value::Null
         );
     }
 

@@ -19,12 +19,17 @@
 //! The session id and `deviceId` are random, exactly like upstream (`micloud.py:108-119`);
 //! neither is a credential, so they are exposed in [`QrSessionInfo`] for UI correlation.
 
+use crate::diagnostics::{
+    LoginDiagnostics, NoLoginDiagnostics, PayloadShape, format_login_failure_line,
+};
 use crate::error::CloudError;
 use crate::http::CookieJar;
 use crate::signing::quote_plus;
 use crate::sso::{SsoContext, SsoJson, is_transient_qr_code};
 use crate::token::Credentials;
+use camdeck_security::SecretBytes;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Default lifetime of one QR login session (`micloud.py:170`: `time.time() + 240`).
@@ -98,6 +103,254 @@ pub enum QrPollOutcome {
     Expired,
 }
 
+/// Where one login field was extracted from, in the documented precedence order.
+///
+/// The C16c repair makes the confirm step tolerant: the live Xiaomi confirm response does
+/// not guarantee that every credential field arrives at the top level of the JSON body
+/// (the owner's live scan showed `not_configured`, i.e. an empty `ssecurity`). The order
+/// below is fixed and observable so a diagnostic can record which source won:
+///
+/// | Field | Precedence |
+/// |---|---|
+/// | `ssecurity` | body → `location` query → cookie jar |
+/// | `passToken` | body → cookie jar |
+/// | `userId` | body `userId` → body `cUserId` → cookie `userId` → cookie `cUserId` |
+/// | `serviceToken` | cookie jar (after following `location`) → body |
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PayloadSource {
+    /// A top-level field of the JSON body.
+    Body,
+    /// A query parameter of the `location` URL returned by the confirm payload.
+    LocationQuery,
+    /// A cookie set on the long-poll response or on the followed `location` hop.
+    Cookie,
+}
+
+impl PayloadSource {
+    /// Stable lowercase identifier for diagnostics and tests.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Body => "body",
+            Self::LocationQuery => "location_query",
+            Self::Cookie => "cookie",
+        }
+    }
+}
+
+/// One extracted login value: the value stays inside a zeroizing [`Secret`] and only the
+/// source it came from is recorded alongside it.
+struct ExtractedField {
+    value: SecretBytes,
+    source: PayloadSource,
+}
+
+/// Result of the tolerant confirm-payload extraction (C16c).
+///
+/// Every value is held as a [`Secret`] (zeroized on drop, `<redacted>` in `Debug`); this
+/// type never copies a token into a plain `String`.
+pub struct LoginPayload {
+    user_id: Option<ExtractedField>,
+    pass_token: Option<ExtractedField>,
+    ssecurity: Option<ExtractedField>,
+    service_token: Option<ExtractedField>,
+    shape: PayloadShape,
+}
+
+impl fmt::Debug for LoginPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginPayload")
+            .field("user_id", &self.user_id.as_ref().map(|field| field.source))
+            .field(
+                "pass_token",
+                &self.pass_token.as_ref().map(|field| field.source),
+            )
+            .field(
+                "ssecurity",
+                &self.ssecurity.as_ref().map(|field| field.source),
+            )
+            .field(
+                "service_token",
+                &self.service_token.as_ref().map(|field| field.source),
+            )
+            .finish()
+    }
+}
+
+impl LoginPayload {
+    /// Extracts every field using the documented precedence.
+    ///
+    /// `location` is the raw `location` field from the body (empty when absent) and `shape`
+    /// is the redacted report already built for this payload. Values are wrapped into
+    /// [`Secret`] immediately; a value that cannot be stored (over 32 KiB) fails closed as
+    /// [`CloudError::Protocol`] instead of being truncated.
+    pub fn extract(
+        json: &SsoJson,
+        location: &str,
+        jar: &CookieJar,
+        shape: PayloadShape,
+    ) -> Result<Self, CloudError> {
+        let query = location_query(location);
+        let body = |key: &str| json.str_field(key);
+
+        let ssecurity = first_field(
+            "ssecurity",
+            [
+                (body("ssecurity"), PayloadSource::Body),
+                (query_get(&query, "ssecurity"), PayloadSource::LocationQuery),
+                (jar.get("ssecurity"), PayloadSource::Cookie),
+            ],
+        )?;
+        let pass_token = first_field(
+            "passToken",
+            [
+                (body("passToken"), PayloadSource::Body),
+                (jar.get("passToken"), PayloadSource::Cookie),
+            ],
+        )?;
+        let user_id = first_field(
+            "userId",
+            [
+                (body("userId"), PayloadSource::Body),
+                (body("cUserId"), PayloadSource::Body),
+                (jar.get("userId"), PayloadSource::Cookie),
+                (jar.get("cUserId"), PayloadSource::Cookie),
+            ],
+        )?;
+        let service_token = first_field(
+            "serviceToken",
+            [
+                (jar.get("serviceToken"), PayloadSource::Cookie),
+                (body("serviceToken"), PayloadSource::Body),
+            ],
+        )?;
+        Ok(Self {
+            user_id,
+            pass_token,
+            ssecurity,
+            service_token,
+            shape,
+        })
+    }
+
+    /// Required fields that are absent, as fixed protocol names (never values).
+    ///
+    /// All four are required: a login missing any of them would install a session that can
+    /// neither sign cloud requests (`ssecurity`/`serviceToken`) nor drive the engine's
+    /// `xiaomi:` source (`passToken`), so it is reported as an incomplete payload instead.
+    pub fn missing_required(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if self.user_id.is_none() {
+            missing.push("userId");
+        }
+        if self.pass_token.is_none() {
+            missing.push("passToken");
+        }
+        if self.ssecurity.is_none() {
+            missing.push("ssecurity");
+        }
+        if self.service_token.is_none() {
+            missing.push("serviceToken");
+        }
+        missing
+    }
+
+    /// Redacted, names-only shape report of the payload.
+    pub fn shape(&self) -> &PayloadShape {
+        &self.shape
+    }
+
+    /// Source the `userId` value came from (tests/diagnostics only).
+    pub fn user_id_source(&self) -> Option<PayloadSource> {
+        self.user_id.as_ref().map(|field| field.source)
+    }
+
+    /// Source the `passToken` value came from (tests/diagnostics only).
+    pub fn pass_token_source(&self) -> Option<PayloadSource> {
+        self.pass_token.as_ref().map(|field| field.source)
+    }
+
+    /// Source the `ssecurity` value came from (tests/diagnostics only).
+    pub fn ssecurity_source(&self) -> Option<PayloadSource> {
+        self.ssecurity.as_ref().map(|field| field.source)
+    }
+
+    /// Source the `serviceToken` value came from (tests/diagnostics only).
+    pub fn service_token_source(&self) -> Option<PayloadSource> {
+        self.service_token.as_ref().map(|field| field.source)
+    }
+
+    /// Moves the extracted secrets into a [`Credentials`] set.
+    ///
+    /// The token buffers move into the [`Credentials`] set (no extra plaintext copy); only
+    /// the account id becomes an ordinary `String`, as the existing token model requires.
+    fn into_credentials(self, now_ms: i64) -> Result<Credentials, CloudError> {
+        let Some(user_id) = self.user_id else {
+            return Err(CloudError::Protocol(
+                "incomplete QR login payload: missing userId".into(),
+            ));
+        };
+        let Some(ssecurity) = self.ssecurity else {
+            return Err(CloudError::Protocol(
+                "incomplete QR login payload: missing ssecurity".into(),
+            ));
+        };
+        Credentials::from_login_secrets(
+            user_id.value,
+            self.pass_token.map(|field| field.value),
+            self.service_token.map(|field| field.value),
+            ssecurity.value,
+            now_ms,
+        )
+    }
+}
+
+/// Parses the query of an SSO `location` URL, keeping only allowlisted parameter names.
+fn location_query(location: &str) -> Vec<(&'static str, String)> {
+    let Ok(url) = url::Url::parse(location) else {
+        return Vec::new();
+    };
+    let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+    crate::diagnostics::LOCATION_PARAM_NAMES
+        .iter()
+        .copied()
+        .filter_map(|name| {
+            pairs
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| (name, value.clone()))
+        })
+        .collect()
+}
+
+/// Reads one allowlisted parameter from a parsed query, treating empty as absent.
+fn query_get<'a>(query: &'a [(&'static str, String)], name: &str) -> Option<&'a str> {
+    query
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.as_str())
+        .filter(|value| !value.is_empty())
+}
+
+/// Returns the first non-empty candidate, wrapping it into a [`Secret`].
+fn first_field<const N: usize>(
+    field: &'static str,
+    candidates: [(Option<&str>, PayloadSource); N],
+) -> Result<Option<ExtractedField>, CloudError> {
+    for (value, source) in candidates {
+        let Some(value) = value.filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let secret = SecretBytes::from_utf8(value).map_err(|_| {
+            CloudError::Protocol(format!("login payload field {field} is not storable"))
+        })?;
+        return Ok(Some(ExtractedField {
+            value: secret,
+            source,
+        }));
+    }
+    Ok(None)
+}
+
 /// QR login state machine.
 pub struct QrLoginSession {
     sso: SsoContext,
@@ -112,6 +365,8 @@ pub struct QrLoginSession {
     credentials: Option<Credentials>,
     jar: CookieJar,
     cancelled: bool,
+    diagnostics: Arc<dyn LoginDiagnostics>,
+    failure_detail: Option<String>,
 }
 
 impl fmt::Debug for QrLoginSession {
@@ -120,6 +375,7 @@ impl fmt::Debug for QrLoginSession {
             .field("id", &self.id)
             .field("status", &self.status)
             .field("has_credentials", &self.credentials.is_some())
+            .field("has_failure_detail", &self.failure_detail.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -151,7 +407,26 @@ impl QrLoginSession {
             credentials: None,
             jar: CookieJar::new(),
             cancelled: false,
+            diagnostics: Arc::new(NoLoginDiagnostics),
+            failure_detail: None,
         })
+    }
+
+    /// Installs the redacted-diagnostic sink used for confirm failures (C16c).
+    ///
+    /// The default is [`NoLoginDiagnostics`], so a bare session never writes anywhere: the
+    /// desktop shell supplies its bounded `%APPDATA%` file sink, tests supply a capture.
+    pub fn with_diagnostics(mut self, diagnostics: Arc<dyn LoginDiagnostics>) -> Self {
+        self.diagnostics = diagnostics;
+        self
+    }
+
+    /// Redacted, names-only shape summary of the last terminal confirm failure.
+    ///
+    /// `None` before a failure and after a success. Safe to hand to the UI: it holds only
+    /// allowlisted field names (see [`crate::diagnostics::PayloadShape`]).
+    pub fn failure_detail(&self) -> Option<&str> {
+        self.failure_detail.as_deref()
     }
 
     /// Session id.
@@ -330,54 +605,108 @@ impl QrLoginSession {
         json: SsoJson,
         _response: crate::http::HttpResponse,
     ) -> Result<QrPollOutcome, CloudError> {
-        if json.code() == 0 {
-            let user_id = json.str_or_empty("userId");
-            let pass_token = json.str_or_empty("passToken");
-            let ssecurity = json.str_or_empty("ssecurity");
-            let location = json.str_or_empty("location");
-            let mut service_token = String::new();
-            if !location.is_empty() {
-                // Upstream follows `location` to collect the serviceToken cookie and
-                // tolerates an HTTP error there (`micloud.py:187-196`).
-                match self
-                    .sso
-                    .get_following(&location, crate::client::QR_USER_AGENT, &mut self.jar)
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(error) => {
-                        self.error = Some(error.to_string());
-                    }
-                }
-                if let Some(value) = self.jar.get("serviceToken") {
-                    service_token = value.to_string();
+        self.failure_detail = None;
+        if json.code() != 0 {
+            if is_transient_qr_code(json.code()) || is_transient_description(&json.description()) {
+                return Ok(QrPollOutcome::Waiting);
+            }
+            let error = crate::sso::classify_sso_failure(&json);
+            let shape = PayloadShape::inspect(&json.value, json.str_field("location"), &self.jar);
+            self.record_failure("confirm_status", &error, &shape, &[]);
+            // A rejected/expired QR session is a normal terminal state, not a transport error.
+            if matches!(error.class(), crate::error::ErrorClass::Rejected) {
+                self.status = QrStatus::Expired;
+                self.error = Some(error.to_string());
+                return Ok(QrPollOutcome::Expired);
+            }
+            self.status = QrStatus::Error;
+            self.error = Some(error.to_string());
+            return Err(error);
+        }
+
+        // Follow `location` before reading cookies: the SSO hands out `serviceToken` (and,
+        // on the live flow, possibly `ssecurity`/`cUserId`) on that hop
+        // (`micloud.py:187-196`). An HTTP error there is tolerated, exactly like upstream;
+        // if the missing-field report still fails, the line names the cookies that *were*
+        // present and the error carries the tolerated hop's class.
+        let location = json.str_or_empty("location");
+        let mut location_error: Option<CloudError> = None;
+        if !location.is_empty() {
+            match self
+                .sso
+                .get_following(&location, crate::client::QR_USER_AGENT, &mut self.jar)
+                .await
+            {
+                Ok(_) => {}
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    location_error = Some(error);
                 }
             }
-            let credentials = Credentials::from_login(
-                user_id,
-                Some(pass_token.as_str()).filter(|value| !value.is_empty()),
-                Some(service_token.as_str()).filter(|value| !value.is_empty()),
-                &ssecurity,
-                self.sso.clock().now_ms(),
-            )?;
-            self.error = None;
-            self.credentials = Some(credentials);
-            self.status = QrStatus::Success;
-            return Ok(QrPollOutcome::Success);
         }
-        if is_transient_qr_code(json.code()) || is_transient_description(&json.description()) {
-            return Ok(QrPollOutcome::Waiting);
-        }
-        let error = crate::sso::classify_sso_failure(&json);
-        // A rejected/expired QR session is a normal terminal state, not a transport error.
-        if matches!(error.class(), crate::error::ErrorClass::Rejected) {
-            self.status = QrStatus::Expired;
+
+        let shape = PayloadShape::inspect(
+            &json.value,
+            (!location.is_empty()).then_some(location.as_str()),
+            &self.jar,
+        );
+        let payload = match LoginPayload::extract(&json, &location, &self.jar, shape.clone()) {
+            Ok(payload) => payload,
+            Err(error) => {
+                self.record_failure("confirm_payload", &error, &shape, &[]);
+                self.status = QrStatus::Error;
+                self.error = Some(error.to_string());
+                return Err(error);
+            }
+        };
+        let missing = payload.missing_required();
+        if !missing.is_empty() {
+            let detail = shape.missing_detail(&missing);
+            let mut message = format!("incomplete QR login payload: missing {}", missing.join(","));
+            if let Some(cause) = location_error.as_ref() {
+                message.push_str(&format!(
+                    " (location hop failed: {}; no token was read from it)",
+                    cause.class().as_str()
+                ));
+            }
+            let error = CloudError::Protocol(message);
+            self.record_failure("confirm_payload", &error, &shape, &missing);
+            self.failure_detail = Some(detail);
+            self.status = QrStatus::Error;
             self.error = Some(error.to_string());
-            return Ok(QrPollOutcome::Expired);
+            return Err(error);
         }
-        self.status = QrStatus::Error;
-        self.error = Some(error.to_string());
-        Err(error)
+        let now_ms = self.sso.clock().now_ms();
+        let credentials = match payload.into_credentials(now_ms) {
+            Ok(credentials) => credentials,
+            Err(error) => {
+                self.record_failure("credentials", &error, &shape, &[]);
+                self.status = QrStatus::Error;
+                self.error = Some(error.to_string());
+                return Err(error);
+            }
+        };
+        self.error = None;
+        self.failure_detail = None;
+        self.credentials = Some(credentials);
+        self.status = QrStatus::Success;
+        Ok(QrPollOutcome::Success)
+    }
+
+    /// Writes one redacted diagnostic line for a terminal confirm failure.
+    ///
+    /// The sink is supplied by the shell ([`Self::with_diagnostics`]); the library default
+    /// discards it. The line is already bounded and contains only allowlisted field names.
+    fn record_failure(
+        &self,
+        stage: &str,
+        error: &CloudError,
+        shape: &PayloadShape,
+        missing: &[&'static str],
+    ) {
+        let line =
+            format_login_failure_line(self.sso.clock().now_ms(), stage, error, shape, missing);
+        self.diagnostics.record(&line);
     }
 
     /// Polls until success, expiry, cancellation or `deadline`.
@@ -671,5 +1000,205 @@ mod tests {
             .expect_err("malformed body is terminal");
         assert_eq!(error.class(), crate::error::ErrorClass::Protocol);
         assert_eq!(session.status(), QrStatus::Error);
+    }
+
+    /// In-memory diagnostics sink for the extraction/diagnostic unit tests.
+    #[derive(Debug, Default)]
+    struct Capture(std::sync::Mutex<Vec<String>>);
+
+    impl Capture {
+        fn lines(&self) -> Vec<String> {
+            self.0.lock().expect("capture lock").clone()
+        }
+    }
+
+    impl LoginDiagnostics for Capture {
+        fn record(&self, line: &str) {
+            self.0.lock().expect("capture lock").push(line.to_string());
+        }
+    }
+
+    fn sso_body(value: serde_json::Value) -> SsoJson {
+        SsoJson {
+            value,
+            status: 200,
+            headers: Vec::new(),
+        }
+    }
+
+    fn cookie_jar(cookies: &[(&str, &str)]) -> CookieJar {
+        let mut jar = CookieJar::new();
+        let headers = cookies
+            .iter()
+            .map(|(name, value)| {
+                (
+                    "set-cookie".to_string(),
+                    format!("{name}={value}; Path=/; HttpOnly"),
+                )
+            })
+            .collect();
+        jar.store_from(&HttpResponse::new(200, headers, Vec::new()));
+        jar
+    }
+
+    #[test]
+    fn extraction_precedence_is_documented_and_source_recorded() {
+        // All sources populated: body wins for every field it carries.
+        let json = sso_body(serde_json::json!({
+            "code": 0,
+            "userId": "body-uid",
+            "passToken": "body-pass",
+            "ssecurity": "body-ssec",
+            "serviceToken": "body-service",
+        }));
+        let mut jar = cookie_jar(&[
+            ("userId", "cookie-uid"),
+            ("cUserId", "cookie-cuid"),
+            ("passToken", "cookie-pass"),
+            ("ssecurity", "cookie-ssec"),
+            ("serviceToken", "cookie-service"),
+        ]);
+        let location = "http://127.0.0.1:9/sso/loc?ssecurity=loc-ssec&userId=loc-uid&cUserId=loc-cuid&passToken=loc-pass&serviceToken=loc-service";
+        let shape = PayloadShape::inspect(&json.value, Some(location), &jar);
+        let payload = LoginPayload::extract(&json, location, &jar, shape).expect("extract");
+        assert_eq!(payload.user_id_source(), Some(PayloadSource::Body));
+        assert_eq!(payload.pass_token_source(), Some(PayloadSource::Body));
+        assert_eq!(payload.ssecurity_source(), Some(PayloadSource::Body));
+        // serviceToken prefers the cookie jar even when the body also carries it.
+        assert_eq!(payload.service_token_source(), Some(PayloadSource::Cookie));
+        assert!(payload.missing_required().is_empty());
+        assert_eq!(
+            payload
+                .into_credentials(1_700_000_000_000)
+                .expect("credentials")
+                .user_id(),
+            "body-uid"
+        );
+
+        // Without a body value: location query, then cookie.
+        let json = sso_body(serde_json::json!({
+            "code": 0,
+            "userId": "body-uid",
+            "passToken": "body-pass",
+        }));
+        let shape = PayloadShape::inspect(&json.value, Some(location), &jar);
+        let payload = LoginPayload::extract(&json, location, &jar, shape).expect("extract");
+        assert_eq!(
+            payload.ssecurity_source(),
+            Some(PayloadSource::LocationQuery)
+        );
+        // `ssecurity` as a cookie is the last resort.
+        jar = cookie_jar(&[
+            ("userId", "cookie-uid"),
+            ("passToken", "cookie-pass"),
+            ("ssecurity", "cookie-ssec"),
+            ("serviceToken", "cookie-service"),
+        ]);
+        let json = sso_body(serde_json::json!({"code": 0}));
+        let shape = PayloadShape::inspect(&json.value, None, &jar);
+        let payload = LoginPayload::extract(&json, "", &jar, shape).expect("extract");
+        assert_eq!(payload.ssecurity_source(), Some(PayloadSource::Cookie));
+        assert_eq!(payload.pass_token_source(), Some(PayloadSource::Cookie));
+        assert_eq!(payload.user_id_source(), Some(PayloadSource::Cookie));
+        assert_eq!(payload.service_token_source(), Some(PayloadSource::Cookie));
+
+        // `cUserId` in the body wins over a user id cookie, and loses to `userId`.
+        let json = sso_body(serde_json::json!({"code": 0, "cUserId": "body-cuid"}));
+        let shape = PayloadShape::inspect(&json.value, None, &jar);
+        let payload = LoginPayload::extract(&json, "", &jar, shape).expect("extract");
+        assert_eq!(payload.user_id_source(), Some(PayloadSource::Body));
+        assert_eq!(
+            payload.into_credentials(0).expect("credentials").user_id(),
+            "body-cuid"
+        );
+        // A `cUserId` cookie is the last userId fallback.
+        let json = sso_body(serde_json::json!({"code": 0}));
+        let jar = cookie_jar(&[
+            ("cUserId", "cookie-cuid"),
+            ("passToken", "cookie-pass"),
+            ("ssecurity", "cookie-ssec"),
+            ("serviceToken", "cookie-service"),
+        ]);
+        let shape = PayloadShape::inspect(&json.value, None, &jar);
+        let payload = LoginPayload::extract(&json, "", &jar, shape).expect("extract");
+        assert_eq!(payload.user_id_source(), Some(PayloadSource::Cookie));
+        assert_eq!(
+            payload.into_credentials(0).expect("credentials").user_id(),
+            "cookie-cuid"
+        );
+        // A serviceToken fallback in the body is still accepted when no cookie carries one.
+        let json = sso_body(serde_json::json!({
+            "code": 0,
+            "userId": "body-uid",
+            "passToken": "body-pass",
+            "ssecurity": "body-ssec",
+            "serviceToken": "body-service",
+        }));
+        let jar = cookie_jar(&[]);
+        let shape = PayloadShape::inspect(&json.value, None, &jar);
+        let payload = LoginPayload::extract(&json, "", &jar, shape).expect("extract");
+        assert_eq!(payload.service_token_source(), Some(PayloadSource::Body));
+    }
+
+    #[tokio::test]
+    async fn a_location_transport_error_is_tolerated_when_the_confirm_response_had_tokens() {
+        // Upstream tolerates a failing `location` hop. The confirm response itself set the
+        // `serviceToken` cookie, so the login must still succeed (and write no diagnostic).
+        let transport = ReplayTransport::new(vec![HttpResponse::new(
+            200,
+            vec![(
+                "set-cookie".to_string(),
+                "serviceToken=st-from-confirm; Path=/".to_string(),
+            )],
+            b"&&&START&&&{\"code\":0,\"userId\":\"42\",\"passToken\":\"pt-from-body\",\"ssecurity\":\"c3NlY3VyaXR5\",\"location\":\"http://127.0.0.1:9/sso/loc\"}".to_vec(),
+        )]);
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let capture = Arc::new(Capture::default());
+        let mut session = QrLoginSession::new(context(transport, clock))
+            .expect("session")
+            .with_diagnostics(capture.clone());
+        session.lp_url = Some("http://127.0.0.1:9/sso/lp".to_string());
+        assert_eq!(
+            session.poll_once().await.expect("confirm"),
+            QrPollOutcome::Success
+        );
+        let credentials = session.take_credentials().expect("credentials");
+        assert_eq!(credentials.user_id(), "42");
+        assert_eq!(credentials.expose_service_token(), Some("st-from-confirm"));
+        assert!(capture.lines().is_empty(), "no diagnostic on success");
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_payload_is_protocol_with_one_names_only_line() {
+        // code == 0 but no token fields anywhere: a protocol-shape failure (never
+        // `NotConfigured`, which used to render as "本机登录组件未就绪").
+        let transport = ReplayTransport::new(vec![json_response(
+            "&&&START&&&{\"code\":0,\"userId\":\"synthetic-user-id\",\"cUserId\":\"synthetic-user-id\"}",
+        )]);
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let capture = Arc::new(Capture::default());
+        let mut session = QrLoginSession::new(context(transport, clock))
+            .expect("session")
+            .with_diagnostics(capture.clone());
+        session.lp_url = Some("http://127.0.0.1:9/sso/lp".to_string());
+        let error = session.poll_once().await.expect_err("incomplete");
+        assert_eq!(error.class(), crate::error::ErrorClass::Protocol);
+        assert_ne!(error.class(), crate::error::ErrorClass::NotConfigured);
+        assert_eq!(session.status(), QrStatus::Error);
+        let detail = session.failure_detail().expect("detail");
+        assert!(
+            detail.contains("missing=passToken,ssecurity,serviceToken"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("body_keys=[code,userId,cUserId]"),
+            "{detail}"
+        );
+        let lines = capture.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("stage=confirm_payload"), "{}", lines[0]);
+        assert!(lines[0].contains("class=protocol"), "{}", lines[0]);
+        // The account id was present in the body; only its *name* may be reported.
+        assert!(!lines[0].contains("synthetic-user-id"), "{}", lines[0]);
     }
 }

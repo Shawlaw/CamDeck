@@ -304,6 +304,7 @@ impl DeviceService for MockDeviceService {
             return Ok(AccountQrPoll {
                 state: QrLoginState::Pending,
                 failure: None,
+                detail: None,
                 account: None,
             });
         }
@@ -313,6 +314,7 @@ impl DeviceService for MockDeviceService {
         Ok(AccountQrPoll {
             state: QrLoginState::Confirmed,
             failure: None,
+            detail: None,
             account: Some(state.account.clone()),
         })
     }

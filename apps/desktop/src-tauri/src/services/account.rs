@@ -343,6 +343,8 @@ impl DeviceService for CloudAccountService {
         Ok(AccountQrPoll {
             state: map_qr_state(poll.state),
             failure: poll.failure.map(map_qr_failure),
+            // C16c: redacted, names-only payload-shape detail (never a token/user id).
+            detail: poll.detail,
             account,
         })
     }
@@ -427,6 +429,20 @@ mod tests {
         assert_eq!(
             map_qr_failure(CloudReason::Network),
             QrFailureReason::Network
+        );
+        // C16c: an incomplete confirm payload is a protocol failure, and a finished session
+        // is a timeout ("scan again") — `not_configured` is reserved for missing components.
+        assert_eq!(
+            map_qr_failure(CloudReason::Protocol),
+            QrFailureReason::Protocol
+        );
+        assert_eq!(
+            map_qr_failure(CloudReason::Timeout),
+            QrFailureReason::Timeout
+        );
+        assert_eq!(
+            map_qr_failure(CloudReason::NotConfigured),
+            QrFailureReason::NotConfigured
         );
         assert_eq!(
             map_qr_state(CloudQrState::Confirmed),

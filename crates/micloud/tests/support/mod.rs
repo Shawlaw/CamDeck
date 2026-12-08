@@ -118,10 +118,82 @@ pub enum LongPollOutcome {
     TimeoutDescription,
     /// Answer with a bare HTTP error status (no JSON), as a flaky SSO edge would.
     HttpStatus(u16),
-    /// Login completed.
+    /// Login completed with the historical body-only payload (C16 regression).
     Success,
+    /// Login completed with a scripted confirm payload (C16c extraction tests).
+    Confirm(Box<ConfirmScript>),
     /// Session expired upstream (unknown code).
     Expired(i64),
+}
+
+/// A scripted QR confirm payload: where each field arrives from.
+///
+/// The live Xiaomi confirm response does not guarantee that every field is at the top level
+/// of the JSON body, so the C16c tests drive each documented source separately:
+/// body, `location` query parameter, or cookie (on the long-poll response and/or the
+/// followed `location` hop).
+#[derive(Debug, Clone)]
+pub struct ConfirmScript {
+    /// Extra top-level body fields (`code: 0` is always added).
+    pub body: serde_json::Map<String, serde_json::Value>,
+    /// Query pairs appended to the `location` URL.
+    pub location_query: Vec<(String, String)>,
+    /// Cookies set on the long-poll response that carries the confirm payload.
+    pub lp_cookies: Vec<(String, String)>,
+    /// Cookies set on the followed `location` hop.
+    pub location_cookies: Vec<(String, String)>,
+    /// Whether the body carries a `location` field at all.
+    pub include_location: bool,
+}
+
+impl ConfirmScript {
+    /// A body-only confirm with the historical payload (`include_location = true`).
+    pub fn body_only() -> Self {
+        Self {
+            body: serde_json::Map::new(),
+            location_query: Vec::new(),
+            lp_cookies: Vec::new(),
+            location_cookies: Vec::new(),
+            include_location: true,
+        }
+    }
+
+    /// A confirm whose body carries only `code: 0` (no location, no cookies).
+    pub fn bare() -> Self {
+        Self {
+            body: serde_json::Map::new(),
+            location_query: Vec::new(),
+            lp_cookies: Vec::new(),
+            location_cookies: Vec::new(),
+            include_location: false,
+        }
+    }
+
+    /// Adds one body field.
+    pub fn with_body(mut self, key: &str, value: impl Into<serde_json::Value>) -> Self {
+        self.body.insert(key.to_string(), value.into());
+        self
+    }
+
+    /// Adds one `location` query pair.
+    pub fn with_location_query(mut self, name: &str, value: &str) -> Self {
+        self.location_query
+            .push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// Adds one cookie to the long-poll confirm response.
+    pub fn with_lp_cookie(mut self, name: &str, value: &str) -> Self {
+        self.lp_cookies.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// Adds one cookie to the followed `location` hop.
+    pub fn with_location_cookie(mut self, name: &str, value: &str) -> Self {
+        self.location_cookies
+            .push((name.to_string(), value.to_string()));
+        self
+    }
 }
 
 /// Scripted username/credential login response.
@@ -243,6 +315,9 @@ struct Inner {
     refresh_count: usize,
     refreshed: bool,
     service_token: String,
+    /// Cookies the next `/sso/location/*` answer must set (C16c confirm scripts); `None`
+    /// keeps the historical `serviceToken` + `cUserId` behaviour.
+    pending_location_cookies: Option<Vec<(String, String)>>,
 }
 
 /// Running mock server.
@@ -273,6 +348,7 @@ impl MockCloud {
             violations: Vec::new(),
             refresh_count: 0,
             refreshed: false,
+            pending_location_cookies: None,
         }));
         let task_inner = inner.clone();
         let handle = tokio::spawn(async move {
@@ -507,10 +583,60 @@ fn long_poll(inner: &mut Inner) -> MockResponse {
                 "location": format!("{base}/sso/location/qr"),
             }))
         }
+        LongPollOutcome::Confirm(script) => confirm_payload(inner, &request, *script),
     }
 }
 
+/// Serves one C16c confirm payload script (body fields, location query, cookies).
+fn confirm_payload(
+    inner: &mut Inner,
+    request: &RecordedRequest,
+    script: ConfirmScript,
+) -> MockResponse {
+    let base = format!("http://{}", host_of(inner, request));
+    let mut body = serde_json::Map::new();
+    body.insert("code".to_string(), serde_json::Value::from(0));
+    for (key, value) in script.body {
+        body.insert(key, value);
+    }
+    let location = if script.include_location {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (name, value) in &script.location_query {
+            serializer.append_pair(name, value);
+        }
+        let query = serializer.finish();
+        let mut url = format!("{base}/sso/location/qr");
+        if !query.is_empty() {
+            url.push('?');
+            url.push_str(&query);
+        }
+        body.insert("location".to_string(), serde_json::Value::from(url));
+        true
+    } else {
+        false
+    };
+    // The followed `location` hop sets exactly the scripted cookies (empty by default so a
+    // test can prove a field did *not* come from there).
+    inner.pending_location_cookies = if location {
+        Some(script.location_cookies.clone())
+    } else {
+        None
+    };
+    let mut response = MockResponse::sso_json(&serde_json::Value::Object(body));
+    for (name, value) in &script.lp_cookies {
+        response = response.with_cookie(name, value);
+    }
+    response
+}
+
 fn location(inner: &mut Inner) -> MockResponse {
+    if let Some(cookies) = inner.pending_location_cookies.take() {
+        let mut response = MockResponse::text(200, "{}");
+        for (name, value) in &cookies {
+            response = response.with_cookie(name, value);
+        }
+        return response;
+    }
     let token = inner.service_token.clone();
     MockResponse::text(200, "{}")
         .with_cookie("serviceToken", &token)

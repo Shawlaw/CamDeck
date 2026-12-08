@@ -231,6 +231,36 @@ Init ──start()──► Waiting ──poll_once()──► Waiting (transien
 - Success reads `userId`, `passToken`, `ssecurity` and follows `location` to collect the
   `serviceToken` cookie (`micloud.py:181-205`); a failure on the location hop is tolerated
   exactly like upstream's `except HTTPError: pass` (`micloud.py:195-196`).
+- **C16c — tolerant confirm-payload extraction.** The live Xiaomi confirm response does not
+  guarantee that every credential field is a top-level body member (the first real scan in
+  the try build ended in `not_configured` because `ssecurity` was empty at the top level,
+  see `docs/integration/real-account-smoke.md` §5). `qr::LoginPayload::extract` therefore reads
+  each field from the first non-empty source in this fixed order and records which source
+  won (`PayloadSource`: `body`, `location_query`, `cookie`):
+
+  | Field | Precedence |
+  |---|---|
+  | `ssecurity` | JSON body → `location` query parameter → cookie jar |
+  | `passToken` | JSON body → cookie jar |
+  | `userId` | body `userId` → body `cUserId` → cookie `userId` → cookie `cUserId` |
+  | `serviceToken` | cookie jar (after following `location`) → JSON body |
+
+  Every value moves into `camdeck_security::Secret` immediately, so no token is ever copied
+  into an unredacted `String`; only `userId` becomes an ordinary `String` inside
+  `Credentials` (as `token.rs` already required). All four fields are required: a login
+  missing any of them would install a session that can neither sign cloud requests nor drive
+  the engine's `xiaomi:` source.
+- **C16c — redacted confirm diagnostics.** A confirm failure writes exactly one bounded
+  line to the shell's `login-diagnostics.log` (`crates/micloud/src/diagnostics.rs` builds
+  it, the desktop sink writes it) and returns a short redacted `detail` on
+  `account_qr_poll`. The line carries the UTC timestamp, the stage
+  (`confirm_payload` / `confirm_status` / `session_lifecycle` / `credentials`), the typed
+  `class`, the missing required field names, and a shape report built **only** from
+  allowlisted names: `body_keys=[…] location_query=[…] cookies=[…]`. No value, token,
+  cookie value or account id appears; unknown server field names are never echoed. The
+  reason mapping keeps `not_configured` for genuinely unconfigured local components only: an
+  incomplete payload is `protocol`, and a finished session (`unknown QR session`, `no QR
+  session is pending`, `QR session was not started`) is `expired` + `timeout`.
 - The UI projection (`QrSessionInfo`) exposes id/status/error/URLs/user id — never tokens
   (`micloud.py:232-240`).
 - `wait_for_result(deadline)` is a cancellable loop; `cancel()` makes the next step return

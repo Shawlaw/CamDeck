@@ -143,10 +143,16 @@ impl fmt::Debug for Credentials {
 
 impl Credentials {
     /// Starts a credential set for `user_id` with every secret slot empty.
+    ///
+    /// An empty account id is a malformed login/blob value ([`CloudError::Protocol`]), not a
+    /// local configuration problem: [`crate::error::ErrorClass::NotConfigured`] is reserved
+    /// for genuinely unconfigured components (missing transport/store/region).
     pub fn new(user_id: impl Into<String>, issued_at_ms: i64) -> Result<Self, CloudError> {
         let user_id = user_id.into();
         if user_id.is_empty() {
-            return Err(CloudError::NotConfigured("account id is empty"));
+            return Err(CloudError::Protocol(
+                "login payload has an empty account id".to_string(),
+            ));
         }
         Ok(Self {
             user_id,
@@ -177,9 +183,36 @@ impl Credentials {
             credentials.service_token = Some(SecretBytes::from_utf8(value)?);
         }
         if ssecurity.is_empty() {
-            return Err(CloudError::NotConfigured("ssecurity is empty"));
+            // A login/refresh response without `ssecurity` is a payload-shape failure
+            // (C16c): the local component is configured, the cloud answer is incomplete.
+            return Err(CloudError::Protocol(
+                "login payload has no ssecurity".to_string(),
+            ));
         }
         credentials.ssecurity = Some(SecretBytes::from_utf8(ssecurity)?);
+        Ok(credentials)
+    }
+
+    /// Builds a credential set from already-wrapped login secrets (C16c).
+    ///
+    /// The token buffers move into the set (no additional plaintext copy); only the account
+    /// id is stored as an ordinary `String`, as the persisted blob requires. Used by the
+    /// tolerant QR confirm extraction, which keeps every field in [`SecretBytes`] from the
+    /// moment it is read off the wire.
+    pub fn from_login_secrets(
+        user_id: SecretBytes,
+        pass_token: Option<SecretBytes>,
+        service_token: Option<SecretBytes>,
+        ssecurity: SecretBytes,
+        issued_at_ms: i64,
+    ) -> Result<Self, CloudError> {
+        let account = user_id.expose_secret_utf8().map_err(|_| {
+            CloudError::Protocol("login payload account id is not UTF-8".to_string())
+        })?;
+        let mut credentials = Self::new(account, issued_at_ms)?;
+        credentials.pass_token = pass_token;
+        credentials.service_token = service_token;
+        credentials.ssecurity = Some(ssecurity);
         Ok(credentials)
     }
 

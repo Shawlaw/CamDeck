@@ -388,11 +388,14 @@ export function createMockBackend(options = {}) {
         if (payload?.sessionId !== "mock-qr-session-0001") return invalid("sessionId", "unknown");
         state.qrPolls += 1;
         if (state.qrPolls === 1) {
-          return { ok: true, data: { state: "pending", failure: null, account: null } };
+          return { ok: true, data: { state: "pending", failure: null, detail: null, account: null } };
         }
         state.account = demoAccount("valid");
         state.devices = clone(DEMO_DEVICES);
-        return { ok: true, data: { state: "confirmed", failure: null, account: clone(state.account) } };
+        return {
+          ok: true,
+          data: { state: "confirmed", failure: null, detail: null, account: clone(state.account) },
+        };
       }
       case "device_list": {
         if (scenario === "loading") await sleep(1500);
