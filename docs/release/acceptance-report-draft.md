@@ -10,11 +10,13 @@ as accepted.
 
 - Repository: `Shawlaw/CamDeck` (public fork of `lovemelong1/CamDeck`, MIT)
 - Baseline ported: upstream **v0.4.4** (`8c531280…`); engine **go2rtc `e220416` (v1.10.0)**
-- Merged PRs at the time of writing: **20** (`#7` docs-hygiene and `#17` ADR amendment are
-  cross-cutting and outside the task matrix; `#20` carried the C11 r3 fixes)
+- Merged PRs at the time of writing: **21** (`#7` docs-hygiene and `#17` ADR amendment are
+  cross-cutting and outside the task matrix; `#20` carried the C11 r3 fixes, `#21` the C16b
+  hardening)
 - GitHub Actions: **disabled** (`enabled:false`) — BY DESIGN until the owner authorizes
-- Releases: **none**. Tags: none created by this fork (the 9 tags in the repository are
-  inherited upstream release tags plus the `fork-baseline/v0.4.4` marker)
+- Releases: **none**. Tags: no release tag was created by this fork; the 9 tags are 8
+  inherited upstream release tags plus the fork's own `fork-baseline/v0.4.4` baseline marker,
+  which marks the ported commit and is not a release.
 - Distribution artifacts: none signed or published; a local unsigned try build exists (§5)
 
 ## 1. What was built
@@ -48,7 +50,7 @@ the owner's own account.
 | C13 | cross-repo wiring + caller-contract enforcement | #16 `c10a42b5` | r1–r4 FAIL; repair budget exhausted |
 | C13b | authorization binding, fail-closed lock loader, reusable-pin verification | #16 `c10a42b5` | PASS |
 | C16 | **real Xiaomi QR login (owner-prioritized)**, secret-store session, engine `xiaomi:` stream path, local try build | #19 `a880d7b2` | PASS (r2) |
-| C16b | C16 review observations + the repository's red lint gate | in flight | in flight |
+| C16b | C16 review observations (secret-only account construction) + the repository's red lint gate | #21 `a2d09b79` | PASS (r1); `XiaomiAccount` is now constructible only from a zeroizing `Secret`, and `cargo clippy -D warnings` / `cargo fmt --check` are green on `main` |
 | C09 | storage crate: atomic media writes, retention off by default, ffprobe-proven | branch `task/c09-storage` (parked) | storage verified by its own harness; not merged |
 | C09b | recording / snapshot / SD wiring + UI | in flight | in flight |
 | C14 | real device / macOS / 24 h soak | **BLOCKED** | no authorized target-hardware run |
@@ -60,10 +62,11 @@ the owner's own account.
    engine, and C10c was created after C08's evidence exposed a real fan-out defect.
 2. Five follow-up tasks exist, for different reasons: **C08b** (C08's review failed with 10
    findings; its last blocker moved here after 3 repair rounds), **C10b** (defects the C10 gate
-   review recorded as observations even though it passed with zero findings), **C10c** (a
-   fan-out defect exposed by C08's evidence), **C13b** (C13 exhausted its 3-round repair
-   budget), **C16b** (observations from C16's passing review, still in flight here).
-   C08b, C10b, C10c and C13b have PASS verdicts; C16b does not yet.
+   review recorded as observations even though it passed with zero findings), **C10c** (it
+   refuted C08's engine hypothesis by measurement and then fixed two latent fan-out defects it
+   found anyway), **C13b** (C13 exhausted its 3-round repair budget), **C16b** (observations
+   from C16's passing review, plus the repository's red lint gate). All five have PASS verdicts
+   (C16b via `c16b-high-review-r1`).
 3. C16 was inserted ahead of C09/C15 by explicit owner priority: the owner asked whether they
    could scan a QR code and watch their own camera yet, and chose to prioritize that path. The
    authorization is recorded in `.agent-local/PROGRESS.json`.
@@ -78,8 +81,9 @@ the owner's own account.
   fail-closed — an unavailable store fails the operation rather than falling back to plaintext).
 - Tokens: capability tokens are the only media/signalling authorisation; `issue_capability` is
   the single minting path; tokens never appear in URLs, logs, non-grant IPC responses or on
-  disk (scans recorded in the C08b/C16 evidence). The cloud pass token is a zeroizing `Secret`,
-  constructible only from a `Secret`, delivered to the engine only over the inherited stdin
+  disk (scans recorded in the C08b/C16 evidence). The cloud pass token is a zeroizing `Secret`
+  (C16b removed the last `String`-based constructor; a `compile_fail` doctest and a
+  pointer-identity test enforce it), delivered to the engine only over the inherited stdin
   pipe, and redacted in every `Debug`/`Display` path.
 - Network: loopback-only listeners; no wildcard sockets; mDNS disabled; ICE candidates
   loopback-only; TLS verification never disabled (`rtsps:`/`rtspx:` removed, the reachable
@@ -117,8 +121,9 @@ pwsh -File scripts/try/run-camdeck.ps1 -SkipBuild -Verify   # automated self-che
 ```
 
 Staged at `dist/try/` (`camdeck-desktop.exe` + `camdeck-engine.exe`). `-Verify` prints
-`VERIFY PASSED` with the frozen CSP header and meta copy, live `POST /api/ipc`, and a live
-same-origin QR PNG. Runbook: `docs/integration/real-account-smoke.md`. The build is
+`VERIFY PASSED` after asserting the frozen CSP **response header**, live `POST /api/ipc`, and a
+live same-origin QR PNG; the header **and** the injected `<meta>` copy were both verified
+separately against the running release build in the C16 evidence. Runbook: `docs/integration/real-account-smoke.md`. The build is
 **unsigned**; Windows may warn on first launch. It is a local loopback run, not a release.
 
 ## 6. What a 1.0 release would still require
@@ -139,10 +144,11 @@ same-origin QR PNG. Runbook: `docs/integration/real-account-smoke.md`. The build
 
 ## 7. Evidence index
 
-Per **completed** task, under `.agent-local/evidence/<TASK>/`: a `verification.md` or
-`SUMMARY.md` (claims → commands → exits → artifacts), the raw logs/JSON and usually a hashed
-manifest. Coverage varies by task (C00's verdict lives under `evidence/C00/`); incomplete tasks
-have partial or no such bundle. Per completed task review, under
+Per **completed** task, under `.agent-local/evidence/<TASK>/`: the raw logs/JSON and usually a
+summary or manifest. The prose form varies — at the time of writing only a minority of tasks
+have a `verification.md` or `SUMMARY.md` (C07, C08, C08b, C10c, C13b, C16b), while the rest
+carry `99_summary.json`/manifests/logs; C00's verdict lives under `evidence/C00/`. Incomplete
+tasks have partial or no such bundle. Per completed task review, under
 `.agent-local/evidence/<TASK>-review/`: the schema-valid verdict JSON bound to `base_sha` /
 `head_sha`, the reviewer's notes, and the attack scripts. Verdicts are validated against
 `contracts/issue-task/v1/verdict.schema.json`.
