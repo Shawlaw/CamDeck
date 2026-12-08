@@ -167,6 +167,7 @@ const evidence = {
   pageErrors: [],
   cspViolations: [],
   recoveryFailures: [],
+  environmentRecoveries: [],
 };
 let exitCode = 2;
 let stderrPartial = "";
@@ -1133,6 +1134,26 @@ async function main() {
     return dump;
   };
 
+  // Environment guard (not a product assertion): a WebView2 renderer can die/blank under an
+  // RDP-disconnected session, leaving a document with no app and no globals (observed once as
+  // `tiles=0`, `state=null`, no page errors, and a subsequent reload restores everything).
+  // Reload once and record it; a product-level inert document keeps `__CAMDECK_E2E_STATE__`
+  // defined, so this cannot mask the C08b-R01 class of defects.
+  const appDocumentAlive = async () =>
+    cdp
+      .evaluate("typeof window.__CAMDECK_E2E_STATE__ === 'function'")
+      .catch(() => false);
+  const guaranteeAppDocument = async (label) => {
+    if (await appDocumentAlive()) return true;
+    evidence.environmentRecoveries = evidence.environmentRecoveries ?? [];
+    evidence.environmentRecoveries.push({ label, at: new Date().toISOString(), action: "reload" });
+    await cdp.send("Page.reload", { ignoreCache: true }).catch(() => undefined);
+    await sleep(5000);
+    return appDocumentAlive();
+  };
+  if (!(await guaranteeAppDocument("before-grids"))) {
+    writeEvidence("90_environment_blank_document.json", { label: "before-grids", recovered: false });
+  }
   check("16-up is not exposed by the default build", (await cdp.evaluate("!!document.querySelector('[data-testid=\"grid-size-sixteen\"]')")) === false);
 
   // C08b session-lifetime evidence: a live MSE tile owns exactly one MediaSource, and the
@@ -1691,6 +1712,7 @@ async function main() {
   );
 
   // ---- the single bounded MSE→WebRTC fallback (fault injection) ----------------
+  await guaranteeAppDocument("before-fallback");
   await cdp.evaluate("window.__CAMDECK_OPEN_LOG__ = []");
   // The seam is scoped to tile 0: the assertion is about one bounded fallback, and failing
   // every MSE tile at once turned the recovery waits into a fallback stampede (C08b-R01).
@@ -2196,3 +2218,4 @@ try {
   process.stdout.write(`[c08-e2e] exit ${exitCode}\n`);
   process.exit(exitCode);
 }
+
