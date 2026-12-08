@@ -86,12 +86,18 @@ const diagnosticsRegistry = (): E2EDiagnostics => {
 };
 
 /** Fault-injection seams for the C08 E2E (dev/production evidence builds only). */
-function faultInjection(): { forceMseFail: boolean } {
+function faultInjection(tileIndex: number): { forceMseFail: boolean } {
   // C08-R05: production bundles compile `E2E_SEAMS_ENABLED` to false, so the localStorage
   // seam does not exist there at all.
   if (!E2E_SEAMS_ENABLED || import.meta.env.MODE === "test") return { forceMseFail: false };
   try {
-    return { forceMseFail: localStorage.getItem("__camdeck_force_mse_fail") === "1" };
+    const raw = localStorage.getItem("__camdeck_force_mse_fail");
+    if (raw === null) return { forceMseFail: false };
+    const value = raw.trim();
+    // `1` is the legacy "every MSE attempt fails" seam. C08b scopes the injected failure to a
+    // single tile (`tile:<n>`) so proving the one permitted fallback does not force every MSE
+    // tile through a simultaneous fallback (which made the recovery assertions flaky).
+    return { forceMseFail: value === "1" || value === `tile:${tileIndex}` };
   } catch {
     return { forceMseFail: false };
   }
@@ -101,7 +107,7 @@ function trace(message: string): void {
   if (import.meta.env.MODE === "test") return;
   const scope = globalThis as unknown as { __CAMDECK_OPEN_LOG__?: string[] };
   if (!scope.__CAMDECK_OPEN_LOG__) scope.__CAMDECK_OPEN_LOG__ = [];
-  if (scope.__CAMDECK_OPEN_LOG__.length < 80) scope.__CAMDECK_OPEN_LOG__.push(message);
+  if (scope.__CAMDECK_OPEN_LOG__.length < 240) scope.__CAMDECK_OPEN_LOG__.push(message);
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -119,6 +125,7 @@ export class TileController {
   private frames = 0;
   private firstFrameMs: number | null = null;
   private lastError: string | null = null;
+  private terminated = false;
   private readerReopens = 0;
   private opens = 0;
   private maxVideoWidth = 0;
@@ -163,12 +170,22 @@ export class TileController {
 
   /** Whether this controller currently owns a live media session. */
   sessionOpen(): boolean {
-    return !this.closed && (this.video.srcObject !== null || this.video.src !== "");
+    return !this.closed && !this.terminated && (this.video.srcObject !== null || this.video.src !== "");
   }
 
   /** Whether the controller was closed (the tile recreates a session after a core close). */
   isClosed(): boolean {
     return this.closed;
+  }
+
+  /**
+   * Whether the tile reached a terminal error. A terminated controller has closed its
+   * transport session (releasing the engine consumer and the MSE budget slot) but is kept
+   * until the tile re-renders so the error state/diagnostics stay visible; the tile then
+   * re-creates a fresh controller on an explicit retry.
+   */
+  isTerminated(): boolean {
+    return this.terminated;
   }
 
   diagnostics(): TileDiagnostics {
@@ -204,10 +221,19 @@ export class TileController {
     this.firstFrameTimer = setTimeout(() => {
       this.firstFrameTimer = null;
       if (this.closed || this.firstFrameMs !== null) return;
-      // No decoded frame within the bound: treat as a transient media failure so the tile
-      // reconnects with a fresh capability instead of waiting forever.
-      void this.onMseError("first_frame_timeout").catch(() => undefined);
-    }, 8000);
+      // No decoded frame within the bound for the *active* transport: treat it as a transient
+      // media failure so the tile reconnects with a fresh capability instead of waiting
+      // forever. Dispatching by transport matters: an MSE watchdog that survived into the
+      // WebRTC fallback used to kill a healthy fallback just as it started (C08b-R01).
+      // The bound is deliberately generous: on a 9-up grid the engine can take ~7-8 s to
+      // deliver the first keyframe (six-connection budget, synthetic GOP), so a tighter
+      // bound turns normal recovery into a fallback stampede.
+      if (this.transport === "webrtc") {
+        void this.onRtcError("first_frame_timeout").catch(() => undefined);
+      } else {
+        void this.onMseError("first_frame_timeout").catch(() => undefined);
+      }
+    }, 20000);
   }
 
   private clearFirstFrameWatchdog(): void {
@@ -330,6 +356,7 @@ export class TileController {
   /** Closes the tile; idempotent and leaves no engine consumer/peer behind. */
   async close(): Promise<void> {
     if (this.closed) return;
+    const wasTerminated = this.terminated;
     this.closed = true;
     this.releaseMseSlot();
     this.stopStats();
@@ -339,14 +366,17 @@ export class TileController {
     this.rtc = null;
     this.audioRtc?.close();
     this.audioRtc = null;
-    try {
-      await this.options.ipc.call("stream_close", { tile: this.options.tileIndex });
-    } catch {
-      /* teardown is best effort; the core also closes on shutdown */
+    if (!wasTerminated) {
+      try {
+        await this.options.ipc.call("stream_close", { tile: this.options.tileIndex });
+      } catch {
+        /* teardown is best effort; the core also closes on shutdown */
+      }
     }
     // A closed controller must never look decoded: drop its diagnostics entry.
     delete diagnosticsRegistry()[this.options.tileIndex];
-    this.update({ playing: false, phase: "stopped" });
+    // A terminal tile keeps showing its error; a normal close reports `stopped`.
+    this.update(wasTerminated ? { playing: false } : { playing: false, phase: "stopped" });
   }
 
   /** Mute/unmute one tile: the audio consumer exists only while unmuted. */
@@ -461,7 +491,8 @@ export class TileController {
       },
     });
     this.mse = session;
-    if (faultInjection().forceMseFail) {
+    if (faultInjection(this.options.tileIndex).forceMseFail) {
+      trace(`injected tile=${this.options.tileIndex}`);
       await this.onMseError("injected", 503);
       return;
     }
@@ -477,11 +508,15 @@ export class TileController {
 
   private async startWebRtc(token: string): Promise<void> {
     trace(`webrtc_start tile=${this.options.tileIndex}`);
+    // Each transport attempt gets its own first-frame budget: the watchdog armed for the MSE
+    // attempt that triggered the fallback must not fire against the fresh WebRTC session.
+    this.armFirstFrameWatchdog();
     const rtc = new WebRtcSession({
       onError: (stage, status) => {
         void this.onRtcError(stage, status);
       },
       onTrack: (stream) => {
+        this.clearFirstFrameWatchdog();
         this.rtcStream = stream;
         this.reconnectAttempts = 0;
         this.video.srcObject = stream;
@@ -496,6 +531,7 @@ export class TileController {
   private async onMseError(stage: string, status?: number): Promise<void> {
     if (this.closed) return;
     this.mseFailures += 1;
+    trace(`mse_error tile=${this.options.tileIndex} stage=${stage} status=${status ?? 0} fallback=${this.fallbackCount}`);
     this.lastError = `mse_${stage}${status ? `_${status}` : ""}`;
     if (status === 401 || status === 403) {
       // Token problem: refresh once, then terminal (never a fallback trigger). The MSE
@@ -550,6 +586,7 @@ export class TileController {
   private async onRtcError(stage: string, status?: number): Promise<void> {
     if (this.closed) return;
     this.lastError = `webrtc_${stage}${status ? `_${status}` : ""}`;
+    trace(`rtc_error tile=${this.options.tileIndex} stage=${stage} status=${status ?? 0} fallback=${this.fallbackCount}`);
     if (this.fallbackCount > 0) {
       this.terminal("fallback_exhausted");
       return;
@@ -566,8 +603,10 @@ export class TileController {
       this.terminal("capability_missing");
       return;
     }
-    if (code === "unavailable") {
-      // Engine down / auth required: bounded reconnect handles recovery.
+    if (code === "unavailable" || code === "internal") {
+      // Engine down / auth required / a transient control-API failure (e.g. a truncated IPC
+      // response under load): the bounded reconnect handles recovery; it must not kill a
+      // tile that is only one retry away from decoding.
       void this.reconnect().catch(() => undefined);
       return;
     }
@@ -575,9 +614,26 @@ export class TileController {
   }
 
   private terminal(code: string): void {
+    if (this.closed) return;
     this.lastError = code;
+    trace(`terminal tile=${this.options.tileIndex} code=${code} transport=${this.transport ?? "none"} fallback=${this.fallbackCount}`);
+    // C08b-R04: a terminal tile must not keep an engine connection. Close the transport
+    // sessions (reader included) and give the MSE budget slot back before publishing the
+    // error; otherwise the tile can hold a sixth engine connection with no live session.
+    this.mse?.close();
+    this.mse = null;
+    this.rtc?.close();
+    this.rtc = null;
+    this.audioRtc?.close();
+    this.audioRtc = null;
     this.releaseMseSlot();
     this.stopStats();
+    this.clearFirstFrameWatchdog();
+    this.terminated = true;
+    // Release the core's consumer even though the UI keeps the error tile.
+    void this.options.ipc
+      .call("stream_close", { tile: this.options.tileIndex })
+      .catch(() => undefined);
     this.update({ phase: "error", errorCode: code, playing: false });
     this.options.onTerminal(code);
     this.diagnostics();
@@ -652,3 +708,5 @@ export class TileController {
     this.diagnostics();
   }
 }
+
+

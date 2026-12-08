@@ -133,12 +133,36 @@ long-lived request per tile** and appends every byte into **one `MediaSource` +
   kept. The new response restarts the fMP4 timeline at DTS 0, so only the `SourceBuffer` is
   re-added (same MediaSource) and the element seeks to the new buffered start. Exhausting the
   retries reports `read_exhausted` to the controller (fallback/reconnect).
-- **Element rebind**: a replacement `<video>` (grid re-render, fullscreen overlay) re-attaches
-  the *same* MediaSource via a fresh object URL. WebView2 removes the SourceBuffer from its
+- **Element rebind (defensive)**: a replacement `<video>` (forced re-render) re-attaches the
+  *same* MediaSource via a fresh object URL. WebView2 removes the SourceBuffer from its
   MediaSource when the element detaches (measured: `readyState` → `closed`,
   `sourceBuffers.length` → 0; re-attach fires `sourceopen` again and `addSourceBuffer`
   succeeds), so the session re-adds its SourceBuffer and restarts only the reader; it never
-  creates a second MediaSource.
+  creates a second MediaSource. **Single-tile fullscreen is no longer an element replacement**:
+  it is a CSS focus of the same mounted tile (`grid--focused` / `tile--focused` in
+  `CameraGrid.vue` + `styles/app.css`), so the live session is not torn down at all. The E2E
+  asserts the same nine `<video>` nodes, unchanged `mediaSourceCreations`/`opens` and advancing
+  frames across fullscreen enter/exit (C08b-R05).
+- **First-frame bound**: each transport attempt arms its own watchdog (20 s) and dispatches the
+  timeout to the active transport. A leftover MSE watchdog must not fire against the fresh
+  WebRTC fallback — that used to kill a healthy fallback as it began (reproduced in the probe,
+  C08b-R01). The bound is deliberately generous: a 9-up engine can take ~7–8 s for the first
+  keyframe on the six-connection budget.
+- **Terminal cleanup**: a tile that reaches a terminal error closes its transport session
+  (reader, peers) and releases its MSE budget slot before reporting the error, so a terminal
+  tile cannot keep a sixth engine connection; an explicit retry creates a fresh controller
+  (C08b-R04).
+- **Deterministic recovery after the one self-reload**: `bootstrap()` derives playback
+  availability itself and runs an explicit open pass (`ensureTilesPlay` + `playbackEpoch`),
+  a pending-reload marker is consumed by the fresh document, and the document **verifies its
+  own CSP** against the engine port the core reports: if the policy does not name that origin
+  (the server's origin holder can lag the restarted engine by one monitor tick), the renderer
+  reloads again — bounded — instead of opening sessions that are guaranteed to be CSP-blocked.
+  The core also derives the CSP source list from the same `engine_status` snapshot the renderer
+  reads (`main.rs`), removing the origin/status disagreement. The consumed event cursor is kept
+  in `sessionStorage`, so a reloaded document does not replay old `Close`/`RefreshCapability`
+  directives and churn its fresh sessions, and directives for slots outside the mounted grid
+  never create sparse tile arrays (C08b-R01).
 - **Teardown**: only tile removal, stream switch or an explicit close tears the MediaSource
   down (`abort` the reader, revoke the object URL, drop the element source).
 
@@ -178,49 +202,58 @@ next reader reconnect (the E2E observes the grant count grow across a short TTL)
 are `mse`/`webrtc` (the C07 TS contract; `webrtc` is an explicit serde rename). HTTP
 mapping: 401→CapabilityRejected, 403→CapabilityScope.
 
-## 6. Measured E2E (C08b: 61/61 assertions, exit 0)
+## 6. Measured E2E (C08b repair round 1: 64/64 assertions × 6 consecutive runs, exit 0)
 
 Real C10c engine started by the real supervisor, real WebView2, synthetic loopback RTSP,
-`CAMDECK_CAPABILITY_TTL_SECS=5` to observe refresh. Evidence: `.agent-local/evidence/C08b/`
-(`e2e/99_summary.json`, `e2e/23_session_lifetime.json`, `e2e/22_simultaneous_liveness.json`).
+`CAMDECK_CAPABILITY_TTL_SECS=5` to observe refresh. Final campaign evidence:
+`.agent-local/evidence/C08b/e2e_final/run1..run6/` (each run has its own `99_summary.json`),
+logs `50_e2e_final_run1.log` … `55_e2e_final_run6.log`, consolidated table
+`57_e2e_final_campaign.json`. All six runs: **64/64, exit 0** (see §8.2 for the determinism
+repair that made this reproducible). Canonical numbers below are run 6.
 
-| Grid | Tiles | Transport | Frames per tile (one run) |
+| Grid | Tiles | Transport | Frames per tile (run 6, one sample) |
 |---|---|---|---|
-| 1-up | 1 | MSE | 594 |
-| 4-up | 4 | MSE | 666 / 22 / 10 / 11 |
-| 9-up | 9 | 5×MSE + 4×WebRTC | 890 / 249 / 237 / 219 / 44 / 25 / 51 / 20 / 23 |
+| 1-up | 1 | MSE | 667 |
+| 4-up | 4 | MSE | 1,172 / 1,181 / 1,164 / 1,151 |
+| 9-up | 9 | 5×MSE + 4×WebRTC | 1,947 / 1,235 / 1,196 / 1,184 / 991 / 1,313 / 1,351 / 1,329 / 1,304 |
 
 - **Session lifetime (40 s window)**: every live MSE tile `mediaSourceCreations=1`,
-  `readerReopens=0`, buffered 22.3–26.7 s of media and +1015…+1075 frames; all nine tiles
-  advanced `currentTime` (+1 s) and frame counters in the same window; none black; live 9-up
-  screenshot 297,727 B. 1→4→9 grid change never re-created a MediaSource (`perGrid`: one
-  `{0:1}`, four `{0:1,1:1,2:1,3:1}`, nine `{0:1,…,4:1,5:0,…,8:0}`).
+  `opens=1`, `readerReopens=0`, buffered 22.3–35.0 s of media; all nine tiles advanced
+  `currentTime` (+1 s) and frame counters in the same window; none black; live 9-up
+  screenshot 838,664 B (`e2e_final/run6/70_grid_nine_live.png`). 1→4→9 grid change:
+  `creations == opens` for every tile and `reopened: []` (perGrid: one `{0:1}`,
+  four `{0:1,1:1,2:1,3:1}`, nine `{0:1,…,4:1,5:0,…,8:0}`).
+- **Fullscreen transition**: same nine `<video>` nodes before/during/after, exactly one
+  `tile--focused`, sessions unchanged on enter and exit, frames advancing throughout
+  (`e2e_final/run6/24_fullscreen_transition.json`).
 - **Mute**: default muted; unmute opens the audio-only WebRTC consumer (`unavailable` — the
   synthetic source has no audio track, no fake audio claim); remute closes it.
 - **Snapshot**: JPEG written by the core via the engine with a snapshot capability
-  (19,782 B, JPEG magic, sha256 recorded); the E2E waits for the keyframe instead of sampling
-  at a fixed delay.
-- **Fallback**: fault-injected MSE failure → exactly one WebRTC fallback, `fallbackCount=1`,
-  `mseAttempts=1`, `mseFailures=1`, `lastError=mse_injected_503`, 640×360.
-- **Restart**: engine killed → supervisor restarts on a new port (51063) → CSP regenerated
-  with the exact new origin → the document reloads itself **once** to adopt that CSP and all
-  tiles decode again. The last ready engine port is tracked in `sessionStorage` rather than
-  compared with the previous poll: a monitor poll that catches the restart window (engine not
-  ready, `port: null`) must not mask the change, otherwise the document keeps the stale CSP
-  and every request to the new origin is blocked (reproduced once: 231 CSP-blocked MSE
-  attempts and 0 frames). The E2E now asserts the **loaded document's meta CSP** contains the
-  new engine origin before waiting for frames (no forced reload).
-- **Capability refresh**: 5 s TTL; grants increased 205→214 in the window; 9/9 tiles playing
-  and all 9 advanced (frames 63–91 → 262–302 per tile).
+  (19,782 B baseline; run-specific value in `30_snapshot.json`); the E2E waits for the
+  keyframe instead of sampling at a fixed delay.
+- **Fallback**: fault-injected MSE failure on tile 0 (scoped seam) → exactly one WebRTC
+  fallback, `fallbackCount=1`, `mseAttempts=1`, `mseFailures=1`,
+  `lastError=mse_injected_503`, 640×360, frames advancing.
+- **Restart**: engine killed → supervisor restarts on a new port (run 6: 52609) → CSP
+  regenerated with the exact new origin → the document reloads itself **once** to adopt that
+  CSP and all nine tiles decode again (frames 764 → 734 aggregate, all ≥ 5). The loaded
+  document's meta CSP is asserted to contain the new origin (no forced reload), and the CSP is
+  self-verified by the renderer (§8.2 R01).
+- **Capability refresh**: 5 s TTL; grants 189 → 198 in the window; 9/9 tiles playing and all
+  nine advanced (aggregate frames 734 → 2,574).
 - **Consumer cap**: max **2 concurrent** consumers per stream (renderer tile + harness
-  priming consumer), far below the C10c cap of 16; zero 503/`Retry-After` responses. No media
-  request is refused or left queued (the 5-session MSE budget).
-- **Continuous source**: 7,382,012 B over 30/30 non-empty 1 s buckets (status 200) — not
+  priming consumer), far below the C10c cap of 16; zero 503/`Retry-After` responses.
+- **Continuous source**: 7,374,337 B over 30/30 non-empty 1 s buckets (status 200) — not
   starvation.
+- **Engine identity (R06)**: the asserted origin is tied to the supervisor-spawned child
+  (`go2rtc-min.exe`, exact binary path, parent = app pid), the exact port owner row, and a
+  live engine API probe (204); the synthetic mock sentinel `127.0.0.1:39201` is rejected as
+  evidence (`e2e_final/run6/12_engine_identity.json`).
 - **Teardown**: app exit 0, shutdown logged, no app/engine/ffmpeg process, no listening port
   from the run.
-- **Secrets**: 1,075 captured IPC bodies + 1,259 URLs; token only in `issue_capability`
+- **Secrets**: 1,021 captured IPC bodies + 1,189 URLs; token only in `issue_capability`
   responses, never in URLs/logs; no pipe-handshake text.
+
 
 ## 7. What C10/C11/C09/C14 must preserve
 
@@ -297,6 +330,16 @@ only six HTTP/1.1 connections per origin (measured §4.2); all nine advance `cur
 rVFC/frame counters in the same window, are non-black and decode 640×360. Full evidence:
 `.agent-local/evidence/C08b/` (`05_connection_limit_probe.json`, `e2e/23_session_lifetime.json`,
 `e2e/22_simultaneous_liveness.json`, `e2e/99_summary.json`).
+
+### 8.2 C08b repair round 1 (findings C08b-R01 … C08b-R06, all PASS)
+
+| Finding | Fix | Where | Evidence |
+|---|---|---|---|
+| **R01 recovery was not deterministic** (3/6 runs: post-reload seam-cleared / restart inert; a self-reload could leave a document with a CSP that cannot reach the restarted engine, and a reloaded document replayed old directives) | Root cause: the CSP source list was built from `engine.origin()` while `engine_status` came from a separate read, so the server could serve a document with **no/old engine origin** while the renderer already recorded the new port; the port bookkeeping then never reloaded again. Fixes: (a) the monitor derives the CSP origin from the same `engine_status` snapshot the renderer sees (`main.rs:257`); (b) `bootstrap()` derives playback availability itself and runs an explicit open pass (`ensureTilesPlay`, `playbackEpoch`), a `camdeck_engine_reload_pending` marker makes the fresh document run that pass, and `ensureDocumentCsp` self-verifies the loaded policy against the reported engine port and reloads again (bounded, 4 attempts) instead of opening guaranteed-blocked sessions; (c) the consumed event cursor is persisted in `sessionStorage` so a reload does not replay old `Close`/`RefreshCapability` directives; (d) a directive for a slot outside the mounted grid no longer creates a sparse `state.tiles` array (that hole crashed the grid render); (e) the first-frame watchdog is transport-scoped (20 s, re-armed per transport attempt) so a leftover MSE watchdog cannot kill a fresh WebRTC fallback; (f) transient control-API failures (`internal`, e.g. a truncated IPC response under load) reconnect within the existing bound instead of terminating the tile. Fault-injection seam is now **tile-scoped** (`tile:<n>`) so proving the single permitted fallback does not fail every MSE tile at once | `apps/web/src/stores/app.ts:692,713,735,745,765,785,844,964`; `apps/web/src/player/controller.ts:89,219,509,597,616`; `apps/desktop/src-tauri/src/main.rs:257-277`; `apps/web/src/components/CameraTile.vue:144` | 6 consecutive runs 64/64 exit 0 (`50_e2e_final_run1.log` … `55_e2e_final_run6.log`, `e2e_final/run1..run6/99_summary.json`); focused real-WebView2 probe 10/10 restart recoveries and 6/6 all-scenario cycles green (`.agent-local/build/c08b/probe/reload-recovery-probe.mjs`) |
+| **R04 `terminal()` kept the engine connection** | `terminal()` now closes the MSE session/reader and WebRTC peers, releases the MSE slot, sends `stream_close`, and marks the controller terminated; the tile keeps the error until an explicit retry creates a fresh controller. `close()` on a terminated controller no longer overwrites the error with `stopped`; `liveDiagnostics`/reuse paths ignore terminated controllers | `apps/web/src/player/controller.ts:172,187,616`; `apps/web/src/components/CameraTile.vue:68,90,102`; `apps/web/src/stores/app.ts` (`liveDiagnostics`, `attachController`) | `apps/web/tests/controller-terminal.spec.ts` (slot accounting 0 → reserved → 0 on the terminal path, terminated semantics); `apps/web/tests/player-lifecycle.spec.ts` (terminated never live, replaced on retry) |
+| **R05 fullscreen was not a rebind path** | Fullscreen implemented as a **CSS focus of the already-mounted tile** (`grid--focused` / `tile--focused`), not a second `CameraTile` overlay: entering/exiting does not replace the element, so the session is not torn down (the original defect) and element rebind remains a defensive path (unit-tested at the `MseSession` level). Docs updated accordingly | `apps/web/src/components/CameraGrid.vue`; `apps/web/src/styles/app.css` | `apps/web/tests/tile.spec.ts` (same nine video nodes / no unmount, focused class, exit); E2E `24_fullscreen_transition.json` + 2 assertions in all six runs (`videoNodes 9`, `sameVideoNodes true`, `sessionsUnchangedEnter/Exit true`) |
+| **R06 engine assertion could pass on the mock sentinel** | The E2E now rejects `http://127.0.0.1:39201` as evidence, ties the origin port to the supervisor-spawned child (exact binary path + parent pid), looks up the port owner by port (`Get-NetTCPConnection -State Listen` does not reliably report the engine listener), retries the bind, and probes the engine HTTP API (204) | `scripts/integration/c08_e2e.mjs` (`portRows`, engine identity block, `12_engine_identity.json`) | `e2e_final/run6/12_engine_identity.json` (`childPid=owner`, `probeStatus=204`, `portRows` recorded); assertion PASS in all six runs |
+| **R02/R03 evidence/docs accuracy** | `verification.md` regenerated from the actual final campaign; every cited file exists; the unsupported “231 CSP-blocked MSE attempts” and “isolation 5/5” claims are removed (the CSP failure is described as the reproduced stale-policy symptom with its log; the Rust flake is documented as a single pre-fix occurrence with its log plus a clean repeat, not as 5/5); docs now use one run identifier (final campaign, 64/64, run 6 as the canonical sample) and the repair commands/exit codes are recorded | `docs/integration/player-integration.md` §6/§8.2; `docs/integration/reconnect-and-teardown.md`; `.agent-local/evidence/C08b/verification.md`, `99_exit_codes.txt` | `.agent-local/evidence/C08b/` (campaign logs, `57_e2e_final_campaign.json`, command logs) |
 
 ## 9. BLOCKED / open decisions (not claimed)
 

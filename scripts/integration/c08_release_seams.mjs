@@ -60,7 +60,7 @@ const SEAM_NAMES = [
   "CAMDECK_UI_PORT",
   "CAMDECK_CAPABILITY_TTL_SECS",
 ];
-const RENDERER_SEAM = "__camdeck_force_mse_fail";
+const RENDERER_SEAMS = ["__camdeck_force_mse_fail", "__camdeck_pause_events"];
 
 const evidence = { startedAt: new Date().toISOString(), assertions: [], static: {}, dynamic: {}, cleanup: {} };
 let exitCode = 2;
@@ -137,12 +137,16 @@ async function main() {
   const webAssets = existsSync(webAssetsDir)
     ? readdirSync(webAssetsDir).filter((name) => name.endsWith(".js"))
     : [];
-  const rendererSeamHits = webAssets.filter((name) =>
-    containsAscii(readFileSync(join(webAssetsDir, name)), RENDERER_SEAM),
-  );
+  const rendererSeamHits = [];
+  for (const name of webAssets) {
+    const bytes = readFileSync(join(webAssetsDir, name));
+    for (const seam of RENDERER_SEAMS) {
+      if (containsAscii(bytes, seam)) rendererSeamHits.push(`${name}:${seam}`);
+    }
+  }
   evidence.static.web = { dist: args.webDist, assets: webAssets.length, rendererSeamHits };
   check(
-    "production web bundle has no renderer fault-injection seam",
+    "production web bundle has no renderer fault-injection/event-pause seam",
     webAssets.length > 0 && rendererSeamHits.length === 0,
     JSON.stringify(rendererSeamHits),
   );

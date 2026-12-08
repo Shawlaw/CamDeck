@@ -248,8 +248,11 @@ fn spawn_engine_monitor(
         .name("camdeck-engine-monitor".to_string())
         .spawn(move || {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let origin = engine.origin();
-                shared_origin.set(origin);
+                // C08b-R01: the CSP source list and the `engine_status` IPC must be derived
+                // from the SAME status snapshot. Reading `engine.origin()` separately could
+                // publish an origin that disagrees with the status the renderer sees (e.g.
+                // origin=None while status already reports the restarted port), which serves
+                // a document whose CSP cannot reach the engine at all.
                 if let Some(state) = app.try_state::<AppState>() {
                     let status = state.engine_status().unwrap_or_else(|_| {
                         camdeck_desktop::ipc::types::EngineStatus {
@@ -260,7 +263,20 @@ fn spawn_engine_monitor(
                             port: None,
                         }
                     });
+                    let csp_origin = if matches!(
+                        status.state,
+                        camdeck_desktop::ipc::types::EngineState::Ready
+                    ) {
+                        status
+                            .port
+                            .map(|port| format!("http://127.0.0.1:{port}"))
+                    } else {
+                        None
+                    };
+                    shared_origin.set(csp_origin);
                     state.note_engine_status(&status);
+                } else {
+                    shared_origin.set(engine.origin());
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }

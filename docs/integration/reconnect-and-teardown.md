@@ -1,8 +1,9 @@
 # C08 — reconnect, restart and teardown
 
 Measured on the loopback E2E (`scripts/integration/c08_e2e.mjs`, synthetic media only,
-C10c-merged engine, **60/60 assertions, exit 0**; C08b head). Raw evidence:
-`.agent-local/evidence/C08b/e2e/`.
+C10c-merged engine, **64/64 assertions × 6 consecutive runs, exit 0**; C08b repair-round head).
+Raw evidence: `.agent-local/evidence/C08b/e2e_final/run1..run6/` and the campaign logs
+`50_e2e_final_run1.log` … `55_e2e_final_run6.log`.
 
 ## 1. Bounded reconnect (renderer + core)
 
@@ -50,20 +51,42 @@ handshake; the session key stays for the app lifetime, and every reopen mints a 
 capability. The CSP is per document, so the reload is required to accept the new exact
 engine origin — the *source list* is unchanged, only the runtime origin.
 
-Reload determinism: the renderer stores the last **ready** engine port in `sessionStorage`
-(`camdeck_engine_reload_port`) and reloads when a later ready status reports a different
-port. Comparing against the previous poll is not enough: with the 5 s engine-status poll it
-is easy to catch the restart window (`state: starting`, `port: null`), which used to lose the
-port change, keep the stale CSP and block every request to the new origin. That race was
-observed once in C08b (231 CSP-blocked MSE attempts, 0 frames) and is now covered by the E2E
-assertion on the document's meta CSP. A local reconnect ceiling
-(`MAX_LOCAL_RECONNECT_CYCLES = 8`, reset by a decoded frame) bounds any remaining failure
-loop even though each `stream_open` gives the core a fresh session handle.
+Reload determinism (C08b-R01, final): the renderer stores the last **ready** engine port in
+`sessionStorage` (`camdeck_engine_reload_port`) and reloads when a later ready status reports a
+different port. Comparing against the previous poll is not enough: with the 5 s engine-status
+poll it is easy to catch the restart window (`state: starting`, `port: null`), which used to
+lose the port change, keep the stale CSP and block every request to the new origin. The final
+fix removes the remaining races:
+
+1. the core's CSP source list and the `engine_status` IPC are derived from the **same status
+   snapshot** (`apps/desktop/src-tauri/src/main.rs`), so a reloaded document cannot be served
+   with a policy that disagrees with the status the renderer reads;
+2. `bootstrap()` derives playback availability itself, consumes the
+   `camdeck_engine_reload_pending` marker and runs an explicit bootstrap→open pass
+   (`ensureTilesPlay` + `playbackEpoch`), with two watchdogs for a still-starting engine;
+3. the renderer **verifies its own loaded CSP** against the reported engine port; if the
+   policy does not name that origin it reloads again (bounded, 4 attempts) instead of opening
+   sessions that are guaranteed to be CSP-blocked — this is the deterministic repair for the
+   "reload completes but the document is inert" state (reproduced in a focused real-WebView2
+   probe: reload for the new port served a document whose CSP had no engine origin at all);
+4. the consumed event cursor is persisted (`camdeck_event_cursor`) so the fresh document does
+   not replay old `Close`/`RefreshCapability` directives, and directives for slots outside the
+   mounted grid never create a sparse tile array (that hole crashed the grid render);
+5. the first-frame watchdog is transport-scoped (20 s, re-armed for each transport attempt), so
+   a leftover MSE watchdog cannot abort a fresh WebRTC fallback, and transient `internal`
+   control-API failures reconnect within the local budget (`MAX_LOCAL_RECONNECT_CYCLES = 8`,
+   reset by a decoded frame) instead of terminating the tile.
+
+Result: **6 consecutive E2E runs, 64/64 assertions each, exit 0**
+(`.agent-local/evidence/C08b/50_e2e_final_run1.log` … `55_e2e_final_run6.log`,
+`57_e2e_final_campaign.json`), plus a focused probe with 10/10 engine-restart recoveries and
+6/6 all-scenario cycles. No residual flake; the restart assertion is no longer BLOCKED.
 
 ## 4. Capability expiry/refresh (5 s TTL in the E2E)
 
-PASS: `issue_capability` grants increased 199 → 208 during the observation window, 9/9
-tiles were playing and all 9 tiles advanced (aggregate frames 63–91 → 262–302 per tile). A capability
+PASS: `issue_capability` grants increased **189 → 198** during the 8 s observation window (run
+6; the exact numbers vary per run and are recorded in `e2e_final/run*/51_capability_refresh.json`),
+9/9 tiles were playing and all 9 tiles advanced (aggregate frames 734 → 2,574). A capability
 older than its TTL is refused by the engine with **401** (also measured directly).
 
 ## 5. Teardown
@@ -72,7 +95,7 @@ Order: window close → `AppState::shutdown` → supervisor `stop()` (Job Object
 reap) → shared engine origin cleared → loopback UI server stopped → process exit. The same
 path runs on `ExitRequested`/`Exit` and is idempotent.
 
-Measured after closing the window (`e2e/70_cleanup.json`):
+Measured after closing the window (`e2e_final/run6/70_cleanup.json`):
 
 | Check | Result |
 |---|---|
@@ -89,8 +112,8 @@ are counted. A leftover harness process or port fails the run.
 
 ## 6. Secret hygiene at teardown
 
-`e2e/60_secret_scan.json` scans every captured page request URL (1,308), every captured
-control-API response body (866) and all captured shell stderr:
+`e2e_final/run6/60_secret_scan.json` scans every captured page request URL (1,189), every
+captured control-API response body (1,021) and all captured shell stderr:
 
 - capability tokens appear **only** in `issue_capability` response bodies (the frozen
   token source) — no other response, URL, log or UI text contains one;
@@ -102,6 +125,13 @@ control-API response body (866) and all captured shell stderr:
 - `events_poll {afterSeq}` acknowledges the renderer cursor (`EventQueue::acknowledge`), so
   delivered terminal entries are pruned; a cursor behind the retained window gets
   `resyncRequired: true`, a cursor ahead is clamped without churn.
+- The renderer persists its consumed cursor in `sessionStorage` (`camdeck_event_cursor`): a
+  reloaded document resumes at the live edge instead of replaying directives the previous
+  document already handled (`Close`/`RefreshCapability` replay used to churn fresh sessions)
+  and a resync jumps to `nextSeq` plus a status/device refresh. The E2E's control-API queue
+  assertions temporarily pause the renderer consumer with the `e2e`-build-only
+  `__camdeck_pause_events` seam (compiled out of production, proven by the release-seams run),
+  because every poll acknowledges the shared queue.
 - Logout/account switch revokes the session: consumers closed, capabilities dropped, sticky
   `session-revoked` event retained until acknowledged.
 - `stream_open` emits the core's authoritative `set_muted` directive (the only core→renderer

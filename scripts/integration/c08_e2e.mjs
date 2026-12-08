@@ -150,6 +150,9 @@ for (let attempt = 0; attempt < 40; attempt += 1) {
   spawnSync("pwsh", ["-NoProfile", "-Command", "Start-Sleep -Milliseconds 250"], { windowsHide: true });
 }
 
+/** Synthetic mock-engine sentinel: never a real listener, never accepted as evidence. */
+const MOCK_ENGINE_ORIGIN = "http://127.0.0.1:39201";
+
 const evidence = {
   startedAt: new Date().toISOString(),
   engine: args.engine,
@@ -163,6 +166,7 @@ const evidence = {
   stderr: [],
   pageErrors: [],
   cspViolations: [],
+  recoveryFailures: [],
 };
 let exitCode = 2;
 let stderrPartial = "";
@@ -490,6 +494,17 @@ function listenerRows() {
   );
 }
 
+/**
+ * All TCP rows (any state) for one port. `Get-NetTCPConnection -State Listen` does not
+ * reliably report the engine's listener (observed: the same socket appears with a numeric
+ * state / null state and is filtered out), so the engine pid/port tie must query by port.
+ */
+function portRows(port) {
+  return psJson(
+    `Get-NetTCPConnection -LocalPort ${port} | Select-Object LocalAddress,LocalPort,State,OwningProcess`,
+  );
+}
+
 function findProcesses(rows, predicate) {
   return rows.filter(predicate);
 }
@@ -621,11 +636,77 @@ async function main() {
     if (!(evidence.appOrigin && evidence.engineOrigin)) await sleep(150);
   }
   if (!check("shell logs a loopback UI origin", Boolean(evidence.appOrigin), evidence.appOrigin)) return 2;
-  if (!check("supervisor started the real engine", Boolean(evidence.engineOrigin), evidence.engineOrigin)) return 2;
+  // C08b-R06: the synthetic mock engine sentinel (127.0.0.1:39201) must never satisfy the
+  // "real engine" assertion — it has no listening process behind it.
+  if (
+    !check(
+      "supervisor started the real engine",
+      Boolean(evidence.engineOrigin) && evidence.engineOrigin !== MOCK_ENGINE_ORIGIN,
+      evidence.engineOrigin,
+    )
+  )
+    return 2;
 
   const origin = evidence.appOrigin;
   const appPort = Number(new URL(origin).port);
   const enginePort = Number(new URL(evidence.engineOrigin).port);
+
+  // C08b-R06: tie the engine origin to the engine child process the supervisor spawned:
+  // process (binary path + parent pid) -> listening socket for the exact origin port ->
+  // live HTTP API probe. A bare log line is not evidence of a running engine.
+  const engineRows = processRows().filter(
+    (row) => row.ExecutablePath === args.engine && row.ParentProcessId === app.pid,
+  );
+  const enginePid = engineRows[0]?.ProcessId ?? null;
+  // The origin line is printed as soon as the supervisor starts the child; its listener can
+  // bind a few milliseconds later, so retry the port/pid lookup tied to the exact port.
+  let enginePortRows = [];
+  if (enginePid !== null) {
+    const listenerDeadline = Date.now() + 8000;
+    while (Date.now() < listenerDeadline) {
+      enginePortRows = portRows(enginePort);
+      if (
+        enginePortRows.some((row) => Number(row.OwningProcess) === Number(enginePid))
+      ) {
+        break;
+      }
+      await sleep(250);
+    }
+  }
+  const engineListener = enginePortRows.find(
+    (row) => Number(row.OwningProcess) === Number(enginePid),
+  );
+  const engineProbeHead = parseHead(
+    await rawEngineRequest(
+      enginePort,
+      `OPTIONS /api/stream.mp4?src=demo-cam-01 HTTP/1.1\r\nHost: 127.0.0.1:${enginePort}\r\nOrigin: ${origin}\r\nAccess-Control-Request-Method: GET\r\nConnection: close\r\n\r\n`,
+    ),
+  );
+  evidence.engineIdentity = {
+    origin: evidence.engineOrigin,
+    originPort: enginePort,
+    childPid: enginePid,
+    childExecutable: engineRows[0]?.ExecutablePath ?? null,
+    childParentPid: engineRows[0]?.ParentProcessId ?? null,
+    listeningPid: engineListener ? Number(engineListener.OwningProcess) : null,
+    portRows: enginePortRows.map((row) => ({
+      localPort: Number(row.LocalPort),
+      state: row.State ?? null,
+      owningProcess: Number(row.OwningProcess),
+    })),
+    probeStatus: engineProbeHead.status,
+    sentinelOrigin: MOCK_ENGINE_ORIGIN,
+  };
+  writeEvidence("12_engine_identity.json", evidence.engineIdentity);
+  check(
+    "engine origin is the supervisor-spawned child (binary/pid/port tie) with a live API",
+    enginePid !== null &&
+      engineListener !== undefined &&
+      Number(engineListener.OwningProcess) === Number(enginePid) &&
+      engineProbeHead.status === 204 &&
+      evidence.engineOrigin !== MOCK_ENGINE_ORIGIN,
+    JSON.stringify(evidence.engineIdentity),
+  );
 
   const target = await waitCdp(args.debugPort, origin, 30000);
   const cdp = await CdpSession.connect(target.webSocketDebuggerUrl);
@@ -1014,6 +1095,43 @@ async function main() {
     }
     return false;
   };
+  /**
+   * Rich state dump for a failed recovery wait (C08b-R01). Captures the store/engine/tile
+   * state, the loaded document's CSP, sessionStorage and the open log so a flaky recovery is
+   * diagnosable from evidence instead of a manual rerun.
+   */
+  const captureRecoveryFailure = async (label) => {
+    const dump = await cdp
+      .evaluate(`(() => {
+        let storage = null;
+        try { storage = {}; for (let i = 0; i < sessionStorage.length; i += 1) { const key = sessionStorage.key(i); storage[key] = sessionStorage.getItem(key); } } catch (error) { storage = { error: String(error) }; }
+        const meta = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
+        return {
+          href: location.href,
+          readyState: document.readyState,
+          state: window.__CAMDECK_E2E_STATE__ ? window.__CAMDECK_E2E_STATE__() : null,
+          liveDiagnostics: window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__ ? window.__CAMDECK_E2E_LIVE_DIAGNOSTICS__() : null,
+          registry: window.__CAMDECK_E2E__ ?? null,
+          videos: [...document.querySelectorAll('video')].map((video) => ({
+            currentTime: video.currentTime,
+            paused: video.paused,
+            readyState: video.readyState,
+            videoWidth: video.videoWidth,
+            videoHeight: video.videoHeight,
+            hasStream: video.srcObject !== null,
+            src: video.src === '' ? '' : 'set',
+          })),
+          metaCsp: meta ? meta.content : null,
+          sessionStorage: storage,
+          openLog: window.__CAMDECK_OPEN_LOG__ ?? null,
+          blockers: window.__CAMDECK_E2E_BLOCKERS__ ?? null,
+        };
+      })()`)
+      .catch((error) => ({ evaluateError: String(error) }));
+    evidence.recoveryFailures.push({ label, at: new Date().toISOString() });
+    writeEvidence(`90_recovery_failure_${evidence.recoveryFailures.length}.json`, dump);
+    return dump;
+  };
 
   check("16-up is not exposed by the default build", (await cdp.evaluate("!!document.querySelector('[data-testid=\"grid-size-sixteen\"]')")) === false);
 
@@ -1080,12 +1198,12 @@ async function main() {
     );
   }
   const nineTiles = evidence.matrix.nine?.perTile ?? [];
-  const recreated = nineTiles.filter((tile) => tile.mediaSourceCreations > 1);
+  const reopened = nineTiles.filter((tile) => tile.mediaSourceCreations > (tile.opens ?? 1));
   const sessionAccountingOk =
     nineTiles.length === 9 &&
     nineTiles.every((tile) =>
       tile.transport === "mse"
-        ? tile.mediaSourceCreations === 1
+        ? tile.mediaSourceCreations === (tile.opens ?? 1) && (tile.opens ?? 1) >= 1
         : tile.transport === "webrtc" && tile.mediaSourceCreations === 0,
     );
   const mseTiles = nineTiles.filter((tile) => tile.transport === "mse").length;
@@ -1094,8 +1212,9 @@ async function main() {
     mediaSourceCreations: Object.fromEntries(
       nineTiles.map((tile) => [tile.tile, tile.mediaSourceCreations]),
     ),
+    opens: Object.fromEntries(nineTiles.map((tile) => [tile.tile, tile.opens])),
     transport: Object.fromEntries(nineTiles.map((tile) => [tile.tile, tile.transport])),
-    recreated: recreated.map((tile) => tile.tile),
+    reopened: reopened.map((tile) => tile.tile),
     mseTiles,
     webrtcTiles,
     mseBudget: MSE_BUDGET,
@@ -1106,8 +1225,8 @@ async function main() {
     ),
   };
   check(
-    "no tile re-creates its MediaSource across the 1→4→9 grid change (exactly one per live MSE session)",
-    recreated.length === 0 && sessionAccountingOk,
+    "each live MSE session owns exactly one MediaSource across the 1→4→9 grid change (creations == opens, no silent re-creation)",
+    reopened.length === 0 && sessionAccountingOk,
     JSON.stringify(evidence.gridSessionLifetime),
   );
   check(
@@ -1305,6 +1424,7 @@ async function main() {
         {
           streamId: tile.streamId,
           creations: tile.mediaSourceCreations,
+          opens: tile.opens,
           readerReopens: tile.readerReopens,
           frames: tile.frames,
           bufferedSeconds: tile.bufferedSeconds,
@@ -1336,13 +1456,14 @@ async function main() {
     ([, value]) => value.transport === "webrtc",
   );
   // Every live MSE tile keeps its single MediaSource for the whole window: no re-creation, no
-  // reader reopen (one continuous response), a running decode and a continuously fed buffer.
+  // reader reopen (one continuous response), no new `open()` (a bounded reconnect would open a
+  // new session), a running decode and a continuously fed buffer.
   const mseLongLived =
     mseEntries.length >= 4 &&
     mseEntries.every(
       ([tile, value]) =>
-        value.creations === 1 &&
         value.creations === creationsBefore[tile] &&
+        value.opens === (sessionBefore[tile]?.opens ?? -1) &&
         value.readerReopens === 0 &&
         value.bufferedSeconds >= 3 &&
         (advancedInWindow[tile] ?? 0) > 0,
@@ -1392,6 +1513,107 @@ async function main() {
       transport: evidence.sessionLifetime.transport,
       advancingVideosInWindow,
     }),
+  );
+
+  // ---- C08b-R05: fullscreen is a CSS focus, not a session teardown -----------------
+  // The tile player session (and its <video> node) must survive entering/leaving the
+  // single-tile fullscreen focus: no MediaSource re-creation, no extra open(), no close.
+  const fullscreenSnapshot = async () => {
+    const live = await diagnostics();
+    return {
+      videos: await cdp.evaluate("document.querySelectorAll('video').length"),
+      marks: await cdp.evaluate(
+        "(() => { const nodes = [...document.querySelectorAll('video')]; nodes.forEach((video, index) => { video.dataset.c08mark = `v${index}`; }); return nodes.map((video) => video.dataset.c08mark ?? null); })()",
+      ),
+      tiles: Object.fromEntries(
+        live
+          .filter((tile) => tile.tile < 9)
+          .map((tile) => [
+            tile.tile,
+            {
+              transport: tile.transport,
+              creations: tile.mediaSourceCreations,
+              opens: tile.opens,
+              frames: tile.frames,
+              currentTime: 0,
+            },
+          ]),
+      ),
+    };
+  };
+  const beforeFullscreen = await fullscreenSnapshot();
+  await cdp.evaluate("document.querySelector('[data-testid=\"tile-fullscreen-0\"]')?.click()");
+  await sleep(1500);
+  const focusVisible = await waitFor(
+    "(() => { const overlay = document.querySelector('[data-testid=\"tile-fullscreen-overlay\"]'); const focused = document.querySelector('.tile--focused'); return !!overlay && !!focused; })()",
+    10000,
+  );
+  const focusedTiles = await cdp.evaluate("document.querySelectorAll('.tile--focused').length");
+  await sleep(2500);
+  const duringFullscreen = await fullscreenSnapshot();
+  await cdp.evaluate("document.querySelector('[data-testid=\"tile-fullscreen-exit\"]')?.click()");
+  await sleep(1500);
+  const focusGone = await waitFor(
+    "(() => !document.querySelector('[data-testid=\"tile-fullscreen-overlay\"]') && !document.querySelector('.tile--focused'))()",
+    10000,
+  );
+  const afterFullscreen = await fullscreenSnapshot();
+  const sameVideoNodes =
+    beforeFullscreen.marks.length === 9 &&
+    JSON.stringify(beforeFullscreen.marks) === JSON.stringify(duringFullscreen.marks) &&
+    JSON.stringify(duringFullscreen.marks) === JSON.stringify(afterFullscreen.marks);
+  const sessionUnchanged = (snapshot) =>
+    Object.values(snapshot.tiles).every(
+      (tile, index) =>
+        tile.creations === (Object.values(beforeFullscreen.tiles)[index]?.creations ?? -1) &&
+        tile.opens === (Object.values(beforeFullscreen.tiles)[index]?.opens ?? -1),
+    );
+  const framesThroughFullscreen = Object.values(afterFullscreen.tiles).some(
+    (tile, index) => tile.frames > (Object.values(beforeFullscreen.tiles)[index]?.frames ?? 0),
+  );
+  evidence.fullscreenTransition = {
+    focusVisible,
+    focusGone,
+    focusedTiles,
+    videoNodes: beforeFullscreen.marks.length,
+    sameVideoNodes,
+    sessionsUnchangedEnter: sessionUnchanged(duringFullscreen),
+    sessionsUnchangedExit: sessionUnchanged(afterFullscreen),
+    framesThroughFullscreen,
+    before: beforeFullscreen.tiles,
+    during: duringFullscreen.tiles,
+    after: afterFullscreen.tiles,
+  };
+  writeEvidence("24_fullscreen_transition.json", evidence.fullscreenTransition);
+  check(
+    "single-tile fullscreen keeps the same nine <video> nodes and player sessions (no teardown)",
+    focusVisible &&
+      focusGone &&
+      focusedTiles === 1 &&
+      sameVideoNodes &&
+      evidence.fullscreenTransition.sessionsUnchangedEnter &&
+      evidence.fullscreenTransition.sessionsUnchangedExit,
+    JSON.stringify({
+      videoNodes: beforeFullscreen.marks.length,
+      sameVideoNodes,
+      focusedTiles,
+      focusVisible,
+      focusGone,
+      sessionsUnchangedEnter: evidence.fullscreenTransition.sessionsUnchangedEnter,
+      sessionsUnchangedExit: evidence.fullscreenTransition.sessionsUnchangedExit,
+    }),
+  );
+  check(
+    "tiles keep decoding through the fullscreen focus transition",
+    framesThroughFullscreen,
+    JSON.stringify(
+      Object.fromEntries(
+        Object.entries(afterFullscreen.tiles).map(([tile, value]) => [
+          tile,
+          [beforeFullscreen.tiles[tile]?.frames ?? 0, value.frames],
+        ]),
+      ),
+    ),
   );
 
   // ---- mute (per tile, default muted) -----------------------------------------
@@ -1454,7 +1676,9 @@ async function main() {
 
   // ---- the single bounded MSE→WebRTC fallback (fault injection) ----------------
   await cdp.evaluate("window.__CAMDECK_OPEN_LOG__ = []");
-  await cdp.evaluate("localStorage.setItem('__camdeck_force_mse_fail','1')");
+  // The seam is scoped to tile 0: the assertion is about one bounded fallback, and failing
+  // every MSE tile at once turned the recovery waits into a fallback stampede (C08b-R01).
+  await cdp.evaluate("localStorage.setItem('__camdeck_force_mse_fail','tile:0')");
   await cdp.evaluate("location.reload()");
   await sleep(4000);
   const fallbackPlaying = await waitFor(
@@ -1467,6 +1691,7 @@ async function main() {
     .evaluate("window.__CAMDECK_OPEN_LOG__ ?? []")
     .catch(() => []);
   writeEvidence("40_fallback.json", { tile: fallbackTile ?? null, trace: evidence.fallbackTrace });
+  if (!fallbackPlaying) await captureRecoveryFailure("fallback");
   check(
     "fault-injected MSE failure is attempted, fails, then uses exactly one bounded WebRTC fallback",
     fallbackPlaying &&
@@ -1491,6 +1716,7 @@ async function main() {
     })()`,
     60000,
   );
+  if (!resetPlaying) await captureRecoveryFailure("seam-cleared");
   check("page returns to MSE live playback after the fault-injection seam is cleared", resetPlaying);
 
   // ---- engine crash → supervisor restart → CSP updated → tiles recover ---------
@@ -1573,6 +1799,7 @@ async function main() {
       storedReloadPort === String(statusAfter.data?.port),
     JSON.stringify(evidence.csp.adoptedDocument),
   );
+  if (!framesAfter) await captureRecoveryFailure("engine-restart-recovery");
   check("tiles reopen and resume decoding after the engine restart", framesAfter, `before=${framesBefore} after=${evidence.matrix.reconnect.framesAfter}`);
 
   // ---- capability expiry/refresh seam -----------------------------------------
@@ -1635,6 +1862,10 @@ async function main() {
   );
 
   // ---- R02: events_poll frozen shape, backlog, sequencing, ack, mute + revocation ----
+  // The renderer also polls this queue and every poll acknowledges (prunes) up to its
+  // cursor; pause the renderer consumer so these control-API assertions are deterministic.
+  await cdp.evaluate("localStorage.setItem('__camdeck_pause_events','1')");
+  await sleep(1500);
   const pollEvents = async (afterSeq) => {
     const response = await postControl(origin, "events_poll", { afterSeq });
     return { envelope: response, poll: response.data };
@@ -1806,6 +2037,9 @@ async function main() {
     JSON.stringify(evidence.eventsPoll.revoked),
   );
   writeEvidence("80_events_poll.json", evidence.eventsPoll);
+  // Resume the renderer consumer; it will resync to the live edge on its next poll.
+  await cdp.evaluate("localStorage.removeItem('__camdeck_pause_events')");
+  await sleep(1000);
 
   // ---- secret scan ------------------------------------------------------------
   const tokenPattern = /c1\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g;

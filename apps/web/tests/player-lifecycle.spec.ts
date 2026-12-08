@@ -52,6 +52,7 @@ describe("player lifecycle ownership (C08 repair round 3)", () => {
     const makeController = (video: HTMLVideoElement) => {
       const controller = {
         isClosed: () => false,
+        isTerminated: () => false,
         diagnostics: () => ({ tile: 0, streamId: "fixture-cam-a" }),
         videoElement: () => video,
         rebindVideo: vi.fn(),
@@ -66,5 +67,39 @@ describe("player lifecycle ownership (C08 repair round 3)", () => {
     expect(store.getController(0)).toBe(first);
     expect((first as unknown as { rebindVideo: ReturnType<typeof vi.fn> }).rebindVideo).toHaveBeenCalledWith(videoB);
     expect((replacement as unknown as { close: ReturnType<typeof vi.fn> }).close).toHaveBeenCalled();
+  });
+
+  it("never reports a terminated controller as live and replaces it on attach", () => {
+    const store = createAppStore({
+      ipc: createFakeIpc().client,
+      tileDelayMs: 0,
+      enginePollMs: 100000,
+      toastMs: 0,
+    });
+    const videoA = mediaElement();
+    const terminated = {
+      isClosed: () => false,
+      isTerminated: () => true,
+      diagnostics: () => ({ tile: 0, streamId: "fixture-cam-a" }),
+      videoElement: () => videoA,
+      rebindVideo: vi.fn(),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    store.attachController(0, terminated as unknown as TileController);
+    expect(store.getController(0)).toBe(terminated);
+    expect(store.liveDiagnostics()).toEqual([]);
+
+    const fresh = {
+      isClosed: () => false,
+      isTerminated: () => false,
+      diagnostics: () => ({ tile: 0, streamId: "fixture-cam-a" }),
+      videoElement: () => mediaElement(),
+      rebindVideo: vi.fn(),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    store.attachController(0, fresh as unknown as TileController);
+    expect(store.getController(0)).toBe(fresh);
+    expect(terminated.rebindVideo).not.toHaveBeenCalled();
+    expect(terminated.close).toHaveBeenCalled();
   });
 });

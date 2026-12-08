@@ -65,11 +65,13 @@ function ensurePlayer(): void {
   if (
     controller &&
     (controller.isClosed() ||
+      controller.isTerminated() ||
       props.tile.phase === "error" ||
       controller.diagnostics().streamId !== (props.tile.activeStreamId ?? device.id))
   ) {
-    // The core may have closed every tile (engine restart / session revoke): drop the
-    // dead controller so this tile can open a fresh session with a new capability.
+    // The core may have closed every tile (engine restart / session revoke), or the tile
+    // reached a terminal error (its session is already closed): drop the dead controller so
+    // this tile can open a fresh session with a new capability on retry/recovery.
     teardown();
   }
   if (controller && controllerVideo !== videoEl.value) {
@@ -82,7 +84,12 @@ function ensurePlayer(): void {
   if (props.tile.phase !== "ready") return block(`phase_${props.tile.phase}_controller_${Boolean(controller)}`);
   const activeStream = props.tile.activeStreamId ?? device.id;
   const existing = store.getController(props.index);
-  if (existing && !existing.isClosed() && existing.diagnostics().streamId === activeStream) {
+  if (
+    existing &&
+    !existing.isClosed() &&
+    !existing.isTerminated() &&
+    existing.diagnostics().streamId === activeStream
+  ) {
     // Single owner: the store's live controller for this tile is reused. If its element was
     // replaced, re-attach the session to the current element instead of creating a new one.
     if (videoEl.value && existing.videoElement() !== videoEl.value) {
@@ -92,7 +99,7 @@ function ensurePlayer(): void {
     controllerVideo = videoEl.value;
     return;
   }
-  if (existing && existing.isClosed()) {
+  if (existing && (existing.isClosed() || existing.isTerminated())) {
     store.detachController(props.index, existing);
   }
   if (controller) return block(`phase_${props.tile.phase}_controller_${Boolean(controller)}`);
@@ -132,6 +139,9 @@ watch(
     if (enabled) ensurePlayer();
   },
 );
+// Explicit store-driven recovery pass (bootstrap / post-reload / engine-origin change).
+// This is the deterministic open path: it does not depend on any other reactive change.
+watch(() => store.state.playbackEpoch, ensurePlayer);
 watch(() => props.tile.phase, ensurePlayer);
 watch(() => props.tile.activeStreamId, ensurePlayer);
 // The DOM element can be replaced by a layout re-render; a controller bound to a detached
