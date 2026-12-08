@@ -425,35 +425,52 @@ mapping, so nobody could see why Xiaomi refused. The desktop layer now forwards 
 | renderer | generic "cloud rejected" | styled state with the code, retry and sign-out |
 
 The sanitizer strips control characters (a hostile server message cannot forge a log line),
-trims, bounds to 200 characters, and **redacts the session's secret values**.
+trims, bounds to 200 characters, and **redacts the secrets the failing request actually used**.
 
-#### 8.1.1 Secret redaction (C16d repair R3)
+#### 8.1.1 Secret redaction (C16d repair R3, corrected in repair R2-01)
 
 An earlier version of this section claimed no token or `ssecurity` could appear because "the
 server cannot echo them (they are not in the body it answers)". **That premise was false:**
 `ssecurity` is a form field of the signed request itself, so a server — or anything that
 rewrote the response — can echo it back. The guarantee is now enforced instead of argued:
 
-- `MiCloudClient::secret_values()` collects the values of the session actually in use:
-  account id, `passToken`, `serviceToken`, `ssecurity`, and the `data` JSON of the request in
-  flight (`inflight_data_json`, held only for the duration of the attempt);
+- **Session half.** `MiCloudClient::secret_values()` collects account id, `passToken`,
+  `serviceToken` and `ssecurity`.
+- **Request half, passed by value.** The `data` JSON is a request field too, so a caller that
+  still holds it hands it to `redact_cloud_error(error, data_json)`. `device_list`, RPC and
+  MIoT all do this at their `validate_envelope` boundary.
 - `SecretValues::redact` replaces each occurrence with `[redacted]`, longest value first (so a
   shorter secret that is a prefix of a longer one cannot leave the longer value's tail);
 - values shorter than `MIN_REDACTABLE_SECRET_LEN` (6) are ignored, so ordinary words are not
   mangled;
 - redaction runs **before** the length bound, so a truncated message cannot leave a secret
-  prefix behind;
-- the client applies it at the `validate_envelope` boundary
-  (`MiCloudClient::redact_cloud_error`) for `device_list`, RPC and MIoT calls, so the scrubbed
-  message is the one that reaches the IPC detail, `Display`, and the diagnostics log.
+  prefix behind.
 
-Proof: `crates/micloud/tests/c16d_refusal_mapping.rs::a_server_echoed_secret_is_redacted_from_the_refusal_message`
-(mock echoes the real `ssecurity`/`serviceToken` values in its refusal; the test fails without
-the redaction call) and `apps/desktop/src-tauri/src/services/account.rs::an_echoed_secret_never_reaches_the_ipc_detail_or_the_log_line`.
+**Correction — the round-1 claim was unreachable and is now honoured.** Round 1 kept the
+in-flight payload in an `inflight_data_json` field on the client. `signed_call` cleared that
+slot *before* returning, while every redaction site ran *after* return, so the payload half was
+dead code: deleting the whole mechanism left the crate green. It was also the wrong shape —
+`MiCloudClient` is an `Arc` shared across concurrent requests, so a shared slot consulted
+later would be racy. The mechanism is therefore **per request**: the caller's own `data` JSON
+is passed by value, never stored. Proof:
+`crates/micloud/tests/c16d_refusal_mapping.rs::the_request_payload_of_this_call_is_redacted_from_its_own_error`
+(the mock refuses while echoing the `data` field it received; the test fails with the raw
+`getHuamiDevices`/`support_smart_home` payload when the redaction is removed, and
+`concurrent_requests_do_not_share_a_redaction_slot` covers the shared-client case).
 
-**What is still not guaranteed:** a secret this crate never knows about (e.g. one the server
-invents) cannot be redacted by value. The message is therefore also treated as untrusted
-text — shown to the local user only, never parsed, never interpreted.
+**What *is* enforced, precisely:**
+
+| Value | Redacted | Why |
+|---|---|---|
+| `passToken`, `serviceToken`, `ssecurity`, account id | yes | in every signed request |
+| that request's `data` JSON | yes, per call | a form field of that request |
+| URL, nonce, `signature`, `rc4_hash__` | no | derived from the request, not a stored secret; the nonce is per-request and the signature is not reusable |
+| a secret this crate never knows about | **no** | cannot be redacted by value |
+
+Because of that last row the message is still treated as untrusted text: shown to the local
+user only, never parsed, never interpreted. Session-secret proof:
+`a_server_echoed_secret_is_redacted_from_the_refusal_message` and
+`apps/desktop/src-tauri/src/services/account.rs::an_echoed_secret_never_reaches_the_ipc_detail_or_the_log_line`.
 
 ### 8.2 There is no recorded meaning for a device-list business code
 

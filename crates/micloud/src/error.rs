@@ -250,17 +250,29 @@ pub const MAX_CLOUD_MESSAGE_CHARS: usize = 200;
 /// # Safety
 ///
 /// * `code` is a number.
-/// * `message` is bounded, stripped of control characters and has every **known secret
-///   value** of the call replaced by [`REDACTED`] (see [`SecretValues`]).
+/// * `message` is bounded, stripped of control characters and has every **value passed to the
+///   sanitiser** replaced by [`REDACTED`] (see [`SecretValues`]).
 ///
 /// The earlier version of this note claimed the cloud "cannot echo" `ssecurity`/cookies
 /// because they are "not in the request body it answers". That was wrong: `ssecurity` **is**
 /// a form field of the signed request, so a server (or a middlebox) *can* echo it back. The
-/// guarantee is therefore no longer argued from server behaviour — it is enforced: callers
-/// pass the values they used ([`SecretValues`]) and any occurrence is redacted before the
-/// message is bounded. What is *not* guaranteed is redaction of a secret this crate never
-/// knows about; that is why the message is also only ever shown to the local user and never
-/// treated as content.
+/// guarantee is therefore no longer argued from server behaviour — it is enforced: the caller
+/// passes the values the failing call used and any occurrence is redacted before the message
+/// is bounded.
+///
+/// What that means concretely is worth stating, because "redacted" is only as strong as the
+/// set:
+///
+/// * the four session secrets (`passToken`, `serviceToken`, `ssecurity`, account id) and the
+///   failing request's own `data` JSON **are** redacted;
+/// * a secret this crate never knows about — one the server invents, or a request-derived
+///   value such as the `signature`/`nonce` — is **not**. That is why the message is only ever
+///   shown to the local user and never treated as content.
+///
+/// The `data` JSON is supplied per call by the caller that sent it, never stored on the shared
+/// client: `MiCloudClient` is an `Arc` shared across concurrent requests, so a mutable slot
+/// would be racy (C16d repair R2-01; the round-1 slot was additionally cleared before the
+/// error path ran, so its promise was unreachable rather than merely racy).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CloudRejection {
     /// Xiaomi business code (`res["code"]`, or `res["result"]["code"]` for a device error).
@@ -312,6 +324,20 @@ impl SecretValues {
     /// Whether no secret values were supplied (the redaction is then a no-op).
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    /// Merges another set into this one, keeping the longest-first, deduplicated invariant.
+    ///
+    /// Used to combine the session's secrets with the per-request ones (C16d repair R2-01):
+    /// the resulting set must still be ordered so a shorter value cannot redact part of a
+    /// longer one and leave its tail behind.
+    pub fn extend(&mut self, other: Self) {
+        self.values.extend(other.values);
+        self.values
+            .retain(|value| value.chars().count() >= MIN_REDACTABLE_SECRET_LEN);
+        self.values
+            .sort_by_key(|value| std::cmp::Reverse(value.len()));
+        self.values.dedup();
     }
 
     /// Replaces every occurrence of each known secret with [`REDACTED`].

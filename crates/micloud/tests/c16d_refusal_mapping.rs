@@ -69,6 +69,84 @@ async fn a_refusal_without_a_message_reports_the_code_and_an_empty_text() {
     assert_eq!(rejection.message, "", "no server text stays empty");
 }
 
+/// C16d repair R2-01: the **per-request** `data` payload is redacted from *that* call's error.
+///
+/// The round-1 mechanism kept the in-flight payload in a `MiCloudClient` field and cleared it
+/// before returning, so every redaction site ran with an empty slot: the claim was unreachable
+/// and deleting the whole mechanism left the crate green (the reviewer proved it three ways).
+///
+/// This test is the one that fails if the mechanism is removed. The mock refuses the device
+/// list while echoing the request body **it actually received**, so the payload can only be
+/// redacted if the redactor is handed this call's own `data` JSON. Asserting on the absence of
+/// a key that the client itself sent (`getHuamiDevices`) is what makes it unfakeable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_request_payload_of_this_call_is_redacted_from_its_own_error() {
+    let mock = MockCloud::start(MockConfig {
+        device_list_rejection_echoing_request: Some(70016),
+        ..MockConfig::default()
+    })
+    .await;
+    let client = support::test_client(&mock, Region::Cn, Duration::from_secs(2));
+
+    let error = client.device_list().await.expect_err("refused");
+    let rejection = error.rejection().expect("a refusal keeps its code");
+    let message = &rejection.message;
+
+    // The server echoed the decoded payload it received (the wire `data` field is RC4, so the
+    // echo is the only place the plaintext appears). If this fails, the test lost its teeth.
+    assert!(
+        message.contains("refused: request data was"),
+        "the mock must echo the request payload, got {message:?}"
+    );
+
+    // …and it must not survive into the user-visible message. This is the assertion that fails
+    // when the per-request redaction is removed: the raw body comes straight back.
+    assert!(
+        !message.contains("getHuamiDevices"),
+        "this call's payload must be redacted, got {message:?}"
+    );
+    assert!(
+        !message.contains("support_smart_home"),
+        "this call's payload must be redacted, got {message:?}"
+    );
+    assert!(
+        message.contains(REDACTED),
+        "the redaction must be visible, got {message:?}"
+    );
+    // The business code still survives — redaction must not cost the diagnosis.
+    assert_eq!(rejection.code, 70016);
+}
+
+/// C16d repair R2-01: redaction is **per request**, so two concurrent calls whose payloads
+/// differ cannot scrub each other's values or share one slot.
+///
+/// The round-1 field would have been racy here; the per-call value cannot be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_requests_do_not_share_a_redaction_slot() {
+    let mock = MockCloud::start(MockConfig {
+        device_list_rejection_echoing_request: Some(70016),
+        ..MockConfig::default()
+    })
+    .await;
+
+    // Two clients with different accounts would be the realistic case; here the same client is
+    // shared (it is `Arc`-wrapped in production) and the calls run concurrently.
+    let client = support::test_client(&mock, Region::Cn, Duration::from_secs(2));
+    let first = client.device_list();
+    let second = client.device_list();
+    let (first, second) = tokio::join!(first, second);
+
+    for (name, result) in [("first", first), ("second", second)] {
+        let error = result.expect_err("both refused");
+        let message = &error.rejection().expect("code").message;
+        assert!(
+            !message.contains("getHuamiDevices"),
+            "the {name} call's payload must be redacted, got {message:?}"
+        );
+        assert!(message.contains(REDACTED), "{name}: {message:?}");
+    }
+}
+
 /// C16d R3: a server message that echoes a real session secret is redacted before it can
 /// reach the IPC detail or the diagnostics log.
 ///
