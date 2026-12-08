@@ -365,13 +365,42 @@ impl HttpClient {
     /// server's proof of key possession before returning any data.
     pub async fn get(&self, path: &str) -> Result<HttpResponse, HttpClientError> {
         validate_request_path(path)?;
-        match timeout(self.timeouts.total, self.exchange(path)).await {
+        match timeout(self.timeouts.total, self.exchange("GET", path)).await {
             Ok(result) => result,
             Err(_) => Err(HttpClientError::Timeout),
         }
     }
 
-    async fn exchange(&self, path: &str) -> Result<HttpResponse, HttpClientError> {
+    /// Performs one bodiless `POST` request (the engine's `POST /api/xiaomi/playback`).
+    ///
+    /// Same invariants as [`HttpClient::get`]: signed/hand-written headers, no redirects,
+    /// bounded head/body, server-proof verification for session clients. There is no body
+    /// and no `Content-Type`, so no renderer-supplied JSON can reach the engine through it.
+    pub async fn post(&self, path: &str) -> Result<HttpResponse, HttpClientError> {
+        validate_request_path(path)?;
+        match timeout(self.timeouts.total, self.exchange("POST", path)).await {
+            Ok(result) => result,
+            Err(_) => Err(HttpClientError::Timeout),
+        }
+    }
+
+    /// Opens one **streaming** media response (`/api/stream.mp4`, `/api/frame.mp4`).
+    ///
+    /// Additive to [`HttpClient::get`]: the body is not read here and has no 256 KiB
+    /// limit; callers pull bounded chunks with
+    /// [`crate::stream::MediaStream::read_chunk`] and drop the stream to cancel the
+    /// engine consumer. Only the connect, request-write and response-head phases are
+    /// bounded by [`HttpTimeouts::connect`]; the stream itself is read under a timeout
+    /// chosen by the caller.
+    ///
+    /// The capability token (when the client presents one) is written only into the
+    /// `Authorization` header by [`HttpClient::authorization`]; it never appears in the
+    /// request line or in a returned error.
+    pub async fn open_stream(
+        &self,
+        path: &str,
+    ) -> Result<crate::stream::MediaStream, HttpClientError> {
+        crate::stream::validate_media_path(path)?;
         let nonce =
             hashing::hex_encode(&random_bytes(NONCE_BYTES).map_err(|_| HttpClientError::Random)?);
         let timestamp = SystemTime::now()
@@ -379,9 +408,51 @@ impl HttpClient {
             .map(|elapsed| elapsed.as_secs().to_string())
             .map_err(|_| HttpClientError::Clock)?;
         let authorization = self.authorization()?;
-        let signed = self.signature_headers(path, &timestamp, &nonce)?;
+        let signed = self.signature_headers("GET", path, &timestamp, &nonce)?;
+        let host = self.endpoint.authority();
+
+        let mut stream = match timeout(
+            self.timeouts.connect,
+            TcpStream::connect(self.endpoint.socket_addr()),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => return Err(HttpClientError::Connect(error.kind())),
+            Err(_) => return Err(HttpClientError::Timeout),
+        };
+        crate::stream::write_stream_request(
+            &mut stream,
+            &host,
+            path,
+            authorization.as_str(),
+            signed.as_str(),
+        )
+        .await?;
+        let head = crate::stream::read_stream_head(&mut stream).await?;
+        if matches!(self.credential, Credential::Session(_)) {
+            verify_server_proof(&self.credential, &head.headers, head.status, &nonce)?;
+        }
+        Ok(crate::stream::MediaStream::new(
+            stream,
+            head.status,
+            head.content_type,
+            head.framing,
+            head.leftover,
+        ))
+    }
+
+    async fn exchange(&self, method: &str, path: &str) -> Result<HttpResponse, HttpClientError> {
+        let nonce =
+            hashing::hex_encode(&random_bytes(NONCE_BYTES).map_err(|_| HttpClientError::Random)?);
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs().to_string())
+            .map_err(|_| HttpClientError::Clock)?;
+        let authorization = self.authorization()?;
+        let signed = self.signature_headers(method, path, &timestamp, &nonce)?;
         let request = Zeroizing::new(format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth}{signed}Accept: application/json\r\nConnection: close\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{auth}{signed}Accept: application/json\r\nConnection: close\r\n\r\n",
             host = self.endpoint.authority(),
             auth = authorization.as_str(),
             signed = signed.as_str(),
@@ -516,6 +587,7 @@ impl HttpClient {
 
     fn signature_headers(
         &self,
+        method: &str,
         path: &str,
         timestamp: &str,
         nonce: &str,
@@ -528,7 +600,7 @@ impl HttpClient {
             key,
             CONTROL_REQUEST_DOMAIN,
             &[
-                b"GET",
+                method.as_bytes(),
                 path.as_bytes(),
                 timestamp.as_bytes(),
                 nonce.as_bytes(),
@@ -785,7 +857,7 @@ mod tests {
         assert_eq!(client.authorization().expect("auth").as_str(), "");
         assert!(
             client
-                .signature_headers("/control/health", "1700000000", "0011223344556677")
+                .signature_headers("GET", "/control/health", "1700000000", "0011223344556677")
                 .expect("headers")
                 .contains("X-CamDeck-Signature:")
         );

@@ -160,6 +160,13 @@ const store = useAppStore();
           </button>
         </div>
         <p class="card__hint">{{ store.t('settings.dirHint') }}</p>
+        <div class="dir-row">
+          <div class="dir-row__text">
+            <strong>{{ store.t('settings.retention') }}</strong>
+            <span data-testid="retention-off">{{ store.t('settings.retentionHint') }}</span>
+          </div>
+        </div>
+        <p class="card__hint" data-testid="recording-budget">{{ store.t('settings.recordingBudget') }}</p>
       </section>
 
       <section class="card card--privacy">

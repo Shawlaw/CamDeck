@@ -38,12 +38,20 @@ const blockers = (globalThis as unknown as { __CAMDECK_E2E_BLOCKERS__?: { calls:
 
 let controllerVideo: HTMLVideoElement | null = null;
 
-function teardown(): void {
+function teardownPlayer(): void {
   if (!controller) return;
   store.detachController(props.index, controller);
   void controller.close();
   controller = null;
   controllerVideo = null;
+}
+
+function teardown(): void {
+  teardownPlayer();
+  // C09B-R04: a tile can record without a (live) player session, so release the core's
+  // tile-addressed session/recording on unmount, not only when a controller exists. This
+  // is deliberately separate from `teardownPlayer`, which also runs on playback retries.
+  void store.releaseTile(props.index);
 }
 
 /**
@@ -59,7 +67,7 @@ function ensurePlayer(): void {
   if (!store.state.playbackEnabled) return block("playback_disabled");
   const device = props.device;
   if (!device) {
-    teardown();
+    teardownPlayer();
     return block("no_device");
   }
   if (
@@ -72,7 +80,7 @@ function ensurePlayer(): void {
     // The core may have closed every tile (engine restart / session revoke), or the tile
     // reached a terminal error (its session is already closed): drop the dead controller so
     // this tile can open a fresh session with a new capability on retry/recovery.
-    teardown();
+    teardownPlayer();
   }
   if (controller && controllerVideo !== videoEl.value) {
     // Same session, new DOM element: re-attach instead of tearing down (C08-R10).
@@ -163,13 +171,26 @@ onMounted(ensurePlayer);
 onBeforeUnmount(teardown);
 
 function runCapability(action: TileAction): void {
+  // Snapshot/recording/SD are core commands that do not depend on a renderer playback
+  // session (the core owns the engine consumer), so they stay available even when the
+  // synthetic preview cannot play video.
+  if (action.key === "snapshot") {
+    void store.takeSnapshot(props.index);
+    return;
+  }
+  if (action.key === "recording") {
+    void store.toggleRecording(props.index);
+    return;
+  }
+  if (action.key === "sd") {
+    void store.openSd(props.index);
+    return;
+  }
   if (!store.state.playbackEnabled) {
     store.deferredFeature(action.featureKey);
     return;
   }
-  if (action.key === "snapshot") {
-    void store.takeSnapshot(props.index);
-  } else if (action.key === "ptz") {
+  if (action.key === "ptz") {
     void store.ptzMove(props.index, 0, 0, 0.1);
   } else if (action.key === "dual") {
     // Toggle the selected sensor: request the *other* lens so the second stream opens.
@@ -263,7 +284,7 @@ function remove(): void {
 <template>
   <article
     class="tile"
-    :class="[`tile--${tile.phase}`, { 'tile--empty': !device, 'tile--busy': busy, 'tile--playing': tile.playing }]"
+    :class="[`tile--${tile.phase}`, { 'tile--empty': !device, 'tile--busy': busy, 'tile--playing': tile.playing, 'tile--recording': tile.recording }]"
     :data-testid="`tile-${index}`"
     tabindex="0"
     role="group"
@@ -297,6 +318,14 @@ function remove(): void {
       >{{ tile.transport.toUpperCase() }}</span>
       <span v-if="device" class="state-chip" :class="`state-chip--${tile.phase}`" :data-testid="`tile-phase-${index}`">
         {{ phaseLabel }}
+      </span>
+      <span
+        v-if="tile.recording"
+        class="chip chip--rec"
+        :data-testid="`tile-recording-badge-${index}`"
+        :title="`${store.t('grid.tile.recordingA11y')} · ${(tile.recordingBytes / 1024).toFixed(0)} KiB`"
+      >
+        <span class="rec-dot" aria-hidden="true" />{{ store.t('grid.tile.recordingBadge') }}
       </span>
     </header>
 

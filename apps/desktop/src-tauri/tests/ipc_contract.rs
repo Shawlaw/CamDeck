@@ -8,19 +8,25 @@
 //! Run with `UPDATE_IPC_FIXTURES=1 cargo test --test ipc_contract` after an intentional
 //! wire change, then commit the fixture and update the TS schema in the same commit.
 
+// The fixture is one large `json!` literal; the default macro recursion limit is too low
+// once the C09b recording/SD types are included.
+#![recursion_limit = "256"]
+
 use std::fs;
 use std::path::PathBuf;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use camdeck_desktop::buildinfo;
 use camdeck_desktop::ipc::types::{
-    Account, AccountQrPoll, AccountQrStart, AccountSessionStatus, AppOrigin, AuthState,
+    Account, AccountQrPoll, AccountQrStart, AccountSessionStatus, AppOrigin, AuthState, COMMANDS,
     CameraState, Capabilities, CapabilityGrant, CapabilityScope, DataSource, Device, DeviceList,
     DualLensSwitched, EngineReason, EngineState, EngineStatus, GridSize, IpcError, Layout, Locale,
     OriginAllocation, PickKind, PickedDir, PlaybackTransport, PlayerAudioState, PlayerStatsDto,
-    PtzMoved, QrFailureReason, QrLoginState, Region, Settings, ShutdownState, SnapshotTaken,
-    StatsAccepted, StreamClosed, StreamOpened, StreamReconnect, Theme, WindowState, COMMANDS,
+    PtzMoved, QrFailureReason, QrLoginState, RecordingActive, RecordingResult, RecordingStarted,
+    RecordingStatus, RecordingStopReason, Region, SdLive, SdPlayback, SdSegment, SdTimeline,
+    Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed, StreamOpened,
+    StreamReconnect, Theme, WindowState,
 };
 
 fn fixture_path() -> PathBuf {
@@ -167,6 +173,75 @@ fn build_fixture() -> Value {
                 bytes: 24_576,
                 taken_at_ms: 1_765_000_000_000,
             },
+            "recordingStarted": RecordingStarted {
+                stream_id: "demo-cam-01".to_string(),
+                tile: 0,
+                started_at_ms: 1_765_000_000_000,
+                max_concurrent: 2,
+            },
+            "recordingActive": RecordingActive {
+                stream_id: "demo-cam-01".to_string(),
+                tile: 0,
+                started_at_ms: 1_765_000_000_000,
+                bytes: 131_072,
+            },
+            "recordingResult": RecordingResult {
+                stream_id: "demo-cam-01".to_string(),
+                tile: 0,
+                path: "C:\\\\CamDeckDemo\\\\recordings\\\\camdeck-demo-cam-01.mp4".to_string(),
+                bytes: 262_144,
+                duration_ms: 5_000,
+                complete: true,
+                reason: RecordingStopReason::CleanStop,
+            },
+            "recordingStatus": RecordingStatus {
+                max_concurrent: 2,
+                active: vec![RecordingActive {
+                    stream_id: "demo-cam-01".to_string(),
+                    tile: 0,
+                    started_at_ms: 1_765_000_000_000,
+                    bytes: 131_072,
+                }],
+                last: Some(RecordingResult {
+                    stream_id: "demo-cam-01".to_string(),
+                    tile: 0,
+                    path: "C:\\\\CamDeckDemo\\\\recordings\\\\camdeck-demo-cam-01.mp4".to_string(),
+                    bytes: 262_144,
+                    duration_ms: 5_000,
+                    complete: false,
+                    reason: RecordingStopReason::EngineCrash,
+                }),
+            },
+            "sdTimeline": SdTimeline {
+                stream_id: "demo-cam-01".to_string(),
+                days: vec!["2023-11-14".to_string()],
+                segments: vec![
+                    SdSegment {
+                        start_ms: 1_700_000_000_000,
+                        end_ms: 1_700_000_060_000,
+                        duration_ms: 60_000,
+                        kind: 1,
+                    },
+                    SdSegment {
+                        start_ms: 1_700_000_120_000,
+                        end_ms: 1_700_000_180_000,
+                        duration_ms: 60_000,
+                        kind: 1,
+                    },
+                ],
+            },
+            "sdPlayback": SdPlayback {
+                stream_id: "demo-cam-01".to_string(),
+                timestamp_ms: 1_700_000_005_000,
+                speed: 4,
+                file_start_ms: 1_700_000_000_000,
+                offset_ms: 1_200,
+                accepted: true,
+            },
+            "sdLive": SdLive {
+                stream_id: "demo-cam-01".to_string(),
+                accepted: true,
+            },
             "ptzMoved": PtzMoved { stream_id: "demo-cam-01".to_string(), accepted: true },
             "dualLensSwitched": DualLensSwitched {
                 stream_id: "demo-cam-01".to_string(),
@@ -308,7 +383,7 @@ fn ipc_fixture_matches_the_committed_contract() {
 
 #[test]
 fn command_surface_is_explicit() {
-    assert_eq!(COMMANDS.len(), 28);
+    assert_eq!(COMMANDS.len(), 34);
     assert!(COMMANDS.contains(&"app_origin"));
     assert!(COMMANDS.contains(&"about_info"));
     // C16 recorded inventory extension: QR login lives on the same control API.
@@ -316,6 +391,12 @@ fn command_surface_is_explicit() {
         "account_qr_start",
         "account_qr_poll",
         "account_session_status",
+        "recording_start",
+        "recording_stop",
+        "recording_status",
+        "sd_timeline",
+        "sd_seek",
+        "sd_live",
     ] {
         assert!(
             COMMANDS.contains(&command),

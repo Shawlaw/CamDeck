@@ -14,14 +14,15 @@
 //! `AppHandle`; tests use a fake.
 
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::ipc::types::{
-    expect_closed_object, expect_no_args, optional_bool, required_str, required_typed, AboutInfo,
-    Account, AppOrigin, CapabilityGrant, CapabilityScope, Device, DeviceList, DualLensSwitched,
-    EngineStatus, EventsPoll, Layout, PickKind, PickedDir, PlaybackTransport, PlayerStatsDto,
-    PtzMoved, Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed, StreamOpened,
-    StreamReconnect, WindowState,
+    AboutInfo, Account, AppOrigin, CapabilityGrant, CapabilityScope, Device, DeviceList,
+    DualLensSwitched, EngineStatus, EventsPoll, Layout, PickKind, PickedDir, PlaybackTransport,
+    PlayerStatsDto, PtzMoved, RecordingResult, RecordingStarted, RecordingStatus, SdLive,
+    SdPlayback, SdTimeline, Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed,
+    StreamOpened, StreamReconnect, WindowState, expect_closed_object, expect_no_args,
+    optional_bool, required_str, required_typed,
 };
 pub use crate::ipc::types::{IpcError, IpcResult};
 use crate::state::AppState;
@@ -243,6 +244,56 @@ pub mod core {
         state.snapshot_take(required_str(map, "streamId")?)
     }
 
+    /// Starts a local recording; payload: `{ streamId: string, tile: u32 }` (C09b).
+    ///
+    /// The recording directory is the current settings value and must have been returned by
+    /// the native picker (or restored from an earlier picked value); the renderer cannot
+    /// pass a path. The core enforces a declared two-recording consumer budget and binds
+    /// the recording to a grid tile so tile teardown finalizes it even without a live
+    /// player session (C09B-R04).
+    pub fn recording_start(state: &AppState, payload: &Value) -> IpcResult<RecordingStarted> {
+        let map = expect_closed_object(payload, &["streamId", "tile"])?;
+        let tile = required_u32(map, "tile")?;
+        if tile >= 16 {
+            return Err(IpcError::invalid("tile", "out_of_range"));
+        }
+        state.recording_start(required_str(map, "streamId")?, tile)
+    }
+
+    /// Stops a local recording; payload: `{ streamId: string }` (C09b).
+    pub fn recording_stop(state: &AppState, payload: &Value) -> IpcResult<RecordingResult> {
+        let map = expect_closed_object(payload, &["streamId"])?;
+        state.recording_stop(required_str(map, "streamId")?)
+    }
+
+    /// Recording budget and ledger snapshot; no arguments (C09b).
+    pub fn recording_status(state: &AppState, payload: &Value) -> IpcResult<RecordingStatus> {
+        expect_no_args(payload)?;
+        state.recording_status()
+    }
+
+    /// SD timeline for one stream; payload: `{ streamId: string }` (C09b).
+    pub fn sd_timeline(state: &AppState, payload: &Value) -> IpcResult<SdTimeline> {
+        let map = expect_closed_object(payload, &["streamId"])?;
+        state.sd_timeline(required_str(map, "streamId")?)
+    }
+
+    /// Seeks SD playback; payload: `{ streamId, timestampMs, speed }` (C09b).
+    pub fn sd_seek(state: &AppState, payload: &Value) -> IpcResult<SdPlayback> {
+        let map = expect_closed_object(payload, &["streamId", "timestampMs", "speed"])?;
+        let stream_id = required_str(map, "streamId")?;
+        let timestamp_ms = required_u64(map, "timestampMs")?;
+        let speed = required_u32(map, "speed")?;
+        let speed = u8::try_from(speed).map_err(|_| IpcError::invalid("speed", "out_of_range"))?;
+        state.sd_seek(stream_id, timestamp_ms, speed)
+    }
+
+    /// Returns SD playback to live; payload: `{ streamId: string }` (C09b).
+    pub fn sd_live(state: &AppState, payload: &Value) -> IpcResult<SdLive> {
+        let map = expect_closed_object(payload, &["streamId"])?;
+        state.sd_live(required_str(map, "streamId")?)
+    }
+
     /// PTZ move; payload: `{ streamId: string, pan: f64, tilt: f64, zoom: f64 }`.
     pub fn ptz_move(state: &AppState, payload: &Value) -> IpcResult<PtzMoved> {
         let map = expect_closed_object(payload, &["streamId", "pan", "tilt", "zoom"])?;
@@ -362,6 +413,14 @@ pub fn dispatch(
         "stream_close" => serialized(core::stream_close(state, payload)),
         "stream_reconnect" => serialized(core::stream_reconnect(state, payload)),
         "snapshot_take" => serialized(core::snapshot_take(state, payload)),
+        // C09b recording extension (same control API, same envelope).
+        "recording_start" => serialized(core::recording_start(state, payload)),
+        "recording_stop" => serialized(core::recording_stop(state, payload)),
+        "recording_status" => serialized(core::recording_status(state, payload)),
+        // C09b SD playback extension (same control API, same envelope).
+        "sd_timeline" => serialized(core::sd_timeline(state, payload)),
+        "sd_seek" => serialized(core::sd_seek(state, payload)),
+        "sd_live" => serialized(core::sd_live(state, payload)),
         "ptz_move" => serialized(core::ptz_move(state, payload)),
         "dual_lens_switch" => serialized(core::dual_lens_switch(state, payload)),
         "events_poll" => serialized(core::events_poll(state, payload)),

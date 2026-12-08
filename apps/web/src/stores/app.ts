@@ -40,6 +40,8 @@ import {
   type PlaybackTransport,
   type PollEvent,
   type QrFailureReason,
+  type RecordingStatus,
+  type SdSegment,
   type Settings,
 } from "../ipc/types";
 import { deferred16GridEnabled } from "../config/features";
@@ -84,6 +86,10 @@ export interface TileState {
   activeStreamId: string | null;
   /** Selected dual-lens index (0 = main). */
   lens: number;
+  /** C09b: this tile owns an active local recording (recording indicator). */
+  recording: boolean;
+  /** C09b: bytes written by the active recording (progress display). */
+  recordingBytes: number;
 }
 
 export type ToastKind = "info" | "success" | "warning" | "error";
@@ -146,6 +152,26 @@ export interface DeviceFailure {
   message: string | null;
 }
 
+/** C09b: one active recording joined to its grid tile. */
+export interface RecordingUiState {
+  streamId: string;
+  tile: number;
+  startedAtMs: number;
+  bytes: number;
+}
+
+/** C09b: SD timeline drawer state. */
+export interface SdUiState {
+  open: boolean;
+  streamId: string | null;
+  phase: "closed" | "loading" | "ready" | "error";
+  segments: SdSegment[];
+  days: string[];
+  speed: number;
+  positionMs: number | null;
+  errorCode: string | null;
+}
+
 export interface AppStoreState {
   bootPhase: "loading" | "ready";
   view: View;
@@ -180,6 +206,10 @@ export interface AppStoreState {
   playbackEnabled: boolean;
   /** C16: QR login state (idle unless the user must sign in). */
   login: LoginState;
+  /** C09b: active local recordings (bounded to the core's declared budget). */
+  recordings: RecordingUiState[];
+  /** C09b: SD timeline drawer. */
+  sd: SdUiState;
   /**
    * Monotonic counter bumped whenever the store wants every tile to (re)attach its player.
    * `CameraTile` watches it, so a recovery path can explicitly re-run the open sequence even
@@ -218,6 +248,8 @@ export interface StoreOptions {
   enginePollMs?: number;
   /** Toast auto-dismiss delay (ms); 0 disables auto-dismiss (tests). */
   toastMs?: number;
+  /** Recording ledger poll interval (ms); 0 disables polling (tests). */
+  recordingPollMs?: number;
 }
 
 export function gridForCount(count: number, allowDeferred16 = deferred16GridEnabled()): GridSize {
@@ -251,6 +283,8 @@ function emptyTile(slot: number, muted: boolean): TileState {
     fallbackCount: 0,
     activeStreamId: null,
     lens: 0,
+    recording: false,
+    recordingBytes: 0,
   };
 }
 
@@ -294,6 +328,22 @@ export interface AppStore {
   detachController: (slot: number, controller: TileController) => void;
   setTilePlayback: (slot: number, patch: TilePlaybackPatch) => void;
   takeSnapshot: (slot: number) => Promise<void>;
+  /** C09b: start/stop a local recording for one tile. */
+  toggleRecording: (slot: number) => Promise<void>;
+  /** C09b: release a tile's core session/recording (used by tile teardown). */
+  releaseTile: (slot: number) => Promise<void>;
+  /** C09b: refresh the recording ledger/budget from the core. */
+  refreshRecordings: () => Promise<void>;
+  /** C09b: open the SD timeline drawer for one tile. */
+  openSd: (slot: number) => Promise<void>;
+  /** C09b: close the SD drawer (no playback change). */
+  closeSd: () => void;
+  /** C09b: change the SD playback speed and seek to the current position. */
+  setSdSpeed: (speed: number) => Promise<void>;
+  /** C09b: seek the SD timeline to a recorded position. */
+  sdSeek: (timestampMs: number) => Promise<void>;
+  /** C09b: leave SD playback and return to live. */
+  sdLive: () => Promise<void>;
   ptzMove: (slot: number, pan: number, tilt: number, zoom: number) => Promise<void>;
   dualLensSwitch: (slot: number, lens: number) => Promise<void>;
   /** C16: true when the live build has no usable account session and the login panel must show. */
@@ -330,6 +380,7 @@ export function createAppStore(options: StoreOptions): AppStore {
   const tileDelayMs = options.tileDelayMs ?? 500;
   const enginePollMs = options.enginePollMs ?? 5000;
   const toastMs = options.toastMs ?? 4500;
+  const recordingPollMs = options.recordingPollMs ?? 1000;
 
   const state = reactive<AppStoreState>({
     bootPhase: "loading",
@@ -368,6 +419,17 @@ export function createAppStore(options: StoreOptions): AppStore {
       detail: null,
       errorCode: null,
     },
+    recordings: [],
+    sd: {
+      open: false,
+      streamId: null,
+      phase: "closed",
+      segments: [],
+      days: [],
+      speed: 1,
+      positionMs: null,
+      errorCode: null,
+    },
   });
 
   const tileTimers = new Map<number, ReturnType<typeof setTimeout>>();
@@ -377,6 +439,7 @@ export function createAppStore(options: StoreOptions): AppStore {
   let eventCursorLoaded = false;
   const toastTimers = new Map<number, ReturnType<typeof setTimeout>>();
   let enginePoll: ReturnType<typeof setInterval> | null = null;
+  let recordingPoll: ReturnType<typeof setInterval> | null = null;
   let loginPoll: ReturnType<typeof setInterval> | null = null;
   let loginBusy = false;
   let toastSeq = 1;
@@ -1247,6 +1310,117 @@ export function createAppStore(options: StoreOptions): AppStore {
     resetLogin();
   }
 
+  // ------------------------------------------------- C09b recording / SD playback state
+
+  /** Engine stream a tile currently plays (lens-suffixed after a dual-lens switch). */
+  function streamIdForTile(tile: TileState): string | null {
+    return tile.activeStreamId ?? tile.deviceId;
+  }
+
+  function clearRecordingIndicators(): void {
+    for (const tile of state.tiles) {
+      tile.recording = false;
+      tile.recordingBytes = 0;
+    }
+  }
+
+  function stopRecordingPoll(): void {
+    if (recordingPoll) clearInterval(recordingPoll);
+    recordingPoll = null;
+  }
+
+  function applyRecordingStatus(status: RecordingStatus): void {
+    const previous = new Set(state.recordings.map((recording) => recording.streamId));
+    state.recordings = status.active.map((active) => ({
+      streamId: active.streamId,
+      tile: active.tile,
+      startedAtMs: active.startedAtMs,
+      bytes: active.bytes,
+    }));
+    clearRecordingIndicators();
+    for (const recording of state.recordings) {
+      if (recording.tile < 0 || recording.tile >= state.tiles.length) continue;
+      const tile = tileAt(recording.tile);
+      tile.recording = true;
+      tile.recordingBytes = recording.bytes;
+    }
+    if (state.recordings.length === 0) stopRecordingPoll();
+    // A recording that vanished without an explicit stop either followed a tile close
+    // (finalized complete) or lost the engine (finalized incomplete). Surface only the
+    // incomplete case, once, so a crash is never silent.
+    for (const streamId of previous) {
+      if (state.recordings.some((recording) => recording.streamId === streamId)) continue;
+      const last = status.last;
+      if (last && last.streamId === streamId && !last.complete) {
+        pushToast("warning", t("toast.recordingFailed", { reason: last.reason }));
+      }
+    }
+  }
+
+  async function refreshRecordings(): Promise<void> {
+    const response = await safeCall("recording_status", {});
+    if (!response.ok) {
+      if (response.error.code === "unavailable") {
+        state.recordings = [];
+        clearRecordingIndicators();
+        stopRecordingPoll();
+      }
+      return;
+    }
+    applyRecordingStatus(response.value);
+  }
+
+  function startRecordingPoll(): void {
+    if (recordingPollMs <= 0 || recordingPoll) return;
+    recordingPoll = setInterval(() => {
+      void refreshRecordings();
+    }, recordingPollMs);
+  }
+
+  /**
+   * Releases one tile's core session and finalizes its recording (C09B-R04).
+   *
+   * This must not depend on a live controller: a tile can be recording without a player
+   * session (playback disabled/failed/terminal). `stream_close` is tile-addressed and
+   * idempotent in the core.
+   */
+  async function releaseTile(slot: number): Promise<void> {
+    if (!hasSlot(slot)) return;
+    await safeCall("stream_close", { tile: slot });
+    await refreshRecordings();
+  }
+
+  function resetSd(): void {
+    state.sd = {
+      open: false,
+      streamId: null,
+      phase: "closed",
+      segments: [],
+      days: [],
+      speed: 1,
+      positionMs: null,
+      errorCode: null,
+    };
+  }
+
+  async function seekSd(timestampMs: number): Promise<void> {
+    const streamId = state.sd.streamId;
+    if (!streamId) return;
+    const response = await safeCall("sd_seek", {
+      streamId,
+      timestampMs,
+      speed: state.sd.speed,
+    });
+    if (!response.ok) {
+      state.sd.errorCode = describeFailure(response.error);
+      pushToast("error", describeFailure(response.error));
+      return;
+    }
+    if (state.sd.streamId !== streamId) return;
+    state.sd.positionMs = response.value.timestampMs;
+    state.sd.errorCode = null;
+  }
+
   const store: AppStore = {
     state,
     ipc,
@@ -1339,6 +1513,9 @@ export function createAppStore(options: StoreOptions): AppStore {
       } finally {
         state.bootPhase = "ready";
         startEnginePoll();
+        // C09b: hydrate the recording indicator from the core ledger (a reload while a
+        // recording is active must not hide it). Unsupported builds return an empty ledger.
+        void refreshRecordings();
         const readyPort =
           state.engine.state === "ready" && typeof state.engine.port === "number" && state.engine.port > 0
             ? state.engine.port
@@ -1409,6 +1586,14 @@ export function createAppStore(options: StoreOptions): AppStore {
     async removeDevice(slot) {
       if (!state.layout.slots[slot]) return;
       clearTileTimer(slot);
+      // C09B-R04: finalize a tile-owned recording before the slot disappears, even when the
+      // tile has no live/terminal-ok player session (the core stops by tile id).
+      const controller = controllers.get(slot);
+      if (controller) {
+        controllers.delete(slot);
+        void controller.close();
+      }
+      await releaseTile(slot);
       const slots = [...state.layout.slots];
       slots[slot] = null;
       const next: Layout = {
@@ -1569,6 +1754,92 @@ export function createAppStore(options: StoreOptions): AppStore {
       }
       pushToast("success", t("toast.snapshotSaved", { path: response.value.path }));
     },
+    async toggleRecording(slot) {
+      const device = deviceAtSlot(slot);
+      if (!device) return;
+      const streamId = streamIdForTile(tileAt(slot)) ?? device.id;
+      const active = state.recordings.some((recording) => recording.streamId === streamId);
+      if (active) {
+        const response = await safeCall("recording_stop", { streamId });
+        if (!response.ok) {
+          pushToast("error", describeFailure(response.error));
+          await refreshRecordings();
+          return;
+        }
+        await refreshRecordings();
+        if (response.value.complete) {
+          pushToast("success", t("toast.recordingSaved", { path: response.value.path }));
+        } else {
+          pushToast("warning", t("toast.recordingIncomplete", { reason: response.value.reason }));
+        }
+        return;
+      }
+      const response = await safeCall("recording_start", { streamId, tile: slot });
+      if (!response.ok) {
+        if (response.error.code === "not_picked") {
+          pushToast("info", t("toast.recordingNeedsDir"));
+        } else if (
+          response.error.code === "invalid_argument" &&
+          String((response.error.detail as { reason?: string }).reason ?? "") === "budget_exhausted"
+        ) {
+          pushToast("warning", t("toast.recordingBudget"));
+        } else {
+          pushToast("error", describeFailure(response.error));
+        }
+        return;
+      }
+      await refreshRecordings();
+      startRecordingPoll();
+      pushToast("success", t("toast.recordingStarted"));
+    },
+    refreshRecordings,
+    releaseTile,
+    async openSd(slot) {
+      const device = deviceAtSlot(slot);
+      if (!device) return;
+      const streamId = streamIdForTile(tileAt(slot)) ?? device.id;
+      state.sd = {
+        open: true,
+        streamId,
+        phase: "loading",
+        segments: [],
+        days: [],
+        speed: 1,
+        positionMs: null,
+        errorCode: null,
+      };
+      const response = await safeCall("sd_timeline", { streamId });
+      if (state.sd.streamId !== streamId) return;
+      if (!response.ok) {
+        state.sd.phase = "error";
+        state.sd.errorCode = describeFailure(response.error);
+        return;
+      }
+      state.sd.segments = response.value.segments;
+      state.sd.days = response.value.days;
+      state.sd.phase = "ready";
+      state.sd.positionMs = response.value.segments[0]?.startMs ?? null;
+    },
+    closeSd() {
+      resetSd();
+    },
+    async setSdSpeed(speed) {
+      if (speed !== 1 && speed !== 4 && speed !== 16) return;
+      state.sd.speed = speed;
+      if (state.sd.positionMs !== null) await seekSd(state.sd.positionMs);
+    },
+    sdSeek: seekSd,
+    async sdLive() {
+      const streamId = state.sd.streamId;
+      if (!streamId) return;
+      const response = await safeCall("sd_live", { streamId });
+      if (!response.ok) {
+        pushToast("error", describeFailure(response.error));
+        return;
+      }
+      resetSd();
+      pushToast("success", t("toast.sdLive"));
+    },
     async ptzMove(slot, pan, tilt, zoom) {
       const device = deviceAtSlot(slot);
       if (!device) return;
@@ -1690,6 +1961,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       toastTimers.clear();
       if (enginePoll) clearInterval(enginePoll);
       enginePoll = null;
+      stopRecordingPoll();
       stopLoginPoll();
     },
   };

@@ -16,8 +16,8 @@
 use std::fmt;
 
 use crate::ipc::types::{
-    CapabilityGrant, CapabilityScope, Component, IpcError, IpcResult, PlayerStatsDto, StatsAccepted,
-    UnavailableReason,
+    CapabilityGrant, CapabilityScope, Component, IpcError, IpcResult, PlayerStatsDto,
+    StatsAccepted, UnavailableReason,
 };
 
 /// Codec hint carried by a media session (ADR-0004 §3.4).
@@ -363,17 +363,17 @@ use camdeck_player::events::{
     EngineStatusKind, EngineStatusPayload, EventQueue, PlayerDirectivePayload, PollResponse,
 };
 use camdeck_player::{
-    AudioState as FacadeAudioState, CapabilityBinding, CodecHint as FacadeCodecHint, MediaSession as FacadeMediaSession,
-    MediaSessionRegistry, PlaybackStats as FacadeStats, PlayerError as FacadeError,
-    TransportPolicy as FacadeTransport,
+    AudioState as FacadeAudioState, CapabilityBinding, CodecHint as FacadeCodecHint,
+    MediaSession as FacadeMediaSession, MediaSessionRegistry, PlaybackStats as FacadeStats,
+    PlayerError as FacadeError, TransportPolicy as FacadeTransport,
 };
-use camdeck_security::token::{self, CapabilityOps};
 use camdeck_security::SessionKey;
+use camdeck_security::token::{self, CapabilityOps};
 
 use crate::engine::EngineControl;
 use crate::ipc::types::{
-    EngineState, EngineStatus, PlaybackTransport, SnapshotTaken, StreamClosed,
-    StreamOpened, StreamReconnect,
+    EngineState, EngineStatus, PlaybackTransport, SnapshotTaken, StreamClosed, StreamOpened,
+    StreamReconnect,
 };
 
 /// Capability lifetime for renderer media/audio tokens (ADR-0004 §5.1: <= 300 s).
@@ -446,8 +446,13 @@ pub trait PlayerLifecycle: Send + Sync {
     /// Fetches one JPEG with a snapshot capability and writes it inside `dir`.
     fn snapshot_take(&self, stream_id: &str, dir: &Path) -> IpcResult<SnapshotTaken>;
     /// PTZ pass-through seam.
-    fn ptz_move(&self, stream_id: &str, pan: f64, tilt: f64, zoom: f64)
-    -> IpcResult<crate::ipc::types::PtzMoved>;
+    fn ptz_move(
+        &self,
+        stream_id: &str,
+        pan: f64,
+        tilt: f64,
+        zoom: f64,
+    ) -> IpcResult<crate::ipc::types::PtzMoved>;
     /// Dual-lens switch: returns the engine stream the renderer must reopen.
     fn dual_lens_switch(
         &self,
@@ -555,13 +560,19 @@ impl DesktopPlayer {
         self.events.lock().expect("events lock")
     }
 
-    fn push_directive(&self, tile: u32, op: camdeck_player::events::DirectiveOpKind, muted: Option<bool>) {
-        self.event_queue().push_player_directive(PlayerDirectivePayload {
-            tile,
-            op,
-            muted,
-            reason: Some("engine_restarted".to_string()),
-        });
+    fn push_directive(
+        &self,
+        tile: u32,
+        op: camdeck_player::events::DirectiveOpKind,
+        muted: Option<bool>,
+    ) {
+        self.event_queue()
+            .push_player_directive(PlayerDirectivePayload {
+                tile,
+                op,
+                muted,
+                reason: Some("engine_restarted".to_string()),
+            });
     }
 
     fn map_transport(transport: PlaybackTransport) -> FacadeTransport {
@@ -577,7 +588,6 @@ impl DesktopPlayer {
             FacadeTransport::WebRtc => PlaybackTransport::WebRtc,
         }
     }
-
 }
 
 impl PlayerBridge for DesktopPlayer {
@@ -610,14 +620,11 @@ impl PlayerBridge for DesktopPlayer {
             .to_string();
         let expires_at_ms = now.saturating_add(ttl.saturating_mul(1000));
         let binding = CapabilityBinding::new(token, stream_id, expires_at_ms);
-        self.grants
-            .lock()
-            .expect("grants lock")
-            .push(PendingGrant {
-                stream_id: stream_id.to_string(),
-                scope,
-                binding,
-            });
+        self.grants.lock().expect("grants lock").push(PendingGrant {
+            stream_id: stream_id.to_string(),
+            scope,
+            binding,
+        });
         // Never log the token: it exists in this response body and in the media header.
         Ok(CapabilityGrant {
             stream_id: stream_id.to_string(),
@@ -656,9 +663,9 @@ impl PlayerLifecycle for DesktopPlayer {
         muted: bool,
     ) -> IpcResult<StreamOpened> {
         self.require_stream(stream_id)?;
-        let binding = self.bindings_for(stream_id).ok_or_else(|| {
-            IpcError::invalid("streamId", "capability_missing")
-        })?;
+        let binding = self
+            .bindings_for(stream_id)
+            .ok_or_else(|| IpcError::invalid("streamId", "capability_missing"))?;
         let facade_transport = Self::map_transport(transport);
         let session = FacadeMediaSession {
             stream_id: stream_id.to_string(),
@@ -678,7 +685,10 @@ impl PlayerLifecycle for DesktopPlayer {
         }
         let handle = registry.open(session, now).map_err(map_player_error)?;
         drop(registry);
-        self.tiles.lock().expect("tiles lock").insert(tile, handle.0);
+        self.tiles
+            .lock()
+            .expect("tiles lock")
+            .insert(tile, handle.0);
         // Emit the core's authoritative mute state through the frozen directive channel.
         self.note_tile_mute(tile, muted);
         Ok(StreamOpened {
@@ -770,24 +780,38 @@ impl PlayerLifecycle for DesktopPlayer {
             },
         );
         let path = format!("/api/frame.jpeg?src={stream_id}");
-        let response = self
-            .runtime
-            .block_on(client.get(&path))
-            .map_err(|_| IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable))?;
-        if response.status != 200 || response.body.len() < 2 || response.body[0] != 0xFF || response.body[1] != 0xD8
+        let response = self.runtime.block_on(client.get(&path)).map_err(|_| {
+            IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable)
+        })?;
+        if response.status != 200
+            || response.body.len() < 2
+            || response.body[0] != 0xFF
+            || response.body[1] != 0xD8
         {
             return Err(IpcError::invalid("snapshot", "camera_unavailable"));
         }
-        let file_name = format!("camdeck-{stream_id}-{}.jpg", Self::now_ms());
-        let target = dir.join(file_name);
-        std::fs::write(&target, &response.body).map_err(|_| IpcError::Persistence {
-            operation: crate::ipc::types::PersistOperation::SaveSettings,
-        })?;
+        // C09b: the JPEG goes through the storage crate — canonical owner-picked root,
+        // symlink/reparse refusal, size + disk reserve checks, atomic temp+rename and a
+        // validated metadata sidecar (dimensions, size, SHA-256). The renderer-visible
+        // `SnapshotTaken` shape is unchanged.
+        let root = camdeck_storage::StorageRoot::open(dir)
+            .map_err(|error| crate::recording::storage_ipc("snapshot", &error))?;
+        let policy = camdeck_storage::StoragePolicy::default();
+        let stored = camdeck_storage::store_snapshot(
+            &root,
+            &policy,
+            &camdeck_storage::SystemProbe,
+            None,
+            stream_id,
+            &response.body,
+            Self::now_ms(),
+        )
+        .map_err(|error| crate::recording::storage_ipc("snapshot", &error))?;
         Ok(SnapshotTaken {
             stream_id: stream_id.to_string(),
-            path: target.to_string_lossy().into_owned(),
-            bytes: response.body.len() as u64,
-            taken_at_ms: Self::now_ms(),
+            path: stored.file.path.to_string_lossy().into_owned(),
+            bytes: stored.metadata.bytes,
+            taken_at_ms: stored.metadata.started_at_ms,
         })
     }
 
@@ -926,14 +950,13 @@ impl PlayerLifecycle for DesktopPlayer {
     }
 
     fn note_tile_mute(&self, tile: u32, muted: bool) {
-        self.event_queue().push_player_directive(
-            camdeck_player::events::PlayerDirectivePayload {
+        self.event_queue()
+            .push_player_directive(camdeck_player::events::PlayerDirectivePayload {
                 tile,
                 op: camdeck_player::events::DirectiveOpKind::SetMuted,
                 muted: Some(muted),
                 reason: None,
-            },
-        );
+            });
     }
 
     fn on_shutdown(&self) {
@@ -950,7 +973,9 @@ impl PlayerLifecycle for DesktopPlayer {
 /// Maps a facade player error onto the typed IPC error surface without leaking tokens.
 pub fn map_player_error(error: FacadeError) -> IpcError {
     match error {
-        FacadeError::CapabilityRejected | FacadeError::CapabilityScope | FacadeError::CapabilityExpired => {
+        FacadeError::CapabilityRejected
+        | FacadeError::CapabilityScope
+        | FacadeError::CapabilityExpired => {
             IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::AuthRequired)
         }
         FacadeError::EngineUnreachable | FacadeError::ControlApiUnavailable => {

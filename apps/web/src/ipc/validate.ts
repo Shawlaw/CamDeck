@@ -37,6 +37,14 @@ import {
   type PtzMoved,
   type PlayerPolicy,
   type PlayerStats,
+  type RecordingActive,
+  type RecordingResult,
+  type RecordingStarted,
+  type RecordingStatus,
+  type SdLive,
+  type SdPlayback,
+  type SdSegment,
+  type SdTimeline,
   type Settings,
   type ShutdownState,
   type SnapshotTaken,
@@ -386,6 +394,102 @@ export const snapshotTakenSchema: Schema<SnapshotTaken> = object({
   takenAtMs: nonNegativeInteger,
 });
 
+// ------------------------------------------- C09b recording / SD playback extension schemas
+
+export const recordingStopReason = oneOf([
+  "clean_stop",
+  "tile_closed",
+  "app_exit",
+  "engine_crash",
+  "size_limit",
+  "duration_limit",
+  "disk_full",
+  "write_error",
+  "interrupted",
+  "shutdown",
+] as const);
+
+export const tileIndex: Schema<number> = (value, path) => {
+  const parsed = nonNegativeInteger(value, path);
+  return parsed < 16 ? parsed : fail(path, "out of range");
+};
+
+export const recordingStartedSchema: Schema<RecordingStarted> = object({
+  streamId: opaqueId,
+  tile: tileIndex,
+  startedAtMs: nonNegativeInteger,
+  maxConcurrent: nonNegativeInteger,
+});
+
+export const recordingActiveSchema: Schema<RecordingActive> = object({
+  streamId: opaqueId,
+  tile: tileIndex,
+  startedAtMs: nonNegativeInteger,
+  bytes: nonNegativeInteger,
+});
+
+export const recordingResultSchema: Schema<RecordingResult> = object({
+  streamId: opaqueId,
+  tile: tileIndex,
+  path: string,
+  bytes: nonNegativeInteger,
+  durationMs: nonNegativeInteger,
+  complete: boolean,
+  reason: recordingStopReason,
+});
+
+export const recordingStatusSchema: Schema<RecordingStatus> = (value, path) => {
+  const parsed = object({
+    maxConcurrent: nonNegativeInteger,
+    active: arrayOf(recordingActiveSchema, 2),
+    last: nullable(recordingResultSchema),
+  })(value, path);
+  if (parsed.active.length > parsed.maxConcurrent) {
+    fail(`${path}.active`, "more active recordings than the declared budget");
+  }
+  return parsed;
+};
+
+/** Playback speeds the route accepts (1x is verified; 4x/16x are forwarded, deferred). */
+export const playbackSpeed: Schema<number> = (value, path) => {
+  const parsed = integer(value, path);
+  return parsed === 1 || parsed === 4 || parsed === 16
+    ? parsed
+    : fail(path, "expected one of 1|4|16");
+};
+
+export const sdSegmentSchema: Schema<SdSegment> = (value, path) => {
+  const parsed = object({
+    startMs: nonNegativeInteger,
+    endMs: nonNegativeInteger,
+    durationMs: nonNegativeInteger,
+    kind: nonNegativeInteger,
+  })(value, path);
+  if (parsed.endMs < parsed.startMs) fail(`${path}.endMs`, "before startMs");
+  if (parsed.kind > 255) fail(`${path}.kind`, "out of range");
+  return parsed;
+};
+
+export const sdTimelineSchema: Schema<SdTimeline> = object({
+  streamId: opaqueId,
+  segments: arrayOf(sdSegmentSchema, 100_000),
+  days: arrayOf(string, 400),
+});
+
+export const sdPlaybackSchema: Schema<SdPlayback> = object({
+  streamId: opaqueId,
+  timestampMs: nonNegativeInteger,
+  speed: playbackSpeed,
+  fileStartMs: nonNegativeInteger,
+  offsetMs: nonNegativeInteger,
+  accepted: boolean,
+});
+
+export const sdLiveSchema: Schema<SdLive> = object({
+  streamId: opaqueId,
+  accepted: boolean,
+});
+
 export const ptzMovedSchema: Schema<PtzMoved> = object({
   streamId: opaqueId,
   accepted: boolean,
@@ -642,6 +746,12 @@ export const commandResultSchemas: Record<CommandName, Schema<unknown>> = {
   stream_close: streamClosedSchema,
   stream_reconnect: streamReconnectSchema,
   snapshot_take: snapshotTakenSchema,
+  recording_start: recordingStartedSchema,
+  recording_stop: recordingResultSchema,
+  recording_status: recordingStatusSchema,
+  sd_timeline: sdTimelineSchema,
+  sd_seek: sdPlaybackSchema,
+  sd_live: sdLiveSchema,
   ptz_move: ptzMovedSchema,
   dual_lens_switch: dualLensSwitchedSchema,
   events_poll: eventsPollSchema,
@@ -680,6 +790,16 @@ export const commandArgSchemas: Record<CommandName, Schema<unknown>> = {
   stream_close: object({ tile: nonNegativeInteger }),
   stream_reconnect: object({ tile: nonNegativeInteger }),
   snapshot_take: object({ streamId: opaqueId }),
+  recording_start: object({ streamId: opaqueId, tile: tileIndex }),
+  recording_stop: object({ streamId: opaqueId }),
+  recording_status: emptyArgs,
+  sd_timeline: object({ streamId: opaqueId }),
+  sd_seek: object({
+    streamId: opaqueId,
+    timestampMs: nonNegativeInteger,
+    speed: playbackSpeed,
+  }),
+  sd_live: object({ streamId: opaqueId }),
   ptz_move: object({
     streamId: opaqueId,
     pan: finiteNumber,

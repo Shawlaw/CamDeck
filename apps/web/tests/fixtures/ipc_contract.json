@@ -18,7 +18,13 @@
     "layout_get",
     "layout_set",
     "ptz_move",
+    "recording_start",
+    "recording_status",
+    "recording_stop",
     "report_player_stats",
+    "sd_live",
+    "sd_seek",
+    "sd_timeline",
     "settings_get",
     "settings_set",
     "shutdown",
@@ -344,6 +350,79 @@
     },
     "ptzMoved": {
       "accepted": true,
+      "streamId": "demo-cam-01"
+    },
+    "recordingActive": {
+      "bytes": 131072,
+      "startedAtMs": 1765000000000,
+      "streamId": "demo-cam-01",
+      "tile": 0
+    },
+    "recordingResult": {
+      "bytes": 262144,
+      "complete": true,
+      "durationMs": 5000,
+      "path": "C:\\\\CamDeckDemo\\\\recordings\\\\camdeck-demo-cam-01.mp4",
+      "reason": "clean_stop",
+      "streamId": "demo-cam-01",
+      "tile": 0
+    },
+    "recordingStarted": {
+      "maxConcurrent": 2,
+      "startedAtMs": 1765000000000,
+      "streamId": "demo-cam-01",
+      "tile": 0
+    },
+    "recordingStatus": {
+      "active": [
+        {
+          "bytes": 131072,
+          "startedAtMs": 1765000000000,
+          "streamId": "demo-cam-01",
+          "tile": 0
+        }
+      ],
+      "last": {
+        "bytes": 262144,
+        "complete": false,
+        "durationMs": 5000,
+        "path": "C:\\\\CamDeckDemo\\\\recordings\\\\camdeck-demo-cam-01.mp4",
+        "reason": "engine_crash",
+        "streamId": "demo-cam-01",
+        "tile": 0
+      },
+      "maxConcurrent": 2
+    },
+    "sdLive": {
+      "accepted": true,
+      "streamId": "demo-cam-01"
+    },
+    "sdPlayback": {
+      "accepted": true,
+      "fileStartMs": 1700000000000,
+      "offsetMs": 1200,
+      "speed": 4,
+      "streamId": "demo-cam-01",
+      "timestampMs": 1700000005000
+    },
+    "sdTimeline": {
+      "days": [
+        "2023-11-14"
+      ],
+      "segments": [
+        {
+          "durationMs": 60000,
+          "endMs": 1700000060000,
+          "kind": 1,
+          "startMs": 1700000000000
+        },
+        {
+          "durationMs": 60000,
+          "endMs": 1700000180000,
+          "kind": 1,
+          "startMs": 1700000120000
+        }
+      ],
       "streamId": "demo-cam-01"
     },
     "settings": {

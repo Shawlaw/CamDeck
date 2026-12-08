@@ -300,6 +300,7 @@ dependencies = [
  "camdeck-micloud",
  "camdeck-player",
  "camdeck-security",
+ "camdeck-storage",
  "image",
  "qrcode",
  "rfd",
@@ -376,6 +377,18 @@ dependencies = [
  "thiserror 2.0.21",
  "windows-sys 0.52.0",
  "zeroize",
+]
+
+[[package]]
+name = "camdeck-storage"
+version = "0.1.0"
+dependencies = [
+ "camdeck-core",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

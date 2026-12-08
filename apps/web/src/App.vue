@@ -13,6 +13,7 @@ import CameraGrid from "./components/CameraGrid.vue";
 import BannerBar from "./components/BannerBar.vue";
 import ToastStack from "./components/ToastStack.vue";
 import StatusBar from "./components/StatusBar.vue";
+import SdDrawer from "./components/SdDrawer.vue";
 import SettingsView from "./views/SettingsView.vue";
 import AboutView from "./views/AboutView.vue";
 import LoginView from "./views/LoginView.vue";
@@ -243,6 +244,7 @@ const shortcuts = computed(() => [
     </div>
 
     <StatusBar v-if="!store.state.immersive" />
+    <SdDrawer v-if="store.state.sd.open" />
     <ToastStack :toasts="store.state.toasts" @dismiss="store.dismissToast" />
 
     <div

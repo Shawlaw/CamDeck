@@ -13,6 +13,8 @@ pub mod control;
 pub mod engine;
 pub mod ipc;
 pub mod player;
+pub mod recording;
+pub mod sd;
 pub mod server;
 pub mod services;
 pub mod state;
