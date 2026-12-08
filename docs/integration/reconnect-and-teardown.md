@@ -5,8 +5,8 @@
 
 Measured on the loopback E2E (`scripts/integration/c08_e2e.mjs`, synthetic media only,
 C10c-merged engine, **64/64 assertions × 6 consecutive runs, exit 0**; C08b repair-round head).
-Raw evidence: `.agent-local/evidence/C08b/e2e_final/run1..run6/` and the campaign logs
-`50_e2e_final_run1.log` … `55_e2e_final_run6.log`.
+Raw evidence: `.agent-local/evidence/C08b/e2e_final4/run1..run6/` and the campaign logs
+`80_e2e_final4_run1.log` … `85_e2e_final4_run6.log`.
 
 ## 1. Bounded reconnect (renderer + core)
 
@@ -27,9 +27,10 @@ Raw evidence: `.agent-local/evidence/C08b/e2e_final/run1..run6/` and the campaig
   resolved) and is the only counter a MediaSource creation may track. A tile whose first
   attempt fails before the session exists (origin/mint/`stream_open`) records
   `opens 2 / opensOk 1 / mediaSourceCreations 1` after a successful bounded reconnect; the E2E
-  asserts `creations === opensOk` and, for the 40 s window, zero delta of `creations`,
-  `opensOk` and `opens` plus `readerReopens === 0`, so a genuine per-segment re-creation still
-  fails the assertion.
+  asserts `creations === opensOk` and, inside the 40 s window, allows at most one bounded
+  recovery per MSE tile with `creations` delta == `opensOk` delta and `readerReopens === 0`.
+  A per-segment re-creation without a successful open (the C08 defect) still fails, and a
+  creation without a matching success is never accepted.
 
 ## 2. MSE session lifetime (C08b)
 
@@ -95,9 +96,9 @@ Result: **6 consecutive E2E runs, 64/64 assertions each, exit 0**
 
 ## 4. Capability expiry/refresh (5 s TTL in the E2E)
 
-PASS: `issue_capability` grants increased **189 → 198** during the 8 s observation window (run
+PASS: `issue_capability` grants increased **188 → 193** during the 8 s observation window (run
 6; the exact numbers vary per run and are recorded in `e2e_final/run*/51_capability_refresh.json`),
-9/9 tiles were playing and all 9 tiles advanced (aggregate frames 734 → 2,574). A capability
+9/9 tiles were playing and all 9 tiles advanced (aggregate frames 955 → 2,977). A capability
 older than its TTL is refused by the engine with **401** (also measured directly).
 
 ## 5. Teardown
@@ -106,7 +107,7 @@ Order: window close → `AppState::shutdown` → supervisor `stop()` (Job Object
 reap) → shared engine origin cleared → loopback UI server stopped → process exit. The same
 path runs on `ExitRequested`/`Exit` and is idempotent.
 
-Measured after closing the window (`e2e_final/run6/70_cleanup.json`):
+Measured after closing the window (`e2e_final4/run6/70_cleanup.json`):
 
 | Check | Result |
 |---|---|
@@ -123,8 +124,8 @@ are counted. A leftover harness process or port fails the run.
 
 ## 6. Secret hygiene at teardown
 
-`e2e_final/run6/60_secret_scan.json` scans every captured page request URL (1,189), every
-captured control-API response body (1,021) and all captured shell stderr:
+`e2e_final4/run6/60_secret_scan.json` scans every captured page request URL (1,166), every
+captured control-API response body (1,008) and all captured shell stderr:
 
 - capability tokens appear **only** in `issue_capability` response bodies (the frozen
   token source) — no other response, URL, log or UI text contains one;
@@ -176,6 +177,8 @@ fallback tiles never play (reproduced in C08b run 1). The resulting transport mi
 **ADR-0004 Amendment 1** (main `607330f`, PR #17, owner-authorized 2026-12-08); the same
 exact-origin CORS/CSP/token/event contracts apply to both transports and the decode cost of
 nine simultaneous streams on target hardware stays with C14/Q1.
+
+
 
 
 
