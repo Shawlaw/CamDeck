@@ -1,7 +1,7 @@
 # C08b — reconnect, restart and teardown
 
 - Task: **C08b**, branch **`task/c08b-mse-session`**, base **`c9f61e8`** (C08 final head);
-  tested head recorded in `.agent-local/evidence/C08b/01_provenance.json`; not pushed/merged.
+  tested head `f7d086741f57055b1551d18b23143b536470509a` (6-run campaign; final branch head and artifact hashes in `.agent-local/evidence/C08b/01_provenance.json`); not pushed/merged.
 
 Measured on the loopback E2E (`scripts/integration/c08_e2e.mjs`, synthetic media only,
 C10c-merged engine, **64/64 assertions × 6 consecutive runs, exit 0**; C08b repair-round head).
@@ -177,6 +177,7 @@ fallback tiles never play (reproduced in C08b run 1). The resulting transport mi
 **ADR-0004 Amendment 1** (main `607330f`, PR #17, owner-authorized 2026-12-08); the same
 exact-origin CORS/CSP/token/event contracts apply to both transports and the decode cost of
 nine simultaneous streams on target hardware stays with C14/Q1.
+
 
 
 

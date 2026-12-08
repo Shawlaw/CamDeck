@@ -7,7 +7,7 @@
   leakage. Determinism proven by **6 consecutive E2E campaigns at one head** (C08b repair
   round 2; `.agent-local/evidence/C08b/`).
 - Task: **C08b**, branch **`task/c08b-mse-session`**, base **`c9f61e8`** (C08 final head);
-  tested head recorded in `.agent-local/evidence/C08b/01_provenance.json`; not pushed/merged.
+  tested head `f7d086741f57055b1551d18b23143b536470509a` (6-run campaign; final branch head and artifact hashes in `.agent-local/evidence/C08b/01_provenance.json`); not pushed/merged.
 - ADR: `docs/adr/0004-player-decision.md` (frozen; implemented, not re-decided).
 - Engine (C10c, layered build from `engine/patches` via `scripts/engine/build_engine.py`):
   - `04-minimal.patch` SHA-256
@@ -390,6 +390,7 @@ rVFC/frame counters in the same window, are non-black and decode 640×360. Full 
   `issue_capability`-only token path and `events_poll` contract apply to both transports; it
   is not a capacity or parity claim. The decode cost of 9 simultaneous streams on target
   hardware and 16-up remain open for C14 / Q1 (not claimed here).
+
 
 
 
