@@ -100,6 +100,9 @@ fn main() {
             // open. The process still binds an ephemeral port; nothing here is an input.
             if let Some(dir) = config_dir.as_deref() {
                 let _ = std::fs::create_dir_all(dir);
+                // C16d: install the redacted device/cloud-failure log next to the other
+                // shell-owned files so a refused device list leaves evidence behind.
+                camdeck_desktop::services::device_diagnostics::install(dir);
                 if let Err(error) = std::fs::write(dir.join("ui-origin.txt"), &origin.origin) {
                     eprintln!("camdeck-desktop: could not record ui origin: {error}");
                 }

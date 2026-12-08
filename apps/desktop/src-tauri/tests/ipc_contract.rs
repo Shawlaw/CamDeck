@@ -244,6 +244,31 @@ fn build_fixture() -> Value {
                 IpcError::Persistence {
                     operation: camdeck_desktop::ipc::types::PersistOperation::SaveSettings
                 },
+                // C16d: a cloud failure carries its typed class; a business rejection also
+                // carries the Xiaomi code and a bounded message, so the renderer can explain
+                // a refusal instead of showing a generic "rejected". Both shapes are in the
+                // fixture because the additive fields must not appear on the plain one.
+                IpcError::cloud(camdeck_desktop::ipc::types::CloudFailure::Timeout),
+                IpcError::cloud_rejected(
+                    camdeck_desktop::ipc::types::CloudFailure::Rejected,
+                    70016,
+                    "rejected by risk control".to_string(),
+                ),
+                // C16d live finding: a rejected stored token collapses into the coarse
+                // `rejected`, so the fine-grained class is what tells the UI to ask for a
+                // fresh sign-in instead of a pointless retry.
+                IpcError::cloud_classified(
+                    camdeck_desktop::ipc::types::CloudFailure::Rejected,
+                    "invalid_credentials",
+                ),
+                // …and when SSO attached a code, the code is carried too (no message: SSO
+                // refusals have no business text).
+                IpcError::Cloud {
+                    reason: camdeck_desktop::ipc::types::CloudFailure::Rejected,
+                    cloud_class: Some("invalid_credentials".to_string()),
+                    cloud_code: Some(70016),
+                    message: None,
+                },
                 IpcError::Internal { reason: "unexpected".to_string() },
             ],
         }

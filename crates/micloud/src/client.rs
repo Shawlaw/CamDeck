@@ -742,7 +742,7 @@ impl MiCloudClient {
         let text = self
             .signed_call(HttpMethod::Post, &url, path, data_json)
             .await?;
-        crate::signing::parse_json(&text)
+        crate::signing::parse_json(&text).map_err(|error| self.redact_cloud_error(error, data_json))
     }
 
     /// Sends one classic RPC payload and validates the response envelope.
@@ -751,11 +751,76 @@ impl MiCloudClient {
         let response = self
             .signed_post_json(&format!("/home/rpc/{did}"), &data_json)
             .await?;
-        validate_envelope(&response, &payload.method)?;
+        // This call's own `data` JSON is in scope here, so the rejection can be redacted with
+        // the values this request actually used (C16d repair R2-01).
+        validate_envelope(&response, &payload.method)
+            .map_err(|error| self.redact_cloud_error(error, &data_json))?;
         Ok(response)
     }
 
+    /// The session's four secret values, for redacting server-supplied text (C16d R3).
+    ///
+    /// `ssecurity` is a form field of every signed request, so a response *can* echo it back.
+    /// This collects the values the session actually uses — user id, `passToken`,
+    /// `serviceToken`, `ssecurity` — so a server message can be scrubbed before it reaches the
+    /// IPC detail or the diagnostics log.
+    ///
+    /// This is the *session* half. The **request** half (the `data` JSON and the exact
+    /// `ssecurity` used by that call) is captured per call by [`Self::signed_call`], because a
+    /// [`MiCloudClient`] is shared across concurrent requests and a shared mutable slot would
+    /// be racy (C16d repair R2-01).
+    pub fn secret_values(&self) -> crate::error::SecretValues {
+        let credentials = self.credentials_snapshot();
+        let (user_id, pass_token, service_token, ssecurity) = match credentials.as_deref() {
+            Some(credentials) => (
+                Some(credentials.user_id().to_string()),
+                credentials.expose_pass_token().map(str::to_string),
+                credentials.expose_service_token().map(str::to_string),
+                credentials.expose_ssecurity_b64().map(str::to_string),
+            ),
+            None => (None, None, None, None),
+        };
+        crate::error::SecretValues::new([user_id, pass_token, service_token, ssecurity])
+    }
+
+    /// Redacts the secrets of one request from a server-supplied error (C16d R3, repair R2-01).
+    ///
+    /// `request_data_json` is the `data` JSON of *that* request, passed by value by the caller
+    /// that sent it. That is what makes this correct for a client shared across concurrent
+    /// requests: nothing here reads shared mutable state, so two in-flight calls can never see
+    /// or clobber each other's payload. The earlier version kept it in an
+    /// `inflight_data_json` field which `signed_call` cleared **before** returning, so every
+    /// redaction site ran with an empty slot and the payload half was unreachable.
+    ///
+    /// The message is re-bounded and re-stripped after redaction by the `error` module.
+    fn redact_cloud_error(&self, error: CloudError, request_data_json: &str) -> CloudError {
+        use crate::error::{SecretValues, sanitize_cloud_message_with_secrets};
+        let mut secrets = self.secret_values();
+        // The request's own `data` JSON is a form field too, so the server can echo it back.
+        secrets.extend(SecretValues::new([Some(request_data_json)]));
+        if secrets.is_empty() {
+            return error;
+        }
+        let scrub = |message: String| sanitize_cloud_message_with_secrets(&message, &secrets);
+        match error {
+            CloudError::Rejected { code, message } => CloudError::Rejected {
+                code,
+                message: scrub(message),
+            },
+            CloudError::DeviceRejected { code, message } => CloudError::DeviceRejected {
+                code,
+                message: scrub(message),
+            },
+            CloudError::Protocol(detail) => CloudError::Protocol(scrub(detail)),
+            other => other,
+        }
+    }
+
     /// Core signed request loop shared by `POST` and `GET`.
+    ///
+    /// Returns the raw decoded text. Redaction is the **caller's** job, because only the caller
+    /// still holds this request's `data` JSON and so can redact *this* call's echo
+    /// ([`Self::redact_cloud_error`], C16d repair R2-01).
     async fn signed_call(
         &self,
         method: HttpMethod,
@@ -1180,7 +1245,11 @@ impl CloudClient for MiCloudClient {
             let response = self
                 .signed_post_json("/v2/home/device_list_page", &data_json)
                 .await?;
-            validate_envelope(&response, "device_list")?;
+            // C16d R3/R2-01: scrub any secret the server echoed back in its error text before
+            // the rejection can reach the IPC detail or the diagnostics log. This request's own
+            // `data` JSON is passed by value, so concurrent calls cannot interfere.
+            validate_envelope(&response, "device_list")
+                .map_err(|error| self.redact_cloud_error(error, &data_json))?;
             let page: DeviceListResponse = serde_json::from_value(response)
                 .map_err(|error| CloudError::Protocol(format!("device list response: {error}")))?;
             let result = page.result.unwrap_or_default();
@@ -1214,7 +1283,8 @@ impl CloudClient for MiCloudClient {
         let response = self
             .signed_post_json("/miotspec/action", &data_json)
             .await?;
-        validate_envelope(&response, "miot_action")?;
+        validate_envelope(&response, "miot_action")
+            .map_err(|error| self.redact_cloud_error(error, &data_json))?;
         Ok(response)
     }
 }

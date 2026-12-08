@@ -60,7 +60,11 @@ describe("failure and recovery", () => {
     wrapper.unmount();
   });
 
-  it("shows a device-list error banner whose action retries the list", async () => {
+  it("shows a retryable device-list error and recovers, without duplicating it in a banner", async () => {
+    // C16d R1: a *first-load* failure has nothing to protect, so the full-page state panel
+    // owns the explanation and its retry — the same failure is not also shown as a banner.
+    // The banner form is reserved for a failed *refresh* over a live grid (covered in
+    // `home-state.spec.ts`).
     const ipc = createFakeIpc();
     ipc.failNext(
       "device_list",
@@ -70,10 +74,14 @@ describe("failure and recovery", () => {
       }),
     );
     const { wrapper } = await mountApp(ipc);
-    expect(wrapper.find('[data-testid="banner-devices"]').exists()).toBe(true);
-    await wrapper.find('[data-testid="banner-action-retry_devices"]').trigger("click");
-    await settle();
+    expect(wrapper.find('[data-testid="home-error"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="banner-devices"]').exists()).toBe(false);
+
+    // Retrying from the panel recovers to the grid.
+    await wrapper.find('[data-testid="home-retry"]').trigger("click");
+    await settle();
+    expect(wrapper.find('[data-testid="home-error"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="camera-grid"]').exists()).toBe(true);
     wrapper.unmount();
   });
 

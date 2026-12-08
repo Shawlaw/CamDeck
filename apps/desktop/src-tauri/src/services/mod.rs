@@ -11,6 +11,7 @@
 
 pub mod account;
 pub mod device;
+pub mod device_diagnostics;
 pub mod login_diagnostics;
 pub mod qr_image;
 pub mod store;

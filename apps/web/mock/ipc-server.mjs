@@ -148,6 +148,9 @@ const SCENARIOS = new Set([
   "auth_expired",
   "empty",
   "signed_out",
+  // C16d: a live-shaped cloud refusal (business code + message), so the UI harness can
+  // render the styled error state the owner saw as a generic `rejected`.
+  "cloud_rejected",
 ]);
 const ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -270,7 +273,7 @@ export function createMockBackend(options = {}) {
 
   function applyScenario(name) {
     scenario = name;
-    if (name === "empty") {
+    if (name === "empty" || name === "cloud_rejected") {
       state.devices = [];
     } else {
       state.devices = clone(DEMO_DEVICES);
@@ -280,7 +283,7 @@ export function createMockBackend(options = {}) {
     } else if (name === "signed_out") {
       state.account = { ...demoAccount("signed_out"), displayName: "" };
       state.devices = [];
-    } else if (name !== "empty") {
+    } else if (name !== "empty" && name !== "cloud_rejected") {
       state.account = demoAccount("valid");
     }
   }
@@ -293,6 +296,27 @@ export function createMockBackend(options = {}) {
       account: clone(state.account),
       fetchedAtMs: 1_765_000_000_000,
       source: "mock",
+    };
+  }
+
+  /**
+   * C16d R1: make the next N `device_list` calls fail without changing the loaded data.
+   *
+   * The refresh-failure path is the one that must NOT tear the wall down, so the harness needs
+   * a way to fail a refresh while the grid is already up — switching to a scenario would
+   * replace the device list and defeat the test.
+   */
+  let deviceListFailures = 0;
+
+  function takeDeviceListFailure() {
+    if (deviceListFailures <= 0) return null;
+    deviceListFailures -= 1;
+    return {
+      ok: false,
+      error: {
+        code: "cloud",
+        detail: { reason: "network", cloudClass: "network" },
+      },
     };
   }
 
@@ -399,6 +423,24 @@ export function createMockBackend(options = {}) {
       }
       case "device_list": {
         if (scenario === "loading") await sleep(1500);
+        // C16d R1: a scripted *refresh* failure that leaves the loaded list intact.
+        const injected = takeDeviceListFailure();
+        if (injected) return injected;
+        // C16d: a refused list is a typed cloud error with the Xiaomi business code, never
+        // a silent empty list. Synthetic code/message only.
+        if (scenario === "cloud_rejected") {
+          return {
+            ok: false,
+            error: {
+              code: "cloud",
+              detail: {
+                reason: "rejected",
+                cloudCode: 70016,
+                message: "rejected by risk control",
+              },
+            },
+          };
+        }
         return { ok: true, data: deviceList() };
       }
       case "device_reconnect": {
@@ -592,6 +634,10 @@ export function createMockBackend(options = {}) {
     setScenario(name) {
       if (!SCENARIOS.has(name)) throw new Error(`unknown mock scenario ${name}`);
       applyScenario(name);
+    },
+    /** C16d R1 harness hook: fail the next `count` device-list calls, keeping the data. */
+    failNextDeviceLists(count = 1) {
+      deviceListFailures = Math.max(0, count);
     },
     getScenario() {
       return scenario;

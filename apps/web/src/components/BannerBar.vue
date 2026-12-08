@@ -7,7 +7,8 @@ import type { BannerState } from "../stores/app";
 defineProps<{ banners: BannerState[] }>();
 const emit = defineEmits<{
   action: [action: NonNullable<BannerState["action"]>["action"]];
-  dismiss: [];
+  /** C16d R1: the dismissed banner's id, so dismissing one does not dismiss the others. */
+  dismiss: [id: string];
 }>();
 const store = useAppStore();
 </script>
@@ -48,7 +49,7 @@ const store = useAppStore();
           class="btn btn--icon btn--ghost"
           data-testid="banner-dismiss"
           :aria-label="store.t('action.dismiss')"
-          @click="emit('dismiss')"
+          @click="emit('dismiss', banner.id)"
         >
           <Icon name="close" :size="14" />
         </button>

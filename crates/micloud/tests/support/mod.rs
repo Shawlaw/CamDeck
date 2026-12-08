@@ -224,6 +224,20 @@ pub struct MockConfig {
     pub require_refresh: bool,
     /// Device-list pages, selected by the `next_start_did` cursor.
     pub device_pages: Vec<DevicePage>,
+    /// Scripted business rejection for `/v2/home/device_list_page` (C16d).
+    ///
+    /// When set, the mock answers HTTP 200 with `{"code":<n>,"message":"<text>"}`, which is
+    /// the envelope shape Xiaomi uses for a refused operation. Used to prove that the real
+    /// business code survives into the typed error and then into the IPC detail.
+    pub device_list_rejection: Option<(i64, String)>,
+    /// C16d repair R2-01: refuse the device list while **echoing the request body back** in
+    /// the server message.
+    ///
+    /// This is the hostile case the redaction exists for: a server (or a middlebox) repeating
+    /// the signed `data` payload in its error text. The mock only has the body it received, so
+    /// a green test here proves the *per-request* values reach the redactor — a mechanism fed
+    /// from a shared slot would be provably unable to see them.
+    pub device_list_rejection_echoing_request: Option<i64>,
     /// RPC outcomes, consumed in order.
     pub rpc_outcomes: VecDeque<RpcOutcome>,
     /// Faults, consumed in order by signed API requests.
@@ -260,6 +274,8 @@ impl Default for MockConfig {
                 "Front door",
                 "chuangmi.camera.ipc019",
             )],
+            device_list_rejection: None,
+            device_list_rejection_echoing_request: None,
             rpc_outcomes: VecDeque::new(),
             faults: VecDeque::new(),
             m3u8_body: "#EXTM3U\n#EXTINF:2,\nseg-0.mp4\n".to_string(),
@@ -835,6 +851,23 @@ fn check_token(inner: &Inner, request: &RecordedRequest) -> Option<MockResponse>
 }
 
 fn device_list(inner: &mut Inner, data: &str) -> MockResponse {
+    // C16d: a scripted business rejection answers with the real cloud envelope shape
+    // (`{"code": <n>, "message": "..."}`, HTTP 200) so refusal mapping is tested against the
+    // exact wire form Xiaomi uses, not against a synthetic error type.
+    if let Some((code, message)) = inner.config.device_list_rejection.clone() {
+        return MockResponse::json(200, &json!({"code": code, "message": message}));
+    }
+    // C16d repair R2-01: a refusal that echoes the decoded `data` field the mock received.
+    // A server (or middlebox) repeating the signed payload is the case redaction exists for.
+    // `data` here is already the decoded form field (the caller passes `verified.data`), so it
+    // is the same JSON text the client built and redacts. Whatever survives this message
+    // reached the UI and the diagnostics log.
+    if let Some(code) = inner.config.device_list_rejection_echoing_request {
+        return MockResponse::json(
+            200,
+            &json!({"code": code, "message": format!("refused: request data was {data}")}),
+        );
+    }
     let value: Value = match serde_json::from_str(data) {
         Ok(value) => value,
         Err(error) => {

@@ -231,6 +231,36 @@
         }
       },
       {
+        "code": "cloud",
+        "detail": {
+          "reason": "timeout"
+        }
+      },
+      {
+        "code": "cloud",
+        "detail": {
+          "cloudClass": "rejected",
+          "cloudCode": 70016,
+          "message": "rejected by risk control",
+          "reason": "rejected"
+        }
+      },
+      {
+        "code": "cloud",
+        "detail": {
+          "cloudClass": "invalid_credentials",
+          "reason": "rejected"
+        }
+      },
+      {
+        "code": "cloud",
+        "detail": {
+          "cloudClass": "invalid_credentials",
+          "cloudCode": 70016,
+          "reason": "rejected"
+        }
+      },
+      {
         "code": "internal",
         "detail": {
           "reason": "unexpected"

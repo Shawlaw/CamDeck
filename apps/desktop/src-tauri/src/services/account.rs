@@ -31,6 +31,7 @@ use crate::ipc::types::{
     QrFailureReason, QrLoginState,
 };
 use crate::services::device::DeviceService;
+use crate::services::device_diagnostics;
 use crate::services::qr_image;
 
 /// One engine stream registration produced from the cloud device list.
@@ -116,7 +117,13 @@ impl CloudAccountService {
     }
 }
 
-/// Maps a cloud failure to the typed control-API error (never the server text).
+/// Maps a cloud failure to the typed control-API error.
+///
+/// C16d: a **business rejection** keeps its Xiaomi code and (bounded, sanitized) server
+/// message. The live defect was that this mapping collapsed every rejection into a
+/// code-less `cloud/rejected`, so neither the owner nor the diagnostics could see why
+/// Xiaomi refused `device_list`. The class mapping itself is unchanged; only the evidence
+/// that was already available is carried through.
 pub fn ipc_from_cloud(error: CloudError) -> IpcError {
     use camdeck_micloud::ErrorClass;
     let reason = match error.class() {
@@ -138,7 +145,56 @@ pub fn ipc_from_cloud(error: CloudError) -> IpcError {
             _ => CloudFailure::NotConfigured,
         },
     };
-    IpcError::Cloud { reason }
+    match error.rejection() {
+        // A business refusal: keep the number and (bounded) server message.
+        Some(rejection) => IpcError::cloud_rejected(reason, rejection.code, rejection.message),
+        // A rejected stored token carries an SSO code but no server message: keep the code,
+        // because it tells the owner *why* the token was refused (the live finding).
+        None => match error.business_code() {
+            Some(code) => IpcError::Cloud {
+                reason,
+                cloud_class: Some(error.class().as_str().to_string()),
+                cloud_code: Some(code),
+                message: None,
+            },
+            // Everything else keeps its own fine-grained class so `rejected` is not a dead
+            // end: a 403 ("check the region") and a plain 4xx are different verdicts that
+            // would otherwise render identically.
+            None => IpcError::cloud_classified(reason, error.class().as_str()),
+        },
+    }
+}
+
+/// Appends one redacted line describing a cloud failure to the device-list diagnostics log.
+///
+/// C16d: the IPC detail is what the UI shows, but a value the user cannot copy is not
+/// evidence. This writes the same information (class, business code, bounded message) to
+/// `%APPDATA%\io.camdeckfork.desktop\device-diagnostics.log`, rotated once at 256 KiB.
+///
+/// Nothing secret can reach it: the line is built only from the error class, a numeric
+/// code and the sanitized message; no token, `ssecurity`, cookie or account id is
+/// available on this path (the snapshot/plan types do not carry them here).
+pub fn record_device_failure(error: &CloudError) {
+    let line = format_device_failure_line(error);
+    device_diagnostics::append(&line);
+}
+
+/// Builds the names/codes-only diagnostics line for a cloud failure.
+pub fn format_device_failure_line(error: &CloudError) -> String {
+    let class = error.class().as_str();
+    match error.rejection() {
+        Some(rejection) => format!(
+            "stage=device_list class={class} cloud_code={} message={:?}",
+            rejection.code, rejection.message
+        ),
+        None => format!(
+            "stage=device_list class={class} cloud_code={} message=\"\"",
+            error
+                .business_code()
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ),
+    }
 }
 
 /// Maps the protocol region to the wire region.
@@ -226,16 +282,18 @@ pub fn map_slot(slot: &CameraSlot) -> Device {
 
 /// Builds the engine plan from the cached cloud records.
 /// (Projection lives in `AccountSession::stream_plan`; this module only maps its result.)
-
 impl DeviceService for CloudAccountService {
     fn source(&self) -> DataSource {
         DataSource::Live
     }
 
     fn list(&self, refresh: bool) -> IpcResult<DeviceList> {
-        let snapshot = self
-            .block_on(self.session.devices(refresh))
-            .map_err(ipc_from_cloud)?;
+        let snapshot = self.block_on(self.session.devices(refresh)).map_err(|error| {
+            // C16d: write the redacted reason to the device diagnostics log *before* mapping
+            // it, so a refusal survives even when the user cannot copy from the UI.
+            record_device_failure(&error);
+            ipc_from_cloud(error)
+        })?;
         let status = self.session.status();
         let account = status
             .account
@@ -396,28 +454,187 @@ mod tests {
 
     #[test]
     fn cloud_errors_map_to_typed_codes() {
+        // Every cloud failure carries its fine-grained class now (C16d); the coarse `reason`
+        // is what these assertions pin, so existing UI copy keeps working.
+        let coarse = |error: CloudError| match ipc_from_cloud(error) {
+            IpcError::Cloud { reason, .. } => reason,
+            other => panic!("expected a cloud error, got {other:?}"),
+        };
+        assert_eq!(coarse(CloudError::Timeout), CloudFailure::Timeout);
+        assert_eq!(coarse(CloudError::AuthExpired), CloudFailure::AuthExpired);
         assert_eq!(
-            ipc_from_cloud(CloudError::Timeout),
-            IpcError::cloud(CloudFailure::Timeout)
-        );
-        assert_eq!(
-            ipc_from_cloud(CloudError::AuthExpired),
-            IpcError::cloud(CloudFailure::AuthExpired)
-        );
-        assert_eq!(
-            ipc_from_cloud(CloudError::Secret(
+            coarse(CloudError::Secret(
                 camdeck_security::SecretError::Unsupported
             )),
-            IpcError::cloud(CloudFailure::SecretStore)
+            CloudFailure::SecretStore
         );
         assert_eq!(
-            ipc_from_cloud(CloudError::NotConfigured("x")),
-            IpcError::cloud(CloudFailure::NotConfigured)
+            coarse(CloudError::NotConfigured("x")),
+            CloudFailure::NotConfigured
         );
         assert_eq!(
-            ipc_from_cloud(CloudError::RateLimited { retry_after: None }),
-            IpcError::cloud(CloudFailure::RateLimited)
+            coarse(CloudError::RateLimited { retry_after: None }),
+            CloudFailure::RateLimited
         );
+    }
+
+    /// C16d: a business refusal reaches the IPC detail with its code and message.
+    ///
+    /// This is the exact regression the owner hit: before, every rejection became
+    /// `{"code":"cloud","detail":{"reason":"rejected"}}` and the Xiaomi number was dropped.
+    #[test]
+    fn a_cloud_refusal_keeps_its_code_in_the_ipc_detail() {
+        let error = ipc_from_cloud(CloudError::Rejected {
+            code: 70016,
+            message: "rejected by risk control".to_string(),
+        });
+        assert_eq!(
+            error,
+            IpcError::cloud_rejected(
+                CloudFailure::Rejected,
+                70016,
+                "rejected by risk control".to_string()
+            )
+        );
+
+        // The wire shape the renderer sees: `reason` stays the typed class (so the existing
+        // UI copy keeps working) and the evidence is additive.
+        let value = serde_json::to_value(&error).expect("json");
+        assert_eq!(value["code"], "cloud");
+        assert_eq!(value["detail"]["reason"], "rejected");
+        assert_eq!(value["detail"]["cloudCode"], 70016);
+        assert_eq!(value["detail"]["message"], "rejected by risk control");
+    }
+
+    /// C16d: a non-rejection cloud failure carries its fine-grained class — never a
+    /// fabricated business code.
+    #[test]
+    fn a_non_rejection_cloud_failure_carries_no_business_code() {
+        let value = serde_json::to_value(ipc_from_cloud(CloudError::Timeout)).expect("json");
+        assert_eq!(value["code"], "cloud");
+        assert_eq!(value["detail"]["reason"], "timeout");
+        // The fine-grained class is present (closed vocabulary)…
+        assert_eq!(value["detail"]["cloudClass"], "timeout");
+        // …but no business code or message: those exist only on a real refusal.
+        assert!(value["detail"].get("cloudCode").is_none(), "{value}");
+        assert!(value["detail"].get("message").is_none(), "{value}");
+    }
+
+    /// C16d (live finding): the coarse class `rejected` collapses several distinct cloud
+    /// verdicts, so each keeps its own fine-grained class in the IPC detail.
+    ///
+    /// The release probe on the owner's machine reported `class=invalid_credentials` for the
+    /// stored session while the IPC detail said only `rejected`. These four failures must be
+    /// distinguishable, because the right user action differs for each.
+    #[test]
+    fn distinct_rejections_keep_distinct_fine_grained_classes() {
+        let cases = [
+            (
+                CloudError::InvalidCredentials { code: None },
+                "invalid_credentials",
+            ),
+            (CloudError::PermissionDenied, "permission_denied"),
+            (CloudError::Client { status: 400 }, "client"),
+            (
+                CloudError::Rejected {
+                    code: 70016,
+                    message: "denied".to_string(),
+                },
+                "rejected",
+            ),
+        ];
+        let mut seen = Vec::new();
+        for (error, expected) in cases {
+            let value = serde_json::to_value(ipc_from_cloud(error)).expect("json");
+            assert_eq!(value["detail"]["reason"], "rejected", "coarse class is unchanged");
+            assert_eq!(
+                value["detail"]["cloudClass"], expected,
+                "the fine-grained class must survive: {value}"
+            );
+            seen.push(expected);
+        }
+        assert_eq!(seen.len(), 4);
+        assert_eq!(
+            seen.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            4,
+            "all four verdicts stay distinguishable"
+        );
+    }
+
+    /// C16d: a rejected stored token (the live finding) is advertised as re-auth-needed.
+    #[test]
+    fn a_rejected_token_is_marked_reauthentication_needed() {
+        let error = ipc_from_cloud(CloudError::InvalidCredentials { code: Some(70016) });
+        let value = serde_json::to_value(&error).expect("json");
+        assert_eq!(value["detail"]["reason"], "rejected");
+        assert_eq!(value["detail"]["cloudClass"], "invalid_credentials");
+        // The SSO number is evidence too, and is carried without a fabricated message.
+        assert_eq!(value["detail"]["cloudCode"], 70016, "{value}");
+        assert!(value["detail"].get("message").is_none(), "{value}");
+    }
+
+    /// C16d: the diagnostics line reports the class, and the number when the cloud sent one —
+    /// including the SSO code on a rejected token, which is what identified the live cause.
+    #[test]
+    fn the_device_failure_line_is_names_and_codes_only() {
+        let line = format_device_failure_line(&CloudError::Rejected {
+            code: 70022,
+            message: "denied".to_string(),
+        });
+        assert!(line.contains("stage=device_list"), "{line}");
+        assert!(line.contains("class=rejected"), "{line}");
+        assert!(line.contains("cloud_code=70022"), "{line}");
+        assert!(line.contains("message=\"denied\""), "{line}");
+        assert!(!line.contains('\n'), "one line, always");
+
+        let plain = format_device_failure_line(&CloudError::Timeout);
+        assert!(plain.contains("cloud_code=-"), "{plain}");
+        assert!(plain.contains("class=timeout"), "{plain}");
+
+        // The live finding: a rejected stored token logs its class and SSO code, so the cause
+        // is visible without ever reading a token.
+        let token = format_device_failure_line(&CloudError::InvalidCredentials { code: Some(70016) });
+        assert!(token.contains("class=invalid_credentials"), "{token}");
+        assert!(token.contains("cloud_code=70016"), "{token}");
+        assert!(token.contains("message=\"\""), "{token}");
+    }
+
+    /// C16d R3: a secret that a server echoed into its refusal never reaches the IPC detail.
+    ///
+    /// The client redacts the raw session values before the rejection leaves `crates/micloud`,
+    /// so this layer only has to forward the already-scrubbed message. This test pins that the
+    /// forwarding path does not reintroduce anything and that the wire detail is clean.
+    #[test]
+    fn an_echoed_secret_never_reaches_the_ipc_detail_or_the_log_line() {
+        // A realistic echoed secret and the message as it arrives *after* client-side
+        // redaction (the raw value was replaced in place by the `REDACTED` marker).
+        const ECHOED_SECRET: &str = "c3ludGhldGljLXNzZWN1cml0eS12YWx1ZS0wMDAx";
+        let scrubbed = CloudError::Rejected {
+            code: 70016,
+            message: format!("denied: ssecurity={} reason=risk", camdeck_micloud::REDACTED),
+        };
+        let value = serde_json::to_value(ipc_from_cloud(scrubbed.clone())).expect("json");
+        let wire = value.to_string();
+        assert!(
+            !wire.contains(ECHOED_SECRET),
+            "the secret value must not reach the renderer: {wire}"
+        );
+        assert_eq!(value["detail"]["cloudCode"], 70016, "{value}");
+        assert!(
+            value["detail"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(camdeck_micloud::REDACTED)),
+            "{value}"
+        );
+
+        // The diagnostics line carries the same scrubbed text and the same guarantee.
+        let line = format_device_failure_line(&scrubbed);
+        assert!(
+            !line.contains(ECHOED_SECRET),
+            "no secret value may reach the log: {line}"
+        );
+        assert!(line.contains(camdeck_micloud::REDACTED), "{line}");
+        assert!(!line.contains('\n'), "one line, always");
     }
 
     #[test]

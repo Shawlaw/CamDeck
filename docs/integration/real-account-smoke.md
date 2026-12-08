@@ -223,6 +223,46 @@ Interpretation guide:
 | Device list OK, tile error | `engine_status` not ready | engine binary missing/mismatch or engine crash |
 | Device list OK, one tile error | tile error text | camera unreachable from LAN / model unsupported by the engine's `xiaomi:` source |
 
+### 5.1 C16d: a refused device list now shows *why*
+
+After C16d the home screen no longer renders a broken-looking empty grid, and a refusal is
+not a generic `rejected` any more:
+
+* `device_list` failures carry `cloudCode` (the Xiaomi business code) and a bounded
+  `message` in the IPC detail; the app shows both in a styled panel with **Retry** and
+  **Sign out**;
+* the same evidence is appended to
+  `%APPDATA%\io.camdeckfork.desktop\device-diagnostics.log`
+  (`stage=device_list class=… cloud_code=… message="…"`, rotated once at 256 KiB, no token);
+* an account with **zero cameras** is a successful empty list and shows the "signed in, but
+  no cameras were found" panel — never an error.
+
+When a refusal appears, record `cloudCode` and `message` verbatim in the smoke report. There
+is **no documented meaning** for a device-list business code yet (the only proven codes,
+`70016`/`70022`/`87001`, are QR-poll "still waiting" codes from a different endpoint —
+`docs/protocol/xiaomi-cloud.md` §8.2), so the number *is* the finding. The request itself is
+byte-identical to upstream v0.4.4 (§8.3), so a refusal is a server-side decision about the
+account/session/region, not an encoding bug in this client.
+
+### 5.2 C16d: what the Live view shows, and what it never tears down
+
+The Live view has one explicit state at a time. Two of the rules matter while testing by hand:
+
+| Situation | What you see |
+|---|---|
+| first load, nothing yet | a **loading** state ("正在读取设备…"), never an empty grid |
+| signed in, zero cameras | the styled "no cameras found" panel with refresh + sign out |
+| first load failed (nothing ever loaded) | the styled full-page error panel with the code, retry, sign in again |
+| **refresh failed while cameras are playing** | **the live wall keeps playing**; a dismissible banner says the refresh failed and offers retry |
+| stopped token (`invalid_credentials`) | the panel leads with **重新登录 / Sign in again** (retry cannot fix a dead token) |
+
+**A transient refresh failure must never blank a live wall.** Check this explicitly: with
+cameras playing, make the next `device_list` fail (e.g. disconnect the network for one
+refresh) — the tiles must keep playing and only a banner may appear. Unmounting the grid would
+close every tile session (`stream_close`), which is the regression the C16d repair fixed; the
+guard test is
+`apps/web/tests/home-state.spec.ts` → *"home screen: a refresh failure preserves the live wall (R1)"*.
+
 ## 6. What this build can and cannot do (set expectations)
 
 Can:

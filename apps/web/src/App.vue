@@ -16,6 +16,7 @@ import StatusBar from "./components/StatusBar.vue";
 import SettingsView from "./views/SettingsView.vue";
 import AboutView from "./views/AboutView.vue";
 import LoginView from "./views/LoginView.vue";
+import HomeStateView from "./views/HomeStateView.vue";
 import { useAppStore } from "./stores/context";
 import { focusTile, resolveShortcut } from "./lib/keyboard";
 import type { BannerState } from "./stores/app";
@@ -215,15 +216,26 @@ const shortcuts = computed(() => [
         <BannerBar
           :banners="store.banners.value"
           @action="onBannerAction"
-          @dismiss="store.dismissBanner()"
+          @dismiss="store.dismissBanner"
         />
 
         <!-- C16: a live build without a signed-in account shows the QR login panel instead
              of an empty grid; the synthetic mock build never sets `loginRequired`. -->
         <LoginView v-if="store.loginRequired.value" />
         <template v-else-if="store.state.view === 'live'">
-          <GridToolbar />
-          <CameraGrid />
+          <!-- C16d: the Live view renders the state the store selected, so every state in
+               `liveState` is reachable and visible:
+                 * `loading` — nothing loaded yet: a real loading state (R2), not an empty grid;
+                 * `empty`/`error` — a styled panel explaining the situation;
+                 * `grid` — the wall. A *refresh* failure keeps this branch up (R1) and is
+                   reported by the dismissible banner above instead. -->
+          <HomeStateView
+            v-if="store.liveState.value === 'loading' || store.liveState.value === 'empty' || store.liveState.value === 'error'"
+          />
+          <template v-else>
+            <GridToolbar />
+            <CameraGrid />
+          </template>
         </template>
         <SettingsView v-else-if="store.state.view === 'settings'" />
         <AboutView v-else />

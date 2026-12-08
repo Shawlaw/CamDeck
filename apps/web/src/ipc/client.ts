@@ -67,9 +67,20 @@ export class IpcFailure extends Error {
 }
 
 function isErrorCode(value: string): value is IpcErrorCode {
-  return ["invalid_argument", "not_picked", "cancelled", "unavailable", "persistence", "internal"].includes(
-    value,
-  );
+  // C16d: `cloud` was missing from this list, so every cloud failure that arrived through
+  // `fromUnknown` (the path used for transport-level rejections) degraded to
+  // `internal/transport_error`. That discarded the typed cloud class *and*, with it, the
+  // Xiaomi business code — part of why the owner only ever saw a generic failure. The list
+  // now matches every variant of `IpcErrorPayload`.
+  return [
+    "invalid_argument",
+    "not_picked",
+    "cancelled",
+    "unavailable",
+    "persistence",
+    "cloud",
+    "internal",
+  ].includes(value);
 }
 
 /** True when the page runs inside the Tauri WebView2/WebKit shell (diagnostics only). */

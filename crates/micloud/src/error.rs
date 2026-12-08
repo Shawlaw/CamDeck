@@ -223,6 +223,180 @@ fn format_code(code: Option<i64>) -> String {
     code.map(|c| format!(" (code={c})")).unwrap_or_default()
 }
 
+/// Maximum length of a cloud-supplied message kept for diagnostics and the UI.
+///
+/// The server message is untrusted text: it is bounded, stripped of control characters and
+/// only ever used to *explain* a refusal, never parsed. 200 characters is enough for the
+/// real messages observed from the API and short enough to stay one log line / one UI row.
+pub const MAX_CLOUD_MESSAGE_CHARS: usize = 200;
+
+/// A cloud business rejection with its numeric code and a bounded, sanitized message.
+///
+/// This is the value that used to be dropped between `crates/micloud` and the desktop IPC
+/// layer (C16d): [`CloudError::Rejected`] already carried the Xiaomi business code in its
+/// `Display`, but the shell mapped every rejection to a code-less `cloud/rejected`, so the
+/// owner could not see *why* Xiaomi refused the device list. Carrying this struct into the
+/// IPC detail and the redacted diagnostics log is the fix.
+///
+/// # Deliberately no "meaning" table
+///
+/// The repository has **no recorded meaning** for a device-list business code: the only
+/// codes it can prove are the QR-poll transient codes `70016`/`70022`/`87001`
+/// (`micloud.py:208-211`, "still waiting"), which are a different endpoint and must not be
+/// re-labelled as device-list verdicts. Inventing a meaning would send the owner down the
+/// wrong path — the exact failure mode this fix removes. The number and the server message
+/// are therefore the evidence, and the UI asks for the number to be reported.
+///
+/// # Safety
+///
+/// * `code` is a number.
+/// * `message` is bounded, stripped of control characters and has every **value passed to the
+///   sanitiser** replaced by [`REDACTED`] (see [`SecretValues`]).
+///
+/// The earlier version of this note claimed the cloud "cannot echo" `ssecurity`/cookies
+/// because they are "not in the request body it answers". That was wrong: `ssecurity` **is**
+/// a form field of the signed request, so a server (or a middlebox) *can* echo it back. The
+/// guarantee is therefore no longer argued from server behaviour — it is enforced: the caller
+/// passes the values the failing call used and any occurrence is redacted before the message
+/// is bounded.
+///
+/// What that means concretely is worth stating, because "redacted" is only as strong as the
+/// set:
+///
+/// * the four session secrets (`passToken`, `serviceToken`, `ssecurity`, account id) and the
+///   failing request's own `data` JSON **are** redacted;
+/// * a secret this crate never knows about — one the server invents, or a request-derived
+///   value such as the `signature`/`nonce` — is **not**. That is why the message is only ever
+///   shown to the local user and never treated as content.
+///
+/// The `data` JSON is supplied per call by the caller that sent it, never stored on the shared
+/// client: `MiCloudClient` is an `Arc` shared across concurrent requests, so a mutable slot
+/// would be racy (C16d repair R2-01; the round-1 slot was additionally cleared before the
+/// error path ran, so its promise was unreachable rather than merely racy).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CloudRejection {
+    /// Xiaomi business code (`res["code"]`, or `res["result"]["code"]` for a device error).
+    pub code: i64,
+    /// Bounded, control-free, secret-redacted server message (`""` when none).
+    pub message: String,
+}
+
+/// Replacement text for a redacted secret value.
+pub const REDACTED: &str = "[redacted]";
+
+/// Secret values that must never appear in a diagnostic, log line or IPC payload (C16d R3).
+///
+/// The cloud can echo any request field back in an error message, and `ssecurity` is a form
+/// field of the signed request itself. Rather than assuming the server will not do that, the
+/// caller hands over the values it actually used so they can be scrubbed from the message.
+///
+/// Only values that are long enough to be meaningful are kept: redacting a one-character
+/// string would turn ordinary words into noise, while every real credential here (base64
+/// `ssecurity`, tokens, a numeric account id) is at least [`MIN_REDACTABLE_SECRET_LEN`] long.
+#[derive(Debug, Clone, Default)]
+pub struct SecretValues {
+    values: Vec<String>,
+}
+
+/// Shortest secret value worth redacting, so a short value cannot mangle ordinary words.
+pub const MIN_REDACTABLE_SECRET_LEN: usize = 6;
+
+impl SecretValues {
+    /// Collects the non-empty, long-enough secret strings from `values`.
+    pub fn new<I, S>(values: I) -> Self
+    where
+        I: IntoIterator<Item = Option<S>>,
+        S: AsRef<str>,
+    {
+        let mut values: Vec<String> = values
+            .into_iter()
+            .flatten()
+            .map(|value| value.as_ref().to_string())
+            .filter(|value| value.chars().count() >= MIN_REDACTABLE_SECRET_LEN)
+            .collect();
+        // Longest first: redacting a shorter secret that is a substring of a longer one would
+        // leave the tail of the longer value behind.
+        values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        values.dedup();
+        Self { values }
+    }
+
+    /// Whether no secret values were supplied (the redaction is then a no-op).
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Merges another set into this one, keeping the longest-first, deduplicated invariant.
+    ///
+    /// Used to combine the session's secrets with the per-request ones (C16d repair R2-01):
+    /// the resulting set must still be ordered so a shorter value cannot redact part of a
+    /// longer one and leave its tail behind.
+    pub fn extend(&mut self, other: Self) {
+        self.values.extend(other.values);
+        self.values
+            .retain(|value| value.chars().count() >= MIN_REDACTABLE_SECRET_LEN);
+        self.values
+            .sort_by_key(|value| std::cmp::Reverse(value.len()));
+        self.values.dedup();
+    }
+
+    /// Replaces every occurrence of each known secret with [`REDACTED`].
+    pub fn redact(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for value in &self.values {
+            if out.contains(value.as_str()) {
+                out = out.replace(value.as_str(), REDACTED);
+            }
+        }
+        out
+    }
+}
+
+impl CloudRejection {
+    /// Builds a rejection from already-trusted text (bounding + control stripping only).
+    ///
+    /// Use [`Self::redacted`] on any path that derives the message from a server response.
+    pub fn new(code: i64, message: &str) -> Self {
+        Self {
+            code,
+            message: sanitize_cloud_message(message),
+        }
+    }
+
+    /// Builds a rejection with the caller's secret values scrubbed from the message.
+    pub fn redacted(code: i64, message: &str, secrets: &SecretValues) -> Self {
+        Self {
+            code,
+            message: sanitize_cloud_message_with_secrets(message, secrets),
+        }
+    }
+}
+
+/// Bounds and sanitizes a cloud-supplied message for the UI and the diagnostics log.
+///
+/// Control characters are removed (they could forge log lines), the text is trimmed and the
+/// result is capped at [`MAX_CLOUD_MESSAGE_CHARS`] characters on a UTF-8 boundary.
+///
+/// This variant knows no secret values; use [`sanitize_cloud_message_with_secrets`] wherever
+/// the message came from a server response.
+pub fn sanitize_cloud_message(message: &str) -> String {
+    sanitize_cloud_message_with_secrets(message, &SecretValues::default())
+}
+
+/// Bounds and sanitizes a cloud-supplied message, redacting `secrets` first.
+///
+/// Order matters: redaction runs **before** the bound, so a truncated message cannot leave a
+/// secret prefix behind, and before trimming so a value cannot survive as whitespace padding.
+pub fn sanitize_cloud_message_with_secrets(message: &str, secrets: &SecretValues) -> String {
+    let redacted = secrets.redact(message);
+    let filtered: String = redacted
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_CLOUD_MESSAGE_CHARS)
+        .collect();
+    filtered.trim().to_string()
+}
+
 fn format_message(code: i64, message: &str) -> String {
     let trimmed = message.trim();
     if code == 0 || trimmed.is_empty() {
@@ -271,6 +445,42 @@ impl CloudError {
             Self::RateLimited { retry_after } => *retry_after,
             _ => None,
         }
+    }
+
+    /// The business rejection carried by this error, if it is one.
+    ///
+    /// C16d: a cloud/device refusal is the only class whose *reason* lives in the number the
+    /// server sent. Callers that surface failures to a human (the desktop IPC detail and the
+    /// redacted diagnostics log) use this so the code is never discarded again.
+    ///
+    /// `message` is re-sanitized here: it is bounded and control-free regardless of how the
+    /// variant was constructed, so no caller can leak a raw server string by accident.
+    pub fn rejection(&self) -> Option<CloudRejection> {
+        match self {
+            Self::Rejected { code, message } | Self::DeviceRejected { code, message } => {
+                Some(CloudRejection::new(*code, message))
+            }
+            _ => None,
+        }
+    }
+
+    /// The numeric code the cloud attached to this failure, when it attached one.
+    ///
+    /// Broader than [`Self::rejection`]: an SSO credential refusal also carries a Xiaomi code
+    /// ([`Self::InvalidCredentials`]), and that number is what tells the owner whether the
+    /// stored session is simply stale. `rejection()` stays limited to business refusals so
+    /// the "has a server message" case is not confused with "has a number".
+    pub fn business_code(&self) -> Option<i64> {
+        match self {
+            Self::Rejected { code, .. } | Self::DeviceRejected { code, .. } => Some(*code),
+            Self::InvalidCredentials { code } => *code,
+            _ => None,
+        }
+    }
+
+    /// The bounded, control-free server message carried by a business rejection.
+    pub fn rejection_message(&self) -> Option<String> {
+        self.rejection().map(|rejection| rejection.message)
     }
 }
 
@@ -346,8 +556,6 @@ mod tests {
 
     #[test]
     fn display_never_contains_marker_secret_text() {
-        // The error surface has no field that could hold a token; this asserts the
-        // formatted strings stay free of anything secret-shaped by construction.
         let errors = [
             CloudError::AuthExpired,
             CloudError::Rejected {
@@ -365,5 +573,58 @@ mod tests {
             assert!(!text.contains("serviceToken"), "{text}");
             assert!(!text.contains("passToken"), "{text}");
         }
+    }
+
+    #[test]
+    fn rejection_accessor_carries_the_business_code_and_a_sanitized_message() {
+        // A cloud refusal keeps its number: this is the value the owner needs in the UI.
+        let cloud = CloudError::Rejected {
+            code: 70016,
+            message: "  rejected by risk control  ".into(),
+        };
+        let rejection = cloud.rejection().expect("cloud rejection");
+        assert_eq!(rejection.code, 70016);
+        assert_eq!(rejection.message, "rejected by risk control");
+
+        // A device refusal keeps its own number too.
+        let device = CloudError::DeviceRejected {
+            code: 3,
+            message: "motor".into(),
+        };
+        assert_eq!(device.rejection().expect("device").code, 3);
+
+        // Everything else has no rejection, so the IPC detail stays code-free for it.
+        assert!(CloudError::AuthExpired.rejection().is_none());
+        assert!(CloudError::Timeout.rejection().is_none());
+        assert!(CloudError::Server { status: 503 }.rejection().is_none());
+    }
+
+    #[test]
+    fn cloud_message_is_bounded_and_control_free() {
+        // Control characters could forge a second log line; they are stripped.
+        let hostile = "line one\nline two\rmore\t\tend\u{0}\u{7}";
+        assert_eq!(sanitize_cloud_message(hostile), "line oneline twomoreend");
+
+        // The bound is on characters, not bytes: a long non-ASCII message cannot panic and
+        // cannot exceed the cap.
+        let long = "拒".repeat(MAX_CLOUD_MESSAGE_CHARS + 50);
+        let bounded = sanitize_cloud_message(&long);
+        assert_eq!(bounded.chars().count(), MAX_CLOUD_MESSAGE_CHARS);
+        assert!(bounded.is_char_boundary(bounded.len()));
+
+        // A message that is only whitespace becomes empty, never a padded line.
+        assert_eq!(sanitize_cloud_message("   \n  "), "");
+        assert_eq!(CloudRejection::new(1, "  ok  ").message, "ok");
+    }
+
+    #[test]
+    fn rejection_shapes_are_stable_for_the_wire() {
+        // The desktop IPC detail and the diagnostics log both serialize this shape; it must
+        // stay `{code, message}` with a number code, never a name or a formatted string.
+        let value = serde_json::to_value(CloudRejection::new(70016, "denied")).expect("json");
+        assert_eq!(value["code"], 70016);
+        assert_eq!(value["message"], "denied");
+        let keys: Vec<&String> = value.as_object().expect("object").keys().collect();
+        assert_eq!(keys, ["code", "message"], "no extra fields on the wire");
     }
 }

@@ -144,7 +144,15 @@ async function logout(): Promise<void> {
         <p class="rail__hint">{{ store.t('deviceList.loading') }}</p>
       </div>
 
-      <div v-else-if="store.state.devicePhase === 'error'" class="rail__error" data-testid="device-list-error">
+      <!-- C16d R1: a failed *refresh* must not hide the devices the store still holds.
+           The rail keeps listing them (so a playing camera stays visible and controllable)
+           and the failure is reported once, in the banner above. The inline error block is
+           only for the case where there is nothing to list. -->
+      <div
+        v-else-if="store.state.devicePhase === 'error' && store.state.devices.length === 0"
+        class="rail__error"
+        data-testid="device-list-error"
+      >
         <Icon name="warning" :size="20" />
         <strong>{{ store.t('deviceList.error') }}</strong>
         <p>{{ store.state.deviceError ?? store.t('deviceList.errorHint') }}</p>
@@ -153,13 +161,7 @@ async function logout(): Promise<void> {
         </button>
       </div>
 
-      <div v-else-if="store.state.devices.length === 0" class="rail__empty" data-testid="device-list-empty">
-        <Icon name="camera" :size="22" />
-        <strong>{{ store.t('deviceList.empty') }}</strong>
-        <p>{{ store.t('deviceList.emptyHint') }}</p>
-      </div>
-
-      <template v-else>
+      <template v-else-if="store.state.devices.length > 0">
         <div
           v-for="device in store.state.devices"
           :key="device.id"
@@ -213,6 +215,13 @@ async function logout(): Promise<void> {
           </div>
         </div>
       </template>
+
+      <!-- Nothing loaded and no failure: the honest empty state. -->
+      <div v-else class="rail__empty" data-testid="device-list-empty">
+        <Icon name="camera" :size="22" />
+        <strong>{{ store.t('deviceList.empty') }}</strong>
+        <p>{{ store.t('deviceList.emptyHint') }}</p>
+      </div>
     </div>
 
     <div class="rail__foot">

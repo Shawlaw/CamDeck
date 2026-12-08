@@ -406,6 +406,126 @@ Cancellation: no per-request task is spawned; dropping the future aborts the req
 `InflightGuard` decrements the in-flight gauge on drop (`cancelled_request_leaves_no_inflight_state`,
 `a_hanging_server_times_out_and_leaves_no_inflight_request`).
 
+### 8.1 Business rejections keep their code (C16d)
+
+`CloudError::Rejected { code, message }` and `DeviceRejected { code, message }` carry the
+Xiaomi business code. `CloudError::rejection()` returns it as a `CloudRejection { code,
+message }` with the message **bounded, control-free and secret-redacted**
+(`error::MAX_CLOUD_MESSAGE_CHARS = 200`, `SecretValues`, `sanitize_cloud_message_with_secrets`).
+
+Why this exists: the owner's live run answered `device_list {refresh:true}` with
+`{"code":"cloud","detail":{"reason":"rejected"}}` and the number was dropped in the desktop
+mapping, so nobody could see why Xiaomi refused. The desktop layer now forwards it:
+
+| Layer | Before | After |
+|---|---|---|
+| `services::account::ipc_from_cloud` | `IpcError::Cloud { reason }` (code discarded) | `IpcError::Cloud { reason, cloud_code, message }` for a rejection |
+| IPC wire | `{"code":"cloud","detail":{"reason":"rejected"}}` | `…,{"cloudCode":70016,"message":"…"}` (additive; absent for non-business failures) |
+| diagnostics | nothing | `device-diagnostics.log`: `stage=device_list class=rejected cloud_code=70016 message="…"` |
+| renderer | generic "cloud rejected" | styled state with the code, retry and sign-out |
+
+The sanitizer strips control characters (a hostile server message cannot forge a log line),
+trims, bounds to 200 characters, and **redacts the secrets the failing request actually used**.
+
+#### 8.1.1 Secret redaction (C16d repair R3, corrected in repair R2-01)
+
+An earlier version of this section claimed no token or `ssecurity` could appear because "the
+server cannot echo them (they are not in the body it answers)". **That premise was false:**
+`ssecurity` is a form field of the signed request itself, so a server — or anything that
+rewrote the response — can echo it back. The guarantee is now enforced instead of argued:
+
+- **Session half.** `MiCloudClient::secret_values()` collects account id, `passToken`,
+  `serviceToken` and `ssecurity`.
+- **Request half, passed by value.** The `data` JSON is a request field too, so a caller that
+  still holds it hands it to `redact_cloud_error(error, data_json)`. `device_list`, RPC and
+  MIoT all do this at their `validate_envelope` boundary.
+- `SecretValues::redact` replaces each occurrence with `[redacted]`, longest value first (so a
+  shorter secret that is a prefix of a longer one cannot leave the longer value's tail);
+- values shorter than `MIN_REDACTABLE_SECRET_LEN` (6) are ignored, so ordinary words are not
+  mangled;
+- redaction runs **before** the length bound, so a truncated message cannot leave a secret
+  prefix behind.
+
+**Correction — the round-1 claim was unreachable and is now honoured.** Round 1 kept the
+in-flight payload in an `inflight_data_json` field on the client. `signed_call` cleared that
+slot *before* returning, while every redaction site ran *after* return, so the payload half was
+dead code: deleting the whole mechanism left the crate green. It was also the wrong shape —
+`MiCloudClient` is an `Arc` shared across concurrent requests, so a shared slot consulted
+later would be racy. The mechanism is therefore **per request**: the caller's own `data` JSON
+is passed by value, never stored. Proof:
+`crates/micloud/tests/c16d_refusal_mapping.rs::the_request_payload_of_this_call_is_redacted_from_its_own_error`
+(the mock refuses while echoing the `data` field it received; the test fails with the raw
+`getHuamiDevices`/`support_smart_home` payload when the redaction is removed, and
+`concurrent_requests_do_not_share_a_redaction_slot` covers the shared-client case).
+
+**What *is* enforced, precisely:**
+
+| Value | Redacted | Why |
+|---|---|---|
+| `passToken`, `serviceToken`, `ssecurity`, account id | yes | in every signed request |
+| that request's `data` JSON | yes, per call | a form field of that request |
+| URL, nonce, `signature`, `rc4_hash__` | no | derived from the request, not a stored secret; the nonce is per-request and the signature is not reusable |
+| a secret this crate never knows about | **no** | cannot be redacted by value |
+
+Because of that last row the message is still treated as untrusted text: shown to the local
+user only, never parsed, never interpreted. Session-secret proof:
+`a_server_echoed_secret_is_redacted_from_the_refusal_message` and
+`apps/desktop/src-tauri/src/services/account.rs::an_echoed_secret_never_reaches_the_ipc_detail_or_the_log_line`.
+
+### 8.2 There is no recorded meaning for a device-list business code
+
+Deliberately **not** mapped to a meaning: the repository's only proven codes,
+`70016`/`70022`/`87001`, are the *QR-poll "still waiting"* codes (`micloud.py:208-211`,
+§5). They belong to a different endpoint and must not be re-labelled as device-list verdicts.
+Inventing a meaning for an unobserved code would send the owner down the wrong path — the
+exact failure mode C16d removes. Consequences:
+
+- the UI shows the number and the server message, and asks for the number to be reported;
+- `crates/micloud/tests/c16d_refusal_mapping.rs` proves a refusal keeps its exact code and a
+  bounded message, and that an **empty list is `Ok`**, never an error;
+- when a real code is observed, it is recorded here with its capture **before** any UI copy
+  claims a meaning.
+
+#### 8.2.1 Observed on a real account (C16d, 2026-12-08)
+
+The first real-account device-list failure was captured on the rebuilt release binary:
+
+```
+device_list {refresh:true}
+  -> {"code":"cloud","detail":{"reason":"rejected",
+                               "cloudClass":"invalid_credentials","cloudCode":70016}}
+device-diagnostics.log
+  -> stage=device_list class=invalid_credentials cloud_code=70016 message=""
+```
+
+Reading: **`70016` here is an SSO `passToken`/service-token refusal, not a device-list business
+refusal.** The class (`invalid_credentials`) is what identifies it; the number alone is
+ambiguous (see §5, where the same code means "still waiting" during QR polling). The session
+restored from the OS secret store reported `authState: valid` because the local record was
+intact, but the cloud no longer accepted the token, so the correct user action is a fresh
+sign-in — which is what the C16d home screen now leads with.
+
+This is recorded as an *observation*, not a general code-meaning table: a different account
+can return a different code, and the UI must keep showing whatever number arrives.
+
+### 8.3 The device-list request is byte-identical to upstream v0.4.4
+
+The refusal was investigated for a wire difference first. Two independent checks say there is
+none:
+
+1. `tests/reference/c16d_device_list_diff.py` runs the **pinned** `micloud.py`
+   (`request_rc4`, with `urlopen` intercepted and the nonce fixed) and compares the captured
+   URL, all six headers and the complete form body with the contract `crates/micloud`
+   implements. Result: identical.
+2. `crates/micloud/tests/mock_scenarios.rs::device_list_wire_request_matches_upstream_field_by_field`
+   pins the same things on the **production transport's** actual outgoing request, including
+   the full cookie layout (`micloud.py:331-336`), the form field order
+   (`data`, `rc4_hash__`, `signature`, `ssecurity`, `_nonce`) and the decrypted payload.
+
+So the refusal is **not** a protocol/encoding defect in this client. Per §8.2 the number and
+message are the actionable evidence; `docs/integration/real-account-smoke.md` records the
+response to run when one appears.
+
 ---
 
 ## 9. Golden vectors
