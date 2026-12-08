@@ -275,6 +275,14 @@ session cap, not with a stream failure (all nine eventually render 20–27 fps e
 root-cause it. It is a release blocker for a 9-up claim until C14 reproduces or refutes it on target
 hardware.
 
+**Resolved by measurement (C08b) and approved by the owner — see Amendment 1.** The cap is the
+**WebView2 per-origin connection limit**: 12 concurrent `GET /api/stream.mp4` requests from the real
+page against the real engine produced exactly 6 answered and 6 queued indefinitely. Six long-lived MSE
+readers therefore also starve WebRTC signalling, which is why an all-MSE 9-up grid is not reachable in
+WebView2 under the frozen unbounded-GET stream contract (no WebSocket MSE in the minimal engine; a
+media proxy is rejected by §4 #13/#14). The renderer therefore reserves at most 5 MSE sessions per
+engine origin and opens the overflow on the permitted WebRTC transport.
+
 ### 2.5 Audio
 
 - G.711 over WebRTC PCMA: `audioTotalEnergy` **0.1799 / 0.1824** headless (2 × 8 s) and **0.1345** in
@@ -1348,3 +1356,18 @@ additional repair round. No measurement, channel decision, 16-up deferral or gat
 | C04-R4-02 (medium) inventory payload table not the C07 wire contract | §5.1 now names `apps/desktop/src-tauri/src/ipc/types.rs` + `apps/web/src/ipc/types.ts`/`validate.ts` + `apps/web/tests/fixtures/ipc_contract.json` as the single source of truth (camelCase fields, snake_case enums, `deny_unknown_fields`), cites the drift tests `tests/ipc_contract.rs` + `apps/web/tests/ipc-contract.spec.ts`, and corrects the rows: `CapabilityGrant {streamId, scope, token, expiresAtMs}`, `Layout {grid, slots, fullscreenSlot}`, `DeviceList`/`Settings`/`Account`/`Device`/`AboutInfo` exact field summaries, `report_player_stats {stats: PlayerStats}`. B9/plan add the C07↔C08 fixture drift test for the extended inventory. |
 | C04-R4-04 (medium) `events_poll` 64 KiB bound lacks sequence/overflow semantics | §5.1 freezes the full wire schema (`events[{seq, kind, payload}]`, `nextSeq`, `resyncRequired`, `oldestSeq`), per-app monotonic `seq`, max 64 events and 64 KiB per response, event-boundary truncation, cursor-as-ack, 256-entry queue with non-terminal coalescing, sticky terminal directives (`session-revoked`, `Close`), gap/too-old/ahead cursor handling with mandatory resync, and the no-silent-loss rule; §3.8.3 points at §5.1. B9/plan add the backlog/overflow test and sequence-continuity assertions for all three event kinds. |
 | C04-R4-03 (high) C08 brief conflicts (live 16-up, `session_capability`, missing `events_poll`) | **Out of scope for C04**: the lead fixed `.agent-local/briefs/C08.md` (1/4/9 live, 16 placeholder-only, single `issue_capability` token path, `events_poll` included). The ADR already freezes those semantics; no ADR edit was made for this finding. |
+
+---
+
+## Amendment 1 — owner-authorized 2026-12-08: 9-up transport mix
+
+**Status: approved by the project owner.** This amendment changes no measurement and no other frozen
+decision; it closes the open product question recorded in §2.4 and §3.6.
+
+| Item | Decision |
+|---|---|
+| 1-up / 4-up grid | **All MSE.** Unchanged. |
+| 9-up grid | **5 × MSE + 4 × WebRTC** (the overflow tiles use the permitted single WebRTC transport; audio-only PCMA rules in §3.4 are unchanged, mute default holds). |
+| Why | The WebView2 **per-origin connection cap is 6** (measured: 12 concurrent `/api/stream.mp4` → 6 answered, 6 queued indefinitely). The renderer reserves ≤5 live MSE connections per engine origin so that WebRTC signalling (`POST /api/webrtc`) is never starved. An all-MSE 9-up grid is therefore **not reachable** in WebView2 under the frozen unbounded-GET stream contract; the alternatives (WebSocket MSE in the engine, or a media proxy) are rejected by §4 #13/#14. |
+| What it is not | Not a capacity claim, not a parity claim, and not a relaxation of any security property: the same exact-origin CORS, CSP source list, `issue_capability`-only token path, and `events_poll` contract apply to both transports. |
+| Still open | The C03 "~6 concurrent decoder" observation is now explained by the connection cap for the **transport** question, but the **decode** cost of 9 simultaneous streams (GPU/CPU on target hardware) is still unmeasured; **C14** must verify it on real hardware, and the 16-up grid stays deferred/placeholder-only (§3.6, §8, Q1). |
