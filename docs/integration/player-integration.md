@@ -105,12 +105,68 @@ list growth fills/grows.
 ## 4. Lifecycle / state machine
 
 Per tile: `idle → connecting → (ready/playing | reconnecting | error | stopped |
-unsupported)`. MSE (`/api/stream.mp4`) primary with `requestVideoFrameCallback` counters;
-4 s bounded segments each followed by a fresh capability; one MSE→WebRTC fallback
-(`/api/webrtc`, `iceServers: []`), second transport failure terminal; reconnect via core
-plan 0.5/1/2/4/8 s ×5; mute per tile (default muted, audio-only WebRTC consumer while
-unmuted); dual lens returns the lens-suffixed engine stream; engine restart reloads once
-per new port (CSP adoption) and reopens tiles with fresh capabilities.
+unsupported)`. MSE (`/api/stream.mp4`) primary with `requestVideoFrameCallback` counters; one
+MSE→WebRTC fallback (`/api/webrtc`, `iceServers: []`), second transport failure terminal;
+reconnect via core plan 0.5/1/2/4/8 s ×5; mute per tile (default muted, audio-only WebRTC
+consumer while unmuted); dual lens returns the lens-suffixed engine stream; engine restart
+reloads once per new port (CSP adoption) and reopens tiles with fresh capabilities.
+
+### 4.1 MSE session lifetime (C08b)
+
+The engine's `GET /api/stream.mp4` is **unbounded when no `duration` is given** (the handler
+only installs a context timeout when the parameter is present), so the player uses **one
+long-lived request per tile** and appends every byte into **one `MediaSource` +
+`SourceBuffer` for the whole session**:
+
+- The MediaSource is created once in `MseSession.start()`, `SourceBuffer.appendBuffer` calls are
+  serialized on `updateend`, and the reader never re-creates the session. `mediaSourceCreations`
+  is a per-tile counter in the E2E diagnostics and must stay `1` for a live MSE tile.
+- **Backpressure**: the HTTP reader pauses above a 4 MiB queued-byte high-water mark, so a slow
+  append pipeline pushes back on the engine instead of dropping fMP4 bytes (dropping an
+  arbitrary response chunk would corrupt the MSE byte stream). Buffered history is trimmed from
+  the front at most once a second once it is 45 s behind the playhead (keeping 25 s of history),
+  so nine tiles stay inside the MSE memory budget without touching the playhead.
+- **Quota errors**: `QuotaExceededError` trims `buffered` from the front (never at the
+  playhead) and retries the same chunk; `updateend` is the only place a retry/append starts.
+- **Reader robustness**: end-of-response/network errors re-open only the HTTP reader with a
+  bounded backoff (250/500/1000/2000 ms) and a freshly minted capability; the MediaSource is
+  kept. The new response restarts the fMP4 timeline at DTS 0, so only the `SourceBuffer` is
+  re-added (same MediaSource) and the element seeks to the new buffered start. Exhausting the
+  retries reports `read_exhausted` to the controller (fallback/reconnect).
+- **Element rebind**: a replacement `<video>` (grid re-render, fullscreen overlay) re-attaches
+  the *same* MediaSource via a fresh object URL. WebView2 removes the SourceBuffer from its
+  MediaSource when the element detaches (measured: `readyState` → `closed`,
+  `sourceBuffers.length` → 0; re-attach fires `sourceopen` again and `addSourceBuffer`
+  succeeds), so the session re-adds its SourceBuffer and restarts only the reader; it never
+  creates a second MediaSource.
+- **Teardown**: only tile removal, stream switch or an explicit close tears the MediaSource
+  down (`abort` the reader, revoke the object URL, drop the element source).
+
+### 4.2 Transport capacity: WebView2 allows six connections per origin
+
+WebView2's Chromium network stack opens at most **6 concurrent HTTP/1.1 connections per
+origin**. Measured with 12 simultaneous `/api/stream.mp4` requests against the real engine from
+the real page: exactly 6 received a response, the other 6 stayed queued forever
+(`.agent-local/evidence/C08b/05_connection_limit_probe.json`). A 9-up grid therefore cannot
+hold nine long-lived MSE readers on one engine origin; worse, six readers starve the
+`POST /api/webrtc` signalling socket, so fallback tiles never connect (measured: 3 tiles stuck
+at 0 frames after a reload).
+
+Renderer policy (`MSE_MAX_SESSIONS_PER_ORIGIN = 5` in `apps/web/src/player/mse.ts`): five tiles
+per engine origin hold a long-lived MSE session; the sixth connection is reserved for WebRTC
+signalling, reader reconnects and teardown, and the remaining tiles open the permitted WebRTC
+transport from the start (no failed-MSE stall, no permanent queueing). The slot is reserved
+synchronously in `TileController.open()` (deterministic slot order), released on every teardown
+path (close, fallback, reconnect, terminal) and never re-created while held. 1-up and 4-up grids
+are therefore all-MSE; a 9-up grid is 5×MSE + 4×WebRTC. This is a platform constraint of the
+frozen GET-stream contract (the minimal engine exposes no WebSocket MSE endpoint, and ADR-0004
+rejects a media proxy) — recorded for the reviewer/C14 as a capacity decision, not a silent
+fallback.
+
+The capability token is still verified by the engine at request start; a long-lived request is
+not re-verified, so the core's `RefreshCapability` directive keeps minting fresh tokens for the
+next reader reconnect (the E2E observes the grant count grow across a short TTL).
+
 
 ## 5. Error taxonomy
 
@@ -122,33 +178,48 @@ per new port (CSP adoption) and reopens tiles with fresh capabilities.
 are `mse`/`webrtc` (the C07 TS contract; `webrtc` is an explicit serde rename). HTTP
 mapping: 401→CapabilityRejected, 403→CapabilityScope.
 
-## 6. Measured E2E (45/45 assertions, exit 0)
+## 6. Measured E2E (C08b: 61/61 assertions, exit 0)
 
 Real C10c engine started by the real supervisor, real WebView2, synthetic loopback RTSP,
-`CAMDECK_CAPABILITY_TTL_SECS=5` to observe refresh.
+`CAMDECK_CAPABILITY_TTL_SECS=5` to observe refresh. Evidence: `.agent-local/evidence/C08b/`
+(`e2e/99_summary.json`, `e2e/23_session_lifetime.json`, `e2e/22_simultaneous_liveness.json`).
 
 | Grid | Tiles | Transport | Frames per tile (one run) |
 |---|---|---|---|
-| 1-up | 1 | MSE | 9 |
-| 4-up | 4 | MSE | 36 / 20 / 15 / 96 |
-| 9-up | 9 | MSE | 40 / 30 / 21 / 96 / 76 / 8 / 61 / 75 / 55 |
+| 1-up | 1 | MSE | 594 |
+| 4-up | 4 | MSE | 666 / 22 / 10 / 11 |
+| 9-up | 9 | 5×MSE + 4×WebRTC | 890 / 249 / 237 / 219 / 44 / 25 / 51 / 20 / 23 |
 
-- **Mute**: default muted; unmute opens the audio-only WebRTC consumer, remute closes it
-  (`audioState` `muted`→`playing`/`unavailable`→`muted`).
+- **Session lifetime (40 s window)**: every live MSE tile `mediaSourceCreations=1`,
+  `readerReopens=0`, buffered 22.3–26.7 s of media and +1015…+1075 frames; all nine tiles
+  advanced `currentTime` (+1 s) and frame counters in the same window; none black; live 9-up
+  screenshot 297,727 B. 1→4→9 grid change never re-created a MediaSource (`perGrid`: one
+  `{0:1}`, four `{0:1,1:1,2:1,3:1}`, nine `{0:1,…,4:1,5:0,…,8:0}`).
+- **Mute**: default muted; unmute opens the audio-only WebRTC consumer (`unavailable` — the
+  synthetic source has no audio track, no fake audio claim); remute closes it.
 - **Snapshot**: JPEG written by the core via the engine with a snapshot capability
-  (16,859 B, JPEG magic, sha256 recorded).
+  (19,782 B, JPEG magic, sha256 recorded); the E2E waits for the keyframe instead of sampling
+  at a fixed delay.
 - **Fallback**: fault-injected MSE failure → exactly one WebRTC fallback, `fallbackCount=1`,
-  58 frames, 640×360, no error.
-- **Restart**: engine killed → supervisor restarts on a new port → CSP regenerated with the
-  exact new origin → page reloads once and all tiles decode again (before 503 frames,
-  after 323 frames across the reopened tiles).
-- **Capability refresh**: 5 s TTL; grants increased 255→267 in the window; 9/9 tiles
-  playing; 6 tiles advanced; aggregate frames 323→422.
+  `mseAttempts=1`, `mseFailures=1`, `lastError=mse_injected_503`, 640×360.
+- **Restart**: engine killed → supervisor restarts on a new port (51063) → CSP regenerated
+  with the exact new origin → the document reloads itself **once** to adopt that CSP and all
+  tiles decode again. The last ready engine port is tracked in `sessionStorage` rather than
+  compared with the previous poll: a monitor poll that catches the restart window (engine not
+  ready, `port: null`) must not mask the change, otherwise the document keeps the stale CSP
+  and every request to the new origin is blocked (reproduced once: 231 CSP-blocked MSE
+  attempts and 0 frames). The E2E now asserts the **loaded document's meta CSP** contains the
+  new engine origin before waiting for frames (no forced reload).
+- **Capability refresh**: 5 s TTL; grants increased 205→214 in the window; 9/9 tiles playing
+  and all 9 advanced (frames 63–91 → 262–302 per tile).
 - **Consumer cap**: max **2 concurrent** consumers per stream (renderer tile + harness
-  priming consumer), far below the C10c cap of 16; zero 503/`Retry-After` responses.
+  priming consumer), far below the C10c cap of 16; zero 503/`Retry-After` responses. No media
+  request is refused or left queued (the 5-session MSE budget).
+- **Continuous source**: 7,382,012 B over 30/30 non-empty 1 s buckets (status 200) — not
+  starvation.
 - **Teardown**: app exit 0, shutdown logged, no app/engine/ffmpeg process, no listening port
   from the run.
-- **Secrets**: 866 captured IPC bodies + 1,308 URLs; token only in `issue_capability`
+- **Secrets**: 1,075 captured IPC bodies + 1,259 URLs; token only in `issue_capability`
   responses, never in URLs/logs; no pipe-handshake text.
 
 ## 7. What C10/C11/C09/C14 must preserve
@@ -156,6 +227,12 @@ Real C10c engine started by the real supervisor, real WebView2, synthetic loopba
 - Keep exact-origin CORS (`Vary`, OPTIONS→204 before handlers, ACAH), 401/403 token
   contract, pipe handshake + signed `/control/health`, loopback-only/mDNS-off ICE, the
   per-stream consumer cap and exactly-once fan-out (C10c regression test).
+- Keep `GET /api/stream.mp4` **unbounded when `duration` is absent** (the renderer's
+  long-lived MSE session depends on it; a default duration/timeout would re-create the C08
+  drain bug) and keep one engine consumer per live tile.
+- Keep the renderer's MSE connection budget (`MSE_MAX_SESSIONS_PER_ORIGIN = 5`) and the
+  transport accounting in `report_player_stats`; C09/C14 must not open extra long-lived
+  engine connections from the renderer (WebView2 caps at 6 per origin, §4.2).
 - Keep the `crates/engine` rendering of `api.origin`, `streams` (plain loopback `rtsp://`
   only) and absolute `ffmpeg.bin`; keep the engine binary built by
   `scripts/engine/build_engine.py` from the pinned layers.
@@ -179,65 +256,58 @@ Real C10c engine started by the real supervisor, real WebView2, synthetic loopba
 | R07 `webrtc` wire value unguarded | Fixture adds `streamOpenedWebRtc` + `playerStatsWebRtc`; both drift tests validate them and reject `web_rtc`; Rust unit asserts serde values | `ipc_contract.rs`, `ipc-contract.spec.ts`, `types.rs` | PASS |
 | R08 `CapabilityGrant` Debug leaks token | manual redacted `Debug` (`token: "<redacted>"`); test asserts the token never appears | `apps/desktop/src-tauri/src/ipc/types.rs` | PASS |
 | R09 flag/docs mismatch | parser accepts `--debug-port` and `--debugPort` (kebab→camel normalization) | `scripts/integration/c08_e2e.mjs` | PASS |
-| R10 cumulative frame assertion / black tiles | controller diagnostics add `maxVideoWidth/Height`, `mseAttempts/Failures`; E2E asserts a simultaneous window via `<video>.currentTime` advancement **and** rvfc counters, decoded dimensions and a canvas luminance check on every video; screenshot is taken in that window | `controller.ts`; `scripts/integration/c08_e2e.mjs`; `e2e/22_simultaneous_liveness.json` | **OPEN** — after grid growth/restart some tiles' controllers remain bound to detached `<video>` elements (diagnostics show decoded dimensions while the DOM video is empty). Grid/mute/snapshot/fallback/events assertions pass; the simultaneous-liveness and post-restart recovery assertions fail (see §8.1). |
+| R10 cumulative frame assertion / black tiles | controller diagnostics add `maxVideoWidth/Height`, `mseAttempts/Failures`; E2E asserts a simultaneous window via `<video>.currentTime` advancement **and** rvfc counters, decoded dimensions and a canvas luminance check on every video; screenshot is taken in that window | `controller.ts`; `scripts/integration/c08_e2e.mjs`; `e2e/22_simultaneous_liveness.json` | **RESOLVED by C08b** — root cause was the per-4 s MediaSource re-creation, not element ownership; see §8.1 and §8.2 |
 
-### 8.1 Measured state at this head (repair round 3)
+### 8.1 C08b: MSE session lifetime fix (R10 resolution)
 
-- E2E `node scripts/integration/c08_e2e.mjs`: **49/55**, exit 1 — identical score to the
-  round-2 baseline (`7ec7f99`), so the ownership change is kept but R10 is reported
-  **BLOCKED**, not claimed.
-- Passing (49): CSP exact origins/cross-port block, engine CORS/preflight/token contract,
-  1-up/4-up/9-up grid mount + decode, mute/audio consumer, snapshot, real
-  MSE-attempt→WebRTC fallback (`fallbackCount=1`, `mseAttempts=1`, `mseFailures=1`),
-  capability refresh (grants increase, tiles decode), consumer cap (max 2 vs 16, zero 503),
-  events_poll frozen shape/sequence/bounds/ack+prune/sticky session-revoked, secret scan,
-  teardown (exit 0, no app/engine/ffmpeg process, no listening port).
-- Failing (6): simultaneous liveness (currentTime + rVFC), decoded dimensions on every tile,
-  non-black canvas screenshot, live screenshot, and “page returns to MSE after the
-  fault-injection seam is cleared”. Root cause is unchanged from round 2: after grid
-  re-renders the tile lifecycle is still owned in two places — the live store controller can
-  be attached to a `<video>` that is re-created/cleared between 4 s fMP4 segments, so the
-  video sits at `readyState 0` while the controller is alive; only 7/9 controllers are live
-  in the sampled window and their frame counters are frozen.
+Root cause (confirmed by C08, fixed here): `MseSession.start()` requested
+`?duration=4` and `TileController.nextSegment()` closed the MSE session and created a new
+`MediaSource` every four seconds (`apps/web/src/player/mse.ts` fetch URL / session teardown,
+`apps/web/src/player/controller.ts` `nextSegment()`). Between segments the element drained to
+`readyState 0`, so no simultaneous all-tile window existed. The source was never starving
+(7,390,352 B / 30 s, 30/30 non-empty seconds).
 
-**Continuous-source probe (this round):** the harness publisher already loops the
-synthetic input (`ffmpeg -re -stream_loop -1`); a direct 30 s engine-session read recorded
-**7,390,352 bytes over 30/30 one-second buckets, zero empty seconds** (`e2e/99_summary.json`
-`byteFlow`, status 200). The fixture is therefore **not** starving the MSE sink — the
-remaining liveness failure is not source starvation. It is the renderer's per-segment
-MediaSource recreation: every 4 s the client closes the session (draining the element to
-`readyState 0`) and only then opens the next segment, so a simultaneous all-tile window is
-not reliably observable. This is recorded as a product-side open item, not a harness gap.
-The probe assertion and the pre-run cleanup are test-harness-only changes (no product
-behaviour change).
+Fix:
+- `apps/web/src/player/mse.ts`: one long-lived `GET /api/stream.mp4` (no `duration`), one
+  `MediaSource` + `SourceBuffer` per session, serialized appends with backpressure, bounded
+  history trimming, `QuotaExceededError` trim+retry, bounded reader reopen, element rebind that
+  reuses the MediaSource (fresh object URL + SourceBuffer re-add only), and teardown only on
+  close. New diagnostics/evidence counters: `mediaSourceCreations`, `readerReopens`,
+  `bufferedSeconds`.
+- `apps/web/src/player/controller.ts`: `nextSegment()` deleted; the session owns its reader; the
+  transport is selected up front and an MSE connection slot is reserved synchronously
+  (`MSE_MAX_SESSIONS_PER_ORIGIN`); the reconnect cycle is locally bounded
+  (`MAX_LOCAL_RECONNECT_CYCLES = 8`, reset by a decoded frame) because each `stream_open` gives
+  the core a fresh session handle.
+- `apps/web/src/stores/app.ts`: the engine-restart CSP adoption now tracks the last **ready**
+  engine port in `sessionStorage` instead of comparing with the previous poll, so a poll that
+  catches the restart window (engine not ready, `port: null`) cannot mask the port change and
+  leave the document with a stale CSP (reproduced once in C08b run 3: 231 CSP-blocked MSE
+  attempts, 0 frames). The E2E asserts the loaded document's meta CSP before waiting for
+  frames, without forcing a reload.
+- `apps/web/tests/mse-session.spec.ts` (5 tests): reader reopen keeps one MediaSource, element
+  rebind keeps the same MediaSource, quota trim + same-chunk retry, close teardown, connection
+  budget.
 
-Ownership work landed this round (kept; no regression):
-- `controller.ts`: diagnostics are lifecycle-owned — `close()` deletes the tile's registry
-  entry; `syncDiagnostics()` no-ops when closed; `videoElement()`/`sessionOpen()` exposed.
-- `stores/app.ts`: `attachController` is the single owner — for the same logical session it
-  rebinds the existing controller to the incoming element and discards the redundant one;
-  it closes only on a genuine session replacement; `getController`/`liveDiagnostics` added.
-- `CameraTile.vue`: adopts the live store controller for the slot (rebinds if the element
-  changed) instead of creating a second one; `CameraGrid.vue` keys tiles by `tile.slot`.
-- E2E: diagnostics are read from `__CAMDECK_E2E_LIVE_DIAGNOSTICS__` (live store controllers)
-  at sample time, never from a retained registry; the driver kills stale
-  app/engine/ffmpeg/WebView2 processes and waits for the debug port before starting.
-- New unit invariants `apps/web/tests/player-lifecycle.spec.ts`: a closed controller's
-  diagnostics entry is removed; `attachController` keeps one owner and rebinds on element
-  change.
+Measured with the real WebView2: a 40 s live window has every live MSE tile at
+`mediaSourceCreations === 1`, `readerReopens === 0`, a continuous buffer and an advancing frame
+counter; the 1→4→9 grid change never re-creates a MediaSource. On a 9-up grid, five tiles hold
+the long-lived MSE session and four use the permitted WebRTC transport because WebView2 allows
+only six HTTP/1.1 connections per origin (measured §4.2); all nine advance `currentTime` and
+rVFC/frame counters in the same window, are non-black and decode 640×360. Full evidence:
+`.agent-local/evidence/C08b/` (`05_connection_limit_probe.json`, `e2e/23_session_lifetime.json`,
+`e2e/22_simultaneous_liveness.json`, `e2e/99_summary.json`).
 
-Release seam proof: **9/9**, exit 0. Unit/integration: workspace `cargo test` 0, desktop
-plain + feature 0, web 93/93, typecheck 0, production build 0. No orphan processes/ports
-remain after the run.
-
-## 9. BLOCKED (not claimed)
+## 9. BLOCKED / open decisions (not claimed)
 
 - **Real device/account acceptance** — no authorized device/account in this environment;
   C14 must measure real codecs, latency, 9-up on real cameras, audio audibility and
   macOS/WebKit. 16-up remains deferred/placeholder-only by design.
-- **R10 simultaneous liveness / post-restart recovery** — renderer per-segment
-  MediaSource recreation (details in §8.1). BLOCKED with reproduction: source is proven
-  continuous (7.39 MB / 30 s, zero empty seconds), controllers are element-correct, but the
-  client closes the MediaSource every 4 s and the element drains to `readyState 0` before
-  the next segment opens, so no simultaneous all-tile window is reliably observable. Not
-  claimed as passing; not source starvation.
+- **9-up all-MSE transport** — not achievable in WebView2: Chromium allows 6 concurrent
+  HTTP/1.1 connections per origin (measured, §4.2), so a nine-tile MSE grid is impossible
+  under the frozen `GET /api/stream.mp4` contract. The renderer deliberately runs 5 MSE + 4
+  WebRTC on 9-up and this is proven by the E2E; whether the ADR/owner accepts that transport
+  mix (or wants a WebSocket/loopback media proxy instead, both currently rejected by
+  ADR-0004) is an **open decision for the reviewer/owner**, not a claim of 9×MSE.
+
+

@@ -17,7 +17,11 @@ import type { IpcClient } from "../ipc/client";
 import { IpcFailure } from "../ipc/client";
 import type { CapabilityScope, PlaybackTransport, PlayerStats } from "../ipc/types";
 import { E2E_SEAMS_ENABLED } from "../config/e2e-seams";
-import { MSE_SEGMENT_MS, MseSession } from "./mse";
+import {
+  MseSession,
+  acquireMseSessionSlot,
+  releaseMseSessionSlot,
+} from "./mse";
 import { WebRtcSession } from "./webrtc";
 
 export type TilePlaybackPatch = {
@@ -41,13 +45,18 @@ export type TileDiagnostics = {
   muted: boolean;
   audioState: "muted" | "playing" | "unavailable";
   lastError: string | null;
-  segmentEnds: number;
+  /** HTTP reader reopens inside one MSE session (a MediaSource is never re-created). */
+  readerReopens: number;
   opens: number;
   videoWidth: number;
   videoHeight: number;
-  /** Largest decoded frame size seen by this controller (survives 4 s MediaSource swaps). */
+  /** Largest decoded frame size seen by this controller (survives element rebinds). */
   maxVideoWidth: number;
   maxVideoHeight: number;
+  /** MediaSource objects created for this tile (must stay 1 for a healthy live session). */
+  mediaSourceCreations: number;
+  /** Seconds buffered by the live MSE SourceBuffer (diagnostics only). */
+  bufferedSeconds: number;
   /** MSE session launches and MSE-class failures (fallback proof: attempted then failed). */
   mseAttempts: number;
   mseFailures: number;
@@ -97,6 +106,9 @@ function trace(message: string): void {
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Renderer-side safety ceiling on reconnect cycles without a decoded frame (see `reconnect`). */
+const MAX_LOCAL_RECONNECT_CYCLES = 8;
+
 export class TileController {
   private mse: MseSession | null = null;
   private rtc: WebRtcSession | null = null;
@@ -107,10 +119,11 @@ export class TileController {
   private frames = 0;
   private firstFrameMs: number | null = null;
   private lastError: string | null = null;
-  private segmentEnds = 0;
+  private readerReopens = 0;
   private opens = 0;
   private maxVideoWidth = 0;
   private maxVideoHeight = 0;
+  private mediaSourceCreations = 0;
   private mseAttempts = 0;
   private mseFailures = 0;
   private firstFrameTimer: ReturnType<typeof setTimeout> | null = null;
@@ -118,6 +131,8 @@ export class TileController {
   private rtcStream: MediaStream | null = null;
   private reconnectAttempts = 0;
   private lastOrigin: string | null = null;
+  private mseSlotOrigin: string | null = null;
+  private mseSlotHeld = false;
   private capabilityExpiresAtMs: number | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private reportTimer: ReturnType<typeof setInterval> | null = null;
@@ -167,12 +182,14 @@ export class TileController {
       muted: this.muted,
       audioState: this.audioState,
       lastError: this.lastError,
-      segmentEnds: this.segmentEnds,
+      readerReopens: this.readerReopens,
       opens: this.opens,
       videoWidth: this.video.videoWidth,
       videoHeight: this.video.videoHeight,
       maxVideoWidth: this.maxVideoWidth,
       maxVideoHeight: this.maxVideoHeight,
+      mediaSourceCreations: this.mediaSourceCreations,
+      bufferedSeconds: this.mse?.stats.bufferedSeconds ?? 0,
       mseAttempts: this.mseAttempts,
       mseFailures: this.mseFailures,
       videoConnected: this.video.isConnected,
@@ -200,24 +217,32 @@ export class TileController {
     }
   }
 
-  /** Re-attaches the live session to a replacement `<video>` node (C08-R10). */
+  /** Re-attaches the live session to a replacement `<video>` node (C08-R10/C08b). */
   rebindVideo(video: HTMLVideoElement): void {
     if (this.closed || this.video === video) return;
     const previous = this.video;
-    if (previous.srcObject) previous.srcObject = null;
-    previous.pause();
-    previous.removeAttribute("src");
-    previous.load();
+    if (this.rtcStream) {
+      previous.srcObject = null;
+      previous.pause();
+      previous.removeAttribute("src");
+      previous.load();
+    }
     this.video = video;
     if (this.rtcStream) {
       video.srcObject = this.rtcStream;
       void video.play().catch(() => undefined);
     }
-    this.mse?.rebind(video);
+    // The MSE session owns its element hand-off: it detaches the previous element, reuses the
+    // same MediaSource through a fresh object URL and restarts only the reader.
+    void this.mse?.rebind(video);
     trace("rebind_video");
   }
 
   async open(): Promise<void> {
+    // A closed controller never resurrects: `attachController` may hand a redundant controller
+    // to the store and discard it, and a resurrected open() would leak an MSE connection slot
+    // and an engine consumer that nothing owns.
+    if (this.closed) return;
     const origin = this.options.engineOrigin();
     if (origin && this.lastOrigin && origin !== this.lastOrigin) {
       // Engine restart: the old consumer/budget does not apply to the new port.
@@ -229,6 +254,24 @@ export class TileController {
     this.closed = false;
     this.opens += 1;
     this.update({ phase: "connecting", transport: null, errorCode: null, playing: false });
+    if (!origin) {
+      this.fail(
+        new IpcFailure({
+          code: "unavailable",
+          detail: { component: "engine_supervisor", reason: "unreachable" },
+        }),
+      );
+      return;
+    }
+    // Reserve the MSE connection synchronously here, before the first await, so the transport
+    // of a freshly mounted grid is deterministic (slot order) instead of racing the IPC mints.
+    // MSE is the primary transport, but WebView2 allows only six concurrent HTTP/1.1
+    // connections per engine origin (measured; see `MSE_MAX_SESSIONS_PER_ORIGIN`). One socket
+    // is kept free for WebRTC signalling/reader recovery, so tiles beyond the budget use the
+    // permitted WebRTC transport instead of queueing an MSE request forever.
+    const transport: PlaybackTransport =
+      MseSession.supported() && this.acquireMseSlot(origin) ? "mse" : "webrtc";
+    trace(`transport=${transport} mse=${this.mseSlotHeld} tile=${this.options.tileIndex}`);
     let token: string;
     try {
       token = await this.mint("playback");
@@ -238,7 +281,6 @@ export class TileController {
       this.fail(error);
       return;
     }
-    const transport: PlaybackTransport = MseSession.supported() ? "mse" : "webrtc";
     try {
       await this.options.ipc.call("stream_open", {
         streamId: this.options.streamId,
@@ -267,10 +309,29 @@ export class TileController {
     this.startStats();
   }
 
+  /** Reserves the tile's long-lived MSE connection slot (idempotent per origin). */
+  private acquireMseSlot(origin: string): boolean {
+    if (this.mseSlotHeld && this.mseSlotOrigin === origin) return true;
+    this.releaseMseSlot();
+    if (!acquireMseSessionSlot(origin)) return false;
+    this.mseSlotOrigin = origin;
+    this.mseSlotHeld = true;
+    return true;
+  }
+
+  /** Releases the tile's MSE connection slot (safe to call repeatedly). */
+  private releaseMseSlot(): void {
+    if (!this.mseSlotHeld || !this.mseSlotOrigin) return;
+    releaseMseSessionSlot(this.mseSlotOrigin);
+    this.mseSlotOrigin = null;
+    this.mseSlotHeld = false;
+  }
+
   /** Closes the tile; idempotent and leaves no engine consumer/peer behind. */
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.releaseMseSlot();
     this.stopStats();
     this.mse?.close();
     this.mse = null;
@@ -334,6 +395,15 @@ export class TileController {
   /** Explicit reconnect command path (bounded backoff). */
   async reconnect(): Promise<void> {
     if (this.closed) return;
+    // The core's plan is the authority, but each successful `stream_open` gives the core a
+    // fresh session handle, so a permanently unreachable media origin would otherwise reset
+    // the budget and loop forever (observed once as 231 open() cycles on a stale-CSP page).
+    // Keep a local ceiling for the renderer's own safety; it is reset by a decoded frame.
+    this.reconnectAttempts += 1;
+    if (this.reconnectAttempts > MAX_LOCAL_RECONNECT_CYCLES) {
+      this.terminal("reconnect_exhausted");
+      return;
+    }
     let plan = { attempt: 0, delayMs: 500, terminal: false, accepted: true };
     try {
       plan = await this.options.ipc.call("stream_reconnect", { tile: this.options.tileIndex });
@@ -344,7 +414,6 @@ export class TileController {
       this.terminal("reconnect_exhausted");
       return;
     }
-    this.reconnectAttempts += 1;
     this.update({ phase: "reconnecting" });
     await sleep(plan.delayMs || 500);
     if (this.closed) return;
@@ -352,6 +421,9 @@ export class TileController {
     this.mse = null;
     this.rtc?.close();
     this.rtc = null;
+    // The reconnect re-selects the transport, so the old MSE connection reservation must be
+    // released first (it may legitimately come back as WebRTC if the budget is taken).
+    this.releaseMseSlot();
     await this.open();
   }
 
@@ -373,17 +445,19 @@ export class TileController {
   private async startMse(token: string): Promise<void> {
     this.mseAttempts += 1;
     this.armFirstFrameWatchdog();
+    const origin = this.originOrFail();
     const session = new MseSession(this.video, {
       onFirstFrame: (elapsed) => {
-        this.firstFrameMs = elapsed;
-        this.update({ phase: "ready", playing: true, firstFrameMs: elapsed });
-      },
-      onSegmentEnd: () => {
-        this.segmentEnds += 1;
-        void this.nextSegment().catch(() => undefined);
+        this.clearFirstFrameWatchdog();
+        this.reconnectAttempts = 0;
+        if (this.firstFrameMs === null) this.firstFrameMs = elapsed;
+        this.update({ phase: "ready", playing: true, firstFrameMs: this.firstFrameMs });
       },
       onError: (stage, status) => {
         void this.onMseError(stage, status);
+      },
+      onMediaSourceCreated: () => {
+        this.mediaSourceCreations += 1;
       },
     });
     this.mse = session;
@@ -391,37 +465,14 @@ export class TileController {
       await this.onMseError("injected", 503);
       return;
     }
-    await session.start(this.originOrFail(), this.options.streamId, token);
-  }
-
-  private async nextSegment(): Promise<void> {
-    if (this.closed) return;
-    try {
-      const token = await this.mint("playback");
-      this.mse?.close();
-      this.mse = null;
-      this.mseAttempts += 1;
-      this.armFirstFrameWatchdog();
-      const session = new MseSession(this.video, {
-        onFirstFrame: (elapsed) => {
-          this.clearFirstFrameWatchdog();
-          if (this.firstFrameMs === null) this.firstFrameMs = elapsed;
-          this.update({ phase: "ready", playing: true, firstFrameMs: this.firstFrameMs });
-        },
-        onSegmentEnd: () => {
-          this.segmentEnds += 1;
-          void this.nextSegment().catch(() => undefined);
-        },
-        onError: (stage, status) => {
-          void this.onMseError(stage, status);
-        },
-      });
-      this.mse = session;
-      await session.start(this.originOrFail(), this.options.streamId, token);
-    } catch (error) {
-      // A refresh failure is a token problem; one refresh already happened in `mint`.
-      this.fail(error);
-    }
+    // One long-lived session: a single MediaSource + SourceBuffer and one unbounded reader.
+    // The session keeps the MediaSource across reader reconnects and element rebinds.
+    await session.start({
+      engineOrigin: origin,
+      streamId: this.options.streamId,
+      token,
+      mint: () => this.mint("playback"),
+    });
   }
 
   private async startWebRtc(token: string): Promise<void> {
@@ -432,6 +483,7 @@ export class TileController {
       },
       onTrack: (stream) => {
         this.rtcStream = stream;
+        this.reconnectAttempts = 0;
         this.video.srcObject = stream;
         void this.video.play().catch(() => undefined);
         this.update({ phase: "ready", playing: true });
@@ -444,8 +496,10 @@ export class TileController {
   private async onMseError(stage: string, status?: number): Promise<void> {
     if (this.closed) return;
     this.mseFailures += 1;
+    this.lastError = `mse_${stage}${status ? `_${status}` : ""}`;
     if (status === 401 || status === 403) {
-      // Token problem: refresh once, then terminal (never a fallback trigger).
+      // Token problem: refresh once, then terminal (never a fallback trigger). The MSE
+      // connection reservation is kept: the retry reuses the same transport slot.
       try {
         const token = await this.mint("playback");
         this.mse?.close();
@@ -464,6 +518,8 @@ export class TileController {
       this.update({ transport: "webrtc", fallbackCount: 1, phase: "reconnecting" });
       this.mse?.close();
       this.mse = null;
+      // WebRTC needs the engine socket the MSE reader held.
+      this.releaseMseSlot();
       try {
         const token = await this.mint("playback");
         trace("fallback_mint_ok");
@@ -520,6 +576,7 @@ export class TileController {
 
   private terminal(code: string): void {
     this.lastError = code;
+    this.releaseMseSlot();
     this.stopStats();
     this.update({ phase: "error", errorCode: code, playing: false });
     this.options.onTerminal(code);
@@ -534,6 +591,7 @@ export class TileController {
         this.frames = Math.max(this.frames, mseStats.presentedFrames);
         this.maxVideoWidth = Math.max(this.maxVideoWidth, mseStats.width);
         this.maxVideoHeight = Math.max(this.maxVideoHeight, mseStats.height);
+        this.readerReopens = Math.max(this.readerReopens, this.mse?.readerReopens ?? 0);
       }
       this.maxVideoWidth = Math.max(this.maxVideoWidth, this.video.videoWidth);
       this.maxVideoHeight = Math.max(this.maxVideoHeight, this.video.videoHeight);
@@ -594,5 +652,3 @@ export class TileController {
     this.diagnostics();
   }
 }
-
-export { MSE_SEGMENT_MS };

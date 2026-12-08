@@ -653,40 +653,51 @@ export function createAppStore(options: StoreOptions): AppStore {
       response.value.port !== 39201;
     state.playbackEnabled = state.transport === "loopback" && realEnginePort && state.origin !== null;
     if (state.engine.state === "ready") state.engineBannerDismissed = false;
-    // Engine restart: the supervisor reports a new ephemeral port. Any tile that ended up
-    // stopped/error because of the restart reopens with a fresh capability on the new
-    // origin (the stale consumer must not be reused — ADR-0004 §5.3).
-    const portChanged =
-      state.engine.state === "ready" &&
-      typeof state.engine.port === "number" &&
-      typeof previous.port === "number" &&
-      state.engine.port !== previous.port;
+    // Engine restart: the supervisor reports a new ephemeral port. The CSP is enforced per
+    // document, so a document that still carries the old engine origin blocks every request to
+    // the new port; the renderer must reload exactly once per new engine origin to adopt the
+    // regenerated exact-origin CSP (the source list is unchanged, only the runtime origin).
+    //
+    // The last port this document was loaded for is kept in sessionStorage instead of relying
+    // on the previous poll: during a restart the monitor can observe a transient `not ready`
+    // status (port null), and a previous-port comparison would then miss the change and leave
+    // the page with a stale CSP forever (reproduced: 231 blocked MSE attempts, 0 frames).
+    const lastEnginePortKey = "camdeck_engine_reload_port";
+    const readyPort =
+      state.engine.state === "ready" && typeof state.engine.port === "number" && state.engine.port > 0
+        ? state.engine.port
+        : null;
+    let seenPort: string | null = null;
+    try {
+      seenPort = window.sessionStorage.getItem(lastEnginePortKey);
+    } catch {
+      seenPort = null;
+    }
+    const portChanged = readyPort !== null && seenPort !== null && seenPort !== String(readyPort);
     if (portChanged) {
-      // The CSP is enforced per document: the loaded page still carries the old engine
-      // origin in its policy and in the <meta> copy, so requests to the new port would be
-      // blocked. Reload once to adopt the regenerated exact-origin CSP (this is not a
-      // policy change — the source list is unchanged, only the runtime engine origin is
-      // new). The persisted layout/settings survive the reload.
-      if (state.transport === "loopback") {
-        // Reload exactly once per new engine port (sessionStorage guard) so a transient
-        // status flap cannot produce a reload loop.
-        const key = "camdeck_engine_reload_port";
-        let seen = null;
-        try {
-          seen = window.sessionStorage.getItem(key);
-        } catch {
-          seen = null;
-        }
-        if (seen !== String(state.engine.port)) {
-          try {
-            window.sessionStorage.setItem(key, String(state.engine.port));
-          } catch {
-            /* storage unavailable: fall through without a reload */
-          }
-          window.location.reload();
-          return;
-        }
+      try {
+        window.sessionStorage.setItem(lastEnginePortKey, String(readyPort));
+      } catch {
+        /* storage unavailable: still reload once below */
       }
+      if (state.transport === "loopback") {
+        // Reload once per new engine port: after the reload the stored port matches, so a
+        // transient status flap cannot produce a reload loop.
+        window.location.reload();
+        return;
+      }
+    } else if (readyPort !== null) {
+      try {
+        window.sessionStorage.setItem(lastEnginePortKey, String(readyPort));
+      } catch {
+        /* storage unavailable: the in-memory state still works for this document */
+      }
+    }
+    // A tile that ended up stopped/error because of the restart reopens with a fresh
+    // capability on the new origin (the stale consumer must not be reused — ADR-0004 §5.3).
+    const originChanged =
+      readyPort !== null && (previous.state !== "ready" || previous.port !== readyPort);
+    if (originChanged) {
       for (const tile of state.tiles) {
         if (!tile.deviceId) continue;
         if (tile.phase === "stopped" || tile.phase === "error") startTile(tile.slot, "connecting");

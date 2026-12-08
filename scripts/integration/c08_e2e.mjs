@@ -16,13 +16,18 @@
  *
  * What is proven (each recorded as a pass/fail assertion + evidence files):
  *  - 1/4/9 live grids with real decoded frames (`requestVideoFrameCallback` counts),
+ *  - one long-lived MSE session per tile: `mediaSourceCreations` stays 1 across a 40 s live
+ *    window and across the 1→4→9 grid change, with every tile advancing/non-black in the
+ *    same sampling window; live MSE sessions stay inside WebView2's measured six-connection
+ *    per-origin budget (5 MSE + 4 WebRTC on a 9-up grid, see 05_connection_limit_probe.json),
  *  - per-tile mute (audio consumer opened/closed) and JPEG snapshot (file exists, > 0),
  *  - CSP source list exactly the frozen ADR-0004 list (exact app + engine origins, no
  *    wildcard, no `ipc.localhost`, no `data:`) and a cross-port fetch blocked by CSP,
  *  - engine exact-origin CORS + OPTIONS 204 preflight carrying `X-CamDeck-Capability`,
  *    a foreign Origin refused, 401 for an expired capability, 403 for a wrong stream,
  *  - the single bounded MSE→WebRTC fallback (fault-injection seam),
- *  - engine crash → supervisor restart → new engine origin in the CSP → tiles recover,
+ *  - engine crash → supervisor restart → new engine origin in the CSP → the loaded document
+ *    adopts it with exactly one self-reload → tiles recover,
  *  - teardown leaves no camdeck/go2rtc/ffmpeg process and no listening port,
  *  - no capability token outside the `issue_capability` response/header and no token or
  *    pipe handshake text in any captured log/response/URL.
@@ -1000,7 +1005,11 @@ async function main() {
   const waitFor = async (expression, timeoutMs = 30000) => {
     const stop = Date.now() + timeoutMs;
     while (Date.now() < stop) {
-      if (await cdp.evaluate(expression)) return true;
+      try {
+        if (await cdp.evaluate(expression)) return true;
+      } catch {
+        // The document can be mid-navigation (engine-restart CSP reload); keep waiting.
+      }
       await sleep(250);
     }
     return false;
@@ -1008,6 +1017,11 @@ async function main() {
 
   check("16-up is not exposed by the default build", (await cdp.evaluate("!!document.querySelector('[data-testid=\"grid-size-sixteen\"]')")) === false);
 
+  // C08b session-lifetime evidence: a live MSE tile owns exactly one MediaSource, and the
+  // renderer caps live MSE sessions at the measured WebView2 HTTP/1.1 connection budget.
+  // See `.agent-local/evidence/C08b/05_connection_limit_probe.json` (6 concurrent engine
+  // requests; one socket is reserved for signalling, so 5 live MSESessions per origin).
+  const MSE_BUDGET = 5;
   for (const [grid, expectedTiles, minFrames] of [
     ["one", 1, 8],
     ["four", 4, 8],
@@ -1033,6 +1047,9 @@ async function main() {
     }
     const samples = await diagnostics();
     const active = samples.filter((tile) => tile.tile < expectedTiles);
+    const creations = Object.fromEntries(
+      active.map((tile) => [tile.tile, tile.mediaSourceCreations]),
+    );
     evidence.matrix[grid] = {
       tiles,
       playing,
@@ -1046,7 +1063,11 @@ async function main() {
         muted: tile.muted,
         audioState: tile.audioState,
         fallbackCount: tile.fallbackCount,
+        mediaSourceCreations: tile.mediaSourceCreations,
+        readerReopens: tile.readerReopens,
+        opens: tile.opens,
       })),
+      mediaSourceCreations: creations,
     };
     if (!playing)
       evidence.diagnosticsTrace = await cdp.evaluate(
@@ -1058,6 +1079,42 @@ async function main() {
       JSON.stringify(evidence.matrix[grid].perTile.map((tile) => `${tile.streamId}:${tile.transport}:${tile.frames}f:${tile.video}`)),
     );
   }
+  const nineTiles = evidence.matrix.nine?.perTile ?? [];
+  const recreated = nineTiles.filter((tile) => tile.mediaSourceCreations > 1);
+  const sessionAccountingOk =
+    nineTiles.length === 9 &&
+    nineTiles.every((tile) =>
+      tile.transport === "mse"
+        ? tile.mediaSourceCreations === 1
+        : tile.transport === "webrtc" && tile.mediaSourceCreations === 0,
+    );
+  const mseTiles = nineTiles.filter((tile) => tile.transport === "mse").length;
+  const webrtcTiles = nineTiles.filter((tile) => tile.transport === "webrtc").length;
+  evidence.gridSessionLifetime = {
+    mediaSourceCreations: Object.fromEntries(
+      nineTiles.map((tile) => [tile.tile, tile.mediaSourceCreations]),
+    ),
+    transport: Object.fromEntries(nineTiles.map((tile) => [tile.tile, tile.transport])),
+    recreated: recreated.map((tile) => tile.tile),
+    mseTiles,
+    webrtcTiles,
+    mseBudget: MSE_BUDGET,
+    perGrid: Object.fromEntries(
+      Object.entries(evidence.matrix)
+        .filter(([, value]) => value && value.mediaSourceCreations)
+        .map(([grid, value]) => [grid, value.mediaSourceCreations]),
+    ),
+  };
+  check(
+    "no tile re-creates its MediaSource across the 1→4→9 grid change (exactly one per live MSE session)",
+    recreated.length === 0 && sessionAccountingOk,
+    JSON.stringify(evidence.gridSessionLifetime),
+  );
+  check(
+    "live MSE sessions respect the measured WebView2 connection budget (5 of 9 tiles; the rest use WebRTC)",
+    mseTiles === MSE_BUDGET && webrtcTiles === 9 - MSE_BUDGET,
+    `mse=${mseTiles} webrtc=${webrtcTiles} ${JSON.stringify(evidence.gridSessionLifetime.transport)}`,
+  );
   const perStreamRequests = {};
   for (const request of mediaRequests) {
     perStreamRequests[request.source] = (perStreamRequests[request.source] ?? 0) + 1;
@@ -1074,9 +1131,9 @@ async function main() {
     statuses: mediaResponses.map((response) => response.status),
   };
   writeEvidence("21_consumer_cap.json", evidence.consumerCap);
-  // One renderer consumer per tile (+ the harness priming consumer): at most 2
-  // concurrent consumers per stream, far below the C10c cap of 16, and a 17th concurrent
-  // request must never be refused with 503. Sequential segment requests are not consumers.
+  // One renderer consumer per tile (+ the harness priming consumer): at most 2 concurrent
+  // consumers per stream, far below the C10c cap of 16, and a 17th concurrent request must
+  // never be refused with 503. A long-lived session is one consumer for its whole lifetime.
   check(
     "concurrent per-stream consumers stay well below the C10c cap of 16",
     maxConcurrentPerStream <= 2,
@@ -1236,6 +1293,107 @@ async function main() {
     `${liveShotBuffer.length} B`,
   );
 
+  // ---- C08b: one long-lived MSE session per tile across a 40 s live window -------
+  // A per-segment client would recreate the MediaSource every few seconds; a long-lived
+  // session keeps `mediaSourceCreations === 1`, the same `<video>`/session and an advancing
+  // frame counter for the whole window.
+  const sessionSnapshot = async () => {
+    const live = (await diagnostics()).filter((tile) => tile.tile < 9);
+    return Object.fromEntries(
+      live.map((tile) => [
+        tile.tile,
+        {
+          streamId: tile.streamId,
+          creations: tile.mediaSourceCreations,
+          readerReopens: tile.readerReopens,
+          frames: tile.frames,
+          bufferedSeconds: tile.bufferedSeconds,
+          transport: tile.transport,
+        },
+      ]),
+    );
+  };
+  const sessionBefore = await sessionSnapshot();
+  const sessionTimeBefore = await videoStates(cdp);
+  const sessionWindowStart = Date.now();
+  await sleep(40000);
+  const sessionAfter = await sessionSnapshot();
+  const sessionTimeAfter = await videoStates(cdp);
+  const creationsBefore = Object.fromEntries(
+    Object.entries(sessionBefore).map(([tile, value]) => [tile, value.creations]),
+  );
+  const advancedInWindow = Object.fromEntries(
+    Object.entries(sessionAfter).map(([tile, value]) => [
+      tile,
+      value.frames - (sessionBefore[tile]?.frames ?? 0),
+    ]),
+  );
+  const advancingVideosInWindow = sessionTimeAfter.filter(
+    (video, index) => video.currentTime - (sessionTimeBefore[index]?.currentTime ?? 0) > 1,
+  ).length;
+  const mseEntries = Object.entries(sessionAfter).filter(([, value]) => value.transport === "mse");
+  const webrtcEntries = Object.entries(sessionAfter).filter(
+    ([, value]) => value.transport === "webrtc",
+  );
+  // Every live MSE tile keeps its single MediaSource for the whole window: no re-creation, no
+  // reader reopen (one continuous response), a running decode and a continuously fed buffer.
+  const mseLongLived =
+    mseEntries.length >= 4 &&
+    mseEntries.every(
+      ([tile, value]) =>
+        value.creations === 1 &&
+        value.creations === creationsBefore[tile] &&
+        value.readerReopens === 0 &&
+        value.bufferedSeconds >= 3 &&
+        (advancedInWindow[tile] ?? 0) > 0,
+    );
+  const webrtcAdvancing = webrtcEntries.every(
+    ([tile, value]) => value.creations === 0 && (advancedInWindow[tile] ?? 0) > 0,
+  );
+  const everyTileAdvancing = Object.values(advancedInWindow).every((frames) => frames > 0);
+  evidence.sessionLifetime = {
+    windowSeconds: Math.round((Date.now() - sessionWindowStart) / 1000),
+    mediaSourceCreations: Object.fromEntries(
+      Object.entries(sessionAfter).map(([tile, value]) => [tile, value.creations]),
+    ),
+    transport: Object.fromEntries(
+      Object.entries(sessionAfter).map(([tile, value]) => [tile, value.transport]),
+    ),
+    readerReopens: Object.fromEntries(
+      Object.entries(sessionAfter).map(([tile, value]) => [tile, value.readerReopens]),
+    ),
+    bufferedSeconds: Object.fromEntries(
+      Object.entries(sessionAfter).map(([tile, value]) => [tile, value.bufferedSeconds]),
+    ),
+    framesAdvanced: advancedInWindow,
+    advancingVideosInWindow,
+    mseTiles: mseEntries.length,
+    webrtcTiles: webrtcEntries.length,
+    before: sessionBefore,
+    after: sessionAfter,
+  };
+  writeEvidence("23_session_lifetime.json", evidence.sessionLifetime);
+  check(
+    "every live MSE tile keeps one MediaSource, zero reader reopens and a continuous buffer for 40 s",
+    mseLongLived,
+    JSON.stringify({
+      mseTiles: mseEntries.length,
+      mediaSourceCreations: evidence.sessionLifetime.mediaSourceCreations,
+      readerReopens: evidence.sessionLifetime.readerReopens,
+      bufferedSeconds: evidence.sessionLifetime.bufferedSeconds,
+      framesAdvanced: advancedInWindow,
+    }),
+  );
+  check(
+    "all 9 tiles keep decoding in the same 40 s window (MSE + WebRTC for the connection-budget overflow)",
+    everyTileAdvancing && webrtcAdvancing && advancingVideosInWindow === 9,
+    JSON.stringify({
+      framesAdvanced: advancedInWindow,
+      transport: evidence.sessionLifetime.transport,
+      advancingVideosInWindow,
+    }),
+  );
+
   // ---- mute (per tile, default muted) -----------------------------------------
   const beforeMute = (await diagnostics()).find((tile) => tile.tile === 0);
   await cdp.evaluate("document.querySelector('[data-testid=\"tile-mute-0\"]')?.click()");
@@ -1263,9 +1421,19 @@ async function main() {
 
   // ---- snapshot ----------------------------------------------------------------
   await cdp.evaluate("document.querySelector('[data-testid=\"tile-snapshot-0\"]')?.click()");
-  await sleep(3000);
-  const snapshots = readdirSync(snapshotDir).filter((name) => name.endsWith(".jpg"));
-  const snapshotFile = snapshots.length ? join(snapshotDir, snapshots[0]) : null;
+  // The engine waits for the next keyframe of the synthetic GOP, so the JPEG can appear a few
+  // seconds after the click; wait for the file instead of sampling once at a fixed delay.
+  let snapshots = [];
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    snapshots = readdirSync(snapshotDir).filter((name) => name.endsWith(".jpg"));
+    if (snapshots.length > 0) break;
+    await sleep(500);
+  }
+  const snapshotFile = snapshots.length
+    ? snapshots
+        .map((name) => join(snapshotDir, name))
+        .sort((left, right) => statSync(right).mtimeMs - statSync(left).mtimeMs)[0]
+    : null;
   let snapshotInfo = null;
   if (snapshotFile) {
     const bytes = readFileSync(snapshotFile);
@@ -1346,23 +1514,33 @@ async function main() {
     enginePortBefore,
     statusAfter: statusAfter.data,
   };
-  // The renderer adopts the regenerated CSP by reloading the document once per new engine
-  // port. Wait for that reload (a marker set before the kill disappears); only fall back to
-  // an explicit reload if the in-page watcher did not act, so a double reload cannot race
-  // two controller generations.
-  await sleep(1500);
-  let reloaded = false;
-  for (let attempt = 0; attempt < 40; attempt += 1) {
-    reloaded = await cdp
-      .evaluate("window.__C08_RESTART_MARK__ === undefined")
-      .catch(() => false);
-    if (reloaded) break;
-    await sleep(500);
-  }
-  if (!reloaded) {
-    await cdp.evaluate("location.reload()").catch(() => undefined);
-  }
-  await sleep(4000);
+  // The CSP is per document: the renderer must adopt the regenerated exact-origin CSP by
+  // reloading itself once for the new engine port. Do NOT force a reload here — a forced
+  // reload would mask the product bug where a poll that catches the engine mid-restart
+  // (status not ready, port null) loses the port change and keeps the stale CSP.
+  const newEngineOrigin = `http://127.0.0.1:${statusAfter.data?.port}`;
+  const adoptedCsp = await waitFor(
+    `(() => {
+      const meta = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
+      return !!meta && meta.content.includes(${JSON.stringify(newEngineOrigin)});
+    })()`,
+    60000,
+  );
+  await sleep(3000);
+  const documentCsp = await cdp
+    .evaluate(
+      "document.querySelector('meta[http-equiv=\"Content-Security-Policy\"]')?.content ?? null",
+    )
+    .catch(() => null);
+  const storedReloadPort = await cdp
+    .evaluate("sessionStorage.getItem('camdeck_engine_reload_port')")
+    .catch(() => null);
+  evidence.csp.adoptedDocument = {
+    adopted: adoptedCsp,
+    documentCsp,
+    storedReloadPort,
+    newEngineOrigin,
+  };
   const refreshedCsp = (await fetchRetry(`${origin}/`, { cache: "no-store" })).headers.get("content-security-policy");
   evidence.csp.afterRestart = refreshedCsp;
   const framesAfter = await waitFor(
@@ -1376,6 +1554,7 @@ async function main() {
     newPort: statusAfter.data?.port,
     cspContainsNewOrigin:
       refreshedCsp?.includes(`http://127.0.0.1:${statusAfter.data?.port}`) ?? false,
+    documentAdoptedNewOrigin: Boolean(documentCsp) && documentCsp.includes(newEngineOrigin),
   };
   writeEvidence("50_reconnect.json", evidence.matrix.reconnect);
   check("engine crash is detected and the supervisor restarts it on a new port", restarted && Boolean(statusAfter.data?.port), JSON.stringify(statusAfter.data));
@@ -1385,6 +1564,14 @@ async function main() {
       refreshedCsp.includes(`http://127.0.0.1:${statusAfter.data?.port}`) &&
       !refreshedCsp.includes("127.0.0.1:*"),
     refreshedCsp ?? "missing",
+  );
+  check(
+    "the loaded document adopts the regenerated CSP for the new engine origin (one reload)",
+    adoptedCsp &&
+      Boolean(documentCsp) &&
+      documentCsp.includes(newEngineOrigin) &&
+      storedReloadPort === String(statusAfter.data?.port),
+    JSON.stringify(evidence.csp.adoptedDocument),
   );
   check("tiles reopen and resume decoding after the engine restart", framesAfter, `before=${framesBefore} after=${evidence.matrix.reconnect.framesAfter}`);
 
