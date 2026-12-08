@@ -30,14 +30,18 @@ import {
   type Device,
   type DeviceList,
   type EngineStatus,
+  type EventsPoll,
   type GridSize,
   type Layout,
   type PickedDir,
   type PickKind,
+  type PlaybackTransport,
+  type PollEvent,
   type Settings,
 } from "../ipc/types";
 import { deferred16GridEnabled } from "../config/features";
 import { translate, type MessageKey } from "../i18n/locales";
+import { TileController, type TilePlaybackPatch } from "../player/controller";
 
 export type View = "live" | "settings" | "about";
 
@@ -59,6 +63,24 @@ export interface TileState {
   attempt: number;
   failure: TileFailure;
   muted: boolean;
+  /** Transport actually serving this tile (C08; null until opened). */
+  transport: PlaybackTransport | null;
+  /** True once frames are being presented by the real player. */
+  playing: boolean;
+  /** Frames presented by `requestVideoFrameCallback` / WebRTC stats. */
+  frames: number;
+  /** First-frame latency, milliseconds. */
+  firstFrameMs: number | null;
+  /** Audio consumer state (muted by default). */
+  audioState: "muted" | "playing" | "unavailable";
+  /** Last typed player error code (fixed vocabulary, never a raw message). */
+  errorCode: string | null;
+  /** Transport fallbacks used by this tile (max 1). */
+  fallbackCount: number;
+  /** Engine stream the tile currently opens (lens-suffixed after a dual-lens switch). */
+  activeStreamId: string | null;
+  /** Selected dual-lens index (0 = main). */
+  lens: number;
 }
 
 export type ToastKind = "info" | "success" | "warning" | "error";
@@ -99,6 +121,14 @@ export interface AppStoreState {
   toasts: ToastState[];
   transport: string;
   tauriShell: boolean;
+  /** Real playback is available (desktop shell + a real engine origin, not the mock). */
+  playbackEnabled: boolean;
+  /**
+   * Monotonic counter bumped whenever the store wants every tile to (re)attach its player.
+   * `CameraTile` watches it, so a recovery path can explicitly re-run the open sequence even
+   * if no other reactive dependency changed (C08b-R01: deterministic post-reload recovery).
+   */
+  playbackEpoch: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -117,6 +147,9 @@ export const DEFAULT_ENGINE: EngineStatus = {
   reason: "supervisor_not_integrated",
   port: null,
 };
+
+/** Synthetic mock-engine port; it is never dialed for media (see `playbackAvailable`). */
+const MOCK_ENGINE_PORT = 39201;
 
 const DEFAULT_LAYOUT: Layout = { grid: "four", slots: [null, null, null, null], fullscreenSlot: null };
 
@@ -145,7 +178,23 @@ export function gridOrder(): GridSize[] {
 }
 
 function emptyTile(slot: number, muted: boolean): TileState {
-  return { slot, deviceId: null, phase: "idle", attempt: 0, failure: null, muted };
+  return {
+    slot,
+    deviceId: null,
+    phase: "idle",
+    attempt: 0,
+    failure: null,
+    muted,
+    transport: null,
+    playing: false,
+    frames: 0,
+    firstFrameMs: null,
+    audioState: "muted",
+    errorCode: null,
+    fallbackCount: 0,
+    activeStreamId: null,
+    lens: 0,
+  };
 }
 
 function resizeTiles(tiles: TileState[], capacity: number, defaultMuted: boolean): TileState[] {
@@ -156,6 +205,8 @@ function resizeTiles(tiles: TileState[], capacity: number, defaultMuted: boolean
 
 export interface AppStore {
   state: AppStoreState;
+  /** The typed IPC client (used by the component-owned tile player controllers). */
+  ipc: IpcClient;
   slots: ComputedRef<(Device | null)[]>;
   occupiedCount: ComputedRef<number>;
   gridCapacity: ComputedRef<number>;
@@ -179,6 +230,15 @@ export interface AppStore {
   stopTile: (slot: number) => void;
   resumeTile: (slot: number) => void;
   toggleMute: (slot: number) => void;
+  /** C08: attaches/detaches a tile player controller (component-owned lifecycle). */
+  attachController: (slot: number, controller: TileController) => void;
+  getController: (slot: number) => TileController | null;
+  liveDiagnostics: () => ReturnType<TileController["diagnostics"]>[];
+  detachController: (slot: number, controller: TileController) => void;
+  setTilePlayback: (slot: number, patch: TilePlaybackPatch) => void;
+  takeSnapshot: (slot: number) => Promise<void>;
+  ptzMove: (slot: number, pan: number, tilt: number, zoom: number) => Promise<void>;
+  dualLensSwitch: (slot: number, lens: number) => Promise<void>;
   deviceReconnect: (deviceId: string) => Promise<void>;
   switchAccount: (accountId: string) => Promise<void>;
   relogin: () => Promise<void>;
@@ -223,9 +283,18 @@ export function createAppStore(options: StoreOptions): AppStore {
     toasts: [],
     transport: ipc.transport,
     tauriShell: isTauriShell(),
+    // Real playback only exists in the desktop shell with a real engine origin. The
+    // synthetic mock engine port is documented as "never dialed", so mock builds keep
+    // the C07 placeholder states instead of trying to fetch from it.
+    playbackEnabled: false,
+    playbackEpoch: 0,
   });
 
   const tileTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  let knownDeviceCount = 0;
+  const controllers = new Map<number, TileController>();
+  let eventCursor = 0;
+  let eventCursorLoaded = false;
   const toastTimers = new Map<number, ReturnType<typeof setTimeout>>();
   let enginePoll: ReturnType<typeof setInterval> | null = null;
   let toastSeq = 1;
@@ -362,8 +431,16 @@ export function createAppStore(options: StoreOptions): AppStore {
   }
 
   function tileAt(slot: number): TileState {
+    // Never create sparse arrays: a stale directive for a slot that is not in the currently
+    // mounted grid must not extend `state.tiles` (a hole would crash the grid render).
+    if (!hasSlot(slot)) return emptyTile(slot, state.settings.defaultMuted);
     if (!state.tiles[slot]) state.tiles[slot] = emptyTile(slot, state.settings.defaultMuted);
     return state.tiles[slot]!;
+  }
+
+  /** True when `slot` is inside the currently mounted grid (never create sparse arrays). */
+  function hasSlot(slot: number): boolean {
+    return Number.isInteger(slot) && slot >= 0 && slot < state.tiles.length;
   }
 
   function scheduleTile(slot: number, delayMs: number, apply: () => void): void {
@@ -383,6 +460,7 @@ export function createAppStore(options: StoreOptions): AppStore {
    * state, never an endless spinner.
    */
   function startTile(slot: number, phase: TilePhase = "connecting"): void {
+    if (!hasSlot(slot)) return;
     const tile = tileAt(slot);
     const device = deviceAtSlot(slot);
     clearTileTimer(slot);
@@ -393,7 +471,12 @@ export function createAppStore(options: StoreOptions): AppStore {
       tile.attempt = 0;
       return;
     }
+    if (tile.deviceId !== device.id) {
+      tile.activeStreamId = device.id;
+      tile.lens = 0;
+    }
     tile.deviceId = device.id;
+    if (!tile.activeStreamId) tile.activeStreamId = device.id;
     tile.failure = null;
     tile.muted = state.settings.defaultMuted;
     if (device.capabilities.h265) {
@@ -411,6 +494,52 @@ export function createAppStore(options: StoreOptions): AppStore {
         tile.phase = "ready";
       }
     });
+  }
+
+  /**
+   * Reconciles a grid's slots with the current device list.
+   *
+   * - unknown/stale device ids are dropped (e.g. a persisted layout from another account),
+   * - every empty slot up to the grid capacity is filled with a device that is not already
+   *   on screen, in device-list order,
+   * - the array is sliced/padded to exactly the grid capacity.
+   *
+   * This is the root fix for the "only the first tile plays" bug: opening a larger grid must
+   * assign every device, not just the first slot.
+   */
+  function reconcileSlots(
+    grid: GridSize,
+    slots: readonly (string | null)[],
+    devices: Device[],
+  ): (string | null)[] {
+    const capacity = GRID_CAPACITY[grid];
+    const out: (string | null)[] = slots.slice(0, capacity).map((id) => id ?? null);
+    while (out.length < capacity) out.push(null);
+    const known = new Set(devices.map((device) => device.id));
+    for (let index = 0; index < out.length; index += 1) {
+      if (out[index] !== null && !known.has(out[index] as string)) out[index] = null;
+    }
+    const used = new Set(out.filter((id): id is string => id !== null));
+    let cursor = 0;
+    for (let index = 0; index < out.length; index += 1) {
+      if (out[index] !== null) continue;
+      while (cursor < devices.length && used.has(devices[cursor].id)) cursor += 1;
+      if (cursor >= devices.length) break;
+      out[index] = devices[cursor].id;
+      used.add(devices[cursor].id);
+    }
+    return out;
+  }
+
+  /** Applies a reconciled layout and rebuilds the per-tile UI state. */
+  function applyLayout(grid: GridSize, slots: readonly (string | null)[]): void {
+    const capacity = GRID_CAPACITY[grid];
+    const fullscreenSlot =
+      state.layout.fullscreenSlot !== null && state.layout.fullscreenSlot < capacity
+        ? state.layout.fullscreenSlot
+        : null;
+    state.layout = { grid, slots: [...slots], fullscreenSlot };
+    syncTiles();
   }
 
   function syncTiles(): void {
@@ -447,13 +576,50 @@ export function createAppStore(options: StoreOptions): AppStore {
     if (response.ok) state.layout = response.value;
   }
 
+  /**
+   * Hydration/refresh path: reconcile the persisted (or current) layout with the current
+   * device list. New devices fill empty slots; stale persisted ids are dropped. Deliberate
+   * user removals are preserved because no refill happens while the device count does not
+   * exceed the occupied slots.
+   */
+  function reconcileCurrentLayout(): void {
+    const capacityMatches =
+      state.layout.slots.length === GRID_CAPACITY[state.layout.grid] &&
+      (state.layout.grid !== "sixteen" || deferred16GridEnabled());
+    if (!capacityMatches) {
+      knownDeviceCount = state.devices.length;
+      autoFillGrid();
+      return;
+    }
+    const grew = state.devices.length > knownDeviceCount;
+    knownDeviceCount = state.devices.length;
+    if (grew) {
+      // A device list that grew fills the empty slots; auto-layout also grows the grid to
+      // fit the new device count (never past the 9-up product bound in a default build).
+      const grid: GridSize = state.settings.autoLayout
+        ? gridForCount(Math.max(1, Math.min(state.devices.length, 16)))
+        : state.layout.grid;
+      applyLayout(grid, reconcileSlots(grid, state.layout.slots, state.devices));
+      return;
+    }
+    // No growth: keep intentional empty slots empty, only drop ids the account no longer has.
+    const kept = state.layout.slots.map((slot) =>
+      slot && state.devices.some((device) => device.id === slot) ? slot : null,
+    );
+    applyLayout(state.layout.grid, kept);
+  }
+
   function autoFillGrid(): void {
     const capacity: GridSize = gridForCount(Math.max(1, Math.min(state.devices.length, 16)));
-    const capacityCount = GRID_CAPACITY[capacity];
-    const slots: (string | null)[] = state.devices.slice(0, capacityCount).map((device) => device.id);
-    while (slots.length < capacityCount) slots.push(null);
-    state.layout = { grid: capacity, slots, fullscreenSlot: null };
-    syncTiles();
+    // Fill every slot the current grid can hold; a device list larger than the grid leaves
+    // the remainder for the device rail, a smaller list leaves the remaining slots empty.
+    const slots = reconcileSlots(capacity, [], state.devices);
+    if (state.layout.fullscreenSlot !== null && state.layout.fullscreenSlot < GRID_CAPACITY[capacity]) {
+      state.layout = { grid: capacity, slots, fullscreenSlot: state.layout.fullscreenSlot };
+      syncTiles();
+      return;
+    }
+    applyLayout(capacity, slots);
   }
 
   async function loadDevices(refresh: boolean): Promise<void> {
@@ -468,6 +634,7 @@ export function createAppStore(options: StoreOptions): AppStore {
     state.account = response.value.account;
     state.devicePhase = "ready";
     state.deviceError = null;
+    knownDeviceCount = state.devices.length;
     syncTiles();
   }
 
@@ -482,17 +649,272 @@ export function createAppStore(options: StoreOptions): AppStore {
     state.account = response.value.account;
     state.devicePhase = "ready";
     state.deviceError = null;
-    syncTiles();
+    reconcileCurrentLayout();
+  }
+
+  const lastEnginePortKey = "camdeck_engine_reload_port";
+  const pendingReloadKey = "camdeck_engine_reload_pending";
+  const cspReloadAttemptKey = "camdeck_engine_reload_attempt";
+  const eventCursorKey = "camdeck_event_cursor";
+  const CSP_RELOAD_MAX_ATTEMPTS = 4;
+
+  function storageGet(key: string): string | null {
+    try {
+      return window.sessionStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  function storageSet(key: string, value: string): void {
+    try {
+      window.sessionStorage.setItem(key, value);
+    } catch {
+      /* storage unavailable: the in-memory state still works for this document */
+    }
+  }
+
+  function storageRemove(key: string): void {
+    try {
+      window.sessionStorage.removeItem(key);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function storeTrace(message: string): void {
+    const scope = globalThis as unknown as { __CAMDECK_OPEN_LOG__?: string[] };
+    if (!scope.__CAMDECK_OPEN_LOG__) scope.__CAMDECK_OPEN_LOG__ = [];
+    if (scope.__CAMDECK_OPEN_LOG__.length < 80) scope.__CAMDECK_OPEN_LOG__.push(message);
+  }
+
+  /** True when the desktop shell has a real (non-mock) engine origin usable for media. */
+  function playbackAvailable(status: EngineStatus): boolean {
+    return (
+      state.transport === "loopback" &&
+      state.origin !== null &&
+      status.state === "ready" &&
+      typeof status.port === "number" &&
+      status.port > 0 &&
+      status.port !== MOCK_ENGINE_PORT
+    );
+  }
+
+  function bumpPlaybackEpoch(): void {
+    state.playbackEpoch += 1;
+  }
+
+  /**
+   * Explicit open pass (C08b-R01): starts every assigned slot that has no live controller and
+   * bumps the playback epoch so `CameraTile` re-attaches. Called by bootstrap, after a
+   * self-reload for a new engine origin, on an engine-origin change and from the post-boot
+   * watchdog. Idempotent: a healthy live controller/session is never touched.
+   */
+  function ensureTilesPlay(reason: string): void {
+    if (!state.playbackEnabled) return;
+    let started = 0;
+    for (let slot = 0; slot < gridCapacity.value; slot += 1) {
+      const device = deviceAtSlot(slot);
+      if (!device) continue;
+      const controller = controllers.get(slot);
+      if (controller && !controller.isClosed() && !controller.isTerminated()) continue;
+      if (controller) {
+        controllers.delete(slot);
+        void controller.close();
+      }
+      if (state.tiles[slot]) {
+        startTile(slot, "connecting");
+        started += 1;
+      }
+    }
+    storeTrace(`ensure_tiles_play ${reason} started=${started} enabled=${state.playbackEnabled}`);
+    bumpPlaybackEpoch();
+  }
+
+  /** Consumes the pending-reload marker for this exact engine port (bootstrap/first poll). */
+  function consumePendingReload(readyPort: number | null): boolean {
+    if (readyPort === null) return false;
+    const pending = storageGet(pendingReloadKey);
+    if (pending === null || pending !== String(readyPort)) return false;
+    storageRemove(pendingReloadKey);
+    storeTrace(`reload_adopted port=${readyPort}`);
+    return true;
+  }
+
+  /** Whether the loaded document's CSP allows requests to the exact engine origin. */
+  function documentCspHasEngineOrigin(port: number): boolean {
+    try {
+      const meta = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
+      const policy = meta?.getAttribute("content") ?? "";
+      // No meta copy to inspect (or a mock document): nothing to reconcile here.
+      if (!policy) return true;
+      return policy.includes(`http://127.0.0.1:${port}`);
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * C08b-R01: a self-reload only helps if the freshly served document actually carries the
+   * current engine origin in its CSP. The policy is built per response from the server's
+   * engine-origin holder, which can lag the restarted engine by one monitor tick; a document
+   * loaded in that window has a CSP that can never reach the engine, and the port bookkeeping
+   * (which already recorded the new port before reloading) would never reload again. Verify
+   * the loaded policy and reload once more — bounded — until it matches.
+   */
+  function ensureDocumentCsp(readyPort: number | null): void {
+    if (readyPort === null || !state.playbackEnabled || state.transport !== "loopback") return;
+    if (documentCspHasEngineOrigin(readyPort)) {
+      storageRemove(cspReloadAttemptKey);
+      return;
+    }
+    if (storageGet(pendingReloadKey) === String(readyPort)) return;
+    const attempt = Number(storageGet(cspReloadAttemptKey) ?? "0") + 1;
+    if (attempt > CSP_RELOAD_MAX_ATTEMPTS) {
+      storeTrace(`csp_reload_exhausted port=${readyPort} attempt=${attempt}`);
+      state.playbackEnabled = false;
+      return;
+    }
+    storageSet(cspReloadAttemptKey, String(attempt));
+    storageSet(pendingReloadKey, String(readyPort));
+    storeTrace(`csp_reload port=${readyPort} attempt=${attempt}`);
+    // Give the engine monitor's origin holder a tick to catch up before asking for a document.
+    window.setTimeout(() => window.location.reload(), 300 * attempt);
   }
 
   async function refreshEngine(): Promise<void> {
+    const previous = state.engine;
     const response = await safeCall("engine_status", {});
     if (!response.ok) {
       state.engine = { state: "error", reason: "unreachable", port: null };
+      state.playbackEnabled = false;
       return;
     }
     state.engine = response.value;
+    const readyPort =
+      state.engine.state === "ready" && typeof state.engine.port === "number" && state.engine.port > 0
+        ? state.engine.port
+        : null;
+    state.playbackEnabled = playbackAvailable(response.value);
     if (state.engine.state === "ready") state.engineBannerDismissed = false;
+    const reloadAdopted = consumePendingReload(readyPort);
+    // Engine restart: the supervisor reports a new ephemeral port. The CSP is enforced per
+    // document, so a document that still carries the old engine origin blocks every request to
+    // the new port; the renderer must reload exactly once per new engine origin to adopt the
+    // regenerated exact-origin CSP (the source list is unchanged, only the runtime origin).
+    //
+    // The last port this document was loaded for is kept in sessionStorage instead of relying
+    // on the previous poll: during a restart the monitor can observe a transient `not ready`
+    // status (port null), and a previous-port comparison would then miss the change and leave
+    // the page with a stale CSP forever.
+    const seenPort = storageGet(lastEnginePortKey);
+    const portChanged = readyPort !== null && seenPort !== null && seenPort !== String(readyPort);
+    if (portChanged) {
+      storageSet(lastEnginePortKey, String(readyPort));
+      // The reload itself is the recovery: record that a reload for this port is pending so
+      // the fresh document runs its explicit bootstrap→open sequence instead of waiting for
+      // the first status poll (C08b-R01).
+      storageSet(pendingReloadKey, String(readyPort));
+      if (state.transport === "loopback") {
+        storeTrace(`reload_for_new_engine port=${readyPort}`);
+        window.location.reload();
+        return;
+      }
+    } else if (readyPort !== null) {
+      storageSet(lastEnginePortKey, String(readyPort));
+    }
+    // A tile that ended up stopped/error because of the restart reopens with a fresh
+    // capability on the new origin (the stale consumer must not be reused — ADR-0004 §5.3).
+    const originChanged =
+      readyPort !== null && (previous.state !== "ready" || previous.port !== readyPort);
+    // A document whose CSP does not name the current engine origin can never load a frame,
+    // no matter how the tiles are driven: reload it (bounded) instead of opening sessions
+    // that are guaranteed to be CSP-blocked (C08b-R01).
+    if (state.playbackEnabled && readyPort !== null && !documentCspHasEngineOrigin(readyPort)) {
+      ensureDocumentCsp(readyPort);
+      return;
+    }
+    if (state.playbackEnabled && readyPort !== null) storageRemove(cspReloadAttemptKey);
+    if (originChanged || reloadAdopted) {
+      ensureTilesPlay(reloadAdopted ? "reload-adopted" : "engine-origin-changed");
+    }
+  }
+
+  /** Polls the frozen core→renderer event channel and applies its directives. */
+  async function pollEvents(): Promise<void> {
+    if (!eventCursorLoaded) {
+      eventCursorLoaded = true;
+      // A reload must not replay directives the previous document already handled: keep the
+      // consumed cursor for this origin (sessionStorage) instead of restarting at 0.
+      eventCursor = Number(storageGet(eventCursorKey) ?? "0") || 0;
+    }
+    // E2E-only seam: the harness asserts the frozen queue contract through the control API;
+    // the renderer's own poll acknowledges (prunes) the shared queue, so pause it while the
+    // harness runs those assertions. `e2e` is a build mode, so this is dead code in release.
+    if (import.meta.env.MODE === "e2e" && pauseEventsRequested()) return;
+    const response = await safeCall("events_poll", { afterSeq: eventCursor });
+    if (!response.ok) return;
+    const poll: EventsPoll = response.value;
+    eventCursor = poll.nextSeq;
+    storageSet(eventCursorKey, String(eventCursor));
+    if (poll.resyncRequired) {
+      // The cursor fell out of the retained window; jumping to the live edge plus a status
+      // refresh resyncs state without replaying stale Close/RefreshCapability directives.
+      eventCursor = poll.nextSeq;
+      storageSet(eventCursorKey, String(eventCursor));
+      await refreshEngine();
+      await refreshDevices();
+      return;
+    }
+    for (const event of poll.events) applyEvent(event);
+  }
+
+  /** E2E-only seam: the harness may pause the renderer consumer (see `pollEvents`). */
+  function pauseEventsRequested(): boolean {
+    try {
+      return window.localStorage.getItem("__camdeck_pause_events") === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function applyEvent(event: PollEvent): void {
+    if (event.kind === "engine-status") {
+      void refreshEngine();
+      return;
+    }
+    if (event.kind === "session-revoked") {
+      void closeAllControllers();
+      if (state.account) {
+        state.account = { ...state.account, authState: "expired" };
+      }
+      return;
+    }
+    if (event.kind !== "player-directive") return;
+    const slot = event.payload.tile;
+    const controller = controllers.get(slot);
+    switch (event.payload.op) {
+      case "close":
+        void controller?.close();
+        controllers.delete(slot);
+        // The core closes the old consumer on an engine restart; reopen with a fresh
+        // capability. The engine port may not be published yet, so always re-arm the tile
+        // (the tile's player waits for a real engine origin and its own reconnect budget).
+        if (deviceAtSlot(slot)) startTile(slot, "connecting");
+        break;
+      case "set_muted": {
+        const tile = tileAt(slot);
+        const muted = event.payload.muted ?? true;
+        tile.muted = muted;
+        void controller?.setMuted(muted);
+        break;
+      }
+      case "refresh_capability":
+        void controller?.refreshCapability();
+        break;
+      default:
+        break;
+    }
   }
 
   async function persistSettings(patch: Partial<Settings>, notify: boolean): Promise<void> {
@@ -513,11 +935,25 @@ export function createAppStore(options: StoreOptions): AppStore {
     if (enginePollMs <= 0 || enginePoll) return;
     enginePoll = setInterval(() => {
       void refreshEngine();
+      void pollEvents();
     }, enginePollMs);
+  }
+
+  async function closeAllControllers(): Promise<void> {
+    const active = [...controllers.values()];
+    controllers.clear();
+    await Promise.all(active.map((controller) => controller.close().catch(() => undefined)));
+    for (const tile of state.tiles) {
+      tile.playing = false;
+      tile.transport = null;
+      tile.frames = 0;
+      tile.phase = tile.deviceId ? "stopped" : "idle";
+    }
   }
 
   const store: AppStore = {
     state,
+    ipc,
     slots,
     occupiedCount,
     gridCapacity,
@@ -527,48 +963,97 @@ export function createAppStore(options: StoreOptions): AppStore {
     t,
     async bootstrap() {
       state.bootPhase = "loading";
-      const settings = await safeCall("settings_get", {});
-      if (settings.ok) state.settings = settings.value;
-      const [layoutResult, engineResult, originResult, aboutResult] = await Promise.all([
-        safeCall("layout_get", {}),
-        safeCall("engine_status", {}),
-        safeCall("app_origin", {}),
-        safeCall("about_info", {}),
-      ]);
-      if (layoutResult.ok) state.layout = layoutResult.value;
-      // A persisted 16-grid from a flag-on build must degrade (not expose 16) in a
-      // default build; slots beyond nine are dropped.
-      if (state.layout.grid === "sixteen" && !deferred16GridEnabled()) {
-        state.layout = {
-          grid: "nine",
-          slots: state.layout.slots.slice(0, 9),
-          fullscreenSlot: null,
-        };
-      }
-      if (engineResult.ok) state.engine = engineResult.value;
-      if (originResult.ok) state.origin = originResult.value;
-      if (aboutResult.ok) state.about = aboutResult.value;
-      await loadDevices(false);
-
-      const persistedOccupied = state.layout.slots.filter((slot) => slot !== null).length;
-      const capacityMatches = state.layout.slots.length === GRID_CAPACITY[state.layout.grid];
-      const respectPersisted =
-        state.settings.rememberLayout && capacityMatches && (persistedOccupied > 0 || !state.settings.autoLayout);
-      if (respectPersisted) {
-        if (state.settings.autoLayout) {
-          const grid = gridForCount(persistedOccupied);
+      try {
+        const settings = await safeCall("settings_get", {});
+        if (settings.ok) state.settings = settings.value;
+        const [layoutResult, engineResult, originResult, aboutResult] = await Promise.all([
+          safeCall("layout_get", {}),
+          safeCall("engine_status", {}),
+          safeCall("app_origin", {}),
+          safeCall("about_info", {}),
+        ]);
+        if (layoutResult.ok) state.layout = layoutResult.value;
+        // A persisted 16-grid from a flag-on build must degrade (not expose 16) in a
+        // default build; slots beyond nine are dropped.
+        if (state.layout.grid === "sixteen" && !deferred16GridEnabled()) {
           state.layout = {
-            grid,
-            slots: [...state.layout.slots].slice(0, GRID_CAPACITY[grid]),
+            grid: "nine",
+            slots: state.layout.slots.slice(0, 9),
             fullscreenSlot: null,
           };
         }
-        syncTiles();
-      } else {
-        autoFillGrid();
+        if (engineResult.ok) state.engine = engineResult.value;
+        if (originResult.ok) state.origin = originResult.value;
+        if (aboutResult.ok) state.about = aboutResult.value;
+        // C08b-R01: playback availability must be derived here, from the status this document
+        // just loaded — not only from a later poll. A reloaded document whose first poll is
+        // missed (or sees the engine mid-restart) must still open its sessions.
+        state.playbackEnabled = playbackAvailable(state.engine);
+        await loadDevices(false);
+
+        const persistedOccupied = state.layout.slots.filter((slot) => slot !== null).length;
+        const capacityMatches =
+          state.layout.slots.length === GRID_CAPACITY[state.layout.grid] &&
+          (state.layout.grid !== "sixteen" || deferred16GridEnabled());
+        const respectPersisted =
+          state.settings.rememberLayout && capacityMatches && (persistedOccupied > 0 || !state.settings.autoLayout);
+        if (respectPersisted) {
+          // Persisted-layout hydration must map the **current** device list into the slots:
+          // keep valid assignments, drop stale ids, and fill every empty slot (a persisted
+          // "one" grid from a previous session must still fill a 4/9 grid once devices exist).
+          const preferredGrid: GridSize = state.settings.autoLayout
+            ? gridForCount(
+                Math.max(1, Math.min(Math.max(state.devices.length, persistedOccupied), 16)),
+              )
+            : state.layout.grid;
+          const capacity = GRID_CAPACITY[preferredGrid];
+          const base = state.layout.slots.slice(0, capacity);
+          if (state.settings.autoLayout || persistedOccupied > 0) {
+            applyLayout(preferredGrid, reconcileSlots(preferredGrid, base, state.devices));
+          } else {
+            // Manual mode with an empty persisted grid: keep it empty (the user adds cameras).
+            applyLayout(preferredGrid, base);
+          }
+          if (state.settings.rememberLayout) {
+            await persistLayout(state.layout);
+          }
+        } else {
+          autoFillGrid();
+          if (state.settings.rememberLayout) {
+            await persistLayout(state.layout);
+          }
+        }
+      } catch (error) {
+        // Bootstrap must never leave an inert document: publish what we have and keep the
+        // engine poll/open watchdog alive (C08b-R01).
+        storeTrace(`bootstrap_error ${String(error)}`);
+      } finally {
+        state.bootPhase = "ready";
+        startEnginePoll();
+        const readyPort =
+          state.engine.state === "ready" && typeof state.engine.port === "number" && state.engine.port > 0
+            ? state.engine.port
+            : null;
+        consumePendingReload(readyPort);
+        if (readyPort !== null && state.playbackEnabled && !documentCspHasEngineOrigin(readyPort)) {
+          // The document we just loaded cannot reach the engine: reload it once the server
+          // has caught up (bounded). Do not open sessions against a policy that blocks them.
+          ensureDocumentCsp(readyPort);
+        } else {
+          // Explicit bootstrap→open sequence; no dependency on a later poll.
+          ensureTilesPlay("bootstrap");
+          // The engine may still be starting at boot (or the reload raced the restart): retry
+          // the explicit open pass twice with a fresh status read.
+          window.setTimeout(() => {
+            if (!state.playbackEnabled) void refreshEngine();
+            else ensureTilesPlay("bootstrap-watchdog-1");
+          }, 2000);
+          window.setTimeout(() => {
+            if (!state.playbackEnabled) void refreshEngine();
+            else ensureTilesPlay("bootstrap-watchdog-2");
+          }, 7000);
+        }
       }
-      state.bootPhase = "ready";
-      startEnginePoll();
     },
     refreshDevices,
     refreshEngine,
@@ -634,12 +1119,11 @@ export function createAppStore(options: StoreOptions): AppStore {
         pushToast("info", t("grid.forkDisabled"));
         return;
       }
-      const capacity = GRID_CAPACITY[grid];
-      const slots = [...state.layout.slots].slice(0, capacity);
-      while (slots.length < capacity) slots.push(null);
+      // Growing the grid (1 → 4 → 9) must assign the remaining devices to the new empty
+      // slots; otherwise only the slots carried over from the smaller grid would play.
+      const slots = reconcileSlots(grid, state.layout.slots, state.devices);
       const next: Layout = { grid, slots, fullscreenSlot: null };
-      state.layout = next;
-      syncTiles();
+      applyLayout(grid, slots);
       if (state.settings.autoLayout) {
         await store.updateSettings({ autoLayout: false });
       }
@@ -651,11 +1135,10 @@ export function createAppStore(options: StoreOptions): AppStore {
         if (occupiedCount.value === 0) {
           autoFillGrid();
         } else {
-          const grid = gridForCount(occupiedCount.value);
-          const slots = [...state.layout.slots].slice(0, GRID_CAPACITY[grid]);
-          while (slots.length < GRID_CAPACITY[grid]) slots.push(null);
-          state.layout = { grid, slots, fullscreenSlot: null };
-          syncTiles();
+          const grid = gridForCount(
+            Math.max(1, Math.min(Math.max(occupiedCount.value, state.devices.length), 16)),
+          );
+          applyLayout(grid, reconcileSlots(grid, state.layout.slots, state.devices));
           await persistLayout(state.layout);
         }
       }
@@ -676,6 +1159,9 @@ export function createAppStore(options: StoreOptions): AppStore {
       const tile = tileAt(slot);
       if (!device) return;
       tile.attempt += 1;
+      // An explicit retry always gets a fresh controller/session (a terminated controller
+      // has already released its engine connection and must not be reused).
+      bumpPlaybackEpoch();
       if (device.state === "online" && !device.capabilities.h265) {
         startTile(slot, "reconnecting");
         return;
@@ -697,6 +1183,9 @@ export function createAppStore(options: StoreOptions): AppStore {
       if (!tile.deviceId) return;
       clearTileTimer(slot);
       tile.phase = "stopped";
+      const controller = controllers.get(slot);
+      controllers.delete(slot);
+      void controller?.close();
     },
     resumeTile(slot) {
       startTile(slot);
@@ -704,8 +1193,103 @@ export function createAppStore(options: StoreOptions): AppStore {
     toggleMute(slot) {
       const tile = tileAt(slot);
       tile.muted = !tile.muted;
+      void controllers.get(slot)?.setMuted(tile.muted);
     },
-    async deviceReconnect(deviceId) {
+    attachController(slot, controller) {
+      const existing = controllers.get(slot);
+      if (existing && existing !== controller) {
+        const sameSession =
+          !existing.isClosed() &&
+          !existing.isTerminated() &&
+          existing.diagnostics().streamId === controller.diagnostics().streamId;
+        if (sameSession) {
+          // Same logical tile/session, replacement element: rebind the existing controller
+          // and discard the redundant one instead of tearing the session down.
+          existing.rebindVideo(controller.videoElement());
+          void controller.close();
+          return;
+        }
+        // Genuine session replacement: close the old controller (its diagnostics entry is
+        // removed by close()).
+        void existing.close();
+      }
+      controllers.set(slot, controller);
+    },
+
+    getController(slot) {
+      return controllers.get(slot) ?? null;
+    },
+
+    liveDiagnostics() {
+      const out: ReturnType<TileController["diagnostics"]>[] = [];
+      for (const controller of controllers.values()) {
+        // A terminated controller has no live session (it released its engine connection);
+        // it stays in the map only so the error tile can be inspected/retried.
+        if (!controller.isClosed() && !controller.isTerminated()) out.push(controller.diagnostics());
+      }
+      return out;
+    },
+    detachController(slot, controller) {
+      if (controllers.get(slot) === controller) controllers.delete(slot);
+    },
+    setTilePlayback(slot, patch) {
+      // A controller may report after its tile was unmounted by a grid change; never let
+      // that create a sparse array (the renderer would iterate holes).
+      if (!hasSlot(slot)) return;
+      const tile = tileAt(slot);
+      if (patch.phase !== undefined) tile.phase = patch.phase;
+      if (patch.transport !== undefined) tile.transport = patch.transport;
+      if (patch.playing !== undefined) tile.playing = patch.playing;
+      if (patch.frames !== undefined) tile.frames = patch.frames;
+      if (patch.firstFrameMs !== undefined) tile.firstFrameMs = patch.firstFrameMs;
+      if (patch.audioState !== undefined) tile.audioState = patch.audioState;
+      if (patch.errorCode !== undefined) tile.errorCode = patch.errorCode;
+      if (patch.fallbackCount !== undefined) tile.fallbackCount = patch.fallbackCount;
+    },
+    async takeSnapshot(slot) {
+      const device = deviceAtSlot(slot);
+      if (!device) return;
+      const response = await safeCall("snapshot_take", { streamId: device.id });
+      if (!response.ok) {
+        if (response.error.code === "not_picked") {
+          pushToast("info", t("toast.snapshotNeedsDir"));
+        } else {
+          pushToast("error", describeFailure(response.error));
+        }
+        return;
+      }
+      pushToast("success", t("toast.snapshotSaved", { path: response.value.path }));
+    },
+    async ptzMove(slot, pan, tilt, zoom) {
+      const device = deviceAtSlot(slot);
+      if (!device) return;
+      const response = await safeCall("ptz_move", { streamId: device.id, pan, tilt, zoom });
+      if (!response.ok) pushToast("error", describeFailure(response.error));
+    },
+    async dualLensSwitch(slot, lens) {
+      const device = deviceAtSlot(slot);
+      if (!device) return;
+      const response = await safeCall("dual_lens_switch", { streamId: device.id, lens });
+      if (!response.ok) {
+        pushToast("error", describeFailure(response.error));
+        return;
+      }
+      const tile = tileAt(slot);
+      // Open the lens stream the core selected (lens-suffixed engine id), not the main id.
+      tile.activeStreamId = response.value.activeStreamId;
+      tile.lens = response.value.lens;
+      state.layout = { ...state.layout };
+      if (tile.deviceId) {
+        const controller = controllers.get(slot);
+        if (controller) {
+          void controller.close();
+          controllers.delete(slot);
+        }
+        tile.phase = "idle";
+        startTile(slot, "connecting");
+      }
+    },
+    deviceReconnect: async (deviceId: string): Promise<void> => {
       const response = await safeCall("device_reconnect", { deviceId });
       if (!response.ok) {
         pushToast("error", describeFailure(response.error));
@@ -785,6 +1369,8 @@ export function createAppStore(options: StoreOptions): AppStore {
     dismissToast,
     describeFailure,
     dispose() {
+      for (const controller of controllers.values()) void controller.close();
+      controllers.clear();
       for (const timer of tileTimers.values()) clearTimeout(timer);
       for (const timer of toastTimers.values()) clearTimeout(timer);
       tileTimers.clear();
@@ -793,6 +1379,12 @@ export function createAppStore(options: StoreOptions): AppStore {
       enginePoll = null;
     },
   };
+
+  // E2E reads diagnostics through the live store controllers, never through a retained
+  // registry: a closed controller cannot look decoded.
+  (
+    globalThis as unknown as { __CAMDECK_E2E_LIVE_DIAGNOSTICS__?: () => unknown }
+  ).__CAMDECK_E2E_LIVE_DIAGNOSTICS__ = () => store.liveDiagnostics();
 
   return store;
 }

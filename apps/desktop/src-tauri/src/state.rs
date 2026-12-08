@@ -10,14 +10,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::buildinfo;
-use crate::engine::EngineLifecycle;
+use crate::engine::EngineControl;
 use crate::ipc::types::{
     validate_layout, validate_player_stats, validate_settings_shape, Account, AboutInfo,
-    AppOrigin, CapabilityGrant, CapabilityScope, DataSource, Device, DeviceList, EngineStatus,
-    IpcError, IpcResult, Layout, PickKind, PickedDir, PlayerStatsDto, PersistOperation, Settings,
-    ShutdownState, StatsAccepted,
+    AppOrigin, CapabilityGrant, CapabilityScope, DataSource, Device, DeviceList, DualLensSwitched,
+    EngineStatus, EventsPoll, IpcError, IpcResult, Layout, PickKind, PickedDir, PlaybackTransport,
+    PlayerStatsDto, PersistOperation, PtzMoved, Settings, ShutdownState, SnapshotTaken,
+    StatsAccepted, StreamClosed, StreamOpened, StreamReconnect,
 };
-use crate::player::PlayerBridge;
+use crate::player::{PlayerBridge, PlayerLifecycle, UnintegratedPlayer};
 use crate::services::device::DeviceService;
 use crate::services::store::JsonStore;
 
@@ -35,8 +36,9 @@ pub struct AppState {
 struct AppStateInner {
     origin: AppOrigin,
     devices: Arc<dyn DeviceService>,
-    engine: Arc<dyn EngineLifecycle>,
+    engine: Arc<dyn EngineControl>,
     players: Arc<dyn PlayerBridge>,
+    lifecycle: Arc<dyn PlayerLifecycle>,
     settings: JsonStore<Settings>,
     layout: JsonStore<Layout>,
     picked_dirs: Mutex<BTreeSet<PathBuf>>,
@@ -47,29 +49,58 @@ impl AppState {
     pub fn new(
         origin: AppOrigin,
         devices: Arc<dyn DeviceService>,
-        engine: Arc<dyn EngineLifecycle>,
+        engine: Arc<dyn EngineControl>,
         players: Arc<dyn PlayerBridge>,
         settings: JsonStore<Settings>,
         layout: JsonStore<Layout>,
     ) -> Self {
+        // A directory persisted from an earlier session was chosen through the native
+        // picker then; re-allow it at startup so snapshots/settings keep working without a
+        // new pick. It is re-validated here (absolute, canonical, existing directory).
+        let persisted = settings.get();
+        let mut picked = BTreeSet::new();
+        for (field, raw) in [
+            ("settings.snapshotDir", persisted.snapshot_dir.as_deref()),
+            ("settings.recordingDir", persisted.recording_dir.as_deref()),
+        ] {
+            if let Some(raw) = raw {
+                if let Ok(canonical) = canonical_dir(field, raw) {
+                    picked.insert(canonical);
+                }
+            }
+        }
         Self {
             inner: Arc::new(AppStateInner {
                 origin,
                 devices,
                 engine,
                 players,
+                lifecycle: Arc::new(UnintegratedPlayer),
                 settings,
                 layout,
-                picked_dirs: Mutex::new(BTreeSet::new()),
+                picked_dirs: Mutex::new(picked),
             }),
         }
+    }
+
+    /// Installs the C08 player lifecycle implementation (real engine wiring).
+    pub fn with_lifecycle(mut self, lifecycle: Arc<dyn PlayerLifecycle>) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("state is not shared while it is being configured")
+            .lifecycle = lifecycle;
+        self
+    }
+
+    /// The player lifecycle seam (C08 inventory extension).
+    pub fn lifecycle(&self) -> &Arc<dyn PlayerLifecycle> {
+        &self.inner.lifecycle
     }
 
     /// Creates a fully in-memory state (tests, previews, screenshot harness).
     pub fn in_memory(
         origin: AppOrigin,
         devices: Arc<dyn DeviceService>,
-        engine: Arc<dyn EngineLifecycle>,
+        engine: Arc<dyn EngineControl>,
         players: Arc<dyn PlayerBridge>,
     ) -> Self {
         Self::new(
@@ -110,15 +141,25 @@ impl AppState {
         self.inner.devices.reconnect(device_id)
     }
 
-    /// Switch account.
+    /// Switch account. The old session is revoked: every tile/capability is dropped and a
+    /// sticky `session-revoked` event is published on the events_poll channel.
     pub fn account_switch(&self, account_id: &str) -> IpcResult<Account> {
         crate::ipc::types::validate_id("accountId", account_id)?;
-        self.inner.devices.switch_account(account_id)
+        let account = self.inner.devices.switch_account(account_id)?;
+        self.inner
+            .lifecycle
+            .session_revoked(camdeck_player::events::RevokeReason::AccountSwitched);
+        Ok(account)
     }
 
-    /// Sign out.
+    /// Sign out. The session is revoked locally (capabilities dropped, tiles closed, sticky
+    /// `session-revoked` event); a server-side revocation cannot be proven here.
     pub fn account_logout(&self) -> IpcResult<Account> {
-        self.inner.devices.logout()
+        let account = self.inner.devices.logout()?;
+        self.inner
+            .lifecycle
+            .session_revoked(camdeck_player::events::RevokeReason::Logout);
+        Ok(account)
     }
 
     /// Current layout.
@@ -253,6 +294,112 @@ impl AppState {
     pub fn report_player_stats(&self, stats: &PlayerStatsDto) -> IpcResult<StatsAccepted> {
         validate_player_stats(stats)?;
         self.inner.players.report_stats(stats)
+    }
+
+    /// Starts the engine supervisor (C08). Idempotent.
+    pub fn engine_start(&self) -> IpcResult<EngineStatus> {
+        let status = self.inner.engine.start()?;
+        crate::ipc::types::validate_engine_status(&status)?;
+        self.inner.lifecycle.note_engine_status(&status);
+        Ok(status)
+    }
+
+    /// Stops the engine supervisor and every child process.
+    pub fn engine_stop(&self) -> IpcResult<EngineStatus> {
+        self.inner.lifecycle.on_shutdown();
+        let status = self.inner.engine.stop()?;
+        crate::ipc::types::validate_engine_status(&status)?;
+        Ok(status)
+    }
+
+    /// Registers the stream ids the core owns (called once at startup).
+    pub fn set_registered_streams(&self, streams: Vec<String>) -> IpcResult<()> {
+        self.inner.lifecycle.set_streams(streams)
+    }
+
+    /// Opens one tile session; the token must already have been minted through
+    /// `issue_capability` (the single per-stream token source).
+    pub fn stream_open(
+        &self,
+        stream_id: &str,
+        tile: u32,
+        transport: PlaybackTransport,
+        muted: bool,
+    ) -> IpcResult<StreamOpened> {
+        crate::ipc::types::validate_id("streamId", stream_id)?;
+        self.inner
+            .lifecycle
+            .stream_open(stream_id, tile, transport, muted)
+    }
+
+    /// Closes one tile session (idempotent).
+    pub fn stream_close(&self, tile: u32) -> IpcResult<StreamClosed> {
+        self.inner.lifecycle.stream_close(tile)
+    }
+
+    /// Bounded reconnect plan for one tile.
+    pub fn stream_reconnect(&self, tile: u32) -> IpcResult<StreamReconnect> {
+        self.inner.lifecycle.stream_reconnect(tile)
+    }
+
+    /// Takes one JPEG snapshot through the engine with a snapshot capability.
+    ///
+    /// The directory must be the current settings value and must have been returned by the
+    /// native picker in this session (or be unchanged from an earlier persisted value).
+    pub fn snapshot_take(&self, stream_id: &str) -> IpcResult<SnapshotTaken> {
+        crate::ipc::types::validate_id("streamId", stream_id)?;
+        let settings = self.inner.settings.get();
+        let Some(raw) = settings.snapshot_dir.as_deref() else {
+            return Err(IpcError::NotPicked {
+                kind: PickKind::Snapshot,
+            });
+        };
+        let canonical = canonical_dir("settings.snapshotDir", raw)?;
+        let picked = self
+            .inner
+            .picked_dirs
+            .lock()
+            .expect("picker allowlist lock")
+            .contains(&canonical);
+        if !picked {
+            return Err(IpcError::NotPicked {
+                kind: PickKind::Snapshot,
+            });
+        }
+        self.inner.lifecycle.snapshot_take(stream_id, &canonical)
+    }
+
+    /// PTZ pass-through to the core-owned cloud seam (never a renderer URL).
+    pub fn ptz_move(
+        &self,
+        stream_id: &str,
+        pan: f64,
+        tilt: f64,
+        zoom: f64,
+    ) -> IpcResult<PtzMoved> {
+        crate::ipc::types::validate_id("streamId", stream_id)?;
+        self.inner.lifecycle.ptz_move(stream_id, pan, tilt, zoom)
+    }
+
+    /// Dual-lens channel selection.
+    pub fn dual_lens_switch(&self, stream_id: &str, lens: u8) -> IpcResult<DualLensSwitched> {
+        crate::ipc::types::validate_id("streamId", stream_id)?;
+        self.inner.lifecycle.dual_lens_switch(stream_id, lens)
+    }
+
+    /// Polls the frozen core→renderer event channel.
+    pub fn events_poll(&self, after_seq: u64) -> IpcResult<EventsPoll> {
+        self.inner.lifecycle.events_poll(after_seq)
+    }
+
+    /// Observes the engine status for the monitor thread (emits directives).
+    pub fn note_engine_status(&self, status: &EngineStatus) {
+        self.inner.lifecycle.note_engine_status(status);
+    }
+
+    /// The player lifecycle seam.
+    pub fn player_lifecycle(&self) -> &Arc<dyn PlayerLifecycle> {
+        &self.inner.lifecycle
     }
 
     /// Test/preview helper: number of directories in the picker allowlist.

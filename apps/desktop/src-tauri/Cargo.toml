@@ -22,6 +22,16 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# C08 integration: the real engine supervisor + capability-token minting + the player
+# façade live in the shared library workspace. The desktop app consumes them as path
+# dependencies; it remains its own workspace so `cargo test` on crates/** never builds
+# the desktop shell (ADR-0001 §7).
+camdeck-security = { path = "../../../crates/security" }
+camdeck-engine = { path = "../../../crates/engine" }
+camdeck-player = { path = "../../../crates/player" }
+# Blocking lifecycle waits for the async supervisor (start/stop/snapshot) run on a small
+# private runtime owned by the shell; no renderer code is async.
+tokio = { version = "1.48", features = ["rt-multi-thread", "time"] }
 # Native folder picker for the snapshot/recording directory settings. It runs in the
 # Rust process, not in the WebView: the renderer can never pass an arbitrary path, only
 # ask for a picker and receive the user's selection. Default features pull in the Linux

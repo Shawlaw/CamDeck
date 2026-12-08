@@ -1,31 +1,62 @@
-//! Engine lifecycle hand-off.
+//! Engine lifecycle: the real C05/C10 supervisor plus the typed status the UI polls.
 //!
-//! C04 froze the player architecture (ADR-0004) and C05/C08 own the real engine
-//! supervisor (job-object containment, loopback-only listeners, exact-origin CORS).
-//! C07 only needs two things: a typed status for the UI and a shutdown hook that the
-//! window-close path must call so no engine/child process outlives the window.
+//! C07 only needed a status seam; C08 starts the real engine. [`SupervisorEngine`] owns a
+//! [`camdeck_engine::LocalEngineSupervisor`] (Windows Job Object containment, inherited
+//! `CAMDECK-PIPE/1` stdin handshake, bounded restarts) and renders the in-memory YAML
+//! with:
 //!
-//! [`EngineLifecycle`] is the seam C08 implements. This module ships a placeholder that
-//! reports "supervisor not integrated" and a mock used by the `mock-backend` build for
-//! UI previews; neither pretends the engine is running.
+//! * `api.listen = 127.0.0.1:<ephemeral>` and **`api.origin` = the exact loopback app
+//!   origin** (ADR-0004 §3.8.2 — without it the C10 engine installs no exact-origin CORS);
+//! * `rtsp.listen = ""` and `webrtc.listen = ""` with `candidates: []` (no STUN/TURN);
+//! * the stream ids the Rust core registered (loopback RTSP sources only);
+//! * an absolute `ffmpeg.bin` when a snapshot path is available (C10 §9.3).
+//!
+//! A small monitor thread watches the supervisor and updates the shared *current engine
+//! origin* used by the asset server's CSP, and notifies the player so it can emit
+//! `engine-status` / per-tile `Close` directives. The engine port changes on restart, so
+//! the CSP must be regenerated per response — see [`crate::server::SharedEngineOrigin`].
+//!
+//! [`UnintegratedEngine`] and [`MockEngine`] remain for the `mock-backend` UI build and
+//! the C07 tests; neither pretends a real engine is running.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use camdeck_engine::{
+    EngineSupervisor,
+    EngineStatus as SupervisorState, LocalEngineSupervisor, RestartPolicy, StreamRegistration,
+    SupervisorConfig,
+};
+use camdeck_security::SessionKey;
 
 use crate::ipc::types::{
     Component, EngineReason, EngineState, EngineStatus, IpcError, IpcResult, UnavailableReason,
 };
 
-/// Minimal engine lifecycle surface consumed by the desktop shell.
+/// Minimal engine lifecycle surface consumed by the desktop shell (status + shutdown).
 pub trait EngineLifecycle: Send + Sync {
     /// Current engine status (never blocks on the engine itself).
     fn status(&self) -> EngineStatus;
     /// Release the engine and every child process. Idempotent; called on window close
-    /// and on application exit. C08 replaces the placeholder with the supervisor's
-    /// shutdown (job-object kill + verified no orphans).
+    /// and on application exit.
     fn shutdown(&self) -> IpcResult<()>;
 }
 
-/// Release-build placeholder: no engine is started by C07.
+/// Extended lifecycle surface used by the C08 command inventory.
+pub trait EngineControl: EngineLifecycle {
+    /// Starts the engine (idempotent: an already-running engine is returned as-is).
+    fn start(&self) -> IpcResult<EngineStatus>;
+    /// Stops the engine and every child process.
+    fn stop(&self) -> IpcResult<EngineStatus>;
+    /// The exact loopback engine origin (`http://127.0.0.1:<port>`) when running.
+    fn origin(&self) -> Option<String>;
+    /// The session key used to mint per-stream capabilities. Never leaves this process.
+    fn session_key(&self) -> Option<Arc<SessionKey>>;
+    /// Registers the streams the core owns (must be called before start).
+    fn set_streams(&self, streams: Vec<StreamRegistration>) -> IpcResult<()>;
+}
+
+/// Release-build placeholder: no engine is started by this implementation.
 #[derive(Debug, Default)]
 pub struct UnintegratedEngine {
     stopped: Mutex<bool>,
@@ -62,6 +93,29 @@ impl EngineLifecycle for UnintegratedEngine {
     }
 }
 
+impl EngineControl for UnintegratedEngine {
+    fn start(&self) -> IpcResult<EngineStatus> {
+        Err(supervisor_unavailable())
+    }
+
+    fn stop(&self) -> IpcResult<EngineStatus> {
+        self.shutdown()?;
+        Ok(self.status())
+    }
+
+    fn origin(&self) -> Option<String> {
+        None
+    }
+
+    fn session_key(&self) -> Option<Arc<SessionKey>> {
+        None
+    }
+
+    fn set_streams(&self, _streams: Vec<StreamRegistration>) -> IpcResult<()> {
+        Err(supervisor_unavailable())
+    }
+}
+
 /// Mock engine used by the `mock-backend` build so the UI can render both the neutral
 /// and the failure banner. The port is synthetic and is never dialed by the UI.
 pub struct MockEngine {
@@ -81,7 +135,10 @@ pub enum MockEngineScenario {
 impl MockEngine {
     /// Creates the mock engine for one scenario.
     pub fn new(scenario: MockEngineScenario) -> Self {
-        Self { scenario, stopped: Mutex::new(false) }
+        Self {
+            scenario,
+            stopped: Mutex::new(false),
+        }
     }
 }
 
@@ -117,9 +174,259 @@ impl EngineLifecycle for MockEngine {
     }
 }
 
+impl EngineControl for MockEngine {
+    fn start(&self) -> IpcResult<EngineStatus> {
+        Ok(self.status())
+    }
+
+    fn stop(&self) -> IpcResult<EngineStatus> {
+        self.shutdown()?;
+        Ok(self.status())
+    }
+
+    fn origin(&self) -> Option<String> {
+        match self.status().state {
+            EngineState::Ready => Some(format!("http://127.0.0.1:{MOCK_ENGINE_PORT}")),
+            _ => None,
+        }
+    }
+
+    fn session_key(&self) -> Option<Arc<SessionKey>> {
+        None
+    }
+
+    fn set_streams(&self, _streams: Vec<StreamRegistration>) -> IpcResult<()> {
+        Ok(())
+    }
+}
+
 /// Placeholder used when a command asks the engine supervisor something it does not own.
 pub fn not_integrated() -> IpcError {
     IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::NotIntegrated)
+}
+
+fn supervisor_unavailable() -> IpcError {
+    IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::NotIntegrated)
+}
+
+fn map_status(state: &SupervisorState) -> EngineStatus {
+    match state {
+        SupervisorState::Running { port, .. } => EngineStatus {
+            state: EngineState::Ready,
+            reason: None,
+            port: Some(*port),
+        },
+        SupervisorState::Starting { .. } | SupervisorState::Restarting { .. } => EngineStatus {
+            state: EngineState::Starting,
+            reason: None,
+            port: None,
+        },
+        SupervisorState::Failed { .. } => EngineStatus {
+            state: EngineState::Error,
+            reason: Some(EngineReason::Unreachable),
+            port: None,
+        },
+        SupervisorState::Stopped => EngineStatus {
+            state: EngineState::Stopped,
+            reason: Some(EngineReason::NotStarted),
+            port: None,
+        },
+    }
+}
+
+/// Launch configuration for the real supervisor.
+#[derive(Debug, Clone)]
+pub struct EngineLaunchConfig {
+    /// Absolute engine binary path (never resolved through PATH).
+    pub binary_path: std::path::PathBuf,
+    /// Exact loopback app origin pinned as the engine CORS origin.
+    pub app_origin: String,
+    /// Streams the core registers with the engine.
+    pub streams: Vec<StreamRegistration>,
+    /// Absolute ffmpeg binary for the snapshot helper (optional; snapshots fail closed
+    /// without it).
+    pub ffmpeg_bin: Option<std::path::PathBuf>,
+    /// Working directory for the child process (optional, absolute).
+    pub work_dir: Option<std::path::PathBuf>,
+}
+
+/// Real engine supervisor behind the shell seams.
+pub struct SupervisorEngine {
+    config: Mutex<EngineLaunchConfig>,
+    runtime: tokio::runtime::Runtime,
+    supervisor: Mutex<Option<LocalEngineSupervisor>>,
+    session_key: Mutex<Option<Arc<SessionKey>>>,
+    origin: Mutex<Option<String>>,
+}
+
+impl SupervisorEngine {
+    /// Creates the service; nothing is spawned until [`EngineControl::start`].
+    pub fn new(config: EngineLaunchConfig) -> Result<Self, IpcError> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|_| IpcError::Internal {
+                reason: "engine_runtime".to_string(),
+            })?;
+        Ok(Self {
+            config: Mutex::new(config),
+            runtime,
+            supervisor: Mutex::new(None),
+            session_key: Mutex::new(None),
+            origin: Mutex::new(None),
+        })
+    }
+
+    /// The current engine origin, updated on every status observation.
+    pub fn refresh_origin(&self) -> Option<String> {
+        let status = self.status();
+        let origin = status
+            .port
+            .map(|port| format!("http://127.0.0.1:{port}"));
+        *self.origin.lock().expect("engine origin lock") = origin.clone();
+        origin
+    }
+
+    fn build_supervisor(&self) -> Result<LocalEngineSupervisor, IpcError> {
+        let config = self.config.lock().expect("engine config lock").clone();
+        let key = Arc::new(SessionKey::generate().map_err(|_| IpcError::Internal {
+            reason: "engine_session_key".to_string(),
+        })?);
+        let mut supervisor_config =
+            SupervisorConfig::new(config.binary_path.clone(), Arc::clone(&key)).map_err(|_| {
+                IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable)
+            })?;
+        supervisor_config = supervisor_config
+            .with_app_origin(config.app_origin.clone())
+            .map_err(|_| IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable))?
+            .with_streams(config.streams.clone())
+            .with_restart_policy(RestartPolicy {
+                max_restarts: 3,
+                base_delay: Duration::from_millis(300),
+                max_delay: Duration::from_secs(2),
+            });
+        if let Some(ffmpeg) = &config.ffmpeg_bin {
+            supervisor_config = supervisor_config
+                .with_ffmpeg_bin(ffmpeg.clone())
+                .map_err(|_| IpcError::Internal {
+                    reason: "engine_ffmpeg".to_string(),
+                })?;
+        }
+        if let Some(dir) = &config.work_dir {
+            supervisor_config =
+                supervisor_config
+                    .with_working_dir(dir.clone())
+                    .map_err(|_| IpcError::Internal {
+                        reason: "engine_workdir".to_string(),
+                    })?;
+        }
+        *self.session_key.lock().expect("engine key lock") = Some(Arc::clone(&key));
+        Ok(LocalEngineSupervisor::new(supervisor_config))
+    }
+}
+
+impl EngineLifecycle for SupervisorEngine {
+    fn status(&self) -> EngineStatus {
+        let mut guard = self.supervisor.lock().expect("engine supervisor lock");
+        match guard.as_ref() {
+            Some(supervisor) => map_status(&supervisor.status()),
+            None => EngineStatus {
+                state: EngineState::Stopped,
+                reason: Some(EngineReason::NotStarted),
+                port: None,
+            },
+        }
+    }
+
+    fn shutdown(&self) -> IpcResult<()> {
+        self.stop().map(|_| ())
+    }
+}
+
+impl EngineControl for SupervisorEngine {
+    fn start(&self) -> IpcResult<EngineStatus> {
+        let mut guard = self.supervisor.lock().expect("engine supervisor lock");
+        if let Some(supervisor) = guard.as_mut() {
+            match supervisor.status() {
+                SupervisorState::Running { .. }
+                | SupervisorState::Starting { .. }
+                | SupervisorState::Restarting { .. } => {
+                    let status = map_status(&supervisor.status());
+                    drop(guard);
+                    self.refresh_origin();
+                    return Ok(status);
+                }
+                _ => {}
+            }
+        }
+        let mut supervisor = self.build_supervisor()?;
+        let result = self.runtime.block_on(supervisor.start());
+        match result {
+            Ok(endpoint) => {
+                *guard = Some(supervisor);
+                *self.origin.lock().expect("engine origin lock") =
+                    Some(format!("http://127.0.0.1:{}", endpoint.port()));
+                Ok(EngineStatus {
+                    state: EngineState::Ready,
+                    reason: None,
+                    port: Some(endpoint.port()),
+                })
+            }
+            Err(error) => {
+                // Fail closed: the supervisor is dropped (job object kills the tree). Keep
+                // the source text out of the typed error; it is metadata only.
+                let _ = error;
+                *guard = None;
+                *self.origin.lock().expect("engine origin lock") = None;
+                Err(IpcError::unavailable(
+                    Component::EngineSupervisor,
+                    UnavailableReason::Unreachable,
+                ))
+            }
+        }
+    }
+
+    fn stop(&self) -> IpcResult<EngineStatus> {
+        let mut guard = self.supervisor.lock().expect("engine supervisor lock");
+        if let Some(mut supervisor) = guard.take() {
+            let _ = self.runtime.block_on(supervisor.stop());
+        }
+        *self.origin.lock().expect("engine origin lock") = None;
+        Ok(EngineStatus {
+            state: EngineState::Stopped,
+            reason: Some(EngineReason::NotStarted),
+            port: None,
+        })
+    }
+
+    fn origin(&self) -> Option<String> {
+        // The watchdog restarts the engine internally (new ephemeral port), so the origin
+        // must be derived from the current supervisor state, not cached at start().
+        let status = self.status();
+        let origin = status.port.map(|port| format!("http://127.0.0.1:{port}"));
+        *self.origin.lock().expect("engine origin lock") = origin.clone();
+        origin
+    }
+
+    fn session_key(&self) -> Option<Arc<SessionKey>> {
+        self.session_key.lock().expect("engine key lock").clone()
+    }
+
+    fn set_streams(&self, streams: Vec<StreamRegistration>) -> IpcResult<()> {
+        self.config.lock().expect("engine config lock").streams = streams;
+        Ok(())
+    }
+}
+
+impl Drop for SupervisorEngine {
+    fn drop(&mut self) {
+        // `LocalEngineSupervisor::drop` kills the whole job; taking it here makes the
+        // teardown order explicit on app exit.
+        if let Ok(mut guard) = self.supervisor.lock() {
+            guard.take();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -134,6 +441,7 @@ mod tests {
             engine.status().reason,
             Some(EngineReason::SupervisorNotIntegrated)
         );
+        assert!(engine.start().is_err());
         engine.shutdown().expect("shutdown");
         assert_eq!(engine.status().state, EngineState::Stopped);
         // Idempotent second call.
@@ -145,10 +453,34 @@ mod tests {
         let ready = MockEngine::new(MockEngineScenario::Ready);
         assert_eq!(ready.status().state, EngineState::Ready);
         assert_eq!(ready.status().port, Some(MOCK_ENGINE_PORT));
+        assert_eq!(
+            ready.origin().as_deref(),
+            Some("http://127.0.0.1:39201")
+        );
         let down = MockEngine::new(MockEngineScenario::Down);
         assert_eq!(down.status().state, EngineState::Error);
         assert_eq!(down.status().reason, Some(EngineReason::Unreachable));
         down.shutdown().expect("shutdown");
         assert_eq!(down.status().state, EngineState::Stopped);
+    }
+
+    #[test]
+    fn supervisor_engine_reports_stopped_before_start() {
+        let engine = SupervisorEngine::new(EngineLaunchConfig {
+            binary_path: std::path::PathBuf::from(if cfg!(windows) {
+                r"C:\missing\engine.exe"
+            } else {
+                "/missing/engine"
+            }),
+            app_origin: "http://127.0.0.1:53000".to_string(),
+            streams: Vec::new(),
+            ffmpeg_bin: None,
+            work_dir: None,
+        })
+        .expect("runtime");
+        assert_eq!(engine.status().state, EngineState::Stopped);
+        // A missing binary fails closed with a typed error and no process.
+        assert!(engine.start().is_err());
+        assert_eq!(engine.status().state, EngineState::Stopped);
     }
 }

@@ -4,6 +4,8 @@ interface ImportMetaEnv {
   readonly VITE_DEFERRED_16_GRID?: string;
 }
 
+declare const __CAMDECK_E2E_SEAMS__: boolean;
+
 interface ImportMeta {
   readonly env: ImportMetaEnv;
 }

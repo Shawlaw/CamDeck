@@ -19,9 +19,10 @@ use serde_json::{json, Value};
 pub use crate::ipc::types::{IpcError, IpcResult};
 use crate::ipc::types::{
     expect_closed_object, expect_no_args, optional_bool, required_str, required_typed, Account,
-    AboutInfo, AppOrigin, CapabilityGrant, CapabilityScope, Device, DeviceList, EngineStatus,
-    Layout, PickKind, PickedDir, PlayerStatsDto, Settings, ShutdownState, StatsAccepted,
-    WindowState,
+    AboutInfo, AppOrigin, CapabilityGrant, CapabilityScope, Device, DeviceList, DualLensSwitched,
+    EngineStatus, EventsPoll, Layout, PtzMoved, PickKind, PickedDir, PlaybackTransport,
+    PlayerStatsDto, Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed,
+    StreamOpened, StreamReconnect, WindowState,
 };
 use crate::state::AppState;
 
@@ -159,6 +160,127 @@ pub mod core {
         state.report_player_stats(&stats)
     }
 
+    /// Starts the engine; no arguments.
+    pub fn engine_start(state: &AppState, payload: &Value) -> IpcResult<EngineStatus> {
+        expect_no_args(payload)?;
+        state.engine_start()
+    }
+
+    /// Stops the engine; no arguments.
+    pub fn engine_stop(state: &AppState, payload: &Value) -> IpcResult<EngineStatus> {
+        expect_no_args(payload)?;
+        state.engine_stop()
+    }
+
+    /// Opens one tile session; payload:
+    /// `{ streamId: string, tile: u32, transport?: "mse"|"webrtc", muted?: bool }`.
+    ///
+    /// The capability token must already have been minted through `issue_capability` in
+    /// this session; this command never returns a token.
+    pub fn stream_open(state: &AppState, payload: &Value) -> IpcResult<StreamOpened> {
+        let map = expect_closed_object(payload, &["streamId", "tile", "transport", "muted"])?;
+        let stream_id = required_str(map, "streamId")?;
+        let tile = required_u32(map, "tile")?;
+        if tile > 15 {
+            return Err(IpcError::invalid("tile", "out_of_range"));
+        }
+        let transport = match map.get("transport") {
+            None | Some(Value::Null) => PlaybackTransport::Mse,
+            Some(Value::String(value)) => match value.as_str() {
+                "mse" => PlaybackTransport::Mse,
+                "webrtc" => PlaybackTransport::WebRtc,
+                _ => return Err(IpcError::invalid("transport", "unknown_variant")),
+            },
+            Some(_) => return Err(IpcError::invalid("transport", "expected_string")),
+        };
+        let muted = optional_bool(map, "muted", true)?;
+        state.stream_open(stream_id, tile, transport, muted)
+    }
+
+    /// Closes one tile session; payload: `{ tile: u32 }`.
+    pub fn stream_close(state: &AppState, payload: &Value) -> IpcResult<StreamClosed> {
+        let map = expect_closed_object(payload, &["tile"])?;
+        state.stream_close(required_u32(map, "tile")?)
+    }
+
+    /// Bounded reconnect plan; payload: `{ tile: u32 }`.
+    pub fn stream_reconnect(state: &AppState, payload: &Value) -> IpcResult<StreamReconnect> {
+        let map = expect_closed_object(payload, &["tile"])?;
+        state.stream_reconnect(required_u32(map, "tile")?)
+    }
+
+    /// Takes and writes one snapshot; payload: `{ streamId: string }`.
+    pub fn snapshot_take(state: &AppState, payload: &Value) -> IpcResult<SnapshotTaken> {
+        let map = expect_closed_object(payload, &["streamId"])?;
+        state.snapshot_take(required_str(map, "streamId")?)
+    }
+
+    /// PTZ move; payload: `{ streamId: string, pan: f64, tilt: f64, zoom: f64 }`.
+    pub fn ptz_move(state: &AppState, payload: &Value) -> IpcResult<PtzMoved> {
+        let map = expect_closed_object(payload, &["streamId", "pan", "tilt", "zoom"])?;
+        let stream_id = required_str(map, "streamId")?;
+        let pan = required_unit_f64(map, "pan")?;
+        let tilt = required_unit_f64(map, "tilt")?;
+        let zoom = required_unit_f64(map, "zoom")?;
+        state.ptz_move(stream_id, pan, tilt, zoom)
+    }
+
+    /// Dual-lens switch; payload: `{ streamId: string, lens: 0|1 }`.
+    pub fn dual_lens_switch(state: &AppState, payload: &Value) -> IpcResult<DualLensSwitched> {
+        let map = expect_closed_object(payload, &["streamId", "lens"])?;
+        let stream_id = required_str(map, "streamId")?;
+        let lens = required_u32(map, "lens")?;
+        if lens > 1 {
+            return Err(IpcError::invalid("lens", "out_of_range"));
+        }
+        state.dual_lens_switch(stream_id, u8::try_from(lens).unwrap_or(0))
+    }
+
+    /// Polls core→renderer events; payload: `{ afterSeq: u64 }`.
+    pub fn events_poll(state: &AppState, payload: &Value) -> IpcResult<EventsPoll> {
+        let map = expect_closed_object(payload, &["afterSeq"])?;
+        let after_seq = required_u64(map, "afterSeq")?;
+        state.events_poll(after_seq)
+    }
+
+    /// Reads a required non-negative integer that fits `u32`.
+    fn required_u32(map: &serde_json::Map<String, Value>, field: &str) -> IpcResult<u32> {
+        match map.get(field) {
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| IpcError::invalid(field, "out_of_range")),
+            None => Err(IpcError::invalid(field, "missing")),
+            Some(_) => Err(IpcError::invalid(field, "expected_integer")),
+        }
+    }
+
+    /// Reads a required non-negative integer that fits `u64`.
+    fn required_u64(map: &serde_json::Map<String, Value>, field: &str) -> IpcResult<u64> {
+        match map.get(field) {
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .ok_or_else(|| IpcError::invalid(field, "out_of_range")),
+            None => Err(IpcError::invalid(field, "missing")),
+            Some(_) => Err(IpcError::invalid(field, "expected_integer")),
+        }
+    }
+
+    /// Reads a required finite number in `-1.0..=1.0` (PTZ relative move).
+    fn required_unit_f64(
+        map: &serde_json::Map<String, Value>,
+        field: &str,
+    ) -> IpcResult<f64> {
+        match map.get(field) {
+            Some(Value::Number(number)) => number
+                .as_f64()
+                .filter(|value| value.is_finite() && (-1.0..=1.0).contains(value))
+                .ok_or_else(|| IpcError::invalid(field, "out_of_range")),
+            None => Err(IpcError::invalid(field, "missing")),
+            Some(_) => Err(IpcError::invalid(field, "expected_number")),
+        }
+    }
+
     /// Parses the picker kind.
     pub fn parse_pick_kind(payload: &Value) -> IpcResult<PickKind> {
         let map = expect_closed_object(payload, &["kind"])?;
@@ -204,6 +326,16 @@ pub fn dispatch(
         "report_player_stats" => serialized(core::report_player_stats(state, payload)),
         "snapshot_dir_pick" => serialized(core::snapshot_dir_pick(state, control, payload)),
         "window_set_fullscreen" => serialized(core::window_set_fullscreen(control, payload)),
+        // C08 recorded inventory extension (same control API, same envelope).
+        "engine_start" => serialized(core::engine_start(state, payload)),
+        "engine_stop" => serialized(core::engine_stop(state, payload)),
+        "stream_open" => serialized(core::stream_open(state, payload)),
+        "stream_close" => serialized(core::stream_close(state, payload)),
+        "stream_reconnect" => serialized(core::stream_reconnect(state, payload)),
+        "snapshot_take" => serialized(core::snapshot_take(state, payload)),
+        "ptz_move" => serialized(core::ptz_move(state, payload)),
+        "dual_lens_switch" => serialized(core::dual_lens_switch(state, payload)),
+        "events_poll" => serialized(core::events_poll(state, payload)),
         _ => Err(IpcError::invalid("command", "unknown")),
     };
     match outcome {

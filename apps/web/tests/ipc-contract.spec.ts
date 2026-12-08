@@ -10,6 +10,7 @@ import {
   commandResultSchemas,
   deviceListSchema,
   engineStatusSchema,
+  eventsPollSchema,
   ipcErrorSchema,
   layoutSchema,
   pickedDirSchema,
@@ -17,6 +18,7 @@ import {
   settingsSchema,
   shutdownStateSchema,
   statsAcceptedSchema,
+  streamOpenedSchema,
   windowStateSchema,
 } from "../src/ipc/validate";
 import { COMMAND_NAMES, type CommandName, type Layout } from "../src/ipc/types";
@@ -50,10 +52,10 @@ const fixture = JSON.parse(
 };
 
 describe("Rust ↔ TypeScript IPC contract", () => {
-  it("exposes exactly the same 16 command names on both sides", () => {
+  it("exposes exactly the same 25 command names on both sides", () => {
     expect(fixture.schemaVersion).toBe(1);
     expect(fixture.commands).toEqual([...COMMAND_NAMES]);
-    expect(fixture.commands).toHaveLength(16);
+    expect(fixture.commands).toHaveLength(25);
   });
 
   it("validates every Rust-generated fixture with the TS schemas", () => {
@@ -69,6 +71,48 @@ describe("Rust ↔ TypeScript IPC contract", () => {
     expect(capabilityGrantSchema(fixture.types.capabilityGrant, "$.capabilityGrant")).toBeTruthy();
     expect(statsAcceptedSchema(fixture.types.statsAccepted, "$.statsAccepted")).toBeTruthy();
     expect(playerStatsSchema(fixture.types.playerStats, "$.playerStats")).toBeTruthy();
+    expect(eventsPollSchema(fixture.types.eventsPoll, "$.eventsPoll")).toBeTruthy();
+    expect(streamOpenedSchema(fixture.types.streamOpened, "$.streamOpened")).toBeTruthy();
+    // C08-R07: the WebRTC transport value is part of the drift test in both directions.
+    expect(fixture.types.streamOpenedWebRtc).toMatchObject({ transport: "webrtc" });
+    expect(streamOpenedSchema(fixture.types.streamOpenedWebRtc, "$.streamOpenedWebRtc")).toBeTruthy();
+    expect(playerStatsSchema(fixture.types.playerStatsWebRtc, "$.playerStatsWebRtc")).toMatchObject({
+      transport: "webrtc",
+      fallbackCount: 1,
+    });
+    expect(JSON.stringify(fixture)).not.toContain("web_rtc");
+  });
+
+  it("keeps the frozen events_poll shape: nested payload, never flattened (C08-R01)", () => {
+    const poll = eventsPollSchema(fixture.types.eventsPoll, "$.eventsPoll");
+    const first = poll.events[0];
+    expect(first.kind).toBe("engine-status");
+    expect(Object.keys(first).sort()).toEqual(["kind", "payload", "seq"]);
+    expect((first.payload as { state: string }).state).toBe("ready");
+    // A flattened payload field is rejected by the closed event object.
+    expect(() =>
+      eventsPollSchema(
+        {
+          events: [{ seq: 1, kind: "engine-status", state: "ready", payload: { state: "ready" } }],
+          nextSeq: 1,
+          resyncRequired: false,
+          oldestSeq: 1,
+        },
+        "$.eventsPoll",
+      ),
+    ).toThrow();
+    // Wrong payload fields for the declared kind are rejected too.
+    expect(() =>
+      eventsPollSchema(
+        {
+          events: [{ seq: 1, kind: "session-revoked", payload: { reason: "expired" } }],
+          nextSeq: 1,
+          resyncRequired: false,
+          oldestSeq: 1,
+        },
+        "$.eventsPoll",
+      ),
+    ).toThrow();
   });
 
   it("validates all six typed error variants", () => {
@@ -123,6 +167,15 @@ describe("Rust ↔ TypeScript IPC contract", () => {
       shutdown: {},
       snapshot_dir_pick: { kind: "snapshot" },
       window_set_fullscreen: { enabled: true },
+      engine_start: {},
+      engine_stop: {},
+      stream_open: { streamId: "demo-cam-01", tile: 0, transport: "mse", muted: true },
+      stream_close: { tile: 0 },
+      stream_reconnect: { tile: 0 },
+      snapshot_take: { streamId: "demo-cam-01" },
+      ptz_move: { streamId: "demo-cam-01", pan: 0, tilt: 0, zoom: 0.2 },
+      dual_lens_switch: { streamId: "demo-cam-01", lens: 0 },
+      events_poll: { afterSeq: 0 },
     };
     for (const command of COMMAND_NAMES) {
       const envelope = (await backend.handle(command, args[command])) as {

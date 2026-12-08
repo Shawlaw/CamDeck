@@ -38,7 +38,7 @@
 //!   terminated and the last job handle close is a second kill switch.
 
 use crate::client::{HttpClient, HttpClientError, HttpTimeouts, LoopbackEndpoint};
-use crate::config::{ConfigError, EngineConfig, LOOPBACK_HOST};
+use crate::config::{ConfigError, EngineConfig, LOOPBACK_HOST, StreamRegistration};
 use crate::job::{CHILD_CREATION_FLAGS, JobError, JobHandle, resume_primary_thread};
 use async_trait::async_trait;
 use camdeck_security::SessionKey;
@@ -115,6 +115,14 @@ pub struct SupervisorConfig {
     /// Optional working directory for the child (absolute; the app never writes secrets
     /// into it).
     pub working_dir: Option<PathBuf>,
+    /// Exact loopback app origin pinned as the engine's `api.origin` (CORS). Required
+    /// for the production renderer path (ADR-0004 §3.8.2); `None` keeps the C05
+    /// lifecycle behaviour (no engine-side CORS).
+    pub app_origin: Option<String>,
+    /// Streams the Rust core registers with the engine (opaque id → loopback RTSP).
+    pub streams: Vec<StreamRegistration>,
+    /// Absolute ffmpeg binary pinned for the engine snapshot helper.
+    pub ffmpeg_bin: Option<String>,
 }
 
 impl SupervisorConfig {
@@ -142,7 +150,34 @@ impl SupervisorConfig {
             stop_grace: DEFAULT_STOP_GRACE,
             http_timeouts: HttpTimeouts::default(),
             working_dir: None,
+            app_origin: None,
+            streams: Vec::new(),
+            ffmpeg_bin: None,
         })
+    }
+
+    /// Pins the exact loopback app origin as the engine's CORS `api.origin`.
+    pub fn with_app_origin(mut self, origin: impl Into<String>) -> Result<Self, SupervisorError> {
+        let origin = origin.into();
+        crate::config::validate_app_origin(&origin)?;
+        self.app_origin = Some(origin);
+        Ok(self)
+    }
+
+    /// Registers the streams the Rust core owns (replaces any previous list).
+    pub fn with_streams(mut self, streams: Vec<StreamRegistration>) -> Self {
+        self.streams = streams;
+        self
+    }
+
+    /// Pins the absolute ffmpeg binary used by the engine snapshot helper.
+    pub fn with_ffmpeg_bin(mut self, path: impl Into<PathBuf>) -> Result<Self, SupervisorError> {
+        let path = path.into();
+        if !path.is_absolute() {
+            return Err(SupervisorError::Config(ConfigError::RelativeFfmpeg));
+        }
+        self.ffmpeg_bin = Some(path.to_string_lossy().into_owned());
+        Ok(self)
     }
 
     /// Sets an absolute working directory for the child process.
@@ -680,7 +715,13 @@ async fn spawn_once(config: &SupervisorConfig) -> Result<RunningChild, Superviso
         .map_err(|_| SupervisorError::Config(ConfigError::InvalidPort))?;
 
     // 2. Render and validate the in-memory engine config.
-    let engine_config = EngineConfig::new(port)?;
+    let mut engine_config = EngineConfig::new(port)?.with_streams(config.streams.clone());
+    if let Some(origin) = &config.app_origin {
+        engine_config = engine_config.with_app_origin(origin.clone())?;
+    }
+    if let Some(ffmpeg) = &config.ffmpeg_bin {
+        engine_config = engine_config.with_ffmpeg_bin(ffmpeg.clone())?;
+    }
     let yaml = engine_config.render_validated_yaml()?;
 
     // 3. Create the job object *before* the child so assignment happens while the

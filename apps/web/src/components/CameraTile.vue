@@ -7,16 +7,177 @@
  * rendered when the device advertises the capability (DEV-03/VID-11/13/16); the actions
  * themselves are deferred to C08 and say so.
  */
-import { computed } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import Icon from "./Icon.vue";
 import { useAppStore } from "../stores/context";
 import type { Device } from "../ipc/types";
 import type { TileState } from "../stores/app";
 import type { MessageKey } from "../i18n/locales";
+import { TileController } from "../player/controller";
 
 const props = defineProps<{ device: Device | null; tile: TileState; index: number }>();
 const store = useAppStore();
+
+// ---------------------------------------------------------------- C08 live player
+const videoEl = ref<HTMLVideoElement | null>(null);
+const audioEl = ref<HTMLAudioElement | null>(null);
+let controller: TileController | null = null;
+
+const engineOrigin = computed(() => {
+  const port = store.state.engine.port;
+  return typeof port === "number" && port > 0 ? `http://127.0.0.1:${port}` : null;
+});
+
+/** Diagnostics-only blocker trace for the C08 E2E driver (no secrets). */
+const blockers = (globalThis as unknown as { __CAMDECK_E2E_BLOCKERS__?: { calls: number; reasons: string[]; enabledTransitions?: number } })
+  .__CAMDECK_E2E_BLOCKERS__ ?? { calls: 0, reasons: [] };
+(
+  globalThis as unknown as { __CAMDECK_E2E_BLOCKERS__?: { calls: number; reasons: string[]; enabledTransitions?: number } }
+).__CAMDECK_E2E_BLOCKERS__ = blockers;
+
+let controllerVideo: HTMLVideoElement | null = null;
+
+function teardown(): void {
+  if (!controller) return;
+  store.detachController(props.index, controller);
+  void controller.close();
+  controller = null;
+  controllerVideo = null;
+}
+
+/**
+ * Creates the tile player only when the real engine origin exists. The controller is
+ * component-owned (open on mount/ready, close on unmount/layout change/stop), which is the
+ * ADR-0004 §5.1 per-tile lifecycle.
+ */
+function ensurePlayer(): void {
+  blockers.calls += 1;
+  const block = (reason: string): void => {
+    if (props.index === 0 && blockers.reasons.length < 40) blockers.reasons.push(reason);
+  };
+  if (!store.state.playbackEnabled) return block("playback_disabled");
+  const device = props.device;
+  if (!device) {
+    teardown();
+    return block("no_device");
+  }
+  if (
+    controller &&
+    (controller.isClosed() ||
+      controller.isTerminated() ||
+      props.tile.phase === "error" ||
+      controller.diagnostics().streamId !== (props.tile.activeStreamId ?? device.id))
+  ) {
+    // The core may have closed every tile (engine restart / session revoke), or the tile
+    // reached a terminal error (its session is already closed): drop the dead controller so
+    // this tile can open a fresh session with a new capability on retry/recovery.
+    teardown();
+  }
+  if (controller && controllerVideo !== videoEl.value) {
+    // Same session, new DOM element: re-attach instead of tearing down (C08-R10).
+    if (videoEl.value) {
+      controller.rebindVideo(videoEl.value);
+      controllerVideo = videoEl.value;
+    }
+  }
+  if (props.tile.phase !== "ready") return block(`phase_${props.tile.phase}_controller_${Boolean(controller)}`);
+  const activeStream = props.tile.activeStreamId ?? device.id;
+  const existing = store.getController(props.index);
+  if (
+    existing &&
+    !existing.isClosed() &&
+    !existing.isTerminated() &&
+    existing.diagnostics().streamId === activeStream
+  ) {
+    // Single owner: the store's live controller for this tile is reused. If its element was
+    // replaced, re-attach the session to the current element instead of creating a new one.
+    if (videoEl.value && existing.videoElement() !== videoEl.value) {
+      existing.rebindVideo(videoEl.value);
+    }
+    controller = existing;
+    controllerVideo = videoEl.value;
+    return;
+  }
+  if (existing && (existing.isClosed() || existing.isTerminated())) {
+    store.detachController(props.index, existing);
+  }
+  if (controller) return block(`phase_${props.tile.phase}_controller_${Boolean(controller)}`);
+  const origin = engineOrigin.value;
+  if (!origin) return block("no_engine_origin");
+  if (!videoEl.value || !audioEl.value) return block(`no_media_elements_v${Boolean(videoEl.value)}_a${Boolean(audioEl.value)}`);
+  let created: TileController;
+  try {
+    created = new TileController({
+    ipc: store.ipc,
+    streamId: props.tile.activeStreamId ?? device.id,
+    tileIndex: props.index,
+    engineOrigin: () => engineOrigin.value,
+    muted: props.tile.muted,
+    video: videoEl.value,
+    audio: audioEl.value,
+    onUpdate: (patch) => store.setTilePlayback(props.index, patch),
+      onTerminal: (code) => store.setTilePlayback(props.index, { phase: "error", errorCode: code }),
+    });
+  } catch (error) {
+    return block(`create_fail:${String(error)}`);
+  }
+  try {
+    controller = created;
+    controllerVideo = videoEl.value;
+    store.attachController(props.index, created);
+    void created.open().catch(() => undefined);
+  } catch (error) {
+    return block(`start_fail:${String(error)}`);
+  }
+}
+
+watch(
+  () => store.state.playbackEnabled,
+  (enabled) => {
+    blockers.enabledTransitions = (blockers.enabledTransitions ?? 0) + 1;
+    if (enabled) ensurePlayer();
+  },
+);
+// Explicit store-driven recovery pass (bootstrap / post-reload / engine-origin change).
+// This is the deterministic open path: it does not depend on any other reactive change.
+watch(() => store.state.playbackEpoch, ensurePlayer);
+watch(() => props.tile.phase, ensurePlayer);
+watch(() => props.tile.activeStreamId, ensurePlayer);
+// The DOM element can be replaced by a layout re-render; a controller bound to a detached
+// <video> would never show frames, so rebind it to the live element.
+watch(videoEl, () => {
+  // Only re-attach when the bound node really left the document; a live node must not be
+  // paused/cleared by a spurious rebind.
+  if (controllerVideo && !controllerVideo.isConnected) ensurePlayer();
+});
+watch(() => props.device?.id, ensurePlayer);
+watch(engineOrigin, ensurePlayer);
+watch(
+  () => props.tile.muted,
+  (muted) => {
+    void controller?.setMuted(muted);
+  },
+);
+onMounted(ensurePlayer);
+onBeforeUnmount(teardown);
+
+function runCapability(action: TileAction): void {
+  if (!store.state.playbackEnabled) {
+    store.deferredFeature(action.featureKey);
+    return;
+  }
+  if (action.key === "snapshot") {
+    void store.takeSnapshot(props.index);
+  } else if (action.key === "ptz") {
+    void store.ptzMove(props.index, 0, 0, 0.1);
+  } else if (action.key === "dual") {
+    // Toggle the selected sensor: request the *other* lens so the second stream opens.
+    void store.dualLensSwitch(props.index, props.tile.lens === 0 ? 1 : 0);
+  } else {
+    store.deferredFeature(action.featureKey);
+  }
+}
 
 const PHASE_KEYS: Record<TileState["phase"], MessageKey> = {
   idle: "grid.emptySlot",
@@ -102,13 +263,23 @@ function remove(): void {
 <template>
   <article
     class="tile"
-    :class="[`tile--${tile.phase}`, { 'tile--empty': !device, 'tile--busy': busy }]"
+    :class="[`tile--${tile.phase}`, { 'tile--empty': !device, 'tile--busy': busy, 'tile--playing': tile.playing }]"
     :data-testid="`tile-${index}`"
     tabindex="0"
     role="group"
     :aria-label="ariaLabel"
     :aria-busy="busy ? 'true' : 'false'"
   >
+    <video
+      ref="videoEl"
+      class="tile__video"
+      :class="{ 'tile__video--on': tile.playing }"
+      :data-testid="`tile-video-${index}`"
+      autoplay
+      muted
+      playsinline
+    />
+    <audio ref="audioEl" />
     <div class="tile__media" aria-hidden="true">
       <span class="tile__scanline" />
       <span class="tile__vignette" />
@@ -118,6 +289,12 @@ function remove(): void {
       <span class="tile__index" aria-hidden="true">{{ index + 1 }}</span>
       <span class="tile__name">{{ device?.name ?? store.t('grid.emptySlot') }}</span>
       <span v-if="device?.shared" class="badge badge--shared">{{ store.t('deviceList.shared') }}</span>
+      <span
+        v-if="tile.transport"
+        class="chip"
+        :data-testid="`tile-transport-${index}`"
+        :title="store.t('grid.tile.transport')"
+      >{{ tile.transport.toUpperCase() }}</span>
       <span v-if="device" class="state-chip" :class="`state-chip--${tile.phase}`" :data-testid="`tile-phase-${index}`">
         {{ phaseLabel }}
       </span>
@@ -185,7 +362,7 @@ function remove(): void {
           :data-testid="`tile-${action.key}-${index}`"
           :title="store.t(action.labelKey)"
           :aria-label="store.t(action.labelKey)"
-          @click="store.deferredFeature(action.featureKey)"
+          @click="runCapability(action)"
         >
           <Icon :name="action.icon" :size="14" />
         </button>

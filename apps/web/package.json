@@ -12,6 +12,7 @@
     "dev": "vite",
     "build": "vite build",
     "build:flag16": "vite build --mode flag16 --outDir dist-flag16",
+    "build:e2e": "vite build --mode e2e",
     "typecheck": "vue-tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",

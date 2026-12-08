@@ -130,6 +130,11 @@ name = "camdeck-player"
 version = "0.1.0"
 dependencies = [
  "camdeck-core",
+ "camdeck-security",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

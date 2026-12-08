@@ -67,11 +67,16 @@ describe("camera tiles", () => {
     wrapper.unmount();
   });
 
-  it("opens a single-tile fullscreen overlay and closes it with Escape", async () => {
+  it("focuses a single tile fullscreen without unmounting the grid, and closes it with Escape", async () => {
     const { wrapper } = await mountApp();
+    const videosBefore = wrapper.findAll("video").length;
     await wrapper.find('[data-testid="tile-fullscreen-0"]').trigger("click");
     expect(wrapper.find('[data-testid="tile-fullscreen-overlay"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="camera-grid"]').exists()).toBe(false);
+    // C08b-R05: fullscreen is a CSS focus of the mounted grid; the tile player session (and
+    // its <video> element) must not be re-created by the transition.
+    expect(wrapper.find('[data-testid="camera-grid"]').exists()).toBe(true);
+    expect(wrapper.findAll("video").length).toBe(videosBefore);
+    expect(wrapper.find('[data-testid="tile-0"]').classes()).toContain("tile--focused");
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await settle();
     // The keyboard listener is on window, not document.
@@ -79,6 +84,8 @@ describe("camera tiles", () => {
     await settle();
     expect(wrapper.find('[data-testid="tile-fullscreen-overlay"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="camera-grid"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="tile-0"]').classes()).not.toContain("tile--focused");
+    expect(wrapper.findAll("video").length).toBe(videosBefore);
     wrapper.unmount();
   });
 

@@ -886,13 +886,27 @@ button:focus-visible,
   grid-template-rows: repeat(4, minmax(0, 1fr));
 }
 
-.grid--focus {
+/*
+ * Single-tile fullscreen is a CSS focus of the mounted grid (C08b-R05): the tile stays in
+ * the same DOM/Vue instance so its live player session is never torn down. Other tiles are
+ * hidden (kept mounted and decoding) instead of being unmounted.
+ */
+.grid--focused > .tile:not(.tile--focused) {
+  visibility: hidden;
+}
+
+.grid--focused > .tile--focused {
   position: fixed;
   inset: 16px;
   z-index: 60;
-  grid-template: 1fr / 1fr;
   background: var(--bg);
-  padding: 0;
+}
+
+.grid__focus-overlay {
+  position: fixed;
+  inset: 16px;
+  z-index: 61;
+  pointer-events: none;
 }
 
 .grid__exit {
@@ -901,6 +915,7 @@ button:focus-visible,
   right: 10px;
   z-index: 2;
   background: var(--surface);
+  pointer-events: auto;
 }
 
 .tile {
@@ -1707,3 +1722,35 @@ kbd {
     display: none;
   }
 }
+
+/* ---------------------------------------------------------------- C08 live video */
+.tile__video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+  display: none;
+  z-index: 1;
+}
+
+.tile__video--on {
+  display: block;
+}
+
+.tile--playing .tile__media,
+.tile--playing .tile__body {
+  display: none;
+}
+
+.tile--playing .tile__head {
+  position: relative;
+  z-index: 2;
+}
+
+.tile--playing .tile__foot {
+  position: relative;
+  z-index: 2;
+}
+
