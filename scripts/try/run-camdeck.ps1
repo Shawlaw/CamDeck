@@ -14,11 +14,17 @@
   docs/integration/real-account-smoke.md).
 
   The engine binary is NOT committed (engine builds are CI/local artifacts). Provide it via
-  -EngineBin or place it at `.agent-local/build/c08d/bin/go2rtc-min.exe`. The script
-  verifies its SHA-256 against the pin in `tools.lock.toml`.
+  -EngineBin, or build it with `py -3 scripts/engine/build_engine.py` and let the script find
+  it in `.agent-local/build`, `dist/engine` or `engine/`. The script verifies its SHA-256
+  against the last `binary_sha256` pin in `engine/upstream.lock.toml`.
+
+  From a clean checkout the script also generates the gitignored
+  `apps/desktop/src-tauri/icons/icon.ico` with `scripts/ui/make_icon.py` (tauri-build needs
+  it on Windows) and installs/builds the web assets. Python 3, Node/npm and the Rust
+  toolchain are required.
 
 .PARAMETER EngineBin
-  Path to the pinned engine executable (default: the C10c build in .agent-local/build).
+  Path to the pinned engine executable (default: search the documented locations).
 
 .PARAMETER SkipBuild
   Reuse an existing `dist/try` build.
@@ -42,8 +48,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# The repository root is derived from this script's own location, so it works from a normal
+# checkout and from the agent worktree layout alike: scripts/try/run-camdeck.ps1 -> root.
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$projectRoot = (Resolve-Path (Join-Path $root "..\..\..")).Path
 $appDir = Join-Path $root "apps\desktop\src-tauri"
 $webDir = Join-Path $root "apps\web"
 $outDir = Join-Path $root "dist\try"
@@ -55,36 +62,128 @@ function Fail([string]$Message) {
     exit 1
 }
 
-# --- pinned engine hash (tools.lock.toml [build.minimal.targets."windows/amd64"]) --------
-# The authoritative engine pin lives in engine/upstream.lock.toml (`binary_sha256` of the
-# latest C10c repair). The last pin in the file is the shipped one.
+# --- pinned engine hash (engine/upstream.lock.toml `binary_sha256`) ----------------------
+# The authoritative engine pin lives in engine/upstream.lock.toml: the last `binary_sha256`
+# in that file is the shipped C10c repair build (the engine is a CI/local artifact, never
+# committed).
 $lockPath = Join-Path $root "engine\upstream.lock.toml"
-if (-not (Test-Path $lockPath)) { Fail "engine/upstream.lock.toml is missing" }
+if (-not (Test-Path -LiteralPath $lockPath)) { Fail "engine/upstream.lock.toml is missing" }
 $lock = Get-Content -Raw $lockPath
-$matches = [regex]::Matches($lock, 'binary_sha256\s*=\s*"([0-9a-fA-F]{64})"')
-if ($matches.Count -eq 0) { Fail "could not read the pinned engine sha256" }
-$expectedEngineSha = $matches[$matches.Count - 1].Groups[1].Value.ToLowerInvariant()
+$enginePins = [regex]::Matches($lock, 'binary_sha256\s*=\s*"([0-9a-fA-F]{64})"')
+if ($enginePins.Count -eq 0) { Fail "could not read the pinned engine sha256 from engine/upstream.lock.toml" }
+$expectedEngineSha = $enginePins[$enginePins.Count - 1].Groups[1].Value.ToLowerInvariant()
 
-if (-not $EngineBin) {
-    $candidates = @(
-        (Join-Path $projectRoot ".agent-local\build\c08d\bin\go2rtc-min.exe"),
-        (Join-Path $projectRoot ".agent-local\build\c08e\bin\go2rtc-min.exe"),
-        (Join-Path $projectRoot ".agent-local\build\c10c\bin\go2rtc-min.exe"),
-        (Join-Path $projectRoot ".agent-local\build\c10b\bin\go2rtc-min-final.exe"),
-        (Join-Path $projectRoot ".agent-local\build\c08\bin\go2rtc-min.exe")
-    )
-    $EngineBin = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+# --- locate the engine (documented search set; independent of the checkout layout) ------
+function Find-PinnedEngine([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+    if ($hash -ne $expectedEngineSha) {
+        Write-Host "run-camdeck: ignoring $Path (sha256 $hash does not match the pin)"
+        return $null
+    }
+    return (Resolve-Path -LiteralPath $Path).Path
 }
-if (-not $EngineBin -or -not (Test-Path $EngineBin)) {
-    Fail @"
-engine binary not found. Pass -EngineBin <path> or place the pinned C10c build at
-  .agent-local/build/c08d/bin/go2rtc-min.exe
-Build it with: py -3 scripts/engine/build_engine.py
+
+if ($EngineBin) {
+    $resolved = Find-PinnedEngine $EngineBin
+    if (-not $resolved) {
+        $actual = if (Test-Path -LiteralPath $EngineBin) {
+            (Get-FileHash -Algorithm SHA256 -LiteralPath $EngineBin).Hash.ToLowerInvariant()
+        } else { "missing" }
+        Fail "engine binary $EngineBin does not match the pinned C10c build (actual $actual, expected $expectedEngineSha)"
+    }
+    $EngineBin = $resolved
+} else {
+    # Documented search set. The last entry only exists in the agent-worktree layout; the
+    # first three are checked out repositories / try-build drop locations.
+    $searchRoots = @(
+        (Join-Path $root ".agent-local\build"),
+        (Join-Path $root "dist\engine"),
+        (Join-Path $root "engine"),
+        (Join-Path $root "..\..\..\.agent-local\build"),
+        (Join-Path $root ".agent-local")
+    ) |
+        ForEach-Object { try { (Resolve-Path -LiteralPath $_ -ErrorAction Stop).Path } catch { $null } } |
+        Where-Object { $_ }
+    $candidates = @()
+    foreach ($searchRoot in $searchRoots) {
+        $candidates += Get-ChildItem -LiteralPath $searchRoot -Recurse -File -Filter "go2rtc*.exe" -ErrorAction SilentlyContinue
+    }
+    $EngineBin = $null
+    foreach ($candidate in ($candidates | Sort-Object LastWriteTime -Descending)) {
+        $resolved = Find-PinnedEngine $candidate.FullName
+        if ($resolved) { $EngineBin = $resolved; break }
+    }
+    if (-not $EngineBin) {
+        Fail @"
+engine binary not found (or no candidate matches the pin).
+The try build needs the pinned C10c engine with sha256:
+  $expectedEngineSha
+Options:
+  * pass -EngineBin <absolute path to go2rtc-min.exe>, or
+  * build the engine first and re-run this script:
+        py -3 scripts/engine/build_engine.py
+    (this script searches .agent-local/build, dist/engine and engine/ in the repository)
+The pin is recorded in engine/upstream.lock.toml (`binary_sha256`).
 "@
+    }
 }
-$actualEngineSha = (Get-FileHash -Algorithm SHA256 $EngineBin).Hash.ToLowerInvariant()
-if ($actualEngineSha -ne $expectedEngineSha) {
-    Fail "engine sha256 $actualEngineSha does not match the pin $expectedEngineSha"
+$actualEngineSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $EngineBin).Hash.ToLowerInvariant()
+Write-Host "run-camdeck: engine $EngineBin (sha256 $actualEngineSha)"
+
+# --- app icon: a gitignored generated asset that `tauri-build` requires on Windows ------
+# Clean checkouts do not contain apps/desktop/src-tauri/icons/icon.ico (.gitignore keeps the
+# generated binary out of git), so generate it with the repository's own script before the
+# release build. This is what makes `run-camdeck.ps1` work from a fresh clone.
+$iconPath = Join-Path $appDir "icons\icon.ico"
+if (-not (Test-Path -LiteralPath $iconPath)) {
+    Write-Host "run-camdeck: generating the app icon (icons/icon.ico is a gitignored build asset)"
+    $iconScript = Join-Path $root "scripts\ui\make_icon.py"
+    if (-not (Test-Path -LiteralPath $iconScript)) {
+        Fail "scripts/ui/make_icon.py is missing; cannot generate apps/desktop/src-tauri/icons/icon.ico"
+    }
+    # Detection always passes an explicit `-c` probe, never a bare `--version`: some Windows
+    # launchers (`py`) otherwise drop into the interactive Python REPL and flood the console.
+    function Test-Python3([string]$Exe, [string[]]$Prefix) {
+        try {
+            & $Exe @Prefix -c "import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)" 2>&1 |
+                Out-Null
+            return ($LASTEXITCODE -eq 0)
+        } catch {
+            return $false
+        }
+    }
+    $pythonExe = $null
+    $pythonPrefix = @()
+    if (Get-Command py -ErrorAction SilentlyContinue) {
+        if (Test-Python3 "py" @("-3")) {
+            $pythonExe = "py"
+            $pythonPrefix = @("-3")
+        }
+    }
+    if (-not $pythonExe -and (Get-Command python3 -ErrorAction SilentlyContinue)) {
+        if (Test-Python3 "python3" @()) { $pythonExe = "python3" }
+    }
+    if (-not $pythonExe -and (Get-Command python -ErrorAction SilentlyContinue)) {
+        if (Test-Python3 "python" @()) { $pythonExe = "python" }
+    }
+    if (-not $pythonExe) {
+        Fail "Python 3 is required to generate icons/icon.ico (tauri-build needs it on Windows)"
+    }
+    Push-Location $root
+    try {
+        # Splat an explicit array; never index a bare string.
+        if ($pythonPrefix.Count -gt 0) {
+            & $pythonExe @pythonPrefix $iconScript
+        } else {
+            & $pythonExe $iconScript
+        }
+    } finally {
+        Pop-Location
+    }
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $iconPath)) {
+        Fail "app icon generation failed (scripts/ui/make_icon.py)"
+    }
 }
 
 # --- build ------------------------------------------------------------------------------
@@ -155,7 +254,7 @@ if ($Verify) {
     }
 
     # 1. Frozen CSP: exact source list, no data:, no wildcard, no Tauri IPC origin.
-    $index = Invoke-WebRequest -Uri "$origin/" -UseBasicParsing
+    $index = Invoke-WebRequest -Uri "$origin/" -UseBasicParsing -DisableKeepAlive -Headers @{ Connection = "close" }
     $csp = [string]$index.Headers["Content-Security-Policy"]
     Assert ($csp -like "*default-src 'self'*") "CSP default-src 'self'"
     Assert ($csp -like "*img-src 'self';*") "CSP img-src 'self' (no data:)"
@@ -169,7 +268,7 @@ if ($Verify) {
     function Invoke-Control([string]$Command, [hashtable]$Payload = @{}) {
         $body = @{ command = $Command; payload = $Payload } | ConvertTo-Json -Compress -Depth 8
         $response = Invoke-WebRequest -Uri "$origin/api/ipc" -Method POST -ContentType "application/json" `
-            -Body $body -Headers @{ Origin = $origin } -UseBasicParsing
+            -Body $body -Headers @{ Origin = $origin; Connection = "close" } -UseBasicParsing -DisableKeepAlive
         return ($response.Content | ConvertFrom-Json)
     }
     $status = Invoke-Control "account_session_status"
@@ -185,7 +284,7 @@ if ($Verify) {
     } else {
         $qrUrl = [string]$qr.data.qrPngUrl
         Assert ($qrUrl -like "/api/qr/*.png") "QR URL is same-origin relative"
-        $png = Invoke-WebRequest -Uri "$origin$qrUrl" -UseBasicParsing
+        $png = Invoke-WebRequest -Uri "$origin$qrUrl" -UseBasicParsing -DisableKeepAlive -Headers @{ Connection = "close" }
         $bytes = $png.Content
         Assert ($png.StatusCode -eq 200) "GET $qrUrl returns 200"
         Assert ([string]$png.Headers["Content-Type"] -like "image/png*") "QR route serves image/png"

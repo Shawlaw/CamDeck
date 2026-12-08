@@ -18,8 +18,9 @@ Security rules for everyone involved:
 ## 0. What you need
 
 * Windows 10/11 x64 with WebView2 (already present on current Windows).
-* The pinned engine binary (SHA-256 in `tools.lock.toml`
-  `[build.minimal.targets."windows/amd64"].sha256`). The try script verifies the hash.
+* The pinned engine binary. Its SHA-256 is the last `binary_sha256` in
+  `engine/upstream.lock.toml`; the try script verifies the hash. The engine is a local/CI
+  artifact and is not committed — build it with `py -3 scripts/engine/build_engine.py`.
 * The CamDeck Fork try build: `dist/try/camdeck-desktop.exe` with `camdeck-engine.exe`
   next to it (produced by step 1).
 * The camera powered on and reachable from this machine on the same LAN as the phone that
@@ -36,8 +37,12 @@ From the repository root:
 pwsh -File scripts/try/run-camdeck.ps1 -EngineBin <path-to-go2rtc-min.exe>
 ```
 
-If the pinned engine is already at `.agent-local/build/c08d/bin/go2rtc-min.exe`, omit
-`-EngineBin`. The script prints the exact loopback URL it recorded, e.g.
+If the pinned engine was built with `scripts/engine/build_engine.py`, omit `-EngineBin`: the
+script searches `.agent-local/build`, `dist/engine` and `engine/` for a `go2rtc*.exe` whose
+SHA-256 matches the pin and fails with a clear message (naming the build command and the pin
+file) if none matches. From a clean checkout the script also generates the gitignored
+`icons/icon.ico`, installs/bundles the web assets and builds the release exe (Python 3,
+Node/npm and the Rust toolchain required). It prints the exact loopback URL it recorded, e.g.
 `CamDeck Fork is running. UI URL : http://127.0.0.1:54321`.
 
 Optional structural pre-check (does not need your account):
@@ -138,6 +143,7 @@ Interpretation guide:
 | Stuck in `pending` | — | not confirmed on the phone; QR expired → start again |
 | `failed` + `rejected` | `cloud`/`rejected` | account refused the login (wrong region/risk control) |
 | Confirmed, device list fails | `cloud`/`auth_expired` | token unusable → sign out, sign in again |
+| Confirmed, device list fails or looks empty | `cloud`/`rejected` (also `client`/`protocol`) | **region mismatch is the first thing to check**: this build is fixed to `cn`. A non-`cn` account can sign in but cannot list its devices; the enforced test `wrong_region_is_a_typed_error_not_an_empty_device_list` proves the UI gets a typed error, never a silent empty list. Sign out, record the typed code, and report it (a region selector is follow-up work). |
 | Confirmed, device list fails | `cloud`/`rate_limited` | wait, retry later |
 | Device list OK, tile error | `engine_status` not ready | engine binary missing/mismatch or engine crash |
 | Device list OK, one tile error | tile error text | camera unreachable from LAN / model unsupported by the engine's `xiaomi:` source |
@@ -157,7 +163,9 @@ Cannot (by design in C16):
 
 * no installer, no code signing, no auto-update;
 * no username/credential/2FA/captcha login path (QR only);
-* no region selector (defaults to `cn`), no shared/family accounts;
+* no region selector: the region is **fixed to `cn`** (upstream's default). A non-`cn`
+  account signs in but cannot list devices; the UI shows a typed cloud error instead of an
+  empty list. No shared/family accounts;
 * no cloud recording/SD playback, event timeline or talk-back in this build;
 * no guarantee for any specific camera model (engine `xiaomi:` support decides); a camera
   that the Mi Home app plays may still fail here and that is a recorded blocker, not a

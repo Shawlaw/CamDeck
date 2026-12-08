@@ -327,10 +327,18 @@ mod tests {
         assert!(!is_allowed_sso_url("https://user:pw@account.xiaomi.com/x"));
         assert!(!is_allowed_sso_url("https://account.xiaomi.com:8443/x"));
         // C16 live finding: regional SSO subdomains are returned by the real QR flow.
-        assert!(is_allowed_sso_url("https://c3.lp.account.xiaomi.com/lp/s?k=lp_x"));
-        assert!(is_allowed_sso_url("https://c3.account.xiaomi.com/longPolling/login?ticket=x"));
-        assert!(!is_allowed_sso_url("https://account.xiaomi.com.evil.test/x"));
-        assert!(!is_allowed_sso_url("https://evil.account.xiaomi.com.evil.test/x"));
+        assert!(is_allowed_sso_url(
+            "https://c3.lp.account.xiaomi.com/lp/s?k=lp_x"
+        ));
+        assert!(is_allowed_sso_url(
+            "https://c3.account.xiaomi.com/longPolling/login?ticket=x"
+        ));
+        assert!(!is_allowed_sso_url(
+            "https://account.xiaomi.com.evil.test/x"
+        ));
+        assert!(!is_allowed_sso_url(
+            "https://evil.account.xiaomi.com.evil.test/x"
+        ));
         assert!(!is_allowed_sso_url("https://evil.test/x"));
         assert!(!is_allowed_sso_url("not a url"));
     }

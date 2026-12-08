@@ -394,15 +394,13 @@ impl SupervisorEngine {
                 max_delay: Duration::from_secs(2),
             });
         if let Some(account) = &account {
-            let pass_token =
-                account
-                    .pass_token
-                    .expose_secret_utf8()
-                    .map_err(|_| IpcError::Internal {
-                        reason: "engine_account_token".to_string(),
-                    })?;
+            // Pass the zeroizing Secret itself: the supervisor stores it in a redacted
+            // wrapper and only borrows it for the in-memory YAML on the inherited pipe.
             supervisor_config = supervisor_config
-                .with_xiaomi_account(account.user_id.clone(), pass_token)
+                .with_xiaomi_secret(
+                    account.user_id.clone(),
+                    std::sync::Arc::clone(&account.pass_token),
+                )
                 .map_err(|_| IpcError::Internal {
                     reason: "engine_account_config".to_string(),
                 })?;
@@ -546,6 +544,22 @@ impl Drop for SupervisorEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_account_config_debug_never_prints_the_pass_token() {
+        // C16-R1-03: the desktop-side account config also holds a Secret; Debug must redact.
+        let secret = "V1:desktop-account-secret";
+        let config = EngineAccountConfig {
+            user_id: "12345".to_string(),
+            pass_token: std::sync::Arc::new(
+                camdeck_security::SecretBytes::from_utf8(secret).expect("secret"),
+            ),
+        };
+        let debug = format!("{config:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains(secret), "{debug}");
+        assert!(!debug.contains("12345"), "{debug}");
+    }
 
     #[test]
     fn unintegrated_engine_is_honest_and_shuts_down() {

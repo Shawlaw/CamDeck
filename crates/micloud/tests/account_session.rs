@@ -163,6 +163,32 @@ async fn expired_qr_session_is_a_typed_terminal_state() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qr_expiry_is_enforced_by_poll_not_only_by_the_image_route() {
+    // C16-R1-04: a zero lifetime makes the session expire immediately after creation.
+    let mock = MockCloud::start(qr_mock(vec![LongPollOutcome::Success])).await;
+    let session = new_session(&mock, new_store()).with_qr_lifetime(Duration::from_millis(0));
+    let start = session.start_qr().await.expect("qr start");
+    let poll = session.poll_qr(&start.session_id).await.expect("poll");
+    assert_eq!(poll.state, QrLoginState::Expired);
+    assert_eq!(poll.failure, Some(QrFailureReason::Timeout));
+    assert!(poll.account.is_none());
+    assert!(!session.status().signed_in);
+    // The image route and the long-poll must both be gone; nothing reached the cloud.
+    assert!(session.qr_png(&start.session_id).await.is_err());
+    assert_eq!(
+        mock.count_requests("/sso/lp"),
+        0,
+        "no long-poll after expiry"
+    );
+    let error = session
+        .poll_qr(&start.session_id)
+        .await
+        .expect_err("expired session is terminal");
+    assert_eq!(error.class(), camdeck_micloud::ErrorClass::NotConfigured);
+    mock.assert_no_violations();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn poll_rejects_an_unknown_session_without_contacting_the_cloud() {
     let mock = MockCloud::start(qr_mock(vec![LongPollOutcome::Success])).await;
     let session = new_session(&mock, new_store());
@@ -211,6 +237,48 @@ async fn switch_account_loads_a_stored_session_and_missing_accounts_fail_closed(
         .await
         .expect("device list after switch");
     mock.assert_no_violations();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_region_is_a_typed_error_not_an_empty_device_list() {
+    // C16-R1-05: this build is `cn`-fixed. The mock cloud serves only `cn`; the session is
+    // configured for `us`, so the signed device-list request goes to `/us/app/...` and the
+    // cloud refuses it. The UI must get a typed error — never an `Ok` empty list that looks
+    // like "this account owns no cameras".
+    let mock = MockCloud::start(qr_mock(vec![LongPollOutcome::Success])).await;
+    let session = AccountSession::new(
+        new_store(),
+        test_transport(TRANSPORT_TIMEOUT),
+        Arc::new(SystemClock),
+        Region::Us,
+        DeviceProfileCatalog::empty(),
+    )
+    .with_endpoints(mock.endpoints());
+    let start = session.start_qr().await.expect("qr start");
+    let poll = session.poll_qr(&start.session_id).await.expect("poll");
+    assert_eq!(poll.state, QrLoginState::Confirmed);
+    let error = session
+        .devices(false)
+        .await
+        .expect_err("a wrong region must surface as an error");
+    assert_ne!(
+        error.class(),
+        camdeck_micloud::ErrorClass::NotConfigured,
+        "not a local configuration error: {error:?}"
+    );
+    // The request really used the account region; the failure is the cloud's answer.
+    assert!(
+        mock.requests()
+            .iter()
+            .any(|request| request.path().starts_with("/us/app/")),
+        "device list must target the account region"
+    );
+    assert!(
+        mock.requests()
+            .iter()
+            .any(|request| request.path().contains("device_list_page")),
+        "the device-list endpoint was attempted"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

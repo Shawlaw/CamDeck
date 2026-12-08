@@ -28,9 +28,123 @@
 //!   C05 lifecycle tests keep rendering the minimal config.
 
 use crate::client::LoopbackEndpoint;
+use camdeck_security::SecretBytes;
+use std::sync::Arc;
 
 /// IPv4 loopback address used for every engine listener.
 pub const LOOPBACK_HOST: &str = "127.0.0.1";
+
+/// Validated Xiaomi account credentials for the engine's `xiaomi:` config section.
+///
+/// # Why a wrapper (C16-R1-03)
+///
+/// `SupervisorConfig` and `EngineConfig` previously held the account pass token as a plain
+/// `(String, String)` while deriving `Debug`, so formatting either config printed the
+/// token. This type keeps the token inside a [`SecretBytes`] (zeroized on drop) and
+/// implements `Debug`/`Display` with `<redacted>`; there is no public accessor that returns a
+/// clone of the token — only [`Self::expose_pass_token`], which borrows it for the single
+/// render step that writes the in-memory YAML. `Clone` clones the [`Arc`] to the same
+/// zeroizing buffer, never a plaintext copy.
+#[derive(Clone)]
+pub struct XiaomiAccount {
+    user_id: String,
+    pass_token: Arc<SecretBytes>,
+}
+
+impl XiaomiAccount {
+    /// Validates a numeric account id and a renderable pass token.
+    pub fn new(
+        user_id: impl Into<String>,
+        pass_token: impl Into<String>,
+    ) -> Result<Self, ConfigError> {
+        let user_id = user_id.into();
+        let pass_token = pass_token.into();
+        validate_xiaomi_account(&user_id, &pass_token)?;
+        let secret =
+            SecretBytes::from_utf8(&pass_token).map_err(|_| ConfigError::InvalidXiaomiToken)?;
+        Ok(Self {
+            user_id,
+            pass_token: Arc::new(secret),
+        })
+    }
+
+    /// Wraps an already-zeroizing pass token without copying it into a `String`.
+    ///
+    /// This is the path the desktop shell uses: the token stays in the `Secret` it received
+    /// from the account session and is only borrowed for the YAML render.
+    pub fn from_secret(
+        user_id: impl Into<String>,
+        pass_token: Arc<SecretBytes>,
+    ) -> Result<Self, ConfigError> {
+        let user_id = user_id.into();
+        let token = pass_token
+            .expose_secret_utf8()
+            .map_err(|_| ConfigError::InvalidXiaomiToken)?;
+        validate_xiaomi_account(&user_id, token)?;
+        Ok(Self {
+            user_id,
+            pass_token,
+        })
+    }
+
+    /// Numeric Xiaomi account id (not a credential).
+    pub fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
+    /// Borrows the pass token for the in-memory YAML render (the single consumer).
+    pub fn expose_pass_token(&self) -> Result<&str, ConfigError> {
+        self.pass_token
+            .expose_secret_utf8()
+            .map_err(|_| ConfigError::InvalidXiaomiToken)
+    }
+}
+
+impl std::fmt::Debug for XiaomiAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XiaomiAccount")
+            .field("user_id", &self.user_id)
+            .field("pass_token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Display for XiaomiAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "XiaomiAccount(user_id={}, pass_token=<redacted>)",
+            self.user_id
+        )
+    }
+}
+
+impl PartialEq for XiaomiAccount {
+    fn eq(&self, other: &Self) -> bool {
+        self.user_id == other.user_id && self.pass_token == other.pass_token
+    }
+}
+
+impl Eq for XiaomiAccount {}
+
+/// Validates the account id/token pair accepted by the engine `xiaomi:` section.
+fn validate_xiaomi_account(user_id: &str, pass_token: &str) -> Result<(), ConfigError> {
+    if user_id.is_empty() || !user_id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ConfigError::InvalidXiaomiAccount);
+    }
+    if pass_token.is_empty()
+        || pass_token.len() > 2048
+        || !pass_token
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b'"' && byte != b'\\')
+        || pass_token
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(ConfigError::InvalidXiaomiToken);
+    }
+    Ok(())
+}
 
 /// A failure while building or validating the engine configuration.
 ///
@@ -210,7 +324,7 @@ pub struct EngineConfig {
     app_origin: Option<String>,
     streams: Vec<StreamRegistration>,
     ffmpeg_bin: Option<String>,
-    xiaomi_account: Option<(String, String)>,
+    xiaomi_account: Option<XiaomiAccount>,
 }
 
 impl EngineConfig {
@@ -257,31 +371,34 @@ impl EngineConfig {
 
     /// Installs the account pass token the engine's native `xiaomi:` source needs.
     ///
-    /// The token is rendered into the **in-memory** YAML that the supervisor sends over the
-    /// inherited pipe and is never written to disk, argv, the environment or a log (the
-    /// engine's config validator explicitly allows a `xiaomi:` pass-token section and the
-    /// config is delivered only on stdin). The value is checked to be plain printable ASCII
-    /// without quotes/backslash/control characters so it cannot break out of the YAML string.
+    /// The token is kept inside [`XiaomiAccount`] (zeroizing, redacted `Debug`) and is only
+    /// borrowed for the **in-memory** YAML that the supervisor sends over the inherited
+    /// pipe. It is never written to disk, argv, the environment or a log. Values that cannot
+    /// be rendered safely are refused.
     pub fn with_xiaomi_account(
         mut self,
         user_id: impl Into<String>,
         pass_token: impl Into<String>,
     ) -> Result<Self, ConfigError> {
-        let user_id = user_id.into();
-        let pass_token = pass_token.into();
-        if user_id.is_empty() || !user_id.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(ConfigError::InvalidXiaomiAccount);
-        }
-        if pass_token.is_empty()
-            || pass_token.len() > 2048
-            || !pass_token
-                .bytes()
-                .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b'"' && byte != b'\\')
-        {
-            return Err(ConfigError::InvalidXiaomiToken);
-        }
-        self.xiaomi_account = Some((user_id, pass_token));
+        self.xiaomi_account = Some(XiaomiAccount::new(user_id, pass_token)?);
         Ok(self)
+    }
+
+    /// Installs an already-zeroizing pass token (desktop shell path; no `String` copy).
+    pub fn with_xiaomi_secret(
+        mut self,
+        user_id: impl Into<String>,
+        pass_token: Arc<SecretBytes>,
+    ) -> Result<Self, ConfigError> {
+        self.xiaomi_account = Some(XiaomiAccount::from_secret(user_id, pass_token)?);
+        Ok(self)
+    }
+
+    /// Installs an already-validated account value (supervisor path; `Clone` shares the
+    /// zeroizing buffer via `Arc`, it does not copy the token).
+    pub fn with_xiaomi_account_value(mut self, account: XiaomiAccount) -> Self {
+        self.xiaomi_account = Some(account);
+        self
     }
 
     /// The configured API port.
@@ -308,7 +425,7 @@ impl EngineConfig {
     ///
     /// Keep this function the single source of the engine config: the supervisor calls
     /// [`EngineConfig::validate`] on exactly these bytes before sending them.
-    pub fn render_yaml(&self) -> String {
+    pub fn render_yaml(&self) -> Result<String, ConfigError> {
         let mut yaml = String::new();
         yaml.push_str(
             "# CamDeck Fork engine configuration.\n\
@@ -342,17 +459,22 @@ impl EngineConfig {
                 ));
             }
         }
-        if let Some((user_id, pass_token)) = &self.xiaomi_account {
+        if let Some(account) = &self.xiaomi_account {
             // Values are validated ASCII without quotes/backslashes, so the quoted scalars
-            // cannot be escaped out of.
-            yaml.push_str(&format!("xiaomi:\n  \"{user_id}\": \"{pass_token}\"\n"));
+            // cannot be escaped out of. The token is borrowed from the zeroizing Secret only
+            // for this render; the returned YAML is consumed by the pipe writer and dropped.
+            let pass_token = account.expose_pass_token()?;
+            yaml.push_str(&format!(
+                "xiaomi:\n  \"{}\": \"{pass_token}\"\n",
+                account.user_id()
+            ));
         }
-        yaml
+        Ok(yaml)
     }
 
     /// Renders and validates, returning the YAML that may be sent to the child.
     pub fn render_validated_yaml(&self) -> Result<String, ConfigError> {
-        let yaml = self.render_yaml();
+        let yaml = self.render_yaml()?;
         validate_yaml(&yaml)?;
         if let Some(origin) = &self.app_origin {
             if !yaml.contains(&format!("origin: \"{origin}\"")) {
@@ -369,7 +491,7 @@ impl EngineConfig {
 
     /// Checks that the rendered configuration cannot expose a non-loopback surface.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        validate_yaml(&self.render_yaml())
+        validate_yaml(&self.render_yaml()?)
     }
 }
 
@@ -443,9 +565,7 @@ pub fn validate_app_origin(origin: &str) -> Result<(), ConfigError> {
 /// Used by [`crate::supervisor::SupervisorConfig::with_xiaomi_account`] so an invalid value
 /// is refused when it is configured, not only when the engine is about to spawn.
 pub fn engine_config_account(user_id: &str, pass_token: &str) -> Result<(), ConfigError> {
-    EngineConfig::new(1)?
-        .with_xiaomi_account(user_id.to_string(), pass_token.to_string())
-        .map(|_| ())
+    XiaomiAccount::new(user_id.to_string(), pass_token.to_string()).map(|_| ())
 }
 
 #[cfg(test)]
@@ -611,6 +731,37 @@ mod tests {
             validate_yaml(foreign).unwrap_err(),
             ConfigError::InvalidOrigin
         );
+    }
+
+    #[test]
+    fn xiaomi_account_and_engine_config_debug_never_print_the_token() {
+        // C16-R1-03: derived Debug on the configs used to print the raw pass token.
+        let secret_text = "V1:probe-account-token-value";
+        let account = XiaomiAccount::new("12345", secret_text).expect("account");
+        let debug = format!("{account:?}");
+        let display = format!("{account}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.contains("12345"), "{debug}");
+        assert!(!debug.contains(secret_text), "{debug}");
+        assert!(!display.contains(secret_text), "{display}");
+
+        let config = EngineConfig::new(4711)
+            .expect("port")
+            .with_xiaomi_account("12345", secret_text)
+            .expect("account");
+        let config_debug = format!("{config:?}");
+        assert!(config_debug.contains("<redacted>"), "{config_debug}");
+        assert!(!config_debug.contains(secret_text), "{config_debug}");
+        let yaml = config.render_validated_yaml().expect("yaml");
+        assert!(
+            yaml.contains(secret_text),
+            "the render is the one intended use"
+        );
+
+        // Cloning shares the zeroizing buffer rather than copying the token out.
+        let cloned = account.clone();
+        assert_eq!(cloned.user_id(), "12345");
+        assert!(format!("{cloned:?}").contains("<redacted>"));
     }
 
     #[test]

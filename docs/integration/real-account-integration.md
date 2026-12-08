@@ -46,8 +46,10 @@ Hard properties:
   (no `data:`, no wildcard, no `ipc.localhost`).
 * **Region.** C16's frozen command shapes carry no region argument, so this build uses
   `cn` (upstream's default, `server.py:318`). A non-`cn` account surfaces as a typed cloud
-  error on `device_list` rather than a silent empty list; a region selector is follow-up
-  work.
+  error on `device_list` rather than a silent empty list — enforced by
+  `crates/micloud/tests/account_session.rs::wrong_region_is_a_typed_error_not_an_empty_device_list`
+  (the request targets `/us/app/...`, the cloud refuses it, the caller gets `Err`; no
+  `Ok(empty)` path exists); a region selector is follow-up work.
 
 ## 2. Media path (implemented, engine-native)
 

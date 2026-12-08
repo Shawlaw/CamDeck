@@ -53,6 +53,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use camdeck_security::{AccountId, SecretBytes, SecretError, SecretStore};
 
@@ -306,6 +307,7 @@ pub struct AccountSession {
     qr: tokio::sync::Mutex<Option<QrLoginSession>>,
     qr_record: Mutex<Option<QrRecord>>,
     qr_png: Mutex<Option<(String, Vec<u8>)>>,
+    qr_lifetime: Duration,
 }
 
 impl std::fmt::Debug for AccountSession {
@@ -340,6 +342,7 @@ impl AccountSession {
             qr: tokio::sync::Mutex::new(None),
             qr_record: Mutex::new(None),
             qr_png: Mutex::new(None),
+            qr_lifetime: QR_SESSION_LIFETIME,
         }
     }
 
@@ -352,6 +355,12 @@ impl AccountSession {
     /// Overrides transport timeouts.
     pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
         self.timeouts = timeouts;
+        self
+    }
+
+    /// Overrides the QR session lifetime (tests; production uses [`QR_SESSION_LIFETIME`]).
+    pub fn with_qr_lifetime(mut self, lifetime: Duration) -> Self {
+        self.qr_lifetime = lifetime;
         self
     }
 
@@ -503,11 +512,12 @@ impl AccountSession {
     pub async fn start_qr(&self) -> Result<QrLoginStart, CloudError> {
         let mut session = QrLoginSession::new(self.sso_context())?;
         let start = session.start().await?;
-        let expires_at_ms =
-            u64::try_from(session.created_at_ms().saturating_add(
-                i64::try_from(QR_SESSION_LIFETIME.as_millis()).unwrap_or(i64::MAX),
-            ))
-            .unwrap_or(u64::MAX);
+        let expires_at_ms = u64::try_from(
+            session
+                .created_at_ms()
+                .saturating_add(i64::try_from(self.qr_lifetime.as_millis()).unwrap_or(i64::MAX)),
+        )
+        .unwrap_or(u64::MAX);
         {
             let mut record = self
                 .qr_record
@@ -538,6 +548,17 @@ impl AccountSession {
         if !self.qr_matches(session_id) {
             return Err(CloudError::NotConfigured("unknown QR session"));
         }
+        // C16-R1-04: enforce the advertised `expiresAtMs` in the poll state machine. The
+        // asset route already 404s after expiry; the poll must not keep saying `pending`.
+        if self.qr_expired(session_id) {
+            self.finish_qr();
+            *self.qr.lock().await = None;
+            return Ok(QrLoginPoll {
+                state: QrLoginState::Expired,
+                failure: Some(QrFailureReason::Timeout),
+                account: None,
+            });
+        }
         let mut guard = self.qr.lock().await;
         let Some(session) = guard.as_mut() else {
             return Err(CloudError::NotConfigured("no QR session is pending"));
@@ -547,11 +568,23 @@ impl AccountSession {
         }
         let outcome = session.poll_once().await;
         match outcome {
-            Ok(QrPollOutcome::Waiting) => Ok(QrLoginPoll {
-                state: QrLoginState::Pending,
-                failure: None,
-                account: None,
-            }),
+            Ok(QrPollOutcome::Waiting) => {
+                // A long-poll can outlive the session deadline; report expiry, not pending.
+                if self.qr_expired(session_id) {
+                    self.finish_qr();
+                    *guard = None;
+                    return Ok(QrLoginPoll {
+                        state: QrLoginState::Expired,
+                        failure: Some(QrFailureReason::Timeout),
+                        account: None,
+                    });
+                }
+                Ok(QrLoginPoll {
+                    state: QrLoginState::Pending,
+                    failure: None,
+                    account: None,
+                })
+            }
             Ok(QrPollOutcome::Expired) => {
                 self.finish_qr();
                 Ok(QrLoginPoll {
@@ -598,6 +631,16 @@ impl AccountSession {
                 })
             }
         }
+    }
+
+    /// Whether the pending QR session exists and its deadline has passed.
+    fn qr_expired(&self, session_id: &str) -> bool {
+        let now = u64::try_from(self.clock.now_ms()).unwrap_or(u64::MAX);
+        self.qr_record
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|record| record.session_id == session_id && now >= record.expires_at_ms)
     }
 
     fn qr_matches(&self, session_id: &str) -> bool {

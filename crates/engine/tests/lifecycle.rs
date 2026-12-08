@@ -562,7 +562,8 @@ async fn no_secret_in_argv_env_or_workdir() {
     // The delivered config is exactly the in-memory loopback config for that port.
     let configured = EngineConfig::new(endpoint.port())
         .expect("config")
-        .render_yaml();
+        .render_yaml()
+        .expect("yaml");
     assert_eq!(
         observation["config_sha256"]
             .as_str()

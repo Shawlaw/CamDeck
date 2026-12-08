@@ -52,10 +52,20 @@ const fixture = JSON.parse(
 };
 
 describe("Rust ↔ TypeScript IPC contract", () => {
-  it("exposes exactly the same 25 command names on both sides", () => {
+  it("exposes exactly the same 28 command names on both sides", () => {
     expect(fixture.schemaVersion).toBe(1);
     expect(fixture.commands).toEqual([...COMMAND_NAMES]);
-    // 25 frozen commands + C16 account_qr_start/account_qr_poll/account_session_status.\n    expect(fixture.commands).toHaveLength(28);
+    // 25 frozen C07/C08 commands + the 3 C16 account/login commands. The length and the
+    // name set are both asserted so a deletion or an accidental addition fails here.
+    expect(fixture.commands).toHaveLength(28);
+    expect(new Set(fixture.commands)).toEqual(new Set([...COMMAND_NAMES]));
+    for (const command of [
+      "account_qr_start",
+      "account_qr_poll",
+      "account_session_status",
+    ] as const) {
+      expect(fixture.commands).toContain(command);
+    }
   });
 
   it("validates every Rust-generated fixture with the TS schemas", () => {

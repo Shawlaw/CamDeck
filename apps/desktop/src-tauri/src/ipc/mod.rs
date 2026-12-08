@@ -712,7 +712,10 @@ mod tests {
                 "account_switch",
                 json!({"accountId": "demo-account-01", "extra": true}),
             ),
-            ("account_qr_poll", json!({"sessionId": "abc123", "extra": true})),
+            (
+                "account_qr_poll",
+                json!({"sessionId": "abc123", "extra": true}),
+            ),
             ("layout_set", json!({"layout": layout, "extra": true})),
             ("settings_set", json!({"settings": settings, "extra": true})),
             (
