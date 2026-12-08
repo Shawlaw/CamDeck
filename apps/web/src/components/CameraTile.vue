@@ -38,12 +38,20 @@ const blockers = (globalThis as unknown as { __CAMDECK_E2E_BLOCKERS__?: { calls:
 
 let controllerVideo: HTMLVideoElement | null = null;
 
-function teardown(): void {
+function teardownPlayer(): void {
   if (!controller) return;
   store.detachController(props.index, controller);
   void controller.close();
   controller = null;
   controllerVideo = null;
+}
+
+function teardown(): void {
+  teardownPlayer();
+  // C09B-R04: a tile can record without a (live) player session, so release the core's
+  // tile-addressed session/recording on unmount, not only when a controller exists. This
+  // is deliberately separate from `teardownPlayer`, which also runs on playback retries.
+  void store.releaseTile(props.index);
 }
 
 /**
@@ -59,7 +67,7 @@ function ensurePlayer(): void {
   if (!store.state.playbackEnabled) return block("playback_disabled");
   const device = props.device;
   if (!device) {
-    teardown();
+    teardownPlayer();
     return block("no_device");
   }
   if (
@@ -72,7 +80,7 @@ function ensurePlayer(): void {
     // The core may have closed every tile (engine restart / session revoke), or the tile
     // reached a terminal error (its session is already closed): drop the dead controller so
     // this tile can open a fresh session with a new capability on retry/recovery.
-    teardown();
+    teardownPlayer();
   }
   if (controller && controllerVideo !== videoEl.value) {
     // Same session, new DOM element: re-attach instead of tearing down (C08-R10).

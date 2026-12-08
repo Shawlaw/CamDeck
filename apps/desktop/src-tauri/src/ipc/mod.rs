@@ -244,14 +244,20 @@ pub mod core {
         state.snapshot_take(required_str(map, "streamId")?)
     }
 
-    /// Starts a local recording; payload: `{ streamId: string }` (C09b).
+    /// Starts a local recording; payload: `{ streamId: string, tile: u32 }` (C09b).
     ///
     /// The recording directory is the current settings value and must have been returned by
     /// the native picker (or restored from an earlier picked value); the renderer cannot
-    /// pass a path. The core enforces a declared two-recording consumer budget.
+    /// pass a path. The core enforces a declared two-recording consumer budget and binds
+    /// the recording to a grid tile so tile teardown finalizes it even without a live
+    /// player session (C09B-R04).
     pub fn recording_start(state: &AppState, payload: &Value) -> IpcResult<RecordingStarted> {
-        let map = expect_closed_object(payload, &["streamId"])?;
-        state.recording_start(required_str(map, "streamId")?)
+        let map = expect_closed_object(payload, &["streamId", "tile"])?;
+        let tile = required_u32(map, "tile")?;
+        if tile >= 16 {
+            return Err(IpcError::invalid("tile", "out_of_range"));
+        }
+        state.recording_start(required_str(map, "streamId")?, tile)
     }
 
     /// Stops a local recording; payload: `{ streamId: string }` (C09b).

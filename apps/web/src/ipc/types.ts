@@ -191,6 +191,7 @@ export type RecordingStopReason =
 /** Result of `recording_start` (also declares the enforced consumer budget). */
 export interface RecordingStarted {
   streamId: string;
+  tile: number;
   startedAtMs: number;
   maxConcurrent: number;
 }
@@ -198,6 +199,7 @@ export interface RecordingStarted {
 /** One active recording in `recording_status`. */
 export interface RecordingActive {
   streamId: string;
+  tile: number;
   startedAtMs: number;
   bytes: number;
 }
@@ -205,6 +207,7 @@ export interface RecordingActive {
 /** One finalized recording (result of `recording_stop` and `recording_status.last`). */
 export interface RecordingResult {
   streamId: string;
+  tile: number;
   path: string;
   bytes: number;
   durationMs: number;
@@ -492,7 +495,7 @@ export interface IpcCommands {
   stream_reconnect: { args: { tile: number }; result: StreamReconnect };
   snapshot_take: { args: { streamId: string }; result: SnapshotTaken };
   // C09b recording / SD playback extension (same control API, same envelope).
-  recording_start: { args: { streamId: string }; result: RecordingStarted };
+  recording_start: { args: { streamId: string; tile: number }; result: RecordingStarted };
   recording_stop: { args: { streamId: string }; result: RecordingResult };
   recording_status: { args: Record<string, never>; result: RecordingStatus };
   sd_timeline: { args: { streamId: string }; result: SdTimeline };

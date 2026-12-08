@@ -12,15 +12,17 @@
 //! c09b_probe recording --engine-port P --key-hex K --stream S --dir D --seconds 5 [--mode clean|tile|exit|budget|crash] [--max-free 0]
 //! c09b_probe snapshot  --engine-port P --key-hex K --stream S --dir D
 //! c09b_probe sd        --engine-port P --key-hex K --stream S --action timeline|seek|live [--timestamp-ms T] [--speed N]
+//! c09b_probe recover   --dir D [--stale-after-ms N]
 //! ```
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use camdeck_desktop::engine::{EngineControl, EngineLifecycle};
 use camdeck_desktop::ipc::types::{EngineState, EngineStatus, IpcResult};
 use camdeck_desktop::player::{DesktopPlayer, PlayerLifecycle};
-use camdeck_desktop::recording::{DesktopRecording, RecordingControl};
+use camdeck_desktop::recording::{DesktopRecording, RecordingControl, RECOVERY_STALE_AFTER_MS};
 use camdeck_desktop::sd::{DesktopSd, SdControl};
 use camdeck_engine::StreamRegistration;
 use camdeck_security::SessionKey;
@@ -152,11 +154,13 @@ fn recording(args: &[String]) -> i32 {
         None => DesktopRecording::new(engine),
     };
 
-    let started = recording.start(&stream, std::path::Path::new(&dir));
+    let tile = number(args, "--tile", 0) as u32;
+    let started = recording.start(&stream, tile, std::path::Path::new(&dir));
     let mut payload = json!({
         "command": "recording",
         "mode": mode,
         "stream": stream,
+        "tile": tile,
         "started": match &started {
             Ok(started) => json!(started),
             Err(_error) => Value::Null,
@@ -177,8 +181,9 @@ fn recording(args: &[String]) -> i32 {
             // Two distinct registered streams are allowed at once; a third consumer must be
             // refused before any engine reader is opened.
             let stream_b = required(args, "--stream-b");
-            let second = recording.start(&stream_b, std::path::Path::new(&dir));
-            let third = recording.start("probe-budget-third", std::path::Path::new(&dir));
+            let tile_b = number(args, "--tile-b", 1) as u32;
+            let second = recording.start(&stream_b, tile_b, std::path::Path::new(&dir));
+            let third = recording.start("probe-budget-third", 2, std::path::Path::new(&dir));
             payload["secondStart"] = match &second {
                 Ok(value) => json!(value),
                 Err(error) => json!(error),
@@ -200,7 +205,7 @@ fn recording(args: &[String]) -> i32 {
         }
         "tile" => {
             std::thread::sleep(Duration::from_secs(seconds));
-            payload["result"] = match recording.stop_for_stream(&stream, StopReason::TileClosed) {
+            payload["result"] = match recording.stop_for_tile(tile, StopReason::TileClosed) {
                 Some(result) => json!(result),
                 None => Value::Null,
             };
@@ -219,6 +224,16 @@ fn recording(args: &[String]) -> i32 {
     }
     payload["status"] = json!(recording.status());
     emit(payload);
+    0
+}
+
+fn recover(args: &[String]) -> i32 {
+    let dir = required(args, "--dir");
+    let stale_after_ms = number(args, "--stale-after-ms", RECOVERY_STALE_AFTER_MS);
+    match camdeck_desktop::recording::recover_recording_dir(Path::new(&dir), stale_after_ms) {
+        Ok(recovered) => emit(json!({ "ok": true, "data": { "recovered": recovered } })),
+        Err(error) => emit(json!({ "ok": false, "error": error })),
+    }
     0
 }
 
@@ -282,6 +297,7 @@ fn main() {
     let command = args.remove(0);
     let code = match command.as_str() {
         "recording" => recording(&args),
+        "recover" => recover(&args),
         "snapshot" => snapshot(&args),
         "sd" => sd(&args),
         _ => usage(),

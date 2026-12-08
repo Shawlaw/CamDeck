@@ -666,6 +666,8 @@ impl From<camdeck_storage::StopReason> for RecordingStopReason {
 pub struct RecordingStarted {
     /// Engine stream id.
     pub stream_id: String,
+    /// Grid tile that owns this recording (C09B-R04).
+    pub tile: u32,
     /// Unix milliseconds when the recording started.
     pub started_at_ms: u64,
     /// Maximum concurrent recordings this core enforces (budget declaration).
@@ -678,6 +680,8 @@ pub struct RecordingStarted {
 pub struct RecordingActive {
     /// Engine stream id.
     pub stream_id: String,
+    /// Grid tile that owns this recording (C09B-R04).
+    pub tile: u32,
     /// Unix milliseconds when the recording started.
     pub started_at_ms: u64,
     /// Bytes written so far (progress; the final size is in [`RecordingResult`]).
@@ -690,6 +694,8 @@ pub struct RecordingActive {
 pub struct RecordingResult {
     /// Engine stream id.
     pub stream_id: String,
+    /// Grid tile that owned this recording (C09B-R04).
+    pub tile: u32,
     /// Absolute path of the finalized MP4 (inside the picked recording directory).
     pub path: String,
     /// File size in bytes.

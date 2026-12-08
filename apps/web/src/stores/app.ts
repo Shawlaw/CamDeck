@@ -328,6 +328,8 @@ export interface AppStore {
   takeSnapshot: (slot: number) => Promise<void>;
   /** C09b: start/stop a local recording for one tile. */
   toggleRecording: (slot: number) => Promise<void>;
+  /** C09b: release a tile's core session/recording (used by tile teardown). */
+  releaseTile: (slot: number) => Promise<void>;
   /** C09b: refresh the recording ledger/budget from the core. */
   refreshRecordings: () => Promise<void>;
   /** C09b: open the SD timeline drawer for one tile. */
@@ -1313,10 +1315,6 @@ export function createAppStore(options: StoreOptions): AppStore {
     return tile.activeStreamId ?? tile.deviceId;
   }
 
-  function tileForStream(streamId: string): TileState | undefined {
-    return state.tiles.find((tile) => streamIdForTile(tile) === streamId);
-  }
-
   function clearRecordingIndicators(): void {
     for (const tile of state.tiles) {
       tile.recording = false;
@@ -1333,13 +1331,13 @@ export function createAppStore(options: StoreOptions): AppStore {
     const previous = new Set(state.recordings.map((recording) => recording.streamId));
     state.recordings = status.active.map((active) => ({
       streamId: active.streamId,
-      tile: tileForStream(active.streamId)?.slot ?? -1,
+      tile: active.tile,
       startedAtMs: active.startedAtMs,
       bytes: active.bytes,
     }));
     clearRecordingIndicators();
     for (const recording of state.recordings) {
-      if (recording.tile < 0) continue;
+      if (recording.tile < 0 || recording.tile >= state.tiles.length) continue;
       const tile = tileAt(recording.tile);
       tile.recording = true;
       tile.recordingBytes = recording.bytes;
@@ -1375,6 +1373,19 @@ export function createAppStore(options: StoreOptions): AppStore {
     recordingPoll = setInterval(() => {
       void refreshRecordings();
     }, recordingPollMs);
+  }
+
+  /**
+   * Releases one tile's core session and finalizes its recording (C09B-R04).
+   *
+   * This must not depend on a live controller: a tile can be recording without a player
+   * session (playback disabled/failed/terminal). `stream_close` is tile-addressed and
+   * idempotent in the core.
+   */
+  async function releaseTile(slot: number): Promise<void> {
+    if (!hasSlot(slot)) return;
+    await safeCall("stream_close", { tile: slot });
+    await refreshRecordings();
   }
 
   function resetSd(): void {
@@ -1573,6 +1584,14 @@ export function createAppStore(options: StoreOptions): AppStore {
     async removeDevice(slot) {
       if (!state.layout.slots[slot]) return;
       clearTileTimer(slot);
+      // C09B-R04: finalize a tile-owned recording before the slot disappears, even when the
+      // tile has no live/terminal-ok player session (the core stops by tile id).
+      const controller = controllers.get(slot);
+      if (controller) {
+        controllers.delete(slot);
+        void controller.close();
+      }
+      await releaseTile(slot);
       const slots = [...state.layout.slots];
       slots[slot] = null;
       const next: Layout = {
@@ -1753,7 +1772,7 @@ export function createAppStore(options: StoreOptions): AppStore {
         }
         return;
       }
-      const response = await safeCall("recording_start", { streamId });
+      const response = await safeCall("recording_start", { streamId, tile: slot });
       if (!response.ok) {
         if (response.error.code === "not_picked") {
           pushToast("info", t("toast.recordingNeedsDir"));
@@ -1772,6 +1791,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       pushToast("success", t("toast.recordingStarted"));
     },
     refreshRecordings,
+    releaseTile,
     async openSd(slot) {
       const device = deviceAtSlot(slot);
       if (!device) return;

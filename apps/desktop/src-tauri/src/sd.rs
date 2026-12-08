@@ -42,6 +42,11 @@ use crate::ipc::types::{
 /// route contract; `4`/`16` are forwarded and marked deferred until a real device proves
 /// the MISS-side semantics.
 pub const SUPPORTED_SPEEDS: [u8; 3] = [1, 4, 16];
+/// Earliest plausible SD recording timestamp (2010-01-01 UTC). Anything older is a client
+/// bug or a hostile value and is rejected before the engine sees it (C09B-R05).
+pub const MIN_SD_TIMESTAMP_MS: u64 = 1_262_304_000_000;
+/// Allowed clock skew for a "future" seek target (a device clock is not our clock).
+pub const MAX_SD_FUTURE_SKEW_MS: u64 = 5 * 60 * 1000;
 /// Capability lifetime for one SD request (one request per mint, like snapshots).
 const SD_CAPABILITY_TTL_SECS: u64 = 30;
 /// Bounded response size for timeline/playback JSON (the engine returns small documents).
@@ -167,13 +172,17 @@ impl SdControl for DesktopSd {
         if !SUPPORTED_SPEEDS.contains(&speed) {
             return Err(IpcError::invalid("speed", "unsupported"));
         }
-        if timestamp_ms == 0 {
+        // C09B-R05: the engine takes whole Unix seconds. Reject values that would be
+        // silently truncated, implausibly old, or implausibly far in the future before the
+        // capability is minted or any request is sent.
+        if timestamp_ms % 1000 != 0 {
+            return Err(IpcError::invalid("timestampMs", "not_whole_second"));
+        }
+        let latest = Self::now_ms().saturating_add(MAX_SD_FUTURE_SKEW_MS);
+        if timestamp_ms < MIN_SD_TIMESTAMP_MS || timestamp_ms > latest {
             return Err(IpcError::invalid("timestampMs", "out_of_range"));
         }
         let timestamp_secs = timestamp_ms / 1000;
-        if timestamp_secs == 0 {
-            return Err(IpcError::invalid("timestampMs", "out_of_range"));
-        }
         let client = self.client(stream_id)?;
         let path = format!(
             "/api/xiaomi/playback?src={stream_id}&action=seek&ts={timestamp_secs}&speed={speed}"
@@ -579,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_speed_and_zero_timestamp_fail_before_any_request() {
+    fn unsupported_speed_and_implausible_timestamp_fail_before_any_request() {
         let fixture = SdFixture::start(FixtureMode::Healthy);
         let service = fixture.service();
         for (timestamp, speed) in [
@@ -606,6 +615,37 @@ mod tests {
             fixture.hits.load(Ordering::SeqCst),
             0,
             "invalid seeks never reach the engine"
+        );
+    }
+
+    #[test]
+    fn seek_timestamp_must_be_whole_seconds_and_plausible() {
+        // C09B-R05: sub-second values must not be silently truncated, and absurd/future
+        // timestamps must be rejected locally instead of being forwarded to the device.
+        let fixture = SdFixture::start(FixtureMode::Healthy);
+        let service = fixture.service();
+        for (timestamp, reason) in [
+            (1_700_000_000_500u64, "not_whole_second"),
+            (MIN_SD_TIMESTAMP_MS - 1000, "out_of_range"),
+            (18_446_744_073_709_551_000, "out_of_range"),
+            (0, "out_of_range"),
+        ] {
+            assert_eq!(
+                service.seek("cam-sd", timestamp, 1).expect_err("rejected"),
+                IpcError::invalid("timestampMs", reason),
+                "timestamp {timestamp}"
+            );
+        }
+        assert_eq!(fixture.hits.load(Ordering::SeqCst), 0);
+        // A plausible whole-second target is forwarded with exactly those seconds.
+        let playback = service
+            .seek("cam-sd", 1_700_000_005_000, 1)
+            .expect("valid seek");
+        assert_eq!(playback.timestamp_ms, 1_700_000_005_000);
+        let request = fixture.requests.lock().expect("requests")[0].clone();
+        assert!(
+            request.contains("ts=1700000005&speed=1"),
+            "engine must see whole seconds: {request}"
         );
     }
 

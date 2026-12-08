@@ -355,7 +355,8 @@
     "recordingActive": {
       "bytes": 131072,
       "startedAtMs": 1765000000000,
-      "streamId": "demo-cam-01"
+      "streamId": "demo-cam-01",
+      "tile": 0
     },
     "recordingResult": {
       "bytes": 262144,
@@ -363,19 +364,22 @@
       "durationMs": 5000,
       "path": "C:\\\\CamDeckDemo\\\\recordings\\\\camdeck-demo-cam-01.mp4",
       "reason": "clean_stop",
-      "streamId": "demo-cam-01"
+      "streamId": "demo-cam-01",
+      "tile": 0
     },
     "recordingStarted": {
       "maxConcurrent": 2,
       "startedAtMs": 1765000000000,
-      "streamId": "demo-cam-01"
+      "streamId": "demo-cam-01",
+      "tile": 0
     },
     "recordingStatus": {
       "active": [
         {
           "bytes": 131072,
           "startedAtMs": 1765000000000,
-          "streamId": "demo-cam-01"
+          "streamId": "demo-cam-01",
+          "tile": 0
         }
       ],
       "last": {
@@ -384,7 +388,8 @@
         "durationMs": 5000,
         "path": "C:\\\\CamDeckDemo\\\\recordings\\\\camdeck-demo-cam-01.mp4",
         "reason": "engine_crash",
-        "streamId": "demo-cam-01"
+        "streamId": "demo-cam-01",
+        "tile": 0
       },
       "maxConcurrent": 2
     },

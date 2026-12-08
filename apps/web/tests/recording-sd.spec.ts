@@ -33,7 +33,10 @@ describe("C09b local recording controls", () => {
     await wrapper.find('[data-testid="tile-recording-0"]').trigger("click");
     await settle();
 
-    expect(ipc.callsFor("recording_start").at(-1)).toEqual({ streamId: "fixture-cam-a" });
+    expect(ipc.callsFor("recording_start").at(-1)).toEqual({
+      streamId: "fixture-cam-a",
+      tile: 0,
+    });
     expect(store.state.recordings).toHaveLength(1);
     expect(store.state.tiles[0].recording).toBe(true);
     expect(wrapper.find('[data-testid="tile-recording-badge-0"]').exists()).toBe(true);
@@ -67,8 +70,8 @@ describe("C09b local recording controls", () => {
 
   it("reports the two-recording budget instead of opening a third consumer", async () => {
     const ipc = withRecordingDir();
-    ipc.state.recordings.set("fixture-cam-e", { startedAtMs: 1_765_000_000_000, bytes: 1 });
-    ipc.state.recordings.set("fixture-cam-f", { startedAtMs: 1_765_000_000_000, bytes: 2 });
+    ipc.state.recordings.set("fixture-cam-e", { tile: 1, startedAtMs: 1_765_000_000_000, bytes: 1 });
+    ipc.state.recordings.set("fixture-cam-f", { tile: 2, startedAtMs: 1_765_000_000_000, bytes: 2 });
     const { wrapper, store } = await mountApp(ipc);
     await store.refreshRecordings();
     await settle();
@@ -91,6 +94,7 @@ describe("C09b local recording controls", () => {
     ipc.state.recordings.delete("fixture-cam-a");
     ipc.state.lastRecording = {
       streamId: "fixture-cam-a",
+      tile: 0,
       path: "C:\\Fixture\\recordings\\fixture-cam-a.mp4",
       bytes: 4096,
       durationMs: 1200,
@@ -104,6 +108,24 @@ describe("C09b local recording controls", () => {
     expect(wrapper.text()).toContain("录像中断");
     const warnings = store.state.toasts.filter((toast) => toast.kind === "warning");
     expect(warnings).toHaveLength(1);
+    wrapper.unmount();
+  });
+
+  it("finalizes a tile-owned recording on removal without a player session (R04)", async () => {
+    const ipc = withRecordingDir();
+    const { wrapper, store } = await mountApp(ipc);
+    // The harness never opens playback, so the tile has no controller/session at all.
+    expect(store.state.playbackEnabled).toBe(false);
+    await wrapper.find('[data-testid="tile-recording-0"]').trigger("click");
+    await settle();
+    expect(store.state.recordings).toHaveLength(1);
+
+    await wrapper.find('[data-testid="tile-remove-0"]').trigger("click");
+    await settle();
+    expect(ipc.callsFor("stream_close").at(-1)).toEqual({ tile: 0 });
+    expect(store.state.recordings).toHaveLength(0);
+    expect(store.state.tiles[0].recording).toBe(false);
+    expect(wrapper.find('[data-testid="tile-recording-badge-0"]').exists()).toBe(false);
     wrapper.unmount();
   });
 });

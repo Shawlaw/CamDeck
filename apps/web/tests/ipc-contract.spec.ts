@@ -267,7 +267,7 @@ describe("Rust ↔ TypeScript IPC contract", () => {
       stream_close: { tile: 0 },
       stream_reconnect: { tile: 0 },
       snapshot_take: { streamId: "demo-cam-01" },
-      recording_start: { streamId: "demo-cam-01" },
+      recording_start: { streamId: "demo-cam-01", tile: 0 },
       recording_stop: { streamId: "demo-cam-01" },
       recording_status: {},
       sd_timeline: { streamId: "demo-cam-01" },

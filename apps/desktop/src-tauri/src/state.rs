@@ -62,7 +62,9 @@ impl AppState {
     ) -> Self {
         // A directory persisted from an earlier session was chosen through the native
         // picker then; re-allow it at startup so snapshots/settings keep working without a
-        // new pick. It is re-validated here (absolute, canonical, existing directory).
+        // new pick. C09B-R02: trust is bound to the *pick-time* canonical path — a
+        // persisted directory replaced by a junction/symlink between sessions is refused
+        // (a fresh pick is required) instead of silently trusting the new target.
         let persisted = settings.get();
         let mut picked = BTreeSet::new();
         for (field, raw) in [
@@ -70,8 +72,13 @@ impl AppState {
             ("settings.recordingDir", persisted.recording_dir.as_deref()),
         ] {
             if let Some(raw) = raw {
-                if let Ok(canonical) = canonical_dir(field, raw) {
-                    picked.insert(canonical);
+                match trusted_persisted_dir(field, raw) {
+                    Some(canonical) => {
+                        picked.insert(canonical);
+                    }
+                    None => eprintln!(
+                        "camdeck-desktop: persisted {field} is no longer the picked directory; a fresh pick is required"
+                    ),
                 }
             }
         }
@@ -494,18 +501,26 @@ impl AppState {
     }
 
     /// Closes one tile session (idempotent) and finalizes a recording owned by that tile.
+    ///
+    /// C09B-R04: recording finalization is keyed by the **tile**, not by the player
+    /// session. A tile can be recording without a live (or with an already terminal)
+    /// playback session; closing it must still finalize the file and release the budget
+    /// slot/engine consumer.
     pub fn stream_close(&self, tile: u32) -> IpcResult<StreamClosed> {
-        let stream_id = self.inner.lifecycle.stream_id_for_tile(tile);
-        let closed = self.inner.lifecycle.stream_close(tile)?;
-        if let Some(stream_id) = stream_id {
-            // A closed tile must never leave an engine recording consumer behind. The
-            // storage writer finalizes the file with the `tile_closed` sidecar reason.
-            let _ = self
-                .inner
-                .recording
-                .stop_for_stream(&stream_id, camdeck_storage::StopReason::TileClosed);
+        if tile >= 16 {
+            return Err(IpcError::invalid("tile", "out_of_range"));
         }
-        Ok(closed)
+        if let Some(result) =
+            self.inner
+                .recording
+                .stop_for_tile(tile, camdeck_storage::StopReason::TileClosed)
+        {
+            eprintln!(
+                "camdeck-desktop: recording for tile {tile} finalized ({:?}, complete={})",
+                result.reason, result.complete
+            );
+        }
+        self.inner.lifecycle.stream_close(tile)
     }
 
     /// Bounded reconnect plan for one tile.
@@ -544,8 +559,11 @@ impl AppState {
     ///
     /// The path authority matches `snapshot_take`: only the current settings value that the
     /// native picker returned (or that was restored from an earlier picked value) is used.
-    pub fn recording_start(&self, stream_id: &str) -> IpcResult<RecordingStarted> {
+    pub fn recording_start(&self, stream_id: &str, tile: u32) -> IpcResult<RecordingStarted> {
         crate::ipc::types::validate_id("streamId", stream_id)?;
+        if tile >= 16 {
+            return Err(IpcError::invalid("tile", "out_of_range"));
+        }
         let settings = self.inner.settings.get();
         let Some(raw) = settings.recording_dir.as_deref() else {
             return Err(IpcError::NotPicked {
@@ -564,7 +582,7 @@ impl AppState {
                 kind: PickKind::Recording,
             });
         }
-        self.inner.recording.start(stream_id, &canonical)
+        self.inner.recording.start(stream_id, tile, &canonical)
     }
 
     /// Stops one recording and returns the finalized result (C09b).
@@ -576,6 +594,34 @@ impl AppState {
     /// Current recording budget/ledger snapshot (C09b).
     pub fn recording_status(&self) -> IpcResult<RecordingStatus> {
         Ok(self.inner.recording.status())
+    }
+
+    /// Recovers `.part` recordings left by a previous process (C09B-R03).
+    ///
+    /// Runs at startup for the trusted recording directory and turns stale temporaries
+    /// into `...-incomplete.mp4` with an `interrupted` sidecar. The stale window
+    /// ([`crate::recording::RECOVERY_STALE_AFTER_MS`]) means a live writer is never stolen.
+    pub fn recover_recordings(&self) -> IpcResult<u32> {
+        let settings = self.inner.settings.get();
+        let Some(raw) = settings.recording_dir.as_deref() else {
+            return Ok(0);
+        };
+        let canonical = canonical_dir("settings.recordingDir", raw)?;
+        let picked = self
+            .inner
+            .picked_dirs
+            .lock()
+            .expect("picker allowlist lock")
+            .contains(&canonical);
+        if !picked {
+            return Err(IpcError::NotPicked {
+                kind: PickKind::Recording,
+            });
+        }
+        crate::recording::recover_recording_dir(
+            &canonical,
+            crate::recording::RECOVERY_STALE_AFTER_MS,
+        )
     }
 
     /// SD recorded-run timeline for one stream (C09b). Never takes a URL or device id.
@@ -633,6 +679,45 @@ impl AppState {
     }
 }
 
+/// Re-allows a directory persisted by an earlier session **only if it is still exactly the
+/// canonical directory the picker returned** (C09B-R02).
+///
+/// A persisted path is not a credential: between sessions an attacker (or the user) can
+/// replace the picked directory with a junction/symlink to another tree. Re-canonicalizing
+/// such a path would silently trust the new target, so the stored string must already be
+/// the current canonical path, must not be a reparse point, and must be a directory. Any
+/// deviation refuses the persisted value and requires a fresh native pick.
+fn trusted_persisted_dir(field: &str, raw: &str) -> Option<PathBuf> {
+    crate::ipc::types::validate_path_shape(field, raw).ok()?;
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return None;
+    }
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if is_link_like(&metadata) || !metadata.is_dir() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if canonical != path {
+        return None;
+    }
+    Some(canonical)
+}
+
+#[cfg(windows)]
+fn is_link_like(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    /// Windows `FILE_ATTRIBUTE_REPARSE_POINT` (covers junctions and symlinks).
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    metadata.file_type().is_symlink()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link_like(metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
 fn canonical_dir(field: &str, raw: &str) -> IpcResult<PathBuf> {
     crate::ipc::types::validate_path_shape(field, raw)?;
     let canonical = Path::new(raw)
@@ -671,6 +756,20 @@ mod tests {
             devices,
             Arc::new(MockEngine::new(MockEngineScenario::Ready)),
             Arc::new(crate::player::MockPlayer),
+        )
+    }
+
+    fn state_with_persisted_settings(
+        devices: Arc<dyn DeviceService>,
+        settings_path: Option<PathBuf>,
+    ) -> AppState {
+        AppState::new(
+            origin(),
+            devices,
+            Arc::new(MockEngine::new(MockEngineScenario::Ready)),
+            Arc::new(crate::player::MockPlayer),
+            JsonStore::<Settings>::load(settings_path, "settings"),
+            JsonStore::<Layout>::load(None, "layout"),
         )
     }
 
@@ -725,6 +824,81 @@ mod tests {
                 auth_state: crate::ipc::types::AuthState::SignedOut,
             })
         }
+    }
+
+    /// Recording seam double that records tile-addressed finalization calls.
+    #[derive(Default)]
+    struct StubRecording {
+        stops: Mutex<Vec<(u32, camdeck_storage::StopReason)>>,
+    }
+
+    impl RecordingControl for StubRecording {
+        fn start(
+            &self,
+            stream_id: &str,
+            tile: u32,
+            _dir: &Path,
+        ) -> IpcResult<RecordingStarted> {
+            Ok(RecordingStarted {
+                stream_id: stream_id.to_string(),
+                tile,
+                started_at_ms: 1,
+                max_concurrent: 2,
+            })
+        }
+
+        fn stop(&self, _stream_id: &str) -> IpcResult<RecordingResult> {
+            Err(IpcError::invalid("streamId", "not_recording"))
+        }
+
+        fn status(&self) -> RecordingStatus {
+            RecordingStatus {
+                max_concurrent: 2,
+                active: Vec::new(),
+                last: None,
+            }
+        }
+
+        fn stop_for_tile(
+            &self,
+            tile: u32,
+            reason: camdeck_storage::StopReason,
+        ) -> Option<RecordingResult> {
+            self.stops.lock().expect("stops lock").push((tile, reason));
+            Some(RecordingResult {
+                stream_id: "demo-cam-01".to_string(),
+                tile,
+                path: "C:\\Fixture\\recording.mp4".to_string(),
+                bytes: 1,
+                duration_ms: 1,
+                complete: true,
+                reason: crate::ipc::types::RecordingStopReason::TileClosed,
+            })
+        }
+
+        fn stop_all(&self, _reason: camdeck_storage::StopReason) {}
+
+        fn on_shutdown(&self) {}
+    }
+
+    #[test]
+    fn stream_close_finalizes_a_tile_recording_without_a_player_session() {
+        let recording = Arc::new(StubRecording::default());
+        let state = state(Arc::new(StubDevices::default()))
+            .with_recording(recording.clone())
+            .with_lifecycle(Arc::new(crate::player::MockPlayer));
+        // MockPlayer has no session for the tile: finalization must still be tile-addressed
+        // (C09B-R04), not dependent on `stream_id_for_tile`.
+        let closed = state.stream_close(3).expect("close");
+        assert_eq!(closed.tile, 3);
+        assert_eq!(
+            recording.stops.lock().expect("stops").as_slice(),
+            &[(3u32, camdeck_storage::StopReason::TileClosed)]
+        );
+        assert_eq!(
+            state.stream_close(16).map(|_| ()),
+            Err(IpcError::invalid("tile", "out_of_range"))
+        );
     }
 
     #[test]
@@ -804,9 +978,83 @@ mod tests {
             .expect("accepted after picking");
     }
 
+    #[cfg(windows)]
     #[test]
-    fn settings_reject_missing_directories() {
-        let state = state(Arc::new(StubDevices::default()));
+    fn persisted_directory_swapped_for_a_junction_is_not_trusted_across_restart() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let picked = root.path().join("picked");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&picked).expect("picked");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let settings_path = root.path().join("settings.json");
+
+        let first = state_with_persisted_settings(
+            Arc::new(StubDevices::default()),
+            Some(settings_path.clone()),
+        );
+        let snapshot_pick = first
+            .record_picked_dir(PickKind::Snapshot, &picked)
+            .expect("snapshot pick");
+        let recording_pick = first
+            .record_picked_dir(PickKind::Recording, &picked)
+            .expect("recording pick");
+        let mut settings = first.settings_get().expect("settings");
+        settings.snapshot_dir = Some(snapshot_pick.path);
+        settings.recording_dir = Some(recording_pick.path);
+        first.settings_set(settings).expect("persist picked dirs");
+        drop(first);
+
+        // Between sessions the picked directory is replaced by a junction to another tree.
+        std::fs::remove_dir(&picked).expect("remove picked");
+        let command = format!(
+            "mklink /J \"{}\" \"{}\"",
+            picked.display(),
+            outside.display()
+        );
+        // `cmd /C` needs the whole command line unescaped; Rust's default argument quoting
+        // mangles the embedded quotes (`raw_arg` keeps it exactly as cmd expects).
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("cmd")
+            .arg("/C")
+            .raw_arg(&command)
+            .output()
+            .expect("run mklink");
+        assert!(
+            output.status.success(),
+            "mklink /J must succeed without admin ({command}): {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let restarted = state_with_persisted_settings(
+            Arc::new(StubDevices::default()),
+            Some(settings_path),
+        );
+        // C09B-R02: the stored path now resolves elsewhere, so it is not re-trusted.
+        assert_eq!(restarted.picked_dir_count(), 0);
+        assert_eq!(
+            restarted.recording_start("demo-cam-01", 0).map(|_| ()),
+            Err(IpcError::NotPicked {
+                kind: PickKind::Recording
+            })
+        );
+        assert_eq!(
+            restarted.snapshot_take("demo-cam-01").map(|_| ()),
+            Err(IpcError::NotPicked {
+                kind: PickKind::Snapshot
+            })
+        );
+        // No media file was written into the junction target.
+        assert_eq!(
+            std::fs::read_dir(&outside).expect("outside").count(),
+            0,
+            "nothing may be written through the junction"
+        );
+        std::fs::remove_dir(&picked).expect("remove junction");
+    }
+
+    #[test]
+    fn settings_reject_missing_directories() {        let state = state(Arc::new(StubDevices::default()));
         let mut settings = state.settings_get().expect("settings");
         settings.snapshot_dir = Some("C:\\definitely-not-here-c07\\snaps".into());
         assert!(matches!(

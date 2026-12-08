@@ -57,11 +57,23 @@ pub const MAX_CONCURRENT_RECORDINGS: u32 = 2;
 const RECORDING_CAPABILITY_TTL_SECS: u64 = 300;
 /// Maximum time the worker waits for the engine response head before giving up.
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-/// Read timeout for one chunk; short so a stop request is honoured promptly.
+/// Idle timeout applied only to the raw socket read of the media stream (C09B-R01).
+///
+/// It is installed on [`MediaStream::set_read_timeout`], not wrapped around `read_chunk`:
+/// the parser keeps partial chunk-size/trailer lines and chunk-terminator progress inside
+/// the stream, so a timeout can never cancel framing bytes and is retried as a normal
+/// "no data yet" event.
 const STREAM_READ_TIMEOUT: Duration = Duration::from_millis(400);
 /// Maximum time `start`/`stop` waits for a worker transition.
 const START_TIMEOUT: Duration = Duration::from_secs(12);
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
+/// Only `.part` recordings older than this are recovered (C09B-R03).
+///
+/// A live recorder writes continuously, so a file untouched for this long cannot belong
+/// to a live writer in this process; a previous process that was hard-killed leaves one
+/// behind. The window is deliberately generous to avoid stealing a stalled-but-live
+/// recording from another app instance sharing the directory.
+pub const RECOVERY_STALE_AFTER_MS: u64 = 5 * 60 * 1000;
 
 /// A recording-control failure while opening the engine stream (fixed codes only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +115,7 @@ type OutcomeSlot = Arc<(Mutex<Option<RecordingOutcome>>, Condvar)>;
 /// One active recording entry (cheap to clone; the shared fields are `Arc`s).
 #[derive(Clone)]
 struct Active {
+    tile: u32,
     started_at_ms: u64,
     bytes: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -141,14 +154,18 @@ impl Shared {
 
 /// The recording surface consumed by the control API and the tile lifecycle.
 pub trait RecordingControl: Send + Sync {
-    /// Starts recording one stream into the picked directory.
-    fn start(&self, stream_id: &str, dir: &Path) -> IpcResult<RecordingStarted>;
+    /// Starts recording one stream into the picked directory for one grid tile.
+    fn start(&self, stream_id: &str, tile: u32, dir: &Path) -> IpcResult<RecordingStarted>;
     /// Stops one recording and returns its finalized result.
     fn stop(&self, stream_id: &str) -> IpcResult<RecordingResult>;
     /// Current budget/ledger snapshot.
     fn status(&self) -> RecordingStatus;
-    /// Stops a recording because its tile closed (idempotent; no error when not recording).
-    fn stop_for_stream(&self, stream_id: &str, reason: StopReason) -> Option<RecordingResult>;
+    /// Stops the recording owned by `tile` (idempotent; `None` when the tile is idle).
+    ///
+    /// This is intentionally tile-addressed, not stream-addressed: tile teardown must
+    /// finalize the recording even when the player session is absent or already terminal
+    /// (C09B-R04).
+    fn stop_for_tile(&self, tile: u32, reason: StopReason) -> Option<RecordingResult>;
     /// Stops every active recording with one reason (app exit / shutdown).
     fn stop_all(&self, reason: StopReason);
     /// Releases everything on the shutdown path (idempotent).
@@ -169,7 +186,7 @@ impl UnavailableRecording {
 }
 
 impl RecordingControl for UnavailableRecording {
-    fn start(&self, _stream_id: &str, _dir: &Path) -> IpcResult<RecordingStarted> {
+    fn start(&self, _stream_id: &str, _tile: u32, _dir: &Path) -> IpcResult<RecordingStarted> {
         Self::unavailable()
     }
 
@@ -185,7 +202,7 @@ impl RecordingControl for UnavailableRecording {
         }
     }
 
-    fn stop_for_stream(&self, _stream_id: &str, _reason: StopReason) -> Option<RecordingResult> {
+    fn stop_for_tile(&self, _tile: u32, _reason: StopReason) -> Option<RecordingResult> {
         None
     }
 
@@ -254,7 +271,7 @@ impl DesktopRecording {
 }
 
 impl RecordingControl for DesktopRecording {
-    fn start(&self, stream_id: &str, dir: &Path) -> IpcResult<RecordingStarted> {
+    fn start(&self, stream_id: &str, tile: u32, dir: &Path) -> IpcResult<RecordingStarted> {
         crate::ipc::types::validate_id("streamId", stream_id)?;
         // Engine preconditions: recording is a media consumer, so a real origin and the
         // session key (only source of capability tokens) must both exist.
@@ -273,6 +290,7 @@ impl RecordingControl for DesktopRecording {
         // leave an entry or a temporary file behind.
         let started_at_ms = now_ms();
         let active = Active {
+            tile,
             started_at_ms,
             bytes: Arc::new(AtomicU64::new(0)),
             stop: Arc::new(AtomicBool::new(false)),
@@ -290,10 +308,20 @@ impl RecordingControl for DesktopRecording {
             if active_map.contains_key(stream_id) {
                 return Err(IpcError::invalid("streamId", "already_recording"));
             }
+            if active_map.values().any(|entry| entry.tile == tile) {
+                // One tile owns at most one recording; a stale tile binding is refused
+                // instead of silently replacing an existing consumer.
+                return Err(IpcError::invalid("tile", "already_recording"));
+            }
             if active_map.len() >= MAX_CONCURRENT_RECORDINGS as usize {
                 return Err(IpcError::invalid("recording", "budget_exhausted"));
             }
             let root = StorageRoot::open(dir).map_err(|error| storage_ipc("recording", &error))?;
+            // C09B-R03: recover a previous process's stale `.part` before opening a new
+            // writer. The same recovery also runs at startup; this second call covers a
+            // directory picked later in the session. Best effort: a recoverable-file
+            // failure must not block a fresh recording.
+            let _ = camdeck_storage::recover_interrupted(&root, RECOVERY_STALE_AFTER_MS, now_ms());
             let writer = RecordingWriter::start(
                 root,
                 self.policy,
@@ -355,6 +383,7 @@ impl RecordingControl for DesktopRecording {
         match start_rx.recv_timeout(START_TIMEOUT) {
             Ok(Ok(())) => Ok(RecordingStarted {
                 stream_id: stream_id.to_string(),
+                tile,
                 started_at_ms,
                 max_concurrent: MAX_CONCURRENT_RECORDINGS,
             }),
@@ -403,6 +432,7 @@ impl RecordingControl for DesktopRecording {
             .iter()
             .map(|(stream_id, entry)| RecordingActive {
                 stream_id: stream_id.clone(),
+                tile: entry.tile,
                 started_at_ms: entry.started_at_ms,
                 bytes: entry.bytes.load(Ordering::Relaxed),
             })
@@ -419,13 +449,14 @@ impl RecordingControl for DesktopRecording {
         }
     }
 
-    fn stop_for_stream(&self, stream_id: &str, reason: StopReason) -> Option<RecordingResult> {
+    fn stop_for_tile(&self, tile: u32, reason: StopReason) -> Option<RecordingResult> {
         let active = self
             .shared
             .active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(stream_id)
+            .values()
+            .find(|entry| entry.tile == tile)
             .cloned()?;
         Self::request_stop(&active, reason);
         match Self::wait_outcome(&active, STOP_TIMEOUT) {
@@ -435,16 +466,17 @@ impl RecordingControl for DesktopRecording {
     }
 
     fn stop_all(&self, reason: StopReason) {
-        let streams: Vec<String> = self
+        let entries: Vec<Active> = self
             .shared
             .active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .keys()
+            .values()
             .cloned()
             .collect();
-        for stream_id in streams {
-            let _ = self.stop_for_stream(&stream_id, reason);
+        for entry in entries {
+            Self::request_stop(&entry, reason);
+            let _ = Self::wait_outcome(&entry, STOP_TIMEOUT);
         }
     }
 
@@ -460,6 +492,19 @@ impl FreeSpaceProbe for SharedProbe {
     fn free_bytes(&self, path: &Path) -> Option<u64> {
         self.0.free_bytes(path)
     }
+}
+
+/// Recovers `.part` recordings a previous process left behind (C09B-R03).
+///
+/// Called at startup for the trusted recording directory and again before each recording
+/// starts. Only temporaries older than `stale_after_ms` are touched, so a live writer is
+/// never stolen; each recovered file becomes `...-incomplete.mp4` with an `interrupted`
+/// sidecar.
+pub fn recover_recording_dir(dir: &Path, stale_after_ms: u64) -> IpcResult<u32> {
+    let root = StorageRoot::open(dir).map_err(|error| storage_ipc("recording", &error))?;
+    let recovered = camdeck_storage::recover_interrupted(&root, stale_after_ms, now_ms())
+        .map_err(|error| storage_ipc("recording", &error))?;
+    Ok(recovered.len() as u32)
 }
 
 /// Maps a storage failure onto a stable, localizable IPC code (never a path).
@@ -608,6 +653,10 @@ fn run_worker(mut job: WorkerJob) {
             return;
         }
     };
+    // C09B-R01: bound only raw socket reads. Parser state stays inside the stream, so an
+    // idle timeout is a retryable event and a split chunk terminator cannot abort a
+    // healthy recording.
+    stream.set_read_timeout(Some(STREAM_READ_TIMEOUT));
     if job.start_tx.send(Ok(())).is_err() {
         // The command path disappeared (app shutting down); finalize as shutdown.
         WorkerJob::finalize(&mut job, StopReason::Shutdown);
@@ -623,10 +672,8 @@ fn run_worker(mut job: WorkerJob) {
         if now_ms() >= deadline_ms {
             break StopReason::DurationLimit;
         }
-        match runtime.block_on(async {
-            tokio::time::timeout(STREAM_READ_TIMEOUT, stream.read_chunk()).await
-        }) {
-            Ok(Ok(Some(chunk))) => {
+        match runtime.block_on(stream.read_chunk()) {
+            Ok(Some(chunk)) => {
                 let writer = match job.writer.as_mut() {
                     Some(writer) => writer,
                     None => break StopReason::WriteError,
@@ -638,17 +685,17 @@ fn run_worker(mut job: WorkerJob) {
                     .bytes
                     .store(writer.bytes_written(), Ordering::Relaxed);
             }
-            Ok(Ok(None)) => {
+            Ok(None) => {
                 // The engine closed the stream. Unless the owner asked for a stop, this is
                 // an engine crash/restart and the file is finalized incomplete.
                 break reason_for_requested(&job.active, StopReason::EngineCrash);
             }
-            Ok(Err(_)) => {
-                break reason_for_requested(&job.active, StopReason::EngineCrash);
+            Err(camdeck_engine::StreamError::Timeout) => {
+                // Idle stream: no framing byte was lost; loop to re-check stop/limits.
+                continue;
             }
             Err(_) => {
-                // Read timeout: the stream is idle but alive; loop to re-check stop/limits.
-                continue;
+                break reason_for_requested(&job.active, StopReason::EngineCrash);
             }
         }
     };
@@ -672,6 +719,7 @@ impl WorkerJob {
             Ok(finalized) => {
                 let result = RecordingResult {
                     stream_id: stream_id.clone(),
+                    tile: active.tile,
                     path: finalized.file.path.to_string_lossy().into_owned(),
                     bytes: finalized.metadata.bytes,
                     duration_ms: finalized.metadata.duration_ms,
@@ -783,13 +831,15 @@ mod tests {
         out
     }
 
-    /// Streaming fixture server. Mode selects a crash after N bytes or a
-    /// hold-until-the-client-disconnects body. Each accepted connection runs on its own
-    /// thread so two concurrent recordings (the budget test) are served at once.
+    /// Streaming fixture server. Mode selects a crash after N bytes, a hold-until-the-
+    /// client-disconnects body, or a chunk terminator split across two writes. Each
+    /// accepted connection runs on its own thread so two concurrent recordings (the budget
+    /// test) are served at once.
     #[derive(Clone, Copy)]
     enum ServerMode {
         CrashAfter(usize),
         Hold,
+        SplitChunkTerminator,
     }
 
     struct StreamServer {
@@ -905,10 +955,20 @@ mod tests {
                 }
             }
             let frame = format!("{:x}\r\n", chunk.len());
-            if socket.write_all(frame.as_bytes()).is_err()
-                || socket.write_all(chunk).is_err()
-                || socket.write_all(b"\r\n").is_err()
-            {
+            if socket.write_all(frame.as_bytes()).is_err() || socket.write_all(chunk).is_err() {
+                return;
+            }
+            // C09B-R01 regression fixture: deliver a legal chunk terminator as `\r` and
+            // `\n` in two writes so the parser must resume across reads.
+            if matches!(mode, ServerMode::SplitChunkTerminator) {
+                if socket.write_all(b"\r").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                if socket.write_all(b"\n").is_err() {
+                    return;
+                }
+            } else if socket.write_all(b"\r\n").is_err() {
                 return;
             }
             sent += chunk.len();
@@ -966,9 +1026,10 @@ mod tests {
         let (_dir, path) = temp_dir();
         let recording = DesktopRecording::new(engine(&server, key));
         let started = recording
-            .start("demo-cam-01", &path)
+            .start("demo-cam-01", 0, &path)
             .expect("recording starts");
         assert_eq!(started.max_concurrent, MAX_CONCURRENT_RECORDINGS);
+        assert_eq!(started.tile, 0);
         assert_eq!(recording.status().active.len(), 1);
         assert!(
             wait_until(
@@ -1007,9 +1068,9 @@ mod tests {
         let server = StreamServer::start(Arc::clone(&key), vec!["cam-a"], ServerMode::Hold);
         let (_dir, path) = temp_dir();
         let recording = DesktopRecording::new(engine(&server, key));
-        recording.start("cam-a", &path).expect("first start");
+        recording.start("cam-a", 0, &path).expect("first start");
         let error = recording
-            .start("cam-a", &path)
+            .start("cam-a", 0, &path)
             .expect_err("duplicate refused");
         assert_eq!(error, IpcError::invalid("streamId", "already_recording"));
         assert_eq!(recording.status().active.len(), 1);
@@ -1027,16 +1088,16 @@ mod tests {
         );
         let (_dir, path) = temp_dir();
         let recording = DesktopRecording::new(engine(&server, Arc::clone(&key)));
-        recording.start("cam-a", &path).expect("first");
-        recording.start("cam-b", &path).expect("second");
+        recording.start("cam-a", 0, &path).expect("first");
+        recording.start("cam-b", 1, &path).expect("second");
         assert_eq!(recording.status().active.len(), 2);
         let error = recording
-            .start("cam-c", &path)
+            .start("cam-c", 2, &path)
             .expect_err("third is over budget");
         assert_eq!(error, IpcError::invalid("recording", "budget_exhausted"));
         // Tile close releases one slot...
         let closed = recording
-            .stop_for_stream("cam-a", StopReason::TileClosed)
+            .stop_for_tile(0, StopReason::TileClosed)
             .expect("tile-close result");
         assert_eq!(closed.reason, RecordingStopReason::TileClosed);
         assert_eq!(recording.status().active.len(), 1);
@@ -1049,10 +1110,99 @@ mod tests {
         ));
         // A released slot is reusable.
         recording
-            .start("cam-c", &path)
+            .start("cam-c", 2, &path)
             .expect("released slot reusable");
         recording.stop("cam-c").expect("stop");
         assert_eq!(recording.status().active.len(), 0);
+    }
+
+    #[test]
+    fn stop_for_tile_finalizes_without_a_player_session_and_a_tile_owns_one_recording() {
+        let key = Arc::new(SessionKey::generate().expect("key"));
+        let server = StreamServer::start(
+            Arc::clone(&key),
+            vec!["cam-a", "cam-b"],
+            ServerMode::Hold,
+        );
+        let (_dir, path) = temp_dir();
+        let recording = DesktopRecording::new(engine(&server, key));
+        let started = recording.start("cam-a", 7, &path).expect("start on tile 7");
+        assert_eq!(started.tile, 7);
+        // Another stream cannot claim the same tile while it is recording.
+        assert_eq!(
+            recording.start("cam-b", 7, &path).map(|_| ()),
+            Err(IpcError::invalid("tile", "already_recording"))
+        );
+        // An idle tile is a no-op; the owning tile finalizes by tile id alone (C09B-R04).
+        assert!(recording
+            .stop_for_tile(6, StopReason::TileClosed)
+            .is_none());
+        let result = recording
+            .stop_for_tile(7, StopReason::TileClosed)
+            .expect("tile result");
+        assert_eq!(result.tile, 7);
+        assert_eq!(result.reason, RecordingStopReason::TileClosed);
+        assert_eq!(recording.status().active.len(), 0);
+    }
+
+    #[test]
+    fn split_chunk_terminators_do_not_kill_a_healthy_recording() {
+        let key = Arc::new(SessionKey::generate().expect("key"));
+        let server = StreamServer::start(
+            Arc::clone(&key),
+            vec!["cam-split"],
+            ServerMode::SplitChunkTerminator,
+        );
+        let (_dir, path) = temp_dir();
+        let recording = DesktopRecording::new(engine(&server, key));
+        recording.start("cam-split", 0, &path).expect("recording starts");
+        std::thread::sleep(Duration::from_millis(400));
+        let result = recording.stop("cam-split").expect("clean stop");
+        assert!(
+            result.complete,
+            "a split CRLF terminator is legal framing, not an engine crash: {result:?}"
+        );
+        assert_eq!(result.reason, RecordingStopReason::CleanStop);
+        assert_eq!(recording.status().active.len(), 0);
+    }
+
+    #[test]
+    fn recovery_turns_a_stale_part_into_an_incomplete_recording() {
+        let (_dir, path) = temp_dir();
+        let temp_name = ".recording-cam_a-20260101T000000Z.a1b2c3d4.part";
+        let temp = path.join(temp_name);
+        std::fs::write(&temp, fmp4_bytes(4)).expect("write part");
+        std::fs::write(
+            path.join(format!("{temp_name}.json")),
+            br#"{"schemaVersion":1,"streamId":"cam_a","device":null,"startedAtMs":1700000000000}"#,
+        )
+        .expect("write progress");
+        let recovered = recover_recording_dir(&path, 0).expect("recover");
+        assert_eq!(recovered, 1);
+        let final_path = path.join("recording-cam_a-20260101T000000Z-incomplete.mp4");
+        assert!(final_path.is_file(), "recovered file missing");
+        assert!(!temp.exists(), "stale .part must be gone");
+        let metadata =
+            camdeck_storage::MediaMetadata::read(&camdeck_storage::sidecar_path(&final_path))
+                .expect("recovered sidecar");
+        assert!(!metadata.complete);
+        assert_eq!(metadata.reason, Some(StopReason::Interrupted));
+        assert_eq!(metadata.stream_id, "cam_a");
+        // A second run is a no-op (idempotent startup recovery).
+        assert_eq!(recover_recording_dir(&path, 0).expect("recover again"), 0);
+    }
+
+    #[test]
+    fn recovery_ignores_files_younger_than_the_stale_window() {
+        let (_dir, path) = temp_dir();
+        let temp_name = ".recording-cam_a-20260101T000000Z.a1b2c3d4.part";
+        std::fs::write(path.join(temp_name), fmp4_bytes(1)).expect("write part");
+        assert_eq!(
+            recover_recording_dir(&path, 60 * 60 * 1000).expect("recover"),
+            0,
+            "a live/young writer must never be stolen"
+        );
+        assert!(path.join(temp_name).is_file());
     }
 
     #[test]
@@ -1065,7 +1215,7 @@ mod tests {
         );
         let (_dir, path) = temp_dir();
         let recording = DesktopRecording::new(engine(&server, key));
-        recording.start("cam-crash", &path).expect("start");
+        recording.start("cam-crash", 0, &path).expect("start");
         assert!(
             wait_until(
                 || recording.status().active.is_empty(),
@@ -1101,7 +1251,7 @@ mod tests {
             StoragePolicy::default(),
             Arc::new(FixedProbe { free: Some(0) }),
         );
-        let error = recording.start("cam-a", &path).expect_err("disk reserve");
+        let error = recording.start("cam-a", 0, &path).expect_err("disk reserve");
         assert_eq!(error, IpcError::invalid("recording", "disk_space_low"));
         assert_eq!(recording.status().active.len(), 0);
         let entries: Vec<_> = std::fs::read_dir(&path).expect("dir").collect();
@@ -1119,7 +1269,7 @@ mod tests {
         let (_dir, path) = temp_dir();
         let recording = DesktopRecording::new(engine(&server, key));
         let error = recording
-            .start("cam-unknown", &path)
+            .start("cam-unknown", 0, &path)
             .expect_err("engine refuses the stream");
         assert_eq!(error, IpcError::invalid("streamId", "stream_unavailable"));
         assert_eq!(recording.status().active.len(), 0);
@@ -1132,15 +1282,15 @@ mod tests {
         let server = StreamServer::start(Arc::clone(&key), vec!["cam-a"], ServerMode::Hold);
         let (_dir, path) = temp_dir();
         let recording = DesktopRecording::new(engine(&server, key));
-        recording.start("cam-a", &path).expect("start");
+        recording.start("cam-a", 0, &path).expect("start");
         let result = recording
-            .stop_for_stream("cam-a", StopReason::TileClosed)
+            .stop_for_tile(0, StopReason::TileClosed)
             .expect("tile close");
         assert_eq!(result.reason, RecordingStopReason::TileClosed);
         assert!(result.complete);
-        recording.start("cam-a", &path).expect("restart");
+        recording.start("cam-a", 0, &path).expect("restart");
         let result = recording
-            .stop_for_stream("cam-a", StopReason::AppExit)
+            .stop_for_tile(0, StopReason::AppExit)
             .expect("app exit");
         assert_eq!(result.reason, RecordingStopReason::AppExit);
         assert_eq!(recording.status().active.len(), 0);
@@ -1152,7 +1302,7 @@ mod tests {
         let server = StreamServer::start(Arc::clone(&key), vec!["cam-a"], ServerMode::Hold);
         let (_dir, path) = temp_dir();
         let recording = DesktopRecording::new(engine(&server, key));
-        recording.start("cam-a", &path).expect("start");
+        recording.start("cam-a", 0, &path).expect("start");
         let value = serde_json::to_value(recording.status()).expect("serialize");
         let active = value["active"].as_array().expect("active");
         assert_eq!(active.len(), 1);
@@ -1200,7 +1350,7 @@ mod tests {
         let (dir, path) = temp_dir();
         let missing = path.join("missing-directory");
         let recording = DesktopRecording::new(engine(&server, key));
-        let error = recording.start("cam-a", &missing).expect_err("missing dir");
+        let error = recording.start("cam-a", 0, &missing).expect_err("missing dir");
         assert_eq!(error, IpcError::invalid("recording", "not_directory"));
         assert_eq!(recording.status().active.len(), 0);
         drop(dir);

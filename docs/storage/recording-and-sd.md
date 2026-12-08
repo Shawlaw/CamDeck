@@ -19,20 +19,34 @@ the app that writes media files.
 | Sidecar | `<file>.json` | Closed schema: kind/stream/timestamps/size/SHA-256/dimensions/complete/reason. No token, account, cookie or absolute path. |
 
 Writes are atomic (hidden `.part`, fsync, rename). A recording that is interrupted by a
-process crash leaves a `.part` plus a progress sidecar; the next start of the app can
-recover it as `...-incomplete.mp4` with `reason: "interrupted"`.
+process crash leaves a `.part` plus a progress sidecar; the next app start recovers it as
+`...-incomplete.mp4` with `reason: "interrupted"` (C09B-R03). Recovery runs at startup for
+the trusted recording directory and again before every `recording_start`; only temporaries
+older than `RECOVERY_STALE_AFTER_MS` (5 minutes) are touched, so a live writer is never
+stolen.
+
+A directory restored from settings is re-trusted only while it is still exactly the
+canonical directory the native picker returned. If it was replaced between sessions by a
+junction/symlink to another tree, the persisted value is refused (`not_picked`; a fresh
+pick is required) instead of re-canonicalizing the new target (C09B-R02).
 
 ## Recording capture
 
-* Control API: `recording_start { streamId }`, `recording_stop { streamId }`,
-  `recording_status {}` — all on the same loopback control API and typed envelope.
+* Control API: `recording_start { streamId, tile }`, `recording_stop { streamId }`,
+  `recording_status {}` — all on the same loopback control API and typed envelope. The
+  grid tile that owns the recording is part of the start request (C09B-R04).
 * One recording = one engine consumer of `GET /api/stream.mp4?src=<streamId>` (capability
   `read`, header only, never a URL). Chunks are copied through an additive streaming
   reader (`crates/engine/src/stream.rs`, 64 KiB per read, chunked/Content-Length/
   close-delimited) into `camdeck_storage::RecordingWriter`.
+* The streaming reader's 400 ms idle timeout applies only to raw socket reads: partial
+  chunk-size lines/trailers and chunk-terminator progress stay in the parser, so a legal
+  CRLF split across TCP reads (or an idle gap) is resumed, never treated as `engine_crash`
+  (C09B-R01). Only a real EOF/read error finalizes an incomplete file.
 * **Budget: at most 2 concurrent recordings** (`recording_status.maxConcurrent`). A
   duplicate start for the same stream is refused (`already_recording`) instead of opening
-  a second reader for a tile that is already recording; a third stream is refused
+  a second reader for a tile that is already recording; a second stream claiming an
+  occupied tile is refused (`tile already_recording`); a third stream is refused
   (`budget_exhausted`). Two recordings are at most two extra consumers on at most two
   streams — far below the engine's 16-consumer-per-stream cap (C10c) and they consume no
   WebView2 connection (the socket belongs to the Rust process, not the page origin).
@@ -40,6 +54,10 @@ recover it as `...-incomplete.mp4` with `reason: "interrupted"`.
   API `stream_close` / tile teardown), `app_exit` (window close / app exit), `shutdown`
   (account switch, logout, engine stop), `engine_crash` (socket EOF/read error), plus the
   storage limits `duration_limit`, `size_limit`, `disk_full`, `write_error`.
+* Finalization is tile-addressed: `stream_close { tile }` stops the recording owned by
+  that tile even when the tile has no player session or an already-terminal one, so a
+  closed/removed tile cannot retain a budget slot or engine consumer (C09B-R04). The
+  renderer also releases the tile on unmount, including tiles with playback disabled.
 * A recording is a single engine connection. A capability token has a ≤300 s TTL and is
   minted for the connection; an engine restart therefore finalizes the file as
   `engine_crash` (incomplete) instead of silently reconnecting.
@@ -65,9 +83,10 @@ The shipped minimal engine keeps three capability-gated Xiaomi routes (verified 
 | `POST /api/xiaomi/playback?src=<streamId>&action=live` | Returns to live. |
 
 Control API: `sd_timeline { streamId }`, `sd_seek { streamId, timestampMs, speed }`
-(speed must be `1`, `4` or `16`), `sd_live { streamId }`. The renderer never supplies a
-URL, device id, time range or file path; the core resolves the registered stream and mints
-one `read` capability per request.
+(speed must be `1`, `4` or `16`; `timestampMs` must be a whole second, not earlier than
+2010-01-01 and not more than 5 minutes in the future — C09B-R05), `sd_live { streamId }`.
+The renderer never supplies a URL, device id, time range or file path; the core resolves
+the registered stream and mints one `read` capability per request.
 
 Limits (honest):
 

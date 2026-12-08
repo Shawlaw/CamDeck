@@ -350,7 +350,7 @@ export function createMockBackend(options = {}) {
     stream_close: ["tile"],
     stream_reconnect: ["tile"],
     snapshot_take: ["streamId"],
-    recording_start: ["streamId"],
+    recording_start: ["streamId", "tile"],
     recording_stop: ["streamId"],
     sd_timeline: ["streamId"],
     sd_seek: ["streamId", "timestampMs", "speed"],
@@ -557,9 +557,27 @@ export function createMockBackend(options = {}) {
           },
         };
       }
-      case "stream_close":
+      case "stream_close": {
         if (!Number.isInteger(payload?.tile)) return invalid("tile", "expected_integer");
+        // Mirror the core: tile close finalizes the tile's recording even without a player
+        // session (C09B-R04), releasing the budget slot.
+        const entry = [...state.recordings.entries()].find(([, value]) => value.tile === payload.tile);
+        if (entry) {
+          const [streamId, active] = entry;
+          state.recordings.delete(streamId);
+          state.lastRecording = {
+            streamId,
+            tile: payload.tile,
+            path: `C:\\CamDeckDemo\\recordings\\mock-${streamId}.mp4`,
+            bytes: 262144,
+            durationMs: 5000,
+            complete: true,
+            reason: "tile_closed",
+          };
+          void active;
+        }
         return { ok: true, data: { tile: payload.tile, accepted: true } };
+      }
       case "stream_reconnect":
         if (!Number.isInteger(payload?.tile)) return invalid("tile", "expected_integer");
         return {
@@ -587,17 +605,32 @@ export function createMockBackend(options = {}) {
       case "recording_start": {
         const failure = validateId("streamId", payload?.streamId);
         if (failure) return failure;
+        if (!Number.isInteger(payload?.tile) || payload.tile < 0 || payload.tile > 15) {
+          return invalid("tile", "out_of_range");
+        }
         const dir =
           state.settings.recordingDir ??
           [...state.pickedDirs].find((entry) => entry.toLowerCase().includes("recording")) ??
           // The synthetic preview has no native picker; use a clearly synthetic default.
           "C:\\CamDeckDemo\\recordings";
         if (state.recordings.has(payload.streamId)) return invalid("streamId", "already_recording");
+        if ([...state.recordings.values()].some((entry) => entry.tile === payload.tile)) {
+          return invalid("tile", "already_recording");
+        }
         if (state.recordings.size >= 2) return invalid("recording", "budget_exhausted");
-        state.recordings.set(payload.streamId, { startedAtMs: 1_765_000_000_000, bytes: 0 });
+        state.recordings.set(payload.streamId, {
+          tile: payload.tile,
+          startedAtMs: 1_765_000_000_000,
+          bytes: 0,
+        });
         return {
           ok: true,
-          data: { streamId: payload.streamId, startedAtMs: 1_765_000_000_000, maxConcurrent: 2 },
+          data: {
+            streamId: payload.streamId,
+            tile: payload.tile,
+            startedAtMs: 1_765_000_000_000,
+            maxConcurrent: 2,
+          },
         };
       }
       case "recording_stop": {
@@ -612,6 +645,7 @@ export function createMockBackend(options = {}) {
           "C:\\\\Fixture\\\\recordings";
         state.lastRecording = {
           streamId: payload.streamId,
+          tile: active.tile,
           path: `${dir}\\\\mock-${payload.streamId}.mp4`,
           bytes: 262144,
           durationMs: 5000,
@@ -623,6 +657,7 @@ export function createMockBackend(options = {}) {
       case "recording_status": {
         const active = [...state.recordings.entries()].map(([streamId, entry]) => ({
           streamId,
+          tile: entry.tile,
           startedAtMs: entry.startedAtMs,
           bytes: entry.bytes,
         }));

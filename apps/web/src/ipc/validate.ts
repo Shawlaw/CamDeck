@@ -409,20 +409,28 @@ export const recordingStopReason = oneOf([
   "shutdown",
 ] as const);
 
+export const tileIndex: Schema<number> = (value, path) => {
+  const parsed = nonNegativeInteger(value, path);
+  return parsed < 16 ? parsed : fail(path, "out of range");
+};
+
 export const recordingStartedSchema: Schema<RecordingStarted> = object({
   streamId: opaqueId,
+  tile: tileIndex,
   startedAtMs: nonNegativeInteger,
   maxConcurrent: nonNegativeInteger,
 });
 
 export const recordingActiveSchema: Schema<RecordingActive> = object({
   streamId: opaqueId,
+  tile: tileIndex,
   startedAtMs: nonNegativeInteger,
   bytes: nonNegativeInteger,
 });
 
 export const recordingResultSchema: Schema<RecordingResult> = object({
   streamId: opaqueId,
+  tile: tileIndex,
   path: string,
   bytes: nonNegativeInteger,
   durationMs: nonNegativeInteger,
@@ -782,7 +790,7 @@ export const commandArgSchemas: Record<CommandName, Schema<unknown>> = {
   stream_close: object({ tile: nonNegativeInteger }),
   stream_reconnect: object({ tile: nonNegativeInteger }),
   snapshot_take: object({ streamId: opaqueId }),
-  recording_start: object({ streamId: opaqueId }),
+  recording_start: object({ streamId: opaqueId, tile: tileIndex }),
   recording_stop: object({ streamId: opaqueId }),
   recording_status: emptyArgs,
   sd_timeline: object({ streamId: opaqueId }),

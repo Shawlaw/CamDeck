@@ -441,10 +441,6 @@ pub trait PlayerLifecycle: Send + Sync {
     ) -> IpcResult<StreamOpened>;
     /// Closes a tile session (idempotent).
     fn stream_close(&self, tile: u32) -> IpcResult<StreamClosed>;
-    /// Engine stream id currently bound to a tile (`None` when the tile has no session).
-    ///
-    /// Used by the C09b tile-close path to finalize a recording owned by that tile.
-    fn stream_id_for_tile(&self, tile: u32) -> Option<String>;
     /// Bounded reconnect plan for a tile.
     fn stream_reconnect(&self, tile: u32) -> IpcResult<StreamReconnect>;
     /// Fetches one JPEG with a snapshot capability and writes it inside `dir`.
@@ -716,15 +712,6 @@ impl PlayerLifecycle for DesktopPlayer {
             tile,
             accepted: true,
         })
-    }
-
-    fn stream_id_for_tile(&self, tile: u32) -> Option<String> {
-        let handle = self.handle_at(tile)?;
-        self.registry
-            .lock()
-            .expect("registry lock")
-            .stream_id(handle)
-            .map(str::to_string)
     }
 
     fn stream_reconnect(&self, tile: u32) -> IpcResult<StreamReconnect> {
@@ -1044,10 +1031,6 @@ impl PlayerLifecycle for UnintegratedPlayer {
         Err(not_integrated())
     }
 
-    fn stream_id_for_tile(&self, _tile: u32) -> Option<String> {
-        None
-    }
-
     fn stream_reconnect(&self, _tile: u32) -> IpcResult<StreamReconnect> {
         Err(not_integrated())
     }
@@ -1117,10 +1100,6 @@ impl PlayerLifecycle for MockPlayer {
             tile,
             accepted: true,
         })
-    }
-
-    fn stream_id_for_tile(&self, _tile: u32) -> Option<String> {
-        None
     }
 
     fn stream_reconnect(&self, tile: u32) -> IpcResult<StreamReconnect> {

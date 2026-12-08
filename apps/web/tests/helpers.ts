@@ -66,9 +66,10 @@ export interface FakeIpc {
     settings: Settings;
     engine: typeof fixtureEngine;
     pickedDirs: Set<string>;
-    recordings: Map<string, { startedAtMs: number; bytes: number }>;
+    recordings: Map<string, { tile: number; startedAtMs: number; bytes: number }>;
     lastRecording: {
       streamId: string;
+      tile: number;
       path: string;
       bytes: number;
       durationMs: number;
@@ -94,7 +95,7 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
     settings: clone(options.settings ?? fixtureSettings),
     engine: clone(options.engine ?? fixtureEngine),
     pickedDirs: new Set<string>(),
-    recordings: new Map<string, { startedAtMs: number; bytes: number }>(),
+    recordings: new Map<string, { tile: number; startedAtMs: number; bytes: number }>(),
     lastRecording: null as FakeIpc["state"]["lastRecording"],
   };
   const calls: RecordedCall[] = [];
@@ -229,8 +230,25 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
         const transport = (args.transport as "mse" | "webrtc" | undefined) ?? "mse";
         return { streamId, tile, transport, accepted: true };
       }
-      case "stream_close":
-        return { tile: Number(args.tile), accepted: true };
+      case "stream_close": {
+        const tile = Number(args.tile);
+        // Mirror the core's tile-addressed finalization (C09B-R04).
+        const entry = [...state.recordings.entries()].find(([, value]) => value.tile === tile);
+        if (entry) {
+          const [streamId] = entry;
+          state.recordings.delete(streamId);
+          state.lastRecording = {
+            streamId,
+            tile,
+            path: `C:\\Fixture\\recordings\\fixture-${streamId}.mp4`,
+            bytes: 1024,
+            durationMs: 500,
+            complete: true,
+            reason: "tile_closed",
+          };
+        }
+        return { tile, accepted: true };
+      }
       case "stream_reconnect":
         return {
           tile: Number(args.tile),
@@ -254,6 +272,7 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
       }
       case "recording_start": {
         const streamId = String(args.streamId);
+        const tile = Number(args.tile);
         if (!state.settings.recordingDir) {
           throw IpcFailure.fromUnknown({ code: "not_picked", detail: { kind: "recording" } });
         }
@@ -263,22 +282,30 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
             detail: { field: "streamId", reason: "already_recording" },
           });
         }
+        if ([...state.recordings.values()].some((entry) => entry.tile === tile)) {
+          throw IpcFailure.fromUnknown({
+            code: "invalid_argument",
+            detail: { field: "tile", reason: "already_recording" },
+          });
+        }
         if (state.recordings.size >= 2) {
           throw IpcFailure.fromUnknown({
             code: "invalid_argument",
             detail: { field: "recording", reason: "budget_exhausted" },
           });
         }
-        state.recordings.set(streamId, { startedAtMs: 1_765_000_000_000, bytes: 0 });
+        state.recordings.set(streamId, { tile, startedAtMs: 1_765_000_000_000, bytes: 0 });
         return {
           streamId,
+          tile,
           startedAtMs: 1_765_000_000_000,
           maxConcurrent: 2,
         };
       }
       case "recording_stop": {
         const streamId = String(args.streamId);
-        if (!state.recordings.has(streamId)) {
+        const active = state.recordings.get(streamId);
+        if (!active) {
           throw IpcFailure.fromUnknown({
             code: "invalid_argument",
             detail: { field: "streamId", reason: "not_recording" },
@@ -288,6 +315,7 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
         const dir = state.settings.recordingDir ?? "C:\\Fixture\\recordings";
         state.lastRecording = {
           streamId,
+          tile: active.tile,
           path: `${dir}\\fixture-${streamId}.mp4`,
           bytes: 262144,
           durationMs: 5000,
@@ -299,6 +327,7 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
       case "recording_status": {
         const active = [...state.recordings.entries()].map(([streamId, entry]) => ({
           streamId,
+          tile: entry.tile,
           startedAtMs: entry.startedAtMs,
           bytes: entry.bytes,
         }));

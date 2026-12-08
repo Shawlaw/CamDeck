@@ -175,16 +175,19 @@ fn build_fixture() -> Value {
             },
             "recordingStarted": RecordingStarted {
                 stream_id: "demo-cam-01".to_string(),
+                tile: 0,
                 started_at_ms: 1_765_000_000_000,
                 max_concurrent: 2,
             },
             "recordingActive": RecordingActive {
                 stream_id: "demo-cam-01".to_string(),
+                tile: 0,
                 started_at_ms: 1_765_000_000_000,
                 bytes: 131_072,
             },
             "recordingResult": RecordingResult {
                 stream_id: "demo-cam-01".to_string(),
+                tile: 0,
                 path: "C:\\\\CamDeckDemo\\\\recordings\\\\camdeck-demo-cam-01.mp4".to_string(),
                 bytes: 262_144,
                 duration_ms: 5_000,
@@ -195,11 +198,13 @@ fn build_fixture() -> Value {
                 max_concurrent: 2,
                 active: vec![RecordingActive {
                     stream_id: "demo-cam-01".to_string(),
+                    tile: 0,
                     started_at_ms: 1_765_000_000_000,
                     bytes: 131_072,
                 }],
                 last: Some(RecordingResult {
                     stream_id: "demo-cam-01".to_string(),
+                    tile: 0,
                     path: "C:\\\\CamDeckDemo\\\\recordings\\\\camdeck-demo-cam-01.mp4".to_string(),
                     bytes: 262_144,
                     duration_ms: 5_000,

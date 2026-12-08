@@ -167,6 +167,16 @@ fn main() {
                     Err(error) => eprintln!("camdeck-desktop: account restore reported {error:?}"),
                 }
             }
+            // C09B-R03: recover a previous process's interrupted recording before any new
+            // writer can open the directory (only stale `.part` files are touched).
+            match state.recover_recordings() {
+                Ok(0) => {}
+                Ok(count) => eprintln!(
+                    "camdeck-desktop: recovered {count} interrupted recording(s) as incomplete"
+                ),
+                Err(camdeck_desktop::ipc::types::IpcError::NotPicked { .. }) => {}
+                Err(error) => eprintln!("camdeck-desktop: recording recovery reported {error:?}"),
+            }
             let stream_ids = stream_ids_from_env();
             if !stream_ids.is_empty() {
                 if let Err(error) = state.set_registered_streams(stream_ids.clone()) {

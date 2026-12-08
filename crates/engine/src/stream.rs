@@ -59,6 +59,13 @@ pub enum StreamError {
     /// The stream was already finished.
     #[error("media stream is closed")]
     Closed,
+    /// The configured idle timeout elapsed while waiting for more bytes.
+    ///
+    /// No framing bytes are lost: every partial chunk-size line/trailer and the
+    /// chunk-terminator progress live in [`MediaStream`], and this error is only returned
+    /// when a raw socket read timed out. The caller may retry `read_chunk`.
+    #[error("media stream idle timeout")]
+    Timeout,
 }
 
 impl From<std::io::Error> for StreamError {
@@ -98,6 +105,13 @@ pub struct MediaStream {
     position: usize,
     chunk_remaining: u64,
     chunk_state: ChunkState,
+    /// Partial chunk-size or trailer line, persisted across socket reads/timeouts so a
+    /// cancel point can never discard framing bytes (C09B-R01).
+    line: Vec<u8>,
+    /// Bytes of the chunk-data terminator already validated (0 = none, 1 = `\r`).
+    crlf_seen: u8,
+    /// Applied to raw socket reads only; parser state is never lost on expiry.
+    read_timeout: Option<std::time::Duration>,
     content_type: Option<String>,
     status: u16,
     total_bytes: u64,
@@ -134,6 +148,9 @@ impl MediaStream {
             position: 0,
             chunk_remaining: 0,
             chunk_state: ChunkState::Size,
+            line: Vec::with_capacity(32),
+            crlf_seen: 0,
+            read_timeout: None,
             content_type,
             status,
             total_bytes: 0,
@@ -159,6 +176,16 @@ impl MediaStream {
     /// Whether the body was fully consumed.
     pub fn is_finished(&self) -> bool {
         self.finished
+    }
+
+    /// Sets an idle timeout applied **only** to raw socket reads.
+    ///
+    /// `read_chunk` returns [`StreamError::Timeout`] when no byte arrives within the
+    /// window. All parser state (partial size/trailer line, chunk terminator progress,
+    /// chunk remaining) stays inside the stream, so retrying after a timeout resumes
+    /// exactly where it stopped. This is deliberately not a cancellation of the parser.
+    pub fn set_read_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.read_timeout = timeout;
     }
 
     /// Reads the next piece of the decoded body.
@@ -217,7 +244,11 @@ impl MediaStream {
                     return Ok(None);
                 }
                 ChunkState::Size => {
-                    let line = self.read_line().await?;
+                    // `read_line` consumes into `self.line`, so a timeout (or any other
+                    // pause) in the middle of a size line resumes without losing bytes.
+                    let Some(line) = self.read_line().await? else {
+                        return Err(StreamError::Protocol);
+                    };
                     let size_text = line.split(';').next().unwrap_or("").trim();
                     if size_text.is_empty()
                         || size_text.len() > 16
@@ -251,16 +282,33 @@ impl MediaStream {
                     return Ok(Some(data));
                 }
                 ChunkState::DataCrlf => {
-                    let crlf = self.read_buffered(2).await?;
-                    if crlf.as_slice() != b"\r\n" {
-                        return Err(StreamError::Protocol);
+                    // Read exactly `\r\n`, resuming across socket reads and timeouts. The
+                    // previous implementation compared whatever one `fill()` returned,
+                    // so a legal `\r` / `\n` TCP split aborted a healthy stream.
+                    while self.crlf_seen < 2 {
+                        if self.position >= self.buffer.len() {
+                            if !self.fill().await? {
+                                return Err(StreamError::Protocol);
+                            }
+                            continue;
+                        }
+                        let byte = self.buffer[self.position];
+                        self.position += 1;
+                        let expected = if self.crlf_seen == 0 { b'\r' } else { b'\n' };
+                        if byte != expected {
+                            return Err(StreamError::Protocol);
+                        }
+                        self.crlf_seen += 1;
                     }
+                    self.crlf_seen = 0;
                     self.chunk_state = ChunkState::Size;
                 }
                 ChunkState::Trailers => {
                     // Trailer section ends with an empty line. Values are not needed by
                     // the caller and are discarded rather than trusted.
-                    let line = self.read_line().await?;
+                    let Some(line) = self.read_line().await? else {
+                        return Err(StreamError::Protocol);
+                    };
                     if line.is_empty() {
                         self.chunk_state = ChunkState::Done;
                     }
@@ -284,36 +332,41 @@ impl MediaStream {
         Ok(data)
     }
 
-    /// Reads exactly one CRLF-terminated line (without the terminator).
-    async fn read_line(&mut self) -> Result<String, StreamError> {
-        let mut line = Vec::with_capacity(32);
+    /// Reads one CRLF-terminated line, accumulating into `self.line` across awaits.
+    ///
+    /// Returns `Ok(None)` on EOF before a line was started. On EOF after a partial line,
+    /// the caller's `Some(line)` never arrives and it reports a protocol error; on a
+    /// timeout the partial line stays in `self.line` and the next call resumes it.
+    async fn read_line(&mut self) -> Result<Option<String>, StreamError> {
         loop {
-            if line.len() > MAX_LINE_BYTES {
-                return Err(StreamError::Protocol);
-            }
-            let Some(byte) = self.read_byte().await? else {
-                return Err(StreamError::Protocol);
-            };
-            if byte == b'\n' {
-                if line.last() == Some(&b'\r') {
-                    line.pop();
+            if self.position >= self.buffer.len() {
+                if !self.fill().await? {
+                    return Ok(None);
                 }
-                return String::from_utf8(line).map_err(|_| StreamError::Protocol);
+                continue;
             }
-            line.push(byte);
+            let byte = self.buffer[self.position];
+            self.position += 1;
+            if byte == b'\n' {
+                if self.line.last() == Some(&b'\r') {
+                    self.line.pop();
+                }
+                let line = std::mem::take(&mut self.line);
+                return String::from_utf8(line)
+                    .map(Some)
+                    .map_err(|_| StreamError::Protocol);
+            }
+            if self.line.len() >= MAX_LINE_BYTES {
+                return Err(StreamError::Protocol);
+            }
+            self.line.push(byte);
         }
-    }
-
-    async fn read_byte(&mut self) -> Result<Option<u8>, StreamError> {
-        if !self.fill().await? {
-            return Ok(None);
-        }
-        let byte = self.buffer[self.position];
-        self.position += 1;
-        Ok(Some(byte))
     }
 
     /// Ensures at least one buffered byte is available; `false` means EOF.
+    ///
+    /// The idle timeout wraps only this raw socket read, after every parsed byte has
+    /// already updated the in-struct parser state.
     async fn fill(&mut self) -> Result<bool, StreamError> {
         if self.position < self.buffer.len() {
             return Ok(true);
@@ -321,7 +374,15 @@ impl MediaStream {
         self.buffer.clear();
         self.position = 0;
         let mut scratch = [0u8; STREAM_READ_BUFFER_BYTES];
-        let read = self.socket.read(&mut scratch).await?;
+        let read = match self.read_timeout {
+            Some(duration) => {
+                match tokio::time::timeout(duration, self.socket.read(&mut scratch)).await {
+                    Ok(result) => result?,
+                    Err(_) => return Err(StreamError::Timeout),
+                }
+            }
+            None => self.socket.read(&mut scratch).await?,
+        };
         if read == 0 {
             return Ok(false);
         }
@@ -531,6 +592,46 @@ mod tests {
         (port, handle)
     }
 
+    /// One-shot HTTP server that writes a fixed response in scripted segments, each after
+    /// the given delay. It deterministically splits HTTP framing across TCP reads.
+    fn serve_scripted(
+        segments: Vec<(Duration, Vec<u8>)>,
+    ) -> (u16, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            let mut request = Vec::new();
+            let mut scratch = [0u8; 1024];
+            loop {
+                let read = socket.read(&mut scratch).expect("read request");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&scratch[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            for (delay, bytes) in segments {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                socket.write_all(&bytes).expect("write segment");
+                socket.flush().expect("flush");
+            }
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        (port, handle)
+    }
+
+    fn chunked_head() -> Vec<u8> {
+        b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec()
+    }
+
     fn capability_client(port: u16, token: CapabilityToken) -> HttpClient {
         HttpClient::new_capability(
             LoopbackEndpoint::new(port).expect("endpoint"),
@@ -608,6 +709,83 @@ mod tests {
             "the capability travels in the header only"
         );
         assert!(!request.contains("duration="));
+    }
+
+    #[tokio::test]
+    async fn chunk_terminator_split_across_two_reads_is_resumed() {
+        // Legal HTTP/1.1 body: the CRLF that terminates the 5-byte data chunk arrives as
+        // `\r` and `\n` in two separate TCP reads. C09B-R01: this must not abort.
+        let (port, handle) = serve_scripted(vec![
+            (Duration::ZERO, chunked_head()),
+            (Duration::ZERO, b"5\r\nhello\r".to_vec()),
+            (Duration::from_millis(60), b"\n".to_vec()),
+            (Duration::ZERO, b"0\r\n\r\n".to_vec()),
+        ]);
+        let key = SessionKey::generate().expect("key");
+        let client = capability_client(port, mint_token(&key, "s"));
+        let (_, _, _, body) = collect(&client, "/api/stream.mp4?src=s").await;
+        assert_eq!(body, b"hello");
+        let _ = handle.join();
+    }
+
+    #[tokio::test]
+    async fn timeout_in_the_middle_of_a_chunk_size_line_resumes_without_losing_bytes() {
+        // The first size line is `1f\r\n` for 31 bytes of payload; only `1` arrives before
+        // the idle timeout. The parser must keep that byte and resume rather than treat
+        // the timeout as a protocol/crash.
+        let payload = vec![b'x'; 31];
+        let mut rest = b"f\r\n".to_vec();
+        rest.extend_from_slice(&payload);
+        rest.extend_from_slice(b"\r\n0\r\n\r\n");
+        let (port, handle) = serve_scripted(vec![
+            (Duration::ZERO, chunked_head()),
+            (Duration::ZERO, b"1".to_vec()),
+            (Duration::from_millis(350), rest),
+        ]);
+        let key = SessionKey::generate().expect("key");
+        let client = capability_client(port, mint_token(&key, "s"));
+        let mut stream = client
+            .open_stream("/api/stream.mp4?src=s")
+            .await
+            .expect("open");
+        stream.set_read_timeout(Some(Duration::from_millis(100)));
+        assert_eq!(stream.read_chunk().await, Err(StreamError::Timeout));
+        // The server sends the rest after 350 ms; the parser kept the partial `1` line.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            stream.read_chunk().await.expect("resumed chunk"),
+            Some(payload.clone())
+        );
+        assert_eq!(stream.read_chunk().await.expect("eof"), None);
+        assert_eq!(stream.total_bytes(), payload.len() as u64);
+        let _ = handle.join();
+    }
+
+    #[tokio::test]
+    async fn timeout_between_chunk_terminator_bytes_resumes() {
+        // Data arrives, then `\r` is consumed and the timeout fires before `\n`.
+        let (port, handle) = serve_scripted(vec![
+            (Duration::ZERO, chunked_head()),
+            (Duration::ZERO, b"5\r\nhello\r".to_vec()),
+            (Duration::from_millis(350), b"\n0\r\n\r\n".to_vec()),
+        ]);
+        let key = SessionKey::generate().expect("key");
+        let client = capability_client(port, mint_token(&key, "s"));
+        let mut stream = client
+            .open_stream("/api/stream.mp4?src=s")
+            .await
+            .expect("open");
+        stream.set_read_timeout(Some(Duration::from_millis(100)));
+        assert_eq!(
+            stream.read_chunk().await.expect("data chunk"),
+            Some(b"hello".to_vec())
+        );
+        // `\r` arrived with the data; the terminator is incomplete, so this is a timeout,
+        // not a protocol error.
+        assert_eq!(stream.read_chunk().await, Err(StreamError::Timeout));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(stream.read_chunk().await.expect("resumed eof"), None);
+        let _ = handle.join();
     }
 
     #[tokio::test]

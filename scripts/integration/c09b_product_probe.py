@@ -440,7 +440,8 @@ def run_probe(probe: Path, args: list[str], timeout: float = 60.0) -> dict:
 
 
 def product_probes(probe: Path, key: bytes, engine: H.Engine, outdir: Path, workdir: Path,
-                   ffprobe: str, sd_fixture_port: int, sd_key: bytes) -> dict:
+                   ffprobe: str, sd_fixture_port: int, sd_key: bytes,
+                   sd_requests: list) -> dict:
     recordings = workdir / "recordings"
     snapshots = workdir / "snapshots"
     recordings.mkdir(parents=True, exist_ok=True)
@@ -473,6 +474,7 @@ def product_probes(probe: Path, key: bytes, engine: H.Engine, outdir: Path, work
         {"complete": True, "codec": "h264", "duration>=4s": True, "active_after": 0},
         {"probe": ff, "sidecar": sidecar, "payload": payload},
         result["exit_code"] == 0 and recording.get("complete") is True
+        and recording.get("tile") == 0
         and "h264" in codecs and ff["exit_code"] == 0
         and sidecar is not None and sidecar.get("complete") is True
         and sidecar.get("sha256") == recording.get("sha256", sidecar.get("sha256"))
@@ -526,6 +528,7 @@ def product_probes(probe: Path, key: bytes, engine: H.Engine, outdir: Path, work
             {"reason": reason, "active_after": 0},
             {"final": final, "status": payload.get("status"), "exit": result["exit_code"]},
             result["exit_code"] == 0 and final and final.get("reason") == reason
+            and final.get("tile") == 0
             and (payload.get("status") or {}).get("active") == [],
         )
 
@@ -566,7 +569,48 @@ def product_probes(probe: Path, key: bytes, engine: H.Engine, outdir: Path, work
         and (payload.get("status") or {}).get("active") == [],
     )
 
-    # 6. SD fixture: product client against a capability-verifying synthetic timeline server.
+    # 6. Startup recovery of a process-crash `.part` (C09B-R03).
+    recovery_dir = workdir / "recordings-recovery"
+    recovery_dir.mkdir(parents=True, exist_ok=True)
+    part_name = ".recording-cam_a-20260101T000000Z.a1b2c3d4.part"
+    part = recovery_dir / part_name
+    part.write_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isomiso2\x00\x00\x00\x08moov")
+    (recovery_dir / f"{part_name}.json").write_text(
+        json.dumps({"schemaVersion": 1, "streamId": "cam_a", "device": None,
+                    "startedAtMs": 1_700_000_000_000}),
+        encoding="utf-8",
+    )
+    old = time.time() - 3600
+    os.utime(part, (old, old))
+    result = run_probe(probe, ["recover", "--dir", str(recovery_dir),
+                               "--stale-after-ms", "60000"], timeout=30)
+    payload = result["json"] or {}
+    data = payload.get("data") or {}
+    recovered_file = recovery_dir / "recording-cam_a-20260101T000000Z-incomplete.mp4"
+    recovered_sidecar = None
+    if recovered_file.exists():
+        recovered_sidecar = json.loads(
+            recovered_file.with_suffix(recovered_file.suffix + ".json").read_text(encoding="utf-8")
+        )
+        (outdir / "34_recovered_sidecar.json").write_text(
+            json.dumps(recovered_sidecar, indent=2), encoding="utf-8"
+        )
+    check(
+        "recording.recovery",
+        "a stale process-crash .part is recovered as -incomplete.mp4 with an interrupted sidecar",
+        {"recovered": 1, "complete": False, "reason": "interrupted"},
+        {"payload": payload, "sidecar": recovered_sidecar,
+         "part_gone": not part.exists()},
+        result["exit_code"] == 0
+        and data.get("recovered") == 1
+        and recovered_file.exists()
+        and not part.exists()
+        and recovered_sidecar is not None
+        and recovered_sidecar.get("complete") is False
+        and recovered_sidecar.get("reason") == "interrupted",
+    )
+
+    # 7. SD fixture: product client against a capability-verifying synthetic timeline server.
     # The fixture verifies the *same* token minted by the product with this key.
     sd_key_hex = sd_key.hex()
     for action, extra in (
@@ -586,7 +630,38 @@ def product_probes(probe: Path, key: bytes, engine: H.Engine, outdir: Path, work
             result["exit_code"] == 0 and (result["json"] or {}).get("ok") is True,
         )
 
-    # 7. SD against the real engine: honest typed refusal for a non-Xiaomi stream.
+    # 7b. Absurd/sub-second seek timestamps are rejected locally (C09B-R05) and never reach
+    # the fixture server.
+    before_requests = len(sd_requests)
+    for timestamp, reason in (
+        (18_446_744_073_709_551_000, "out_of_range"),
+        (1_700_000_000_500, "not_whole_second"),
+    ):
+        result = run_probe(probe, ["sd", "--engine-port", str(sd_fixture_port),
+                                   "--key-hex", sd_key_hex, "--stream", "s1",
+                                   "--action", "seek", "--timestamp-ms", str(timestamp),
+                                   "--speed", "1"], timeout=30)
+        payload = result["json"] or {}
+        detail = (payload.get("error") or {}).get("detail") or {}
+        check(
+            f"sd.seek-reject-{reason}",
+            f"SD seek timestamp {timestamp} is rejected locally with {reason}",
+            {"field": "timestampMs", "reason": reason},
+            {"payload": payload},
+            result["exit_code"] == 0
+            and payload.get("ok") is False
+            and detail.get("field") == "timestampMs"
+            and detail.get("reason") == reason,
+        )
+    check(
+        "sd.seek-reject-no-request",
+        "locally rejected seek timestamps never reach the engine",
+        {"new_requests": 0},
+        {"new_requests": len(sd_requests) - before_requests},
+        len(sd_requests) == before_requests,
+    )
+
+    # 8. SD against the real engine: honest typed refusal for a non-Xiaomi stream.
     result = run_probe(probe, ["sd", "--engine-port", str(port), "--key-hex", key_hex,
                                "--stream", "s1", "--action", "timeline"], timeout=30)
     payload = result["json"] or {}
@@ -763,8 +838,9 @@ streams:
         # with the same session key, so a token minted by the product is verified here.
         sd_key = os.urandom(32)
         sd_server, sd_port = start_sd_fixture(sd_key, "s1", sd_fixture["timeline"])
+        sd_requests = sd_server.RequestHandlerClass.requests
         product = product_probes(
-            args.probe, key, engine, outdir, workdir, ffprobe, sd_port, sd_key
+            args.probe, key, engine, outdir, workdir, ffprobe, sd_port, sd_key, sd_requests
         )
         # The fixture key must match the key passed to the product probe: patch the recorded
         # evidence to the key that was actually used, and assert the fixture saw requests.
