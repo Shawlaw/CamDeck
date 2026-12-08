@@ -12,8 +12,127 @@ use camdeck_micloud::{CloudClient, ErrorClass, PtzDirection, Region};
 use std::time::{Duration, Instant};
 use support::{
     DevicePage, Fault, MockCloud, MockConfig, RpcOutcome, SYNTHETIC_SERVICE_TOKEN,
-    SYNTHETIC_SSECURITY, percent_decode_form, send_raw_request,
+    SYNTHETIC_SSECURITY, SYNTHETIC_USER_ID, percent_decode_form, send_raw_request,
 };
+
+/// C16d: the complete device-list wire request matches upstream v0.4.4 field by field.
+///
+/// The real refusal the owner hit (`cloud/rejected`) could be caused by a subtle wire
+/// difference (header name, cookie layout, form order, content type). This test pins the
+/// **whole** request the production transport emits — every header upstream sets, the exact
+/// cookie layout from `micloud.py:331-337`, the form field order from `:313-324` and the
+/// body content type — so a drift is caught here instead of in a live account run.
+///
+/// The byte-exact signature/RC4 values are pinned separately by the golden vectors
+/// (`tests/golden_vectors.rs`); this test covers what those vectors cannot: the transport's
+/// header set as it actually arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_list_wire_request_matches_upstream_field_by_field() {
+    let mock = MockCloud::start(MockConfig::default()).await;
+    let client = support::test_client(&mock, Region::Cn, Duration::from_secs(2));
+
+    client.device_list().await.expect("device list");
+    mock.assert_no_violations();
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1, "one page, one request");
+    let request = &requests[0];
+
+    // 1. Method + target. The mock origin is `/<region>/app`, and the signature covers the
+    //    path *without* that prefix (`micloud.py:311`), so this is the production shape.
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.target, "/cn/app/v2/home/device_list_page");
+    assert!(request.query().is_empty(), "POST carries no query string");
+
+    // 2. Every header upstream sets (`micloud.py:325-337`), compared by name and value.
+    //    `Content-Length`/`Host`/`Connection` are transport-level and not part of the
+    //    protocol contract; `upstream` never sets them either.
+    assert_eq!(
+        request.header("user-agent"),
+        Some(camdeck_micloud::client::USER_AGENT),
+        "the Android Mi Home UA is part of the protocol (`micloud.py:26`)"
+    );
+    assert_eq!(
+        request.header("content-type"),
+        Some("application/x-www-form-urlencoded"),
+        "signed POST body is form-encoded (`micloud.py:327`)"
+    );
+    assert_eq!(
+        request.header("accept-encoding"),
+        Some("identity"),
+        "identity encoding is required so the RC4 ciphertext is not re-encoded (`micloud.py:328`)"
+    );
+    assert_eq!(
+        request.header("x-xiaomi-protocal-flag-cli"),
+        Some("PROTOCAL-HTTP2"),
+        "the upstream header name is misspelled on purpose (`micloud.py:329`)"
+    );
+    assert_eq!(
+        request.header("miot-encrypt-algorithm"),
+        Some("ENCRYPT-RC4"),
+        "`micloud.py:330`"
+    );
+
+    // 3. The full cookie layout, in upstream order: `userId`, `yetAnotherServiceToken`,
+    //    `serviceToken`, then the five locale/clock/app-store fields (`micloud.py:331-336`).
+    let cookie = request.header("cookie").expect("cookie header");
+    assert_eq!(
+        cookie,
+        format!(
+            "userId={SYNTHETIC_USER_ID}; yetAnotherServiceToken={SYNTHETIC_SERVICE_TOKEN}; \
+             serviceToken={SYNTHETIC_SERVICE_TOKEN}; locale=zh_CN; timezone=GMT+08:00; \
+             is_daylight=0; dst_offset=0; channel=MI_APP_STORE"
+        ),
+        "the cookie must be exactly the upstream field set, in order"
+    );
+    assert!(
+        cookie.starts_with(&format!("userId={SYNTHETIC_USER_ID}; ")),
+        "userId is the first cookie field ({cookie})"
+    );
+
+    // 4. Form field order is load-bearing: the signature covers the *encrypted* values in
+    //    this order, and the server compares the decoded set (`micloud.py:313-324`).
+    let form = percent_decode_form(&String::from_utf8_lossy(&request.body));
+    let names: Vec<&str> = form.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(
+        names,
+        ["data", "rc4_hash__", "signature", "ssecurity", "_nonce"],
+        "wire order: data, rc4_hash__, signature, ssecurity, _nonce (`micloud.py:315-321`)"
+    );
+    // No field may be empty, and no extra parameter may sneak in.
+    assert!(
+        form.iter().all(|(_, value)| !value.is_empty()),
+        "every signed parameter carries a value"
+    );
+
+    // 5. The payload the cloud actually receives is the upstream device-list body.
+    let data = form
+        .iter()
+        .find(|(key, _)| key == "data")
+        .map(|(_, value)| value.clone())
+        .expect("data");
+    let decrypted = camdeck_micloud::signing::decode_post_response(
+        &camdeck_micloud::signing::signed_nonce(
+            &form
+                .iter()
+                .find(|(key, _)| key == "ssecurity")
+                .map(|(_, value)| value.clone())
+                .expect("ssecurity"),
+            &form
+                .iter()
+                .find(|(key, _)| key == "_nonce")
+                .map(|(_, value)| value.clone())
+                .expect("_nonce"),
+        )
+        .expect("s_nonce"),
+        data.as_bytes(),
+    )
+    .expect("data decrypts");
+    assert_eq!(
+        decrypted,
+        r#"{"getVirtualModel":false,"getHuamiDevices":0,"get_split_device":false,"support_smart_home":true,"limit":200}"#,
+        "the signed payload is the upstream device-list body, in upstream field order"
+    );
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn device_list_succeeds_and_the_mock_accepts_the_signature() {

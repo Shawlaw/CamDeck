@@ -16,6 +16,7 @@ import StatusBar from "./components/StatusBar.vue";
 import SettingsView from "./views/SettingsView.vue";
 import AboutView from "./views/AboutView.vue";
 import LoginView from "./views/LoginView.vue";
+import HomeStateView from "./views/HomeStateView.vue";
 import { useAppStore } from "./stores/context";
 import { focusTile, resolveShortcut } from "./lib/keyboard";
 import type { BannerState } from "./stores/app";
@@ -222,8 +223,14 @@ const shortcuts = computed(() => [
              of an empty grid; the synthetic mock build never sets `loginRequired`. -->
         <LoginView v-if="store.loginRequired.value" />
         <template v-else-if="store.state.view === 'live'">
-          <GridToolbar />
-          <CameraGrid />
+          <!-- C16d: an empty or failed device list is an explicit, styled state. The grid is
+               only rendered when there is at least one camera; otherwise the page looked
+               broken (empty placeholders + raw chrome) after a real login. -->
+          <HomeStateView v-if="store.liveState.value === 'empty' || store.liveState.value === 'error'" />
+          <template v-else>
+            <GridToolbar />
+            <CameraGrid />
+          </template>
         </template>
         <SettingsView v-else-if="store.state.view === 'settings'" />
         <AboutView v-else />

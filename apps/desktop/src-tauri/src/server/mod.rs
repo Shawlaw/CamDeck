@@ -34,7 +34,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -296,6 +296,20 @@ impl BoundUiServer {
                 while !stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _addr)) => {
+                            // C16d: the accept loop needs a non-blocking listener (it polls a
+                            // shutdown flag), and on Windows an accepted socket **inherits**
+                            // the listener's non-blocking flag. A non-blocking socket makes
+                            // `read` return `WouldBlock` whenever the client has not sent its
+                            // request bytes yet — a routine race for the renderer's
+                            // concurrent first-paint requests, which used to be answered with
+                            // `400 Bad Request`. Restore blocking mode per connection before
+                            // the stream is wrapped; the read/write timeouts still bound it.
+                            let stream = match stream.set_nonblocking(false) {
+                                Ok(()) => stream,
+                                // A connection that cannot be switched back to blocking mode
+                                // is refused rather than served with racy non-blocking I/O.
+                                Err(_) => continue,
+                            };
                             let source = Arc::clone(&source);
                             let control = Arc::clone(&control);
                             let qr = Arc::clone(&qr);
@@ -580,7 +594,9 @@ fn handle_control(
     }
     let mut body = vec![0u8; length];
     if length > 0 {
-        if reader.read_exact(&mut body).is_err() {
+        // C16d: a body that arrives in pieces (or after the header in a second packet) is
+        // not a malformed request; a transient socket condition is retried, not rejected.
+        if read_exact_retrying(reader, &mut body).is_err() {
             return write_control_error(
                 stream,
                 csp,
@@ -679,20 +695,95 @@ fn read_headers(reader: &mut BufReader<TcpStream>) -> Result<Vec<(String, String
     }
 }
 
+/// Pause between two attempts of a transient socket condition (C16d).
+const TRANSIENT_RETRY: Duration = Duration::from_millis(1);
+
+/// Whether an I/O error is "no data yet" rather than a broken exchange.
+///
+/// Both kinds are retried: `WouldBlock` is what a non-blocking socket (or an elapsed
+/// `SO_RCVTIMEO` on Windows, which surfaces as `WouldBlock`) returns, and `Interrupted` is a
+/// delivered signal. Every retry loop is bounded by [`IO_TIMEOUT`], so the read timeout is
+/// preserved; only the *interpretation* changes — never a rejection on the first race.
+fn is_transient_io(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+    )
+}
+
+/// Reads one `\n`-terminated line, retrying transient I/O instead of rejecting it (C16d).
+///
+/// Returns `Ok(None)` on a clean EOF before any byte of the line, `Err(BadRequest)` for a
+/// malformed/oversized/unterminated line and for a transient condition that outlives the
+/// deadline. The accumulated bytes survive a retry, so a partially delivered request line
+/// is never duplicated or dropped.
 fn read_line(reader: &mut BufReader<TcpStream>, limit: usize) -> Result<Option<String>, Rejection> {
-    let mut buffer = String::new();
-    let read = reader
-        .by_ref()
-        .take(limit as u64 + 1)
-        .read_line(&mut buffer)
-        .map_err(|_| Rejection::BadRequest)?;
-    if read == 0 {
-        return Ok(None);
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        match reader.fill_buf() {
+            Ok([]) => {
+                // EOF: a clean close between requests is `None`, a truncated line is 400.
+                return if line.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(Rejection::BadRequest)
+                };
+            }
+            Ok(available) => {
+                let end = available
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map(|index| index + 1)
+                    .unwrap_or(available.len());
+                line.extend_from_slice(&available[..end]);
+                reader.consume(end);
+                if line.len() > limit {
+                    return Err(Rejection::BadRequest);
+                }
+                if line.last() == Some(&b'\n') {
+                    return String::from_utf8(line)
+                        .map(Some)
+                        .map_err(|_| Rejection::BadRequest);
+                }
+            }
+            Err(error) if is_transient_io(&error) => {
+                if Instant::now() >= deadline {
+                    return Err(Rejection::BadRequest);
+                }
+                thread::sleep(TRANSIENT_RETRY);
+            }
+            Err(_) => return Err(Rejection::BadRequest),
+        }
     }
-    if buffer.len() > limit || !buffer.ends_with('\n') {
-        return Err(Rejection::BadRequest);
+}
+
+/// Reads exactly `body.len()` bytes, retrying transient I/O up to the deadline (C16d).
+fn read_exact_retrying(reader: &mut BufReader<TcpStream>, body: &mut [u8]) -> io::Result<()> {
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let mut filled = 0usize;
+    while filled < body.len() {
+        match reader.read(&mut body[filled..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed mid-body",
+                ));
+            }
+            Ok(read) => filled += read,
+            Err(error) if is_transient_io(&error) => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "control body read deadline elapsed",
+                    ));
+                }
+                thread::sleep(TRANSIENT_RETRY);
+            }
+            Err(error) => return Err(error),
+        }
     }
-    Ok(Some(buffer))
+    Ok(())
 }
 
 /// Extracts the session id from a `/api/qr/<id>.png` target (query string ignored).
@@ -1372,5 +1463,205 @@ mod tests {
             Duration::from_millis(300),
         );
         assert!(connect.is_err(), "listener must be closed after shutdown");
+    }
+
+    // ------------------------------------------------------------------ C16d: first paint
+
+    /// Sends one request on an already-connected socket and returns the raw response.
+    ///
+    /// Deliberately split from `connect` so a test can open all sockets first (a burst of
+    /// concurrent accepts, exactly like a browser's first paint) and only then send.
+    fn exchange(mut stream: ClientStream, request: &str) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        stream.write_all(request.as_bytes()).expect("write");
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    fn get_request(port: u16, path: &str) -> String {
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+    }
+
+    /// C16d regression: a fresh server must answer **every** concurrent first-paint request.
+    ///
+    /// The live defect: `accept` returned sockets that inherited the listener's non-blocking
+    /// flag, so a request whose bytes had not arrived yet was read as an error and rejected.
+    /// The CSS request lost the race and the page rendered unstyled. Eight (and more)
+    /// simultaneous connections on a fresh server must all get their exact body.
+    #[test]
+    fn every_concurrent_first_paint_request_is_answered_on_a_fresh_server() {
+        // The four assets the shell requests at once, plus enough extra connections to
+        // exceed any single-thread scheduling luck.
+        let paths = [
+            "/",
+            "/assets/app-abc.css",
+            "/assets/app-abc.js",
+            "/favicon.svg",
+            "/assets/app-abc.css",
+            "/assets/app-abc.js",
+            "/",
+            "/favicon.svg",
+            "/assets/app-abc.css",
+            "/assets/app-abc.js",
+            "/favicon.svg",
+            "/",
+        ];
+        assert!(paths.len() >= 8, "the regression requires at least 8 connections");
+
+        // Fresh server per iteration: the defect only shows before any keep-alive/handshake
+        // warm-up, and a spent server would hide a regression.
+        for round in 0..3 {
+            let (server, _) = start();
+            let port = server.port();
+
+            // Open every socket first: this is what makes the accept burst concurrent.
+            let mut clients = Vec::with_capacity(paths.len());
+            for _ in 0..paths.len() {
+                clients.push(ClientStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect"));
+            }
+
+            let port_copy = port;
+            let workers: Vec<_> = clients
+                .into_iter()
+                .zip(paths.iter())
+                .map(|(client, path)| {
+                    let request = get_request(port_copy, path);
+                    let path = *path;
+                    thread::spawn(move || (path, exchange(client, &request)))
+                })
+                .collect();
+
+            for worker in workers {
+                let (path, response) = worker.join().expect("worker");
+                assert_eq!(
+                    status(&response),
+                    200,
+                    "round {round} {path} must be 200, got: {}",
+                    response.lines().next().unwrap_or("<empty>")
+                );
+                let expected = match path {
+                    "/" => "<div id=\"app\">",
+                    "/assets/app-abc.css" => "body{background:#0b0f14}",
+                    "/assets/app-abc.js" => "console.log('ui')",
+                    "/favicon.svg" => "<svg",
+                    other => panic!("unexpected path {other}"),
+                };
+                assert!(
+                    body(&response).contains(expected),
+                    "round {round} {path} must carry its body, got {response:?}"
+                );
+                assert!(
+                    response.contains("Content-Security-Policy: default-src 'self'"),
+                    "round {round} {path} must carry the frozen CSP"
+                );
+            }
+        }
+    }
+
+    /// C16d: `read_line` retries a transient socket condition instead of rejecting it.
+    ///
+    /// Deterministic mechanism check, independent of how the socket became non-blocking: it
+    /// drives `serve_connection` over a **deliberately non-blocking** accepted socket. The
+    /// client connects first and withholds its request bytes for 150 ms, so the server's
+    /// first `read` finds nothing queued and returns `WouldBlock` — exactly the live race.
+    /// Before the fix that was answered with `400 Bad Request`.
+    #[test]
+    fn serve_connection_retries_a_nonblocking_stream_until_the_request_arrives() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        // Connect first, write later: the accept below therefore returns with no bytes
+        // queued, which is the condition that used to be misread as a malformed request.
+        let mut client = ClientStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+
+        let (accepted, _) = listener.accept().expect("accept");
+        // Force exactly the condition the defect produced: a non-blocking accepted socket.
+        accepted.set_nonblocking(true).expect("nonblocking");
+        let origin = format!("http://127.0.0.1:{port}");
+        let host = format!("127.0.0.1:{port}");
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            client
+                .write_all(get_request(port, "/assets/app-abc.css").as_bytes())
+                .expect("write");
+            let mut raw = Vec::new();
+            let _ = client.read_to_end(&mut raw);
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+
+        serve_connection(
+            accepted,
+            Arc::new(FixtureAssets::new()),
+            Arc::new(FixtureControl::default()),
+            Arc::new(FixtureQr::default()),
+            &host,
+            &origin,
+            &SharedEngineOrigin::default(),
+        )
+        .expect("connection served");
+
+        let response = writer.join().expect("client");
+        assert_eq!(
+            status(&response),
+            200,
+            "a non-blocking stream must be retried, not rejected: {response:?}"
+        );
+        assert!(body(&response).contains("body{background:#0b0f14}"));
+    }
+
+    /// C16d: a request split across two writes (header now, rest later) is not a rejection.
+    ///
+    /// Browsers and Windows send the request line/headers/body in separate segments; the old
+    /// code only tolerated that on a blocking socket.
+    #[test]
+    fn a_request_delivered_in_two_segments_is_answered() {
+        let (server, _) = start();
+        let mut client =
+            ClientStream::connect((Ipv4Addr::LOCALHOST, server.port())).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        let port = server.port();
+        let head = format!("GET /assets/app-abc.css HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n");
+        client.write_all(head.as_bytes()).expect("head write");
+        thread::sleep(Duration::from_millis(40));
+        client.write_all(b"\r\n").expect("tail write");
+        let mut raw = Vec::new();
+        let _ = client.read_to_end(&mut raw);
+        let response = String::from_utf8_lossy(&raw).into_owned();
+        assert_eq!(status(&response), 200);
+        assert!(body(&response).contains("body{background:#0b0f14}"));
+    }
+
+    /// C16d: a control POST whose body arrives after the headers is dispatched normally.
+    #[test]
+    fn a_control_body_delivered_late_is_dispatched() {
+        let (server, control) = start();
+        let port = server.port();
+        let body = serde_json::json!({"command": "layout_get", "payload": {}}).to_string();
+        let mut client = ClientStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        let head = format!(
+            "POST /api/ipc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            server.origin(),
+            body.len()
+        );
+        client.write_all(head.as_bytes()).expect("head write");
+        thread::sleep(Duration::from_millis(40));
+        client.write_all(body.as_bytes()).expect("body write");
+        let mut raw = Vec::new();
+        let _ = client.read_to_end(&mut raw);
+        let response = String::from_utf8_lossy(&raw).into_owned();
+        assert_eq!(status(&response), 200);
+        let parsed: Value = serde_json::from_str(body_of(&response)).expect("json");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(control.calls.lock().unwrap().len(), 1);
     }
 }

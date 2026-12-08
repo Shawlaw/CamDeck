@@ -163,6 +163,30 @@ export const hexSha256: Schema<string> = (value, path) => {
   return /^[0-9a-f]{64}$/.test(parsed) ? parsed : fail(path, "expected sha256 hex");
 };
 
+/**
+ * Bounded, control-free text (C16d).
+ *
+ * A cloud-supplied message reaches the UI only through this schema, so a hostile or buggy
+ * endpoint cannot inject a line break into the rendered text or an unbounded string into the
+ * store. The Rust side applies the same bound before sending.
+ */
+export function boundedText(maxChars: number): Schema<string> {
+  return (value, path) => {
+    const parsed = string(value, path);
+    if ([...parsed].length > maxChars) {
+      return fail(path, `expected at most ${maxChars} characters`);
+    }
+    if (
+      [...parsed].some(
+        (character) => character.charCodeAt(0) < 0x20 || character.charCodeAt(0) === 0x7f,
+      )
+    ) {
+      return fail(path, "control characters are not allowed");
+    }
+    return parsed;
+  };
+}
+
 export const hexSha1: Schema<string> = (value, path) => {
   const parsed = string(value, path);
   return /^[0-9a-f]{40}$/.test(parsed) ? parsed : fail(path, "expected commit sha");
@@ -573,7 +597,33 @@ const errorDetailSchemas: Record<IpcErrorPayload["code"], Schema<Record<string, 
   persistence: object({
     operation: oneOf(["load_settings", "save_settings", "load_layout", "save_layout"] as const),
   }),
-  cloud: object({ reason: cloudFailure }),
+  cloud: object({
+    reason: cloudFailure,
+    // C16d: the fine-grained cloud class (closed vocabulary from the Rust `ErrorClass`) and,
+    // for a business rejection, the Xiaomi code plus a bounded server message. All optional,
+    // so a transport/timeout failure keeps exactly the old shape.
+    cloudClass: maybe(
+      oneOf([
+        "network",
+        "timeout",
+        "tls",
+        "auth_expired",
+        "invalid_credentials",
+        "permission_denied",
+        "rate_limited",
+        "server",
+        "client",
+        "protocol",
+        "rejected",
+        "captcha_required",
+        "two_factor_required",
+        "qr_expired",
+        "not_configured",
+      ] as const),
+    ),
+    cloudCode: maybe(integer),
+    message: maybe(boundedText(200)),
+  }),
   internal: object({ reason: string }),
 };
 

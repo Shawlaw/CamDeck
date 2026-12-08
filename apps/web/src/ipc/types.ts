@@ -350,7 +350,30 @@ export type IpcErrorPayload =
       detail: { component: ComponentName; reason: UnavailableReason };
     }
   | { code: "persistence"; detail: { operation: PersistOperation } }
-  | { code: "cloud"; detail: { reason: CloudFailure } }
+  | {
+      code: "cloud";
+      detail: {
+        reason: CloudFailure;
+        /**
+         * C16d: the fine-grained cloud class.
+         *
+         * `reason` is coarse — a business refusal, a rejected stored token, a 403 and a
+         * plain 4xx all arrive as `rejected`. This keeps them distinguishable so the UI can
+         * offer the action that helps. Closed vocabulary (`crates/micloud` `ErrorClass`).
+         */
+        cloudClass?: string;
+        /**
+         * C16d: the Xiaomi business code for a business rejection.
+         *
+         * Absent for transport/timeout/status failures, which have no business code. The
+         * value is what makes the failure actionable: without it every refusal looked like
+         * the same generic `rejected`.
+         */
+        cloudCode?: number;
+        /** C16d: bounded, sanitized server message for that rejection (absent if none). */
+        message?: string;
+      };
+    }
   | { code: "internal"; detail: { reason: string } };
 
 /**

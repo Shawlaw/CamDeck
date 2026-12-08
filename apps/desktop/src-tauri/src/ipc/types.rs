@@ -919,6 +919,38 @@ pub enum IpcError {
     Cloud {
         /// Failure class.
         reason: CloudFailure,
+        /// Fine-grained cloud error class from `crates/micloud` (C16d).
+        ///
+        /// `reason` is the coarse retry/UI class; several distinct cloud verdicts collapse
+        /// into `rejected` (a business refusal, a rejected `passToken`, HTTP 403, a 4xx).
+        /// This field keeps them distinguishable so the UI can offer the right action —
+        /// "sign in again" for a rejected token, "check the region" for a 403, "report the
+        /// code" for a business refusal. Closed vocabulary (`ErrorClass::as_str`), no
+        /// server text, no secret.
+        #[serde(
+            rename = "cloudClass",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        cloud_class: Option<String>,
+        /// Xiaomi business code when the failure is a business rejection (C16d).
+        ///
+        /// Absent for transport/status/timeout failures, which have no business code. This is
+        /// the number that used to be discarded: it is what lets the owner and the support
+        /// path see *why* Xiaomi refused the request (see `crates/micloud` `CloudRejection`).
+        #[serde(
+            rename = "cloudCode",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        cloud_code: Option<i64>,
+        /// Bounded, control-free server message for that rejection (C16d).
+        ///
+        /// Empty/absent when the server sent none. Never a token, `ssecurity`, cookie or
+        /// account id: it comes from the cloud's own error message and is sanitized in
+        /// `crates/micloud` before it can reach this layer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     /// An unexpected internal failure (details are only logged locally, redacted).
     Internal {
@@ -941,9 +973,34 @@ impl IpcError {
         Self::Unavailable { component, reason }
     }
 
-    /// Convenience constructor for a typed cloud failure.
+    /// Convenience constructor for a typed cloud failure with no business code.
     pub fn cloud(reason: CloudFailure) -> Self {
-        Self::Cloud { reason }
+        Self::Cloud {
+            reason,
+            cloud_class: None,
+            cloud_code: None,
+            message: None,
+        }
+    }
+
+    /// Constructor for a typed cloud failure that carries its fine-grained class (C16d).
+    pub fn cloud_classified(reason: CloudFailure, cloud_class: &str) -> Self {
+        Self::Cloud {
+            reason,
+            cloud_class: Some(cloud_class.to_string()),
+            cloud_code: None,
+            message: None,
+        }
+    }
+
+    /// Constructor for a typed cloud failure that carries the cloud's business code (C16d).
+    pub fn cloud_rejected(reason: CloudFailure, cloud_code: i64, message: String) -> Self {
+        Self::Cloud {
+            reason,
+            cloud_class: Some("rejected".to_string()),
+            cloud_code: Some(cloud_code),
+            message: Some(message),
+        }
     }
 }
 

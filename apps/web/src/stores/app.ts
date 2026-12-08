@@ -119,6 +119,33 @@ export interface LoginState {
   errorCode: string | null;
 }
 
+/**
+ * C16d: structured device-list failure.
+ *
+ * The owner saw `cloud/rejected` with no explanation. The backend now sends the Xiaomi
+ * business code and a bounded message; keeping them structured (instead of only a formatted
+ * string) lets the home view offer the right action (retry vs. sign in again) and lets the
+ * user report the exact number.
+ */
+export interface DeviceFailure {
+  /** IPC error code (`cloud`, `unavailable`, …). */
+  code: string;
+  /** Typed cloud failure class when `code === "cloud"`. */
+  reason: string | null;
+  /**
+   * Fine-grained cloud class (C16d).
+   *
+   * `reason` is coarse: a business refusal, a rejected stored token, a 403 and a plain 4xx
+   * all arrive as `rejected`. This value keeps them apart so the UI can offer the action
+   * that actually helps ("sign in again" vs. "check the region" vs. "report the code").
+   */
+  cloudClass: string | null;
+  /** Xiaomi business code for a business rejection (C16d), when the cloud sent one. */
+  cloudCode: number | null;
+  /** Bounded, sanitized server message for that rejection. */
+  message: string | null;
+}
+
 export interface AppStoreState {
   bootPhase: "loading" | "ready";
   view: View;
@@ -127,6 +154,8 @@ export interface AppStoreState {
   devices: Device[];
   devicePhase: "loading" | "ready" | "error";
   deviceError: string | null;
+  /** C16d: structured form of `deviceError` (code + cloud code + message). */
+  deviceFailure: DeviceFailure | null;
   account: DeviceList["account"] | null;
   layout: Layout;
   tiles: TileState[];
@@ -262,6 +291,8 @@ export interface AppStore {
   dualLensSwitch: (slot: number, lens: number) => Promise<void>;
   /** C16: true when the live build has no usable account session and the login panel must show. */
   loginRequired: ComputedRef<boolean>;
+  /** C16d: explicit Live-view content state (never an empty grid that looks broken). */
+  liveState: ComputedRef<"login" | "loading" | "error" | "empty" | "grid">;
   /** C16: starts the QR login flow and polls until confirmed/expired. */
   startLogin: () => Promise<void>;
   /** C16: one poll step (also driven by the internal poll timer). */
@@ -299,6 +330,7 @@ export function createAppStore(options: StoreOptions): AppStore {
     devices: [],
     devicePhase: "loading",
     deviceError: null,
+    deviceFailure: null,
     account: null,
     layout: { ...DEFAULT_LAYOUT, slots: [...DEFAULT_LAYOUT.slots] },
     tiles: [emptyTile(0, true), emptyTile(1, true), emptyTile(2, true), emptyTile(3, true)],
@@ -353,6 +385,29 @@ export function createAppStore(options: StoreOptions): AppStore {
   const loginRequired = computed(
     () => state.about?.dataSource === "live" && state.account?.authState !== "valid",
   );
+  /**
+   * C16d: what the Live view should show for its content area.
+   *
+   * The owner's home screen rendered an empty 4-up grid of placeholder tiles plus raw chrome
+   * — it looked broken. The grid is only right when there is something to show, so the view
+   * selects an explicit state instead:
+   *
+   *  * `login`   — no usable session (the QR panel, C16);
+   *  * `loading` — the first device list is still in flight;
+   *  * `error`   — the list failed (styled explanation + retry + sign-in/sign-out);
+   *  * `empty`   — signed in, list succeeded, zero cameras (styled explanation + retry);
+   *  * `grid`    — at least one camera.
+   *
+   * `error` wins over `empty`: a failed load must never masquerade as "no cameras", which is
+   * exactly the confusion the owner hit.
+   */
+  const liveState = computed<"login" | "loading" | "error" | "empty" | "grid">(() => {
+    if (loginRequired.value) return "login";
+    if (state.devicePhase === "loading" && state.devices.length === 0) return "loading";
+    if (state.devicePhase === "error") return "error";
+    if (state.devices.length === 0) return "empty";
+    return "grid";
+  });
   const engineLabelKey = computed<MessageKey>(() => {
     switch (state.engine.state) {
       case "ready":
@@ -416,8 +471,38 @@ export function createAppStore(options: StoreOptions): AppStore {
     return translate(state.settings.locale, key, params);
   }
 
-  function describeFailure(failure: unknown): string {
-    if (!(failure instanceof IpcFailure)) return t("error.internal");
+  /**
+   * C16d: structured view of a device-list failure.
+   *
+   * Keeps the cloud business code and message so the home view can explain the refusal and
+   * offer the right next step. Values come from the typed IPC detail; `${code}` is a fixed
+   * vocabulary, so nothing attacker-controlled reaches the DOM except the already-bounded,
+   * control-free `message`.
+   */
+  function describeDeviceFailure(failure: IpcFailure): DeviceFailure {
+    const detail = (failure.detail ?? {}) as {
+      reason?: unknown;
+      cloudClass?: unknown;
+      cloudCode?: unknown;
+      message?: unknown;
+    };
+    const cloudCode =
+      typeof detail.cloudCode === "number" && Number.isFinite(detail.cloudCode)
+        ? detail.cloudCode
+        : null;
+    const message =
+      typeof detail.message === "string" && detail.message.length > 0 ? detail.message : null;
+    const isCloud = failure.code === "cloud";
+    return {
+      code: failure.code,
+      reason: isCloud && typeof detail.reason === "string" ? detail.reason : null,
+      cloudClass: isCloud && typeof detail.cloudClass === "string" ? detail.cloudClass : null,
+      cloudCode,
+      message,
+    };
+  }
+
+  function describeFailure(failure: unknown): string {    if (!(failure instanceof IpcFailure)) return t("error.internal");
     switch (failure.code) {
       case "invalid_argument":
         return t("error.invalid_argument");
@@ -680,12 +765,14 @@ export function createAppStore(options: StoreOptions): AppStore {
     if (!response.ok) {
       state.devicePhase = "error";
       state.deviceError = describeFailure(response.error);
+      state.deviceFailure = describeDeviceFailure(response.error);
       return;
     }
     state.devices = response.value.devices;
     state.account = response.value.account;
     state.devicePhase = "ready";
     state.deviceError = null;
+    state.deviceFailure = null;
     knownDeviceCount = state.devices.length;
     syncTiles();
   }
@@ -695,12 +782,14 @@ export function createAppStore(options: StoreOptions): AppStore {
     if (!response.ok) {
       state.devicePhase = "error";
       state.deviceError = describeFailure(response.error);
+      state.deviceFailure = describeDeviceFailure(response.error);
       return;
     }
     state.devices = response.value.devices;
     state.account = response.value.account;
     state.devicePhase = "ready";
     state.deviceError = null;
+    state.deviceFailure = null;
     reconcileCurrentLayout();
   }
 
@@ -1127,6 +1216,7 @@ export function createAppStore(options: StoreOptions): AppStore {
     engineLabelKey,
     t,
     loginRequired,
+    liveState,
     startLogin,
     pollLogin,
     cancelLogin,

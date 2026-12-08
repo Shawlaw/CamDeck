@@ -125,15 +125,95 @@ describe("Rust ↔ TypeScript IPC contract", () => {
     ).toThrow();
   });
 
-  it("validates all six typed error variants", () => {
-    expect(fixture.types.errors).toHaveLength(6);
+  it("validates every typed error variant, including all four cloud shapes", () => {
+    // C16d: the cloud variant appears four times in the fixture — a plain failure, a
+    // business rejection (code + message), a rejected-token class, and a rejected token
+    // with an SSO code — so every wire shape is contract-tested.
+    expect(fixture.types.errors).toHaveLength(10);
     const codes = fixture.types.errors.map((error, index) => {
       const parsed = ipcErrorSchema(error, `$.errors[${index}]`);
       return parsed.code;
     });
     expect(new Set(codes)).toEqual(
-      new Set(["invalid_argument", "not_picked", "cancelled", "unavailable", "persistence", "internal"]),
+      new Set([
+        "invalid_argument",
+        "not_picked",
+        "cancelled",
+        "unavailable",
+        "persistence",
+        "cloud",
+        "internal",
+      ]),
     );
+    expect(codes.filter((code) => code === "cloud")).toHaveLength(4);
+  });
+
+  it("keeps a cloud rejection's business code typed and bounded", () => {
+    // C16d: the Xiaomi number is the whole point of the additive fields; the schema must
+    // accept it, and must reject an unbounded or control-character message.
+    const errors = fixture.types.errors as Array<{
+      code: string;
+      detail: Record<string, unknown>;
+    }>;
+    const rejected = errors.find(
+      (error) => error.code === "cloud" && "cloudCode" in error.detail,
+    );
+    expect(rejected).toBeDefined();
+    const parsed = ipcErrorSchema(rejected, "$.rejected");
+    expect(parsed).toMatchObject({
+      code: "cloud",
+      detail: { reason: "rejected", cloudClass: "rejected", cloudCode: 70016 },
+    });
+
+    // The live finding: a rejected token carries the fine-grained class, and its SSO code
+    // when the cloud attached one (no business message, because SSO sends none).
+    const tokenRejected = errors.find(
+      (error) =>
+        error.code === "cloud" &&
+        error.detail.cloudClass === "invalid_credentials" &&
+        "cloudCode" in error.detail,
+    );
+    expect(tokenRejected).toBeDefined();
+    expect(ipcErrorSchema(tokenRejected, "$.token")).toMatchObject({
+      code: "cloud",
+      detail: { reason: "rejected", cloudClass: "invalid_credentials", cloudCode: 70016 },
+    });
+    const tokenWithoutCode = errors.find(
+      (error) =>
+        error.code === "cloud" &&
+        error.detail.cloudClass === "invalid_credentials" &&
+        !("cloudCode" in error.detail),
+    );
+    expect(tokenWithoutCode).toBeDefined();
+    expect(ipcErrorSchema(tokenWithoutCode, "$.tokenNoCode")).toMatchObject({
+      code: "cloud",
+      detail: { reason: "rejected", cloudClass: "invalid_credentials" },
+    });
+
+    expect(() =>
+      ipcErrorSchema(
+        { code: "cloud", detail: { reason: "rejected", cloudCode: "70016" } },
+        "$.badCode",
+      ),
+    ).toThrow();
+    expect(() =>
+      ipcErrorSchema(
+        { code: "cloud", detail: { reason: "rejected", cloudClass: "made_up_class" } },
+        "$.badClass",
+      ),
+    ).toThrow();
+    expect(() =>
+      ipcErrorSchema(
+        { code: "cloud", detail: { reason: "rejected", message: "x".repeat(201) } },
+        "$.longMessage",
+      ),
+    ).toThrow();
+    expect(() =>
+      ipcErrorSchema(
+        { code: "cloud", detail: { reason: "rejected", message: "line\nbreak" } },
+        "$.controlMessage",
+      ),
+    ).toThrow();
   });
 
   it("keeps the mock backend's pins identical to the Rust build pins", () => {

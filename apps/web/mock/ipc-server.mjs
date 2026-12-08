@@ -148,6 +148,9 @@ const SCENARIOS = new Set([
   "auth_expired",
   "empty",
   "signed_out",
+  // C16d: a live-shaped cloud refusal (business code + message), so the UI harness can
+  // render the styled error state the owner saw as a generic `rejected`.
+  "cloud_rejected",
 ]);
 const ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -270,7 +273,7 @@ export function createMockBackend(options = {}) {
 
   function applyScenario(name) {
     scenario = name;
-    if (name === "empty") {
+    if (name === "empty" || name === "cloud_rejected") {
       state.devices = [];
     } else {
       state.devices = clone(DEMO_DEVICES);
@@ -280,7 +283,7 @@ export function createMockBackend(options = {}) {
     } else if (name === "signed_out") {
       state.account = { ...demoAccount("signed_out"), displayName: "" };
       state.devices = [];
-    } else if (name !== "empty") {
+    } else if (name !== "empty" && name !== "cloud_rejected") {
       state.account = demoAccount("valid");
     }
   }
@@ -399,6 +402,21 @@ export function createMockBackend(options = {}) {
       }
       case "device_list": {
         if (scenario === "loading") await sleep(1500);
+        // C16d: a refused list is a typed cloud error with the Xiaomi business code, never
+        // a silent empty list. Synthetic code/message only.
+        if (scenario === "cloud_rejected") {
+          return {
+            ok: false,
+            error: {
+              code: "cloud",
+              detail: {
+                reason: "rejected",
+                cloudCode: 70016,
+                message: "rejected by risk control",
+              },
+            },
+          };
+        }
         return { ok: true, data: deviceList() };
       }
       case "device_reconnect": {

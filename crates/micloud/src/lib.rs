@@ -76,7 +76,9 @@ pub use device::{
     KNOWN_DUAL_LENS_MODELS, LensRole, expand_dual_lens, is_dual_lens_camera, ptz_slot,
 };
 pub use diagnostics::{LoginDiagnostics, NoLoginDiagnostics, PayloadShape};
-pub use error::{CloudError, ErrorClass};
+pub use error::{
+    CloudError, CloudRejection, ErrorClass, MAX_CLOUD_MESSAGE_CHARS, sanitize_cloud_message,
+};
 pub use http::{
     HttpRequest, HttpResponse, HttpTransport, RetryPolicy, Timeouts, TransportError,
     TransportErrorKind,

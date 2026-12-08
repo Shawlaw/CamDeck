@@ -224,6 +224,12 @@ pub struct MockConfig {
     pub require_refresh: bool,
     /// Device-list pages, selected by the `next_start_did` cursor.
     pub device_pages: Vec<DevicePage>,
+    /// Scripted business rejection for `/v2/home/device_list_page` (C16d).
+    ///
+    /// When set, the mock answers HTTP 200 with `{"code":<n>,"message":"<text>"}`, which is
+    /// the envelope shape Xiaomi uses for a refused operation. Used to prove that the real
+    /// business code survives into the typed error and then into the IPC detail.
+    pub device_list_rejection: Option<(i64, String)>,
     /// RPC outcomes, consumed in order.
     pub rpc_outcomes: VecDeque<RpcOutcome>,
     /// Faults, consumed in order by signed API requests.
@@ -260,6 +266,7 @@ impl Default for MockConfig {
                 "Front door",
                 "chuangmi.camera.ipc019",
             )],
+            device_list_rejection: None,
             rpc_outcomes: VecDeque::new(),
             faults: VecDeque::new(),
             m3u8_body: "#EXTM3U\n#EXTINF:2,\nseg-0.mp4\n".to_string(),
@@ -835,6 +842,12 @@ fn check_token(inner: &Inner, request: &RecordedRequest) -> Option<MockResponse>
 }
 
 fn device_list(inner: &mut Inner, data: &str) -> MockResponse {
+    // C16d: a scripted business rejection answers with the real cloud envelope shape
+    // (`{"code": <n>, "message": "..."}`, HTTP 200) so refusal mapping is tested against the
+    // exact wire form Xiaomi uses, not against a synthetic error type.
+    if let Some((code, message)) = inner.config.device_list_rejection.clone() {
+        return MockResponse::json(200, &json!({"code": code, "message": message}));
+    }
     let value: Value = match serde_json::from_str(data) {
         Ok(value) => value,
         Err(error) => {

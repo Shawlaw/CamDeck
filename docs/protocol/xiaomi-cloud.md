@@ -406,6 +406,83 @@ Cancellation: no per-request task is spawned; dropping the future aborts the req
 `InflightGuard` decrements the in-flight gauge on drop (`cancelled_request_leaves_no_inflight_state`,
 `a_hanging_server_times_out_and_leaves_no_inflight_request`).
 
+### 8.1 Business rejections keep their code (C16d)
+
+`CloudError::Rejected { code, message }` and `DeviceRejected { code, message }` carry the
+Xiaomi business code. `CloudError::rejection()` returns it as a `CloudRejection { code,
+message }` with the message **bounded and control-free**
+(`error::MAX_CLOUD_MESSAGE_CHARS = 200`, `sanitize_cloud_message`).
+
+Why this exists: the owner's live run answered `device_list {refresh:true}` with
+`{"code":"cloud","detail":{"reason":"rejected"}}` and the number was dropped in the desktop
+mapping, so nobody could see why Xiaomi refused. The desktop layer now forwards it:
+
+| Layer | Before | After |
+|---|---|---|
+| `services::account::ipc_from_cloud` | `IpcError::Cloud { reason }` (code discarded) | `IpcError::Cloud { reason, cloud_code, message }` for a rejection |
+| IPC wire | `{"code":"cloud","detail":{"reason":"rejected"}}` | `…,{"cloudCode":70016,"message":"…"}` (additive; absent for non-business failures) |
+| diagnostics | nothing | `device-diagnostics.log`: `stage=device_list class=rejected cloud_code=70016 message="…"` |
+| renderer | generic "cloud rejected" | styled state with the code, retry and sign-out |
+
+The sanitizer strips control characters (a hostile server message cannot forge a log line),
+trims, and bounds to 200 characters. No token, `ssecurity`, `passToken`, `serviceToken`,
+cookie or account id is on this path: the server cannot echo them (they are not in the body
+it answers), and nothing here formats a credential.
+
+### 8.2 There is no recorded meaning for a device-list business code
+
+Deliberately **not** mapped to a meaning: the repository's only proven codes,
+`70016`/`70022`/`87001`, are the *QR-poll "still waiting"* codes (`micloud.py:208-211`,
+§5). They belong to a different endpoint and must not be re-labelled as device-list verdicts.
+Inventing a meaning for an unobserved code would send the owner down the wrong path — the
+exact failure mode C16d removes. Consequences:
+
+- the UI shows the number and the server message, and asks for the number to be reported;
+- `crates/micloud/tests/c16d_refusal_mapping.rs` proves a refusal keeps its exact code and a
+  bounded message, and that an **empty list is `Ok`**, never an error;
+- when a real code is observed, it is recorded here with its capture **before** any UI copy
+  claims a meaning.
+
+#### 8.2.1 Observed on a real account (C16d, 2026-12-08)
+
+The first real-account device-list failure was captured on the rebuilt release binary:
+
+```
+device_list {refresh:true}
+  -> {"code":"cloud","detail":{"reason":"rejected",
+                               "cloudClass":"invalid_credentials","cloudCode":70016}}
+device-diagnostics.log
+  -> stage=device_list class=invalid_credentials cloud_code=70016 message=""
+```
+
+Reading: **`70016` here is an SSO `passToken`/service-token refusal, not a device-list business
+refusal.** The class (`invalid_credentials`) is what identifies it; the number alone is
+ambiguous (see §5, where the same code means "still waiting" during QR polling). The session
+restored from the OS secret store reported `authState: valid` because the local record was
+intact, but the cloud no longer accepted the token, so the correct user action is a fresh
+sign-in — which is what the C16d home screen now leads with.
+
+This is recorded as an *observation*, not a general code-meaning table: a different account
+can return a different code, and the UI must keep showing whatever number arrives.
+
+### 8.3 The device-list request is byte-identical to upstream v0.4.4
+
+The refusal was investigated for a wire difference first. Two independent checks say there is
+none:
+
+1. `tests/reference/c16d_device_list_diff.py` runs the **pinned** `micloud.py`
+   (`request_rc4`, with `urlopen` intercepted and the nonce fixed) and compares the captured
+   URL, all six headers and the complete form body with the contract `crates/micloud`
+   implements. Result: identical.
+2. `crates/micloud/tests/mock_scenarios.rs::device_list_wire_request_matches_upstream_field_by_field`
+   pins the same things on the **production transport's** actual outgoing request, including
+   the full cookie layout (`micloud.py:331-336`), the form field order
+   (`data`, `rc4_hash__`, `signature`, `ssecurity`, `_nonce`) and the decrypted payload.
+
+So the refusal is **not** a protocol/encoding defect in this client. Per §8.2 the number and
+message are the actionable evidence; `docs/integration/real-account-smoke.md` records the
+response to run when one appears.
+
 ---
 
 ## 9. Golden vectors
