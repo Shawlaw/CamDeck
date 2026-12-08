@@ -10,11 +10,14 @@
 use std::sync::Mutex;
 
 use crate::ipc::types::{
-    Account, AuthState, CameraState, Capabilities, Component, DataSource, Device, DeviceList,
-    IpcError, IpcResult, Region, UnavailableReason,
+    Account, AccountQrPoll, AccountQrStart, AccountSessionStatus, AuthState, CameraState,
+    Capabilities, CloudFailure, Component, DataSource, Device, DeviceList, IpcError, IpcResult,
+    QrLoginState, Region, UnavailableReason,
 };
+use crate::services::account::{mock_qr_png, AccountEnginePlan};
+use camdeck_security::SecretBytes;
 
-/// Device list, reconnect and account commands consumed by the UI.
+/// Device list, reconnect, account and QR-login commands consumed by the UI.
 pub trait DeviceService: Send + Sync {
     /// Provenance of this service's data (`Mock` is shown in the UI).
     fn source(&self) -> DataSource;
@@ -26,6 +29,33 @@ pub trait DeviceService: Send + Sync {
     fn switch_account(&self, account_id: &str) -> IpcResult<Account>;
     /// Signs the active account out. Never returns tokens.
     fn logout(&self) -> IpcResult<Account>;
+
+    // ---------------------------------------------------------------- C16 account extension
+
+    /// Current account login state.
+    fn session_status(&self) -> IpcResult<AccountSessionStatus> {
+        Err(not_integrated())
+    }
+    /// Creates a QR login session.
+    fn qr_start(&self) -> IpcResult<AccountQrStart> {
+        Err(not_integrated())
+    }
+    /// Performs one QR long-poll step.
+    fn qr_poll(&self, _session_id: &str) -> IpcResult<AccountQrPoll> {
+        Err(not_integrated())
+    }
+    /// Fetches the pending QR PNG (served same-origin by the asset route).
+    fn qr_png(&self, _session_id: &str) -> IpcResult<Vec<u8>> {
+        Err(not_integrated())
+    }
+    /// Account material + engine stream registrations for the signed-in account.
+    fn engine_plan(&self) -> IpcResult<Option<AccountEnginePlan>> {
+        Ok(None)
+    }
+}
+
+fn not_integrated() -> IpcError {
+    IpcError::unavailable(Component::DeviceService, UnavailableReason::NotIntegrated)
 }
 
 /// Release placeholder: the device service lands with C06.
@@ -79,6 +109,8 @@ pub enum MockScenario {
     AuthExpired,
     /// No devices returned (empty-state coverage).
     Empty,
+    /// Signed out: the login flow starts here (C16 mock E2E).
+    SignedOut,
 }
 
 impl MockScenario {
@@ -88,6 +120,7 @@ impl MockScenario {
             Some("auth_expired") => MockScenario::AuthExpired,
             Some("empty") => MockScenario::Empty,
             Some("nine") => MockScenario::Nine,
+            Some("signed_out") => MockScenario::SignedOut,
             _ => MockScenario::Ready,
         }
     }
@@ -104,6 +137,15 @@ struct MockState {
     devices: Vec<Device>,
     account: Account,
     reconnect_pending: Vec<String>,
+    signed_in: bool,
+    qr: Option<MockQr>,
+}
+
+/// Synthetic QR login state machine for the mock service / E2E tests.
+#[derive(Debug, Clone)]
+struct MockQr {
+    session_id: String,
+    polls: u32,
 }
 
 impl MockDeviceService {
@@ -125,11 +167,14 @@ impl MockDeviceService {
         } else {
             devices
         };
+        let signed_in = scenario != MockScenario::SignedOut;
         Self {
             state: Mutex::new(MockState {
                 devices,
                 account,
                 reconnect_pending: vec!["demo-cam-03".to_string(), "demo-cam-04".to_string()],
+                signed_in,
+                qr: None,
             }),
         }
     }
@@ -146,6 +191,9 @@ impl DeviceService for MockDeviceService {
 
     fn list(&self, _refresh: bool) -> IpcResult<DeviceList> {
         let state = self.lock();
+        if !state.signed_in {
+            return Err(IpcError::cloud(CloudFailure::AuthRequired));
+        }
         Ok(DeviceList {
             devices: state.devices.clone(),
             account: state.account.clone(),
@@ -204,6 +252,8 @@ impl DeviceService for MockDeviceService {
         // Mirrors the C06 contract: a local sign-out clears local state; a server-side
         // revoke cannot be proven here, so the UI must not claim one.
         let mut state = self.lock();
+        state.signed_in = false;
+        state.qr = None;
         state.devices.clear();
         state.account = Account {
             account_id: "signed-out".to_string(),
@@ -213,6 +263,98 @@ impl DeviceService for MockDeviceService {
             auth_state: AuthState::SignedOut,
         };
         Ok(state.account.clone())
+    }
+
+    fn session_status(&self) -> IpcResult<AccountSessionStatus> {
+        let state = self.lock();
+        Ok(AccountSessionStatus {
+            signed_in: state.signed_in,
+            account: state.signed_in.then(|| state.account.clone()),
+            region: Some(state.account.region),
+        })
+    }
+
+    fn qr_start(&self) -> IpcResult<AccountQrStart> {
+        let mut state = self.lock();
+        // Synthetic session id (never a token, never a real SSO id).
+        let session_id = "mock-qr-session-0001".to_string();
+        state.qr = Some(MockQr {
+            session_id: session_id.clone(),
+            polls: 0,
+        });
+        state.signed_in = false;
+        Ok(AccountQrStart {
+            qr_png_url: format!("/api/qr/{session_id}.png"),
+            session_id,
+            expires_at_ms: 1_765_000_240_000,
+        })
+    }
+
+    fn qr_poll(&self, session_id: &str) -> IpcResult<AccountQrPoll> {
+        crate::ipc::types::validate_id("sessionId", session_id)?;
+        let mut state = self.lock();
+        let Some(qr) = state.qr.as_mut() else {
+            return Err(IpcError::invalid("sessionId", "unknown"));
+        };
+        if qr.session_id != session_id {
+            return Err(IpcError::invalid("sessionId", "unknown"));
+        }
+        qr.polls = qr.polls.saturating_add(1);
+        if qr.polls == 1 {
+            return Ok(AccountQrPoll {
+                state: QrLoginState::Pending,
+                failure: None,
+                account: None,
+            });
+        }
+        state.qr = None;
+        state.signed_in = true;
+        state.account = demo_account(AuthState::Valid);
+        Ok(AccountQrPoll {
+            state: QrLoginState::Confirmed,
+            failure: None,
+            account: Some(state.account.clone()),
+        })
+    }
+
+    fn qr_png(&self, session_id: &str) -> IpcResult<Vec<u8>> {
+        crate::ipc::types::validate_id("sessionId", session_id)?;
+        let state = self.lock();
+        let pending = state
+            .qr
+            .as_ref()
+            .is_some_and(|qr| qr.session_id == session_id);
+        drop(state);
+        if !pending {
+            return Err(IpcError::cloud(CloudFailure::NotConfigured));
+        }
+        mock_qr_png()
+    }
+
+    fn engine_plan(&self) -> IpcResult<Option<AccountEnginePlan>> {
+        let state = self.lock();
+        if !state.signed_in {
+            return Ok(None);
+        }
+        // Synthetic account: numeric uid + a clearly synthetic pass token. Stream sources are
+        // loopback RTSP so nothing outside the machine is contacted.
+        let streams = state
+            .devices
+            .iter()
+            .map(|device| crate::services::account::CameraStreamSource {
+                stream_id: device.id.clone(),
+                source: format!("rtsp://127.0.0.1:8554/{}", device.id),
+            })
+            .collect();
+        Ok(Some(AccountEnginePlan {
+            user_id: "1000000001".to_string(),
+            pass_token: std::sync::Arc::new(SecretBytes::from_utf8("V1:mock-pass-token").map_err(
+                |_| IpcError::Internal {
+                    reason: "mock_pass_token".to_string(),
+                },
+            )?),
+            streams,
+        }))
     }
 }
 
@@ -297,7 +439,11 @@ pub fn demo_devices() -> Vec<Device> {
         name: "Demo camera C".to_string(),
         model: "demo.camera.h264".to_string(),
         state: CameraState::Offline,
-        capabilities: Capabilities { ptz: true, audio: true, ..Capabilities::default() },
+        capabilities: Capabilities {
+            ptz: true,
+            audio: true,
+            ..Capabilities::default()
+        },
         lens_count: 1,
         shared: false,
     });
@@ -306,7 +452,11 @@ pub fn demo_devices() -> Vec<Device> {
         name: "Demo camera D".to_string(),
         model: "demo.camera.h264".to_string(),
         state: CameraState::Error,
-        capabilities: Capabilities { audio: true, snapshot: true, ..Capabilities::default() },
+        capabilities: Capabilities {
+            audio: true,
+            snapshot: true,
+            ..Capabilities::default()
+        },
         lens_count: 1,
         shared: false,
     });
@@ -330,7 +480,11 @@ pub fn demo_devices() -> Vec<Device> {
         name: "Demo doorbell F".to_string(),
         model: "demo.doorbell".to_string(),
         state: CameraState::Online,
-        capabilities: Capabilities { audio: true, snapshot: true, ..Capabilities::default() },
+        capabilities: Capabilities {
+            audio: true,
+            snapshot: true,
+            ..Capabilities::default()
+        },
         lens_count: 1,
         shared: true,
     });
@@ -423,10 +577,16 @@ mod tests {
     #[test]
     fn mock_scenarios_cover_expiry_and_empty() {
         let expired = MockDeviceService::new(MockScenario::AuthExpired);
-        assert_eq!(expired.list(false).unwrap().account.auth_state, AuthState::Expired);
+        assert_eq!(
+            expired.list(false).unwrap().account.auth_state,
+            AuthState::Expired
+        );
         let empty = MockDeviceService::new(MockScenario::Empty);
         assert!(empty.list(false).unwrap().devices.is_empty());
-        assert_eq!(MockScenario::from_env(Some("auth_expired")), MockScenario::AuthExpired);
+        assert_eq!(
+            MockScenario::from_env(Some("auth_expired")),
+            MockScenario::AuthExpired
+        );
         assert_eq!(MockScenario::from_env(None), MockScenario::Ready);
     }
 }

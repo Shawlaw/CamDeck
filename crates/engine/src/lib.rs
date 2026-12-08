@@ -53,8 +53,8 @@ pub use client::{
     validate_request_path,
 };
 pub use config::{
-    ConfigError, EngineConfig, LOOPBACK_HOST, StreamRegistration, validate_app_origin,
-    validate_yaml,
+    ConfigError, EngineConfig, LOOPBACK_HOST, StreamRegistration, engine_config_account,
+    validate_app_origin, validate_yaml,
 };
 #[cfg(windows)]
 pub use job::process_alive;

@@ -23,15 +23,36 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use camdeck_engine::{
-    EngineSupervisor,
-    EngineStatus as SupervisorState, LocalEngineSupervisor, RestartPolicy, StreamRegistration,
-    SupervisorConfig,
+    EngineStatus as SupervisorState, EngineSupervisor, LocalEngineSupervisor, RestartPolicy,
+    StreamRegistration, SupervisorConfig,
 };
+use camdeck_security::SecretBytes;
 use camdeck_security::SessionKey;
 
 use crate::ipc::types::{
     Component, EngineReason, EngineState, EngineStatus, IpcError, IpcResult, UnavailableReason,
 };
+
+/// Account material the engine needs for its native `xiaomi:` source.
+///
+/// The pass token is shared as an [`Arc<SecretBytes>`] (redacted `Debug`, zeroized on drop)
+/// and is only ever rendered into the in-memory engine YAML on the inherited pipe.
+#[derive(Clone)]
+pub struct EngineAccountConfig {
+    /// Numeric Xiaomi account id.
+    pub user_id: String,
+    /// Account pass token.
+    pub pass_token: Arc<SecretBytes>,
+}
+
+impl std::fmt::Debug for EngineAccountConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineAccountConfig")
+            .field("user_id", &"<redacted>")
+            .field("pass_token", &"<redacted>")
+            .finish()
+    }
+}
 
 /// Minimal engine lifecycle surface consumed by the desktop shell (status + shutdown).
 pub trait EngineLifecycle: Send + Sync {
@@ -54,6 +75,14 @@ pub trait EngineControl: EngineLifecycle {
     fn session_key(&self) -> Option<Arc<SessionKey>>;
     /// Registers the streams the core owns (must be called before start).
     fn set_streams(&self, streams: Vec<StreamRegistration>) -> IpcResult<()>;
+    /// Installs the signed-in account (pass token + Xiaomi stream registrations) or clears
+    /// it. Takes effect on the next engine start (the caller restarts the engine: the
+    /// in-memory YAML is only delivered at spawn).
+    fn configure_account(
+        &self,
+        account: Option<EngineAccountConfig>,
+        streams: Vec<StreamRegistration>,
+    ) -> IpcResult<()>;
 }
 
 /// Release-build placeholder: no engine is started by this implementation.
@@ -114,6 +143,14 @@ impl EngineControl for UnintegratedEngine {
     fn set_streams(&self, _streams: Vec<StreamRegistration>) -> IpcResult<()> {
         Err(supervisor_unavailable())
     }
+
+    fn configure_account(
+        &self,
+        _account: Option<EngineAccountConfig>,
+        _streams: Vec<StreamRegistration>,
+    ) -> IpcResult<()> {
+        Err(supervisor_unavailable())
+    }
 }
 
 /// Mock engine used by the `mock-backend` build so the UI can render both the neutral
@@ -121,6 +158,8 @@ impl EngineControl for UnintegratedEngine {
 pub struct MockEngine {
     scenario: MockEngineScenario,
     stopped: Mutex<bool>,
+    configured: Mutex<Option<EngineAccountConfig>>,
+    streams: Mutex<Vec<String>>,
 }
 
 /// Scenario for the mock engine.
@@ -138,7 +177,25 @@ impl MockEngine {
         Self {
             scenario,
             stopped: Mutex::new(false),
+            configured: Mutex::new(None),
+            streams: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Number of streams configured for the next start (tests).
+    pub fn configured_stream_count(&self) -> usize {
+        self.streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// Whether an account is configured for the next start (tests).
+    pub fn has_configured_account(&self) -> bool {
+        self.configured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
     }
 }
 
@@ -198,15 +255,38 @@ impl EngineControl for MockEngine {
     fn set_streams(&self, _streams: Vec<StreamRegistration>) -> IpcResult<()> {
         Ok(())
     }
+
+    fn configure_account(
+        &self,
+        account: Option<EngineAccountConfig>,
+        streams: Vec<StreamRegistration>,
+    ) -> IpcResult<()> {
+        *self
+            .configured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = account;
+        *self
+            .streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            streams.iter().map(|s| s.stream_id().to_string()).collect();
+        Ok(())
+    }
 }
 
 /// Placeholder used when a command asks the engine supervisor something it does not own.
 pub fn not_integrated() -> IpcError {
-    IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::NotIntegrated)
+    IpcError::unavailable(
+        Component::EngineSupervisor,
+        UnavailableReason::NotIntegrated,
+    )
 }
 
 fn supervisor_unavailable() -> IpcError {
-    IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::NotIntegrated)
+    IpcError::unavailable(
+        Component::EngineSupervisor,
+        UnavailableReason::NotIntegrated,
+    )
 }
 
 fn map_status(state: &SupervisorState) -> EngineStatus {
@@ -253,6 +333,7 @@ pub struct EngineLaunchConfig {
 /// Real engine supervisor behind the shell seams.
 pub struct SupervisorEngine {
     config: Mutex<EngineLaunchConfig>,
+    account: Mutex<Option<EngineAccountConfig>>,
     runtime: tokio::runtime::Runtime,
     supervisor: Mutex<Option<LocalEngineSupervisor>>,
     session_key: Mutex<Option<Arc<SessionKey>>>,
@@ -271,6 +352,7 @@ impl SupervisorEngine {
             })?;
         Ok(Self {
             config: Mutex::new(config),
+            account: Mutex::new(None),
             runtime,
             supervisor: Mutex::new(None),
             session_key: Mutex::new(None),
@@ -281,15 +363,18 @@ impl SupervisorEngine {
     /// The current engine origin, updated on every status observation.
     pub fn refresh_origin(&self) -> Option<String> {
         let status = self.status();
-        let origin = status
-            .port
-            .map(|port| format!("http://127.0.0.1:{port}"));
+        let origin = status.port.map(|port| format!("http://127.0.0.1:{port}"));
         *self.origin.lock().expect("engine origin lock") = origin.clone();
         origin
     }
 
     fn build_supervisor(&self) -> Result<LocalEngineSupervisor, IpcError> {
         let config = self.config.lock().expect("engine config lock").clone();
+        let account = self
+            .account
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let key = Arc::new(SessionKey::generate().map_err(|_| IpcError::Internal {
             reason: "engine_session_key".to_string(),
         })?);
@@ -299,27 +384,41 @@ impl SupervisorEngine {
             })?;
         supervisor_config = supervisor_config
             .with_app_origin(config.app_origin.clone())
-            .map_err(|_| IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable))?
+            .map_err(|_| {
+                IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable)
+            })?
             .with_streams(config.streams.clone())
             .with_restart_policy(RestartPolicy {
                 max_restarts: 3,
                 base_delay: Duration::from_millis(300),
                 max_delay: Duration::from_secs(2),
             });
-        if let Some(ffmpeg) = &config.ffmpeg_bin {
+        if let Some(account) = &account {
+            // Pass the zeroizing Secret itself: the supervisor stores it in a redacted
+            // wrapper and only borrows it for the in-memory YAML on the inherited pipe.
             supervisor_config = supervisor_config
-                .with_ffmpeg_bin(ffmpeg.clone())
+                .with_xiaomi_secret(
+                    account.user_id.clone(),
+                    std::sync::Arc::clone(&account.pass_token),
+                )
                 .map_err(|_| IpcError::Internal {
-                    reason: "engine_ffmpeg".to_string(),
+                    reason: "engine_account_config".to_string(),
                 })?;
         }
-        if let Some(dir) = &config.work_dir {
+        if let Some(ffmpeg) = &config.ffmpeg_bin {
             supervisor_config =
                 supervisor_config
-                    .with_working_dir(dir.clone())
+                    .with_ffmpeg_bin(ffmpeg.clone())
                     .map_err(|_| IpcError::Internal {
-                        reason: "engine_workdir".to_string(),
+                        reason: "engine_ffmpeg".to_string(),
                     })?;
+        }
+        if let Some(dir) = &config.work_dir {
+            supervisor_config = supervisor_config
+                .with_working_dir(dir.clone())
+                .map_err(|_| IpcError::Internal {
+                    reason: "engine_workdir".to_string(),
+                })?;
         }
         *self.session_key.lock().expect("engine key lock") = Some(Arc::clone(&key));
         Ok(LocalEngineSupervisor::new(supervisor_config))
@@ -328,7 +427,7 @@ impl SupervisorEngine {
 
 impl EngineLifecycle for SupervisorEngine {
     fn status(&self) -> EngineStatus {
-        let mut guard = self.supervisor.lock().expect("engine supervisor lock");
+        let guard = self.supervisor.lock().expect("engine supervisor lock");
         match guard.as_ref() {
             Some(supervisor) => map_status(&supervisor.status()),
             None => EngineStatus {
@@ -417,6 +516,19 @@ impl EngineControl for SupervisorEngine {
         self.config.lock().expect("engine config lock").streams = streams;
         Ok(())
     }
+
+    fn configure_account(
+        &self,
+        account: Option<EngineAccountConfig>,
+        streams: Vec<StreamRegistration>,
+    ) -> IpcResult<()> {
+        *self
+            .account
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = account;
+        self.config.lock().expect("engine config lock").streams = streams;
+        Ok(())
+    }
 }
 
 impl Drop for SupervisorEngine {
@@ -432,6 +544,22 @@ impl Drop for SupervisorEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_account_config_debug_never_prints_the_pass_token() {
+        // C16-R1-03: the desktop-side account config also holds a Secret; Debug must redact.
+        let secret = "V1:desktop-account-secret";
+        let config = EngineAccountConfig {
+            user_id: "12345".to_string(),
+            pass_token: std::sync::Arc::new(
+                camdeck_security::SecretBytes::from_utf8(secret).expect("secret"),
+            ),
+        };
+        let debug = format!("{config:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains(secret), "{debug}");
+        assert!(!debug.contains("12345"), "{debug}");
+    }
 
     #[test]
     fn unintegrated_engine_is_honest_and_shuts_down() {
@@ -453,10 +581,7 @@ mod tests {
         let ready = MockEngine::new(MockEngineScenario::Ready);
         assert_eq!(ready.status().state, EngineState::Ready);
         assert_eq!(ready.status().port, Some(MOCK_ENGINE_PORT));
-        assert_eq!(
-            ready.origin().as_deref(),
-            Some("http://127.0.0.1:39201")
-        );
+        assert_eq!(ready.origin().as_deref(), Some("http://127.0.0.1:39201"));
         let down = MockEngine::new(MockEngineScenario::Down);
         assert_eq!(down.status().state, EngineState::Error);
         assert_eq!(down.status().reason, Some(EngineReason::Unreachable));

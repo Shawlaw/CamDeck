@@ -16,14 +16,14 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 
-pub use crate::ipc::types::{IpcError, IpcResult};
 use crate::ipc::types::{
-    expect_closed_object, expect_no_args, optional_bool, required_str, required_typed, Account,
-    AboutInfo, AppOrigin, CapabilityGrant, CapabilityScope, Device, DeviceList, DualLensSwitched,
-    EngineStatus, EventsPoll, Layout, PtzMoved, PickKind, PickedDir, PlaybackTransport,
-    PlayerStatsDto, Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed,
-    StreamOpened, StreamReconnect, WindowState,
+    expect_closed_object, expect_no_args, optional_bool, required_str, required_typed, AboutInfo,
+    Account, AppOrigin, CapabilityGrant, CapabilityScope, Device, DeviceList, DualLensSwitched,
+    EngineStatus, EventsPoll, Layout, PickKind, PickedDir, PlaybackTransport, PlayerStatsDto,
+    PtzMoved, Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed, StreamOpened,
+    StreamReconnect, WindowState,
 };
+pub use crate::ipc::types::{IpcError, IpcResult};
 use crate::state::AppState;
 
 pub mod types;
@@ -78,6 +78,34 @@ pub mod core {
     pub fn account_logout(state: &AppState, payload: &Value) -> IpcResult<Account> {
         expect_no_args(payload)?;
         state.account_logout()
+    }
+
+    /// Current login state; no arguments (C16).
+    pub fn account_session_status(
+        state: &AppState,
+        payload: &Value,
+    ) -> IpcResult<crate::ipc::types::AccountSessionStatus> {
+        expect_no_args(payload)?;
+        state.account_session_status()
+    }
+
+    /// Starts QR login; no arguments (C16).
+    pub fn account_qr_start(
+        state: &AppState,
+        payload: &Value,
+    ) -> IpcResult<crate::ipc::types::AccountQrStart> {
+        expect_no_args(payload)?;
+        state.account_qr_start()
+    }
+
+    /// Polls QR login; payload: `{ sessionId: string }` (C16).
+    pub fn account_qr_poll(
+        state: &AppState,
+        payload: &Value,
+    ) -> IpcResult<crate::ipc::types::AccountQrPoll> {
+        let map = expect_closed_object(payload, &["sessionId"])?;
+        let session_id = required_str(map, "sessionId")?;
+        state.account_qr_poll(session_id)
     }
 
     /// Engine status; no arguments.
@@ -267,10 +295,7 @@ pub mod core {
     }
 
     /// Reads a required finite number in `-1.0..=1.0` (PTZ relative move).
-    fn required_unit_f64(
-        map: &serde_json::Map<String, Value>,
-        field: &str,
-    ) -> IpcResult<f64> {
+    fn required_unit_f64(map: &serde_json::Map<String, Value>, field: &str) -> IpcResult<f64> {
         match map.get(field) {
             Some(Value::Number(number)) => number
                 .as_f64()
@@ -316,6 +341,10 @@ pub fn dispatch(
         "device_reconnect" => serialized(core::device_reconnect(state, payload)),
         "account_switch" => serialized(core::account_switch(state, payload)),
         "account_logout" => serialized(core::account_logout(state, payload)),
+        // C16 account/login extension (same control API, same envelope).
+        "account_qr_start" => serialized(core::account_qr_start(state, payload)),
+        "account_qr_poll" => serialized(core::account_qr_poll(state, payload)),
+        "account_session_status" => serialized(core::account_session_status(state, payload)),
         "engine_status" => serialized(core::engine_status(state, payload)),
         "layout_get" => serialized(core::layout_get(state, payload)),
         "layout_set" => serialized(core::layout_set(state, payload)),
@@ -392,8 +421,9 @@ mod tests {
 
         fn cancelling() -> Self {
             let control = Self::default();
-            *control.pick_result.lock().unwrap() =
-                Some(Err(IpcError::Cancelled { kind: PickKind::Snapshot }));
+            *control.pick_result.lock().unwrap() = Some(Err(IpcError::Cancelled {
+                kind: PickKind::Snapshot,
+            }));
             control
         }
     }
@@ -401,7 +431,9 @@ mod tests {
     impl WindowControl for FakeWindowControl {
         fn set_fullscreen(&self, enabled: bool) -> IpcResult<WindowState> {
             *self.fullscreen.lock().unwrap() = enabled;
-            Ok(WindowState { fullscreen: enabled })
+            Ok(WindowState {
+                fullscreen: enabled,
+            })
         }
 
         fn pick_directory(&self, kind: PickKind) -> IpcResult<PathBuf> {
@@ -529,7 +561,12 @@ mod tests {
 
         let mut settings = state.settings_get().unwrap();
         settings.snapshot_dir = Some(envelope["data"]["path"].as_str().unwrap().to_string());
-        let raw = dispatch(&state, &control, "settings_set", &json!({"settings": settings}));
+        let raw = dispatch(
+            &state,
+            &control,
+            "settings_set",
+            &json!({"settings": settings}),
+        );
         let envelope: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(envelope["ok"], true);
     }
@@ -588,7 +625,10 @@ mod tests {
         assert_eq!(envelope["ok"], true);
         assert_eq!(envelope["data"]["scope"], "playback");
         let token = envelope["data"]["token"].as_str().unwrap();
-        assert!(token.starts_with("mock-capability-playback-"), "synthetic token");
+        assert!(
+            token.starts_with("mock-capability-playback-"),
+            "synthetic token"
+        );
 
         let bad_scope: Value = serde_json::from_str(&dispatch(
             &state,
@@ -672,6 +712,10 @@ mod tests {
                 "account_switch",
                 json!({"accountId": "demo-account-01", "extra": true}),
             ),
+            (
+                "account_qr_poll",
+                json!({"sessionId": "abc123", "extra": true}),
+            ),
             ("layout_set", json!({"layout": layout, "extra": true})),
             ("settings_set", json!({"settings": settings, "extra": true})),
             (
@@ -686,7 +730,10 @@ mod tests {
                 "issue_capability",
                 json!({"streamId": "demo-cam-01", "scope": "playback", "extra": true}),
             ),
-            ("report_player_stats", json!({"stats": stats, "extra": true})),
+            (
+                "report_player_stats",
+                json!({"stats": stats, "extra": true}),
+            ),
         ];
         for (command, payload) in cases {
             let envelope: Value =
@@ -694,7 +741,10 @@ mod tests {
             assert_eq!(envelope["ok"], false, "{command} must reject extra fields");
             assert_eq!(envelope["error"]["code"], "invalid_argument", "{command}");
             assert_eq!(envelope["error"]["detail"]["field"], "payload", "{command}");
-            assert_eq!(envelope["error"]["detail"]["reason"], "unknown_field", "{command}");
+            assert_eq!(
+                envelope["error"]["detail"]["reason"], "unknown_field",
+                "{command}"
+            );
         }
     }
 }

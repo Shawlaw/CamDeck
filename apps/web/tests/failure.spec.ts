@@ -54,7 +54,8 @@ describe("failure and recovery", () => {
     expect(wrapper.find('[data-testid="banner-auth"]').exists()).toBe(true);
     await wrapper.find('[data-testid="banner-action-relogin"]').trigger("click");
     await settle();
-    expect(ipc.callsFor("account_switch").at(-1)).toEqual({ accountId: "fixture-account-01" });
+    // C16: re-login starts a QR session (the only real login path), not an account switch.
+    expect(ipc.callsFor("account_qr_start").length).toBeGreaterThan(0);
     expect(wrapper.find('[data-testid="banner-auth"]').exists()).toBe(false);
     wrapper.unmount();
   });

@@ -265,6 +265,7 @@ export function createMockBackend(options = {}) {
     fullscreen: false,
     shutdownCalls: 0,
     statsSamples: 0,
+    qrPolls: 0,
   };
 
   function applyScenario(name) {
@@ -310,6 +311,7 @@ export function createMockBackend(options = {}) {
     device_list: ["refresh"],
     device_reconnect: ["deviceId"],
     account_switch: ["accountId"],
+    account_qr_poll: ["sessionId"],
     layout_set: ["layout"],
     settings_set: ["settings"],
     snapshot_dir_pick: ["kind"],
@@ -328,6 +330,8 @@ export function createMockBackend(options = {}) {
     "app_origin",
     "about_info",
     "account_logout",
+    "account_qr_start",
+    "account_session_status",
     "engine_status",
     "engine_start",
     "engine_stop",
@@ -361,6 +365,35 @@ export function createMockBackend(options = {}) {
       }
       case "about_info":
         return { ok: true, data: { ...clone(pins), dataSource: scenario === "empty" ? "mock" : "mock" } };
+      case "account_session_status":
+        return {
+          ok: true,
+          data: {
+            signedIn: state.account?.authState === "valid",
+            account: state.account?.authState === "valid" ? clone(state.account) : null,
+            region: "cn",
+          },
+        };
+      case "account_qr_start":
+        state.qrPolls = 0;
+        return {
+          ok: true,
+          data: {
+            sessionId: "mock-qr-session-0001",
+            qrPngUrl: "/api/qr/mock-qr-session-0001.png",
+            expiresAtMs: Date.now() + 240000,
+          },
+        };
+      case "account_qr_poll": {
+        if (payload?.sessionId !== "mock-qr-session-0001") return invalid("sessionId", "unknown");
+        state.qrPolls += 1;
+        if (state.qrPolls === 1) {
+          return { ok: true, data: { state: "pending", failure: null, account: null } };
+        }
+        state.account = demoAccount("valid");
+        state.devices = clone(DEMO_DEVICES);
+        return { ok: true, data: { state: "confirmed", failure: null, account: clone(state.account) } };
+      }
       case "device_list": {
         if (scenario === "loading") await sleep(1500);
         return { ok: true, data: deviceList() };

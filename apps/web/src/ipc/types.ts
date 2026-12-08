@@ -15,7 +15,7 @@
 export type GridSize = "one" | "four" | "nine" | "sixteen";
 export type CameraState = "loading" | "online" | "offline" | "error";
 export type AuthState = "valid" | "expired" | "signed_out";
-export type Region = "cn" | "de" | "i2" | "ru" | "sg" | "us";
+export type Region = "cn" | "de" | "i2" | "i3" | "ru" | "sg" | "tw" | "us";
 export type DataSource = "mock" | "live";
 export type Theme = "dark" | "light";
 export type Locale = "zh_cn" | "en_us";
@@ -281,9 +281,58 @@ export type IpcErrorCode =
   | "cancelled"
   | "unavailable"
   | "persistence"
+  | "cloud"
   | "internal";
 
 export type ComponentName = "device_service" | "engine_supervisor" | "file_picker" | "ui_server";
+
+/** C16: typed cloud failure classes (never server text). */
+export type CloudFailure =
+  | "network"
+  | "timeout"
+  | "auth_expired"
+  | "rejected"
+  | "rate_limited"
+  | "upstream"
+  | "protocol"
+  | "secret_store"
+  | "not_configured"
+  | "auth_required";
+
+/** C16: observable QR login state. */
+export type QrLoginState = "pending" | "scanned" | "confirmed" | "expired" | "failed";
+
+/** C16: typed reason for a failed QR login. */
+export type QrFailureReason =
+  | "network"
+  | "timeout"
+  | "rejected"
+  | "rate_limited"
+  | "upstream"
+  | "protocol"
+  | "secret_store"
+  | "not_configured";
+
+/** C16: `account_qr_start` response. `qrPngUrl` is same-origin (`img-src 'self'`). */
+export interface AccountQrStart {
+  sessionId: string;
+  qrPngUrl: string;
+  expiresAtMs: number;
+}
+
+/** C16: `account_qr_poll` response. */
+export interface AccountQrPoll {
+  state: QrLoginState;
+  failure: QrFailureReason | null;
+  account: Account | null;
+}
+
+/** C16: `account_session_status` response. */
+export interface AccountSessionStatus {
+  signedIn: boolean;
+  account: Account | null;
+  region: Region | null;
+}
 export type UnavailableReason = "not_integrated" | "unreachable" | "auth_required";
 export type PersistOperation = "load_settings" | "save_settings" | "load_layout" | "save_layout";
 
@@ -296,6 +345,7 @@ export type IpcErrorPayload =
       detail: { component: ComponentName; reason: UnavailableReason };
     }
   | { code: "persistence"; detail: { operation: PersistOperation } }
+  | { code: "cloud"; detail: { reason: CloudFailure } }
   | { code: "internal"; detail: { reason: string } };
 
 /**
@@ -309,6 +359,10 @@ export interface IpcCommands {
   device_reconnect: { args: { deviceId: string }; result: Device };
   account_switch: { args: { accountId: string }; result: Account };
   account_logout: { args: Record<string, never>; result: Account };
+  // C16 account/login extension (same control API, same envelope).
+  account_qr_start: { args: Record<string, never>; result: AccountQrStart };
+  account_qr_poll: { args: { sessionId: string }; result: AccountQrPoll };
+  account_session_status: { args: Record<string, never>; result: AccountSessionStatus };
   engine_status: { args: Record<string, never>; result: EngineStatus };
   layout_get: { args: Record<string, never>; result: Layout };
   layout_set: { args: { layout: Layout }; result: Layout };
@@ -344,6 +398,9 @@ export type CommandResult<K extends CommandName> = IpcCommands[K]["result"];
 /** All command names, in the same order as the Rust `COMMANDS` list. */
 export const COMMAND_NAMES: readonly CommandName[] = [
   "account_logout",
+  "account_qr_poll",
+  "account_qr_start",
+  "account_session_status",
   "account_switch",
   "app_origin",
   "about_info",

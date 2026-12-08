@@ -216,7 +216,19 @@ pub fn is_allowed_sso_url(url: &str) -> bool {
     if parsed.port_or_known_default() != Some(443) {
         return false;
     }
-    parsed.host_str().is_some_and(is_allowed_cloud_host)
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if is_allowed_cloud_host(host) {
+        return true;
+    }
+    // C16 live finding: the QR long-poll host Xiaomi actually returns is a regional
+    // subdomain of the already-allowlisted SSO apex (`c3.lp.account.xiaomi.com`,
+    // `c3.account.xiaomi.com`). The apex itself is in the allowlist; its subdomains are the
+    // same service behind a CDN, are TLS-verified like any other host, and are only ever
+    // followed for the SSO redirect/long-poll chain. No other suffix is accepted.
+    host.strip_suffix(".account.xiaomi.com")
+        .is_some_and(|prefix| !prefix.is_empty())
 }
 
 /// Whether `url` is an acceptable QR *image* URL, mirroring `server.py:413-424`.
@@ -314,6 +326,19 @@ mod tests {
         assert!(!is_allowed_sso_url("http://account.xiaomi.com/x"));
         assert!(!is_allowed_sso_url("https://user:pw@account.xiaomi.com/x"));
         assert!(!is_allowed_sso_url("https://account.xiaomi.com:8443/x"));
+        // C16 live finding: regional SSO subdomains are returned by the real QR flow.
+        assert!(is_allowed_sso_url(
+            "https://c3.lp.account.xiaomi.com/lp/s?k=lp_x"
+        ));
+        assert!(is_allowed_sso_url(
+            "https://c3.account.xiaomi.com/longPolling/login?ticket=x"
+        ));
+        assert!(!is_allowed_sso_url(
+            "https://account.xiaomi.com.evil.test/x"
+        ));
+        assert!(!is_allowed_sso_url(
+            "https://evil.account.xiaomi.com.evil.test/x"
+        ));
         assert!(!is_allowed_sso_url("https://evil.test/x"));
         assert!(!is_allowed_sso_url("not a url"));
     }

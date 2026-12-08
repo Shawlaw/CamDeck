@@ -38,7 +38,9 @@
 //!   terminated and the last job handle close is a second kill switch.
 
 use crate::client::{HttpClient, HttpClientError, HttpTimeouts, LoopbackEndpoint};
-use crate::config::{ConfigError, EngineConfig, LOOPBACK_HOST, StreamRegistration};
+use crate::config::{
+    ConfigError, EngineConfig, LOOPBACK_HOST, StreamRegistration, XiaomiAccount,
+};
 use crate::job::{CHILD_CREATION_FLAGS, JobError, JobHandle, resume_primary_thread};
 use async_trait::async_trait;
 use camdeck_security::SessionKey;
@@ -119,8 +121,12 @@ pub struct SupervisorConfig {
     /// for the production renderer path (ADR-0004 §3.8.2); `None` keeps the C05
     /// lifecycle behaviour (no engine-side CORS).
     pub app_origin: Option<String>,
-    /// Streams the Rust core registers with the engine (opaque id → loopback RTSP).
+    /// Streams the Rust core registers with the engine (opaque id → loopback RTSP or
+    /// Xiaomi cloud source).
     pub streams: Vec<StreamRegistration>,
+    /// Account pass token for the engine's native `xiaomi:` source (rendered only into the
+    /// in-memory YAML on the inherited pipe; never persisted, never logged).
+    pub xiaomi_account: Option<XiaomiAccount>,
     /// Absolute ffmpeg binary pinned for the engine snapshot helper.
     pub ffmpeg_bin: Option<String>,
 }
@@ -152,6 +158,7 @@ impl SupervisorConfig {
             working_dir: None,
             app_origin: None,
             streams: Vec::new(),
+            xiaomi_account: None,
             ffmpeg_bin: None,
         })
     }
@@ -170,6 +177,30 @@ impl SupervisorConfig {
         self
     }
 
+    /// Installs the signed-in account's pass token for the engine `xiaomi:` section.
+    ///
+    /// It is rendered into the in-memory YAML that is written to the child's inherited
+    /// stdin and then closed; it is never written to a file, argv, the environment or a log.
+    pub fn with_xiaomi_account(
+        mut self,
+        user_id: impl Into<String>,
+        pass_token: impl Into<String>,
+    ) -> Result<Self, SupervisorError> {
+        let account = XiaomiAccount::new(user_id, pass_token).map_err(SupervisorError::Config)?;
+        self.xiaomi_account = Some(account);
+        Ok(self)
+    }
+
+    /// Installs an already-zeroizing pass token (desktop shell path; no `String` copy).
+    pub fn with_xiaomi_secret(
+        mut self,
+        user_id: impl Into<String>,
+        pass_token: std::sync::Arc<camdeck_security::SecretBytes>,
+    ) -> Result<Self, SupervisorError> {
+        self.xiaomi_account =
+            Some(XiaomiAccount::from_secret(user_id, pass_token).map_err(SupervisorError::Config)?);
+        Ok(self)
+    }
     /// Pins the absolute ffmpeg binary used by the engine snapshot helper.
     pub fn with_ffmpeg_bin(mut self, path: impl Into<PathBuf>) -> Result<Self, SupervisorError> {
         let path = path.into();
@@ -719,6 +750,10 @@ async fn spawn_once(config: &SupervisorConfig) -> Result<RunningChild, Superviso
     if let Some(origin) = &config.app_origin {
         engine_config = engine_config.with_app_origin(origin.clone())?;
     }
+    if let Some(account) = &config.xiaomi_account {
+        // `Clone` shares the zeroizing Secret behind an `Arc`; no plaintext copy is made.
+        engine_config = engine_config.with_xiaomi_account_value(account.clone());
+    }
     if let Some(ffmpeg) = &config.ffmpeg_bin {
         engine_config = engine_config.with_ffmpeg_bin(ffmpeg.clone())?;
     }
@@ -871,6 +906,27 @@ async fn abort_child(child: &mut Child, job: &JobHandle, grace: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supervisor_config_debug_never_prints_the_pass_token() {
+        // C16-R1-03: SupervisorConfig derives Debug; the account wrapper must redact.
+        let secret_text = "V1:supervisor-config-secret";
+        let key = Arc::new(SessionKey::generate().expect("key"));
+        let config = SupervisorConfig::new(
+            PathBuf::from(if cfg!(windows) {
+                r"C:\tmp\engine.exe"
+            } else {
+                "/tmp/engine"
+            }),
+            key,
+        )
+        .expect("config")
+        .with_xiaomi_account("12345", secret_text)
+        .expect("account");
+        let debug = format!("{config:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains(secret_text), "{debug}");
+    }
 
     #[test]
     fn restart_backoff_is_bounded_and_monotonic() {

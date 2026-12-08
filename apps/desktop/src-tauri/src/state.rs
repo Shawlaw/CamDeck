@@ -10,13 +10,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::buildinfo;
-use crate::engine::EngineControl;
+use crate::engine::{EngineAccountConfig, EngineControl};
 use crate::ipc::types::{
-    validate_layout, validate_player_stats, validate_settings_shape, Account, AboutInfo,
-    AppOrigin, CapabilityGrant, CapabilityScope, DataSource, Device, DeviceList, DualLensSwitched,
-    EngineStatus, EventsPoll, IpcError, IpcResult, Layout, PickKind, PickedDir, PlaybackTransport,
-    PlayerStatsDto, PersistOperation, PtzMoved, Settings, ShutdownState, SnapshotTaken,
-    StatsAccepted, StreamClosed, StreamOpened, StreamReconnect,
+    validate_layout, validate_player_stats, validate_settings_shape, AboutInfo, Account,
+    AccountQrPoll, AccountQrStart, AccountSessionStatus, AppOrigin, CapabilityGrant,
+    CapabilityScope, DataSource, Device, DeviceList, DualLensSwitched, EngineStatus, EventsPoll,
+    IpcError, IpcResult, Layout, PersistOperation, PickKind, PickedDir, PlaybackTransport,
+    PlayerStatsDto, PtzMoved, QrLoginState, Settings, ShutdownState, SnapshotTaken, StatsAccepted,
+    StreamClosed, StreamOpened, StreamReconnect,
 };
 use crate::player::{PlayerBridge, PlayerLifecycle, UnintegratedPlayer};
 use crate::services::device::DeviceService;
@@ -149,6 +150,7 @@ impl AppState {
         self.inner
             .lifecycle
             .session_revoked(camdeck_player::events::RevokeReason::AccountSwitched);
+        self.sync_account_engine();
         Ok(account)
     }
 
@@ -159,7 +161,113 @@ impl AppState {
         self.inner
             .lifecycle
             .session_revoked(camdeck_player::events::RevokeReason::Logout);
+        self.sync_account_engine();
         Ok(account)
+    }
+
+    /// Current account login state (C16).
+    pub fn account_session_status(&self) -> IpcResult<AccountSessionStatus> {
+        self.inner.devices.session_status()
+    }
+
+    /// Starts a QR login session (C16).
+    pub fn account_qr_start(&self) -> IpcResult<AccountQrStart> {
+        self.inner.devices.qr_start()
+    }
+
+    /// Performs one QR long-poll step. On `confirmed` the engine is reconfigured with the
+    /// account's cameras and restarted (bounded) so the next tile can play.
+    pub fn account_qr_poll(&self, session_id: &str) -> IpcResult<AccountQrPoll> {
+        crate::ipc::types::validate_id("sessionId", session_id)?;
+        let poll = self.inner.devices.qr_poll(session_id)?;
+        if poll.state == QrLoginState::Confirmed {
+            self.sync_account_engine();
+        }
+        Ok(poll)
+    }
+
+    /// Fetches the pending QR PNG bytes for the same-origin asset route (C16).
+    pub fn qr_png(&self, session_id: &str) -> IpcResult<Vec<u8>> {
+        crate::ipc::types::validate_id("sessionId", session_id)?;
+        self.inner.devices.qr_png(session_id)
+    }
+
+    /// Startup reconcile: applies the restored account plan to the engine and starts it.
+    ///
+    /// Called once at startup, before the window exists; later logins/logouts call the same
+    /// path from [`AppState::account_qr_poll`] / [`AppState::account_logout`].
+    pub fn reconcile_account_with_engine(&self) {
+        self.sync_account_engine();
+    }
+
+    /// Applies the account's engine plan and restarts the engine with it.
+    ///
+    /// Engine-control failures are **not** login failures: a build without an engine (or
+    /// with a failed engine start) must still let the owner sign in and see the device
+    /// list. Invalid stream registrations are a programming error and are returned.
+    fn sync_account_engine(&self) {
+        let plan = match self.inner.devices.engine_plan() {
+            Ok(plan) => plan,
+            Err(error) => {
+                eprintln!("camdeck-desktop: engine plan unavailable: {error:?}");
+                return;
+            }
+        };
+        let (account, streams, ids) = match plan {
+            None => (None, Vec::new(), Vec::new()),
+            Some(plan) => {
+                let mut registrations = Vec::new();
+                for stream in plan.streams {
+                    // The real account plan uses `xiaomi://` sources; the mock/loopback
+                    // scenarios register local RTSP sources. Both go through the engine
+                    // crate's validated constructors.
+                    let registration = if stream.source.starts_with("xiaomi://") {
+                        camdeck_engine::StreamRegistration::xiaomi(stream.stream_id, stream.source)
+                    } else {
+                        camdeck_engine::StreamRegistration::new(stream.stream_id, stream.source)
+                    };
+                    match registration {
+                        Ok(registration) => registrations.push(registration),
+                        Err(error) => {
+                            eprintln!(
+                                "camdeck-desktop: refusing engine stream registration: {error:?}"
+                            );
+                        }
+                    }
+                }
+                let ids = registrations
+                    .iter()
+                    .map(|registration| registration.stream_id().to_string())
+                    .collect();
+                (
+                    Some(EngineAccountConfig {
+                        user_id: plan.user_id,
+                        pass_token: plan.pass_token,
+                    }),
+                    registrations,
+                    ids,
+                )
+            }
+        };
+        if let Err(error) = self.inner.engine.configure_account(account, streams) {
+            eprintln!("camdeck-desktop: engine account configuration failed: {error:?}");
+            return;
+        }
+        if let Err(error) = self.inner.lifecycle.set_streams(ids) {
+            eprintln!("camdeck-desktop: player stream registration failed: {error:?}");
+        }
+        // The in-memory YAML is delivered at spawn, so the engine must be restarted for a
+        // login/logout to take effect. Both calls are bounded; a failure keeps the app
+        // usable (the engine banner reports it).
+        if let Err(error) = self.inner.engine.stop() {
+            eprintln!("camdeck-desktop: engine stop after account change: {error:?}");
+        }
+        match self.inner.engine.start() {
+            Ok(status) => self.inner.lifecycle.note_engine_status(&status),
+            Err(error) => {
+                eprintln!("camdeck-desktop: engine restart after account change failed: {error:?}")
+            }
+        }
     }
 
     /// Current layout.
@@ -224,7 +332,11 @@ impl AppState {
             return Ok(());
         };
         let canonical = canonical_dir(field, raw)?;
-        if current.and_then(|value| canonical_dir(field, value).ok()).as_ref() == Some(&canonical) {
+        if current
+            .and_then(|value| canonical_dir(field, value).ok())
+            .as_ref()
+            == Some(&canonical)
+        {
             return Ok(());
         }
         let picked = self
@@ -370,13 +482,7 @@ impl AppState {
     }
 
     /// PTZ pass-through to the core-owned cloud seam (never a renderer URL).
-    pub fn ptz_move(
-        &self,
-        stream_id: &str,
-        pan: f64,
-        tilt: f64,
-        zoom: f64,
-    ) -> IpcResult<PtzMoved> {
+    pub fn ptz_move(&self, stream_id: &str, pan: f64, tilt: f64, zoom: f64) -> IpcResult<PtzMoved> {
         crate::ipc::types::validate_id("streamId", stream_id)?;
         self.inner.lifecycle.ptz_move(stream_id, pan, tilt, zoom)
     }
@@ -490,7 +596,9 @@ mod tests {
 
         fn switch_account(&self, account_id: &str) -> IpcResult<Account> {
             crate::ipc::types::validate_id("accountId", account_id)?;
-            Ok(crate::services::device::demo_account(crate::ipc::types::AuthState::Valid))
+            Ok(crate::services::device::demo_account(
+                crate::ipc::types::AuthState::Valid,
+            ))
         }
 
         fn logout(&self) -> IpcResult<Account> {
@@ -566,7 +674,9 @@ mod tests {
         settings.snapshot_dir = Some(selected.to_string_lossy().into_owned());
         assert_eq!(
             state.settings_set(settings.clone()).map(|_| ()),
-            Err(IpcError::NotPicked { kind: PickKind::Snapshot })
+            Err(IpcError::NotPicked {
+                kind: PickKind::Snapshot
+            })
         );
 
         let picked = state
@@ -574,7 +684,9 @@ mod tests {
             .expect("record picker result");
         assert_eq!(picked.kind, PickKind::Snapshot);
         assert_eq!(state.picked_dir_count(), 1);
-        state.settings_set(settings).expect("accepted after picking");
+        state
+            .settings_set(settings)
+            .expect("accepted after picking");
     }
 
     #[test]

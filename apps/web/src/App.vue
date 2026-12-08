@@ -15,6 +15,7 @@ import ToastStack from "./components/ToastStack.vue";
 import StatusBar from "./components/StatusBar.vue";
 import SettingsView from "./views/SettingsView.vue";
 import AboutView from "./views/AboutView.vue";
+import LoginView from "./views/LoginView.vue";
 import { useAppStore } from "./stores/context";
 import { focusTile, resolveShortcut } from "./lib/keyboard";
 import type { BannerState } from "./stores/app";
@@ -208,7 +209,7 @@ const shortcuts = computed(() => [
     </header>
 
     <div class="workspace">
-      <DeviceRail v-if="store.state.view === 'live' && !store.state.immersive" />
+      <DeviceRail v-if="store.state.view === 'live' && !store.state.immersive && !store.loginRequired.value" />
 
       <main class="main">
         <BannerBar
@@ -217,7 +218,10 @@ const shortcuts = computed(() => [
           @dismiss="store.dismissBanner()"
         />
 
-        <template v-if="store.state.view === 'live'">
+        <!-- C16: a live build without a signed-in account shows the QR login panel instead
+             of an empty grid; the synthetic mock build never sets `loginRequired`. -->
+        <LoginView v-if="store.loginRequired.value" />
+        <template v-else-if="store.state.view === 'live'">
           <GridToolbar />
           <CameraGrid />
         </template>

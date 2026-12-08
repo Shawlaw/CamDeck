@@ -65,3 +65,14 @@ open-source components. Their respective licenses apply to those components:
 All trademarks (including Xiaomi, Mi Home, Imilab, Apple, macOS, Windows)
 belong to their respective owners. CamDeck is an independent open-source
 project with no official affiliation.
+
+8. Rust crates used by the CamDeck Fork desktop shell (see Cargo.lock for the exact set)
+   - The desktop shell and `crates/**` are built from the committed Cargo.lock; each crate's
+     license is declared in its package metadata (mostly MIT / Apache-2.0 / dual).
+   - C16 adds three crates for the QR login UI and its tests:
+     * qrcode (MIT OR Apache-2.0), https://github.com/kennytm/qrcode-rust
+     * image (MIT OR Apache-2.0), https://github.com/image-rs/image
+     * rqrr (MIT OR Apache-2.0 AND ISC, test-only dev-dependency),
+       https://github.com/WanzenBug/rqrr
+   - qrcode/image are compiled into the app; rqrr is used only by the test suite and is not
+     part of a release binary.

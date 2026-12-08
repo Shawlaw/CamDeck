@@ -58,6 +58,7 @@ pub mod error;
 pub mod http;
 pub mod qr;
 pub mod region;
+pub mod session;
 pub mod signing;
 pub mod sso;
 pub mod sso_login;
@@ -81,6 +82,10 @@ pub use qr::{
     QR_SESSION_LIFETIME, QrLoginSession, QrPollOutcome, QrSessionInfo, QrStart, QrStatus,
 };
 pub use region::{Region, RegionHosts, is_allowed_qr_image_url, is_allowed_sso_url};
+pub use session::{
+    AccountSession, DeviceSnapshot, EngineStream, EngineStreamPlan, QrFailureReason, QrLoginPoll,
+    QrLoginStart, QrLoginState, SessionAccount, SessionStatus, validate_png,
+};
 pub use signing::{HttpMethod, RC4_DROP_BYTES, SignedRequest};
 pub use sso::{SsoContext, SsoJson};
 pub use sso_login::{

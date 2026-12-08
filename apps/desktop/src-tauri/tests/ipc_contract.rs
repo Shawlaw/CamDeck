@@ -15,16 +15,16 @@ use serde_json::{json, Value};
 
 use camdeck_desktop::buildinfo;
 use camdeck_desktop::ipc::types::{
-    Account, AppOrigin, AuthState, CameraState, Capabilities, CapabilityGrant, CapabilityScope,
-    DataSource, Device, DeviceList, EngineReason, EngineState, EngineStatus, GridSize, IpcError,
-    Layout, Locale, OriginAllocation, PickKind, PickedDir, PlaybackTransport, PlayerAudioState,
-    DualLensSwitched, PlayerStatsDto, PtzMoved, Region, Settings, ShutdownState, SnapshotTaken,
+    Account, AccountQrPoll, AccountQrStart, AccountSessionStatus, AppOrigin, AuthState,
+    CameraState, Capabilities, CapabilityGrant, CapabilityScope, DataSource, Device, DeviceList,
+    DualLensSwitched, EngineReason, EngineState, EngineStatus, GridSize, IpcError, Layout, Locale,
+    OriginAllocation, PickKind, PickedDir, PlaybackTransport, PlayerAudioState, PlayerStatsDto,
+    PtzMoved, QrFailureReason, QrLoginState, Region, Settings, ShutdownState, SnapshotTaken,
     StatsAccepted, StreamClosed, StreamOpened, StreamReconnect, Theme, WindowState, COMMANDS,
 };
 
 fn fixture_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../web/tests/fixtures/ipc_contract.json")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/tests/fixtures/ipc_contract.json")
 }
 
 fn sample_device() -> Device {
@@ -197,6 +197,36 @@ fn build_fixture() -> Value {
                 capability_expires_at_ms: Some(1_765_000_060_000),
                 fallback_count: 0,
             },
+            "accountQrStart": AccountQrStart {
+                session_id: "mock-qr-session-0001".to_string(),
+                qr_png_url: "/api/qr/mock-qr-session-0001.png".to_string(),
+                expires_at_ms: 1_765_000_240_000,
+            },
+            "accountQrPollPending": AccountQrPoll {
+                state: QrLoginState::Pending,
+                failure: None,
+                account: None,
+            },
+            "accountQrPollConfirmed": AccountQrPoll {
+                state: QrLoginState::Confirmed,
+                failure: None,
+                account: Some(sample_account()),
+            },
+            "accountQrPollFailed": AccountQrPoll {
+                state: QrLoginState::Failed,
+                failure: Some(QrFailureReason::SecretStore),
+                account: None,
+            },
+            "accountSessionStatus": AccountSessionStatus {
+                signed_in: true,
+                account: Some(sample_account()),
+                region: Some(Region::Cn),
+            },
+            "accountSessionStatusSignedOut": AccountSessionStatus {
+                signed_in: false,
+                account: None,
+                region: Some(Region::Cn),
+            },
             "errors": [
                 IpcError::invalid("layout.slots", "capacity_mismatch"),
                 IpcError::NotPicked { kind: PickKind::Snapshot },
@@ -222,8 +252,11 @@ fn ipc_fixture_matches_the_committed_contract() {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("create fixture dir");
         }
-        fs::write(&path, serde_json::to_vec_pretty(&fixture).expect("serialize"))
-            .expect("write fixture");
+        fs::write(
+            &path,
+            serde_json::to_vec_pretty(&fixture).expect("serialize"),
+        )
+        .expect("write fixture");
         println!("updated {}", path.display());
         return;
     }
@@ -244,8 +277,19 @@ fn ipc_fixture_matches_the_committed_contract() {
 
 #[test]
 fn command_surface_is_explicit() {
-    assert_eq!(COMMANDS.len(), 25);
+    assert_eq!(COMMANDS.len(), 28);
     assert!(COMMANDS.contains(&"app_origin"));
     assert!(COMMANDS.contains(&"about_info"));
+    // C16 recorded inventory extension: QR login lives on the same control API.
+    for command in [
+        "account_qr_start",
+        "account_qr_poll",
+        "account_session_status",
+    ] {
+        assert!(
+            COMMANDS.contains(&command),
+            "{command} missing from the inventory"
+        );
+    }
     // C08 recorded inventory extension: the lifecycle commands live on the same API.\n    for command in ["engine_start", "engine_stop", "stream_open", "stream_close", "stream_reconnect", "snapshot_take", "ptz_move", "dual_lens_switch", "events_poll"] {\n        assert!(COMMANDS.contains(&command), "{command} missing from the inventory");\n    }
 }

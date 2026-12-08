@@ -1,0 +1,130 @@
+# Real Xiaomi account: login and camera playback
+
+Status: **C16, owner-authorized real-account smoke test.** The owner scans a Xiaomi account
+QR code in their own presence; no credential is ever requested, recorded or transmitted by
+this project. This page documents the architecture and its precise limits so the manual
+smoke test in [`real-account-smoke.md`](./real-account-smoke.md) can be read for what it
+proves.
+
+## 1. Login chain (implemented)
+
+```text
+webview (same origin)                desktop shell (Rust)               Xiaomi cloud
+─────────────────────                ────────────────────               ────────────
+account_qr_start ───────────────▶ AccountSession::start_qr
+                                     └─ POST account.xiaomi.com/longPolling/loginUrl
+                                     ◀── {qr image url, lp url, loginUrl}
+{ sessionId, qrPngUrl } ◀─────────
+GET /api/qr/<id>.png ────────────▶ loopback asset route
+                                     └─ fetch the allowlisted QR image
+                                        (qr.xiaomi.com/mi.com/sts.api.io.mi.com)
+                                     └─ serve PNG same-origin, no-store, 404 after expiry
+account_qr_poll {sessionId} ─────▶ AccountSession::poll_qr  ── long-poll (65 s) ──▶
+                                     pending / confirmed / expired / failed
+                                     on confirmed:
+                                       ├─ token set → OS secret store (fail closed)
+                                       ├─ account marker → OS secret store
+                                       └─ build signed MiCloudClient (region `cn` default)
+account_session_status ──────────▶ signedIn + Account (never a token)
+device_list ─────────────────────▶ signed /v2/home/device_list_page (cache 30 s)
+```
+
+Hard properties:
+
+* **No token in the WebView.** The control API returns `{state, failure, account}`; the
+  account id is the only personal value, `displayName` is empty for a QR login.
+* **No token on disk in the app directory.** `crates/micloud` writes the four-value token
+  set and the "active account" marker only through `camdeck_security::SecretStore`
+  (Windows Credential Manager / Keychain). A store failure fails the login and leaves no
+  in-memory session (`services/account.rs` / `AccountSession::install_login`).
+* **No token in logs, argv, environment or error text.** Cloud errors are mapped to typed
+  codes (`CloudFailure`); `Debug` for the engine account plan is `<redacted>`.
+* **Host allowlist.** Every server-supplied URL (SSO location, long-poll, QR image) is
+  validated by `crates/micloud`'s `EndpointSet`; the QR image additionally has to match
+  `region::is_allowed_qr_image_url` in production.
+* **CSP unchanged.** The served policy is still the frozen list with `img-src 'self'`
+  (no `data:`, no wildcard, no `ipc.localhost`).
+* **Region.** C16's frozen command shapes carry no region argument, so this build uses
+  `cn` (upstream's default, `server.py:318`). A non-`cn` account surfaces as a typed cloud
+  error on `device_list` rather than a silent empty list — enforced by
+  `crates/micloud/tests/account_session.rs::wrong_region_is_a_typed_error_not_an_empty_device_list`
+  (the request targets `/us/app/...`, the cloud refuses it, the caller gets `Err`; no
+  `Ok(empty)` path exists); a region selector is follow-up work.
+
+## 2. Media path (implemented, engine-native)
+
+The patched minimal engine allows exactly two stream source schemes:
+
+```go
+var allowedSourceSchemes = map[string]bool{"rtsp": true, "xiaomi": true}
+```
+
+The real Xiaomi pull is the engine's own `xiaomi:` source. It needs two things:
+
+1. the account pass token in the engine config section `xiaomi: { "<uid>": "<passToken>" }`;
+2. a stream source `<streamId>: "xiaomi://<uid>:<region>@<camera-ip>?did=<did>&model=<model>"`
+   (the exact shape upstream CamDeck builds at `server.py:1374`; validated by the engine's
+   `internal/camdeck/config.go` sample and by the `pkg/xiaomi` producer).
+
+There is **no equivalent loopback `rtsp://` URL**: Xiaomi consumer cameras speak the
+proprietary MISS/CS2 protocol, not RTSP. The engine's `xiaomi:` producer is the only
+supported path; a media proxy was rejected by ADR-0004 §4 #13/#14 and is not added.
+
+What this build does:
+
+* `crates/engine` gained `StreamRegistration::xiaomi` (validated scheme/authority/query)
+  and `EngineConfig::with_xiaomi_account` (pass token rendered only into the **in-memory**
+  YAML sent to the child's inherited stdin, never a file/argv/env/log; values that cannot
+  be rendered safely are refused).
+* On `confirmed` (and at startup after `restore()`), the shell builds the plan from the
+  cached device list and calls `EngineControl::configure_account`, then restarts the engine
+  (bounded, its own loop is unchanged) so the new in-memory YAML is delivered at spawn.
+  Tiles continue to use `issue_capability` → `stream_open` exactly as before.
+* Cameras with no usable LAN address or with ids/models outside the safe alphabet are
+  skipped for streaming but still listed. An offline camera is reported offline; no
+  fabricated online state.
+
+### What is proven and what is not
+
+Proven by automated tests (`cargo test -p camdeck-micloud`, `cargo test -p camdeck-engine`,
+`cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`):
+
+* the full QR → confirmed → secret store → device list → engine-plan chain against the C06
+  verifying mock cloud (`crates/micloud/tests/account_session.rs`);
+* the same-origin QR route, typed commands, CSP and closed payloads through the real
+  loopback HTTP server, including a QR PNG decoded back to the Xiaomi login URL
+  (`apps/desktop/src-tauri/tests/account_e2e.rs`, `server` unit tests);
+* engine config rendering for `xiaomi:` streams + pass tokens, including rejection of
+  malformed sources/tokens.
+
+**Not proven automatically (manual smoke):** a real account scanning a real QR and a real
+camera producing frames through the engine. That requires the owner's account, their
+camera on the same network, and the engine binary; it is the runbook step, not CI evidence.
+
+### Residual risks / limits to state honestly
+
+* The account pass token is handed to the engine child over the inherited pipe (the same
+  channel as the session key). The engine's own cloud calls are outside `crates/micloud`'s
+  transport; the engine config validator keeps egress to its fixed Xiaomi hosts, but this
+  is a second cloud client by design (upstream's engine-native path), not a new proxy.
+* The QR image is fetched by the shell from Xiaomi's allowlisted image host — the only
+  egress introduced by the login UI besides the documented SSO/API hosts.
+* Engine restart on login/logout changes the engine port; the existing monitor regenerates
+  the CSP and the UI recovers (bounded), as in C08.
+* Camera topology (LAN reachability, relay availability, model support) is a property of
+  the camera/account, not of this build. A camera that the Mi Home app plays but the engine
+  cannot address shows a tile error, and the runbook records the engine's typed status.
+
+## 3. Live protocol finding (release build, 2026-12-08)
+
+The release try build (`scripts/try/run-camdeck.ps1 -Verify`) created a **real** Xiaomi QR
+session and served the live QR PNG through the same-origin route (`200`, `image/png`,
+`Cache-Control: no-store`, valid PNG signature). That check exposed one real-protocol
+mismatch: Xiaomi's live long-poll host is a regional subdomain of the SSO apex
+(`c3.lp.account.xiaomi.com`), which the C06 allowlist rejected. `crates/micloud/src/region.rs`
+now accepts subdomains of the already-allowlisted `account.xiaomi.com` (HTTPS/443/no
+userinfo, TLS verified, no other pattern widened), with unit tests for the accepted live
+hosts and rejected look-alikes. Details: `.agent-local/evidence/C16/08_live_protocol_findings.md`.
+
+What remains manual: the owner's scan/confirm and a real camera frame. See
+[`real-account-smoke.md`](./real-account-smoke.md).

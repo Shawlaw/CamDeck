@@ -41,7 +41,8 @@ use camdeck_desktop::ipc::types::{
 };
 use camdeck_desktop::ipc::WindowControl;
 use camdeck_desktop::player::{DesktopPlayer, PlayerBridge, PlayerLifecycle, UnintegratedPlayer};
-use camdeck_desktop::server::{BoundUiServer, SharedEngineOrigin, UiServer};
+use camdeck_desktop::server::{BoundUiServer, QrImageProvider, SharedEngineOrigin, UiServer};
+use camdeck_desktop::services::account::CloudAccountService;
 use camdeck_desktop::services::device::DeviceService;
 use camdeck_desktop::services::store::{state_file, JsonStore};
 use camdeck_desktop::state::{default_layout, AppState};
@@ -94,6 +95,15 @@ fn main() {
 
             // 2. Shell-owned persisted state (settings/layout), validated before use.
             let config_dir = app.path().app_config_dir().ok();
+            // Operational metadata for the local try build / runbook: the UI origin is not a
+            // secret and writing it lets `scripts/try/run-camdeck.ps1` print the URL it must
+            // open. The process still binds an ephemeral port; nothing here is an input.
+            if let Some(dir) = config_dir.as_deref() {
+                let _ = std::fs::create_dir_all(dir);
+                if let Err(error) = std::fs::write(dir.join("ui-origin.txt"), &origin.origin) {
+                    eprintln!("camdeck-desktop: could not record ui origin: {error}");
+                }
+            }
             let settings = JsonStore::<Settings>::load(
                 state_file(config_dir.as_deref(), "settings.json"),
                 "settings",
@@ -109,30 +119,51 @@ fn main() {
                 );
             }
 
-            // 3. Device + engine services (feature/env gated synthetic data).
-            let (devices, engine) = build_services(&origin.origin);
+            // 3. Device + engine services (feature/env gated synthetic data; otherwise the
+            //    real Xiaomi cloud account service on top of `crates/micloud`).
+            let (devices, engine, cloud_account) = build_services(&origin.origin);
             let engine_origin = SharedEngineOrigin::default();
             let (players, lifecycle) = build_players(Arc::clone(&engine));
 
-            // 4. Start the engine BEFORE the CSP/control server exists: the exact engine
-            //    origin must be known when the asset server builds its policy. A start
-            //    failure is surfaced to the UI as the engine-down banner; it never blocks
-            //    the window.
-            if let Err(error) = engine.start() {
+            // 4. Build the state first, restore the stored account session, apply it to the
+            //    engine and only then start the engine: the account pass token and the
+            //    camera stream registrations are delivered in the in-memory YAML that the
+            //    supervisor writes to the child's inherited stdin at spawn.
+            let mut state = AppState::new(
+                origin.clone(),
+                devices,
+                engine.clone(),
+                players,
+                settings,
+                layout,
+            );
+            if let Some(lifecycle) = lifecycle {
+                state = state.with_lifecycle(lifecycle);
+            }
+            if let Some(account) = &cloud_account {
+                match account.restore() {
+                    Ok(Some(_account)) => {
+                        eprintln!("camdeck-desktop: restored a stored account session")
+                    }
+                    Ok(None) => eprintln!("camdeck-desktop: no stored account session"),
+                    Err(error) => eprintln!("camdeck-desktop: account restore reported {error:?}"),
+                }
+            }
+            let stream_ids = stream_ids_from_env();
+            if !stream_ids.is_empty() {
+                if let Err(error) = state.set_registered_streams(stream_ids.clone()) {
+                    eprintln!("camdeck-desktop: stream registration reported {error:?}");
+                }
+            }
+            if cloud_account.is_some() {
+                state.reconcile_account_with_engine();
+            } else if let Err(error) = engine.start() {
                 eprintln!("camdeck-desktop: engine start reported {error:?}");
             }
             let current_engine_origin = engine.origin();
             engine_origin.set(current_engine_origin.clone());
             if let Some(origin) = &current_engine_origin {
                 eprintln!("camdeck-desktop: engine origin={origin}");
-            }
-            let mut state = AppState::new(origin.clone(), devices, engine.clone(), players, settings, layout);
-            if let Some(lifecycle) = lifecycle {
-                state = state.with_lifecycle(lifecycle);
-            }
-            let stream_ids = stream_ids_from_env();
-            if let Err(error) = state.set_registered_streams(stream_ids.clone()) {
-                eprintln!("camdeck-desktop: stream registration reported {error:?}");
             }
             eprintln!(
                 "camdeck-desktop: data_source={:?} channel={} streams={}",
@@ -141,14 +172,15 @@ fn main() {
                 stream_ids.len()
             );
 
-            // 5. Serve assets + the same-origin control API. The CSP is rebuilt per
-            //    response from the current exact app/engine origins.
+            // 5. Serve assets + the same-origin control API + the same-origin QR image.
+            //    The CSP is rebuilt per response from the current exact app/engine origins.
             let windows: Arc<dyn WindowControl> =
                 Arc::new(TauriWindowControl::new(app.handle().clone()));
             let control = Arc::new(IpcControl::new(state.clone(), windows));
+            let qr: Arc<dyn QrImageProvider> = control.clone();
             let source = Arc::new(TauriAssetSource::new(app.handle().clone()));
             let server = bound
-                .serve(source, control, engine_origin.clone())
+                .serve(source, control, qr, engine_origin.clone())
                 .map_err(|err| format!("loopback UI server failed to start: {err}"))?;
             app.manage(state);
             app.manage(ServerHandle(Mutex::new(Some(server))));
@@ -267,9 +299,7 @@ fn spawn_engine_monitor(
                         status.state,
                         camdeck_desktop::ipc::types::EngineState::Ready
                     ) {
-                        status
-                            .port
-                            .map(|port| format!("http://127.0.0.1:{port}"))
+                        status.port.map(|port| format!("http://127.0.0.1:{port}"))
                     } else {
                         None
                     };
@@ -326,14 +356,22 @@ impl WindowControl for TauriWindowControl {
     }
 }
 
-/// Builds the device service and the engine control seam.
+/// Builds the device service, the engine seam and (production only) the cloud account
+/// service.
 ///
 /// * `mock-backend` (feature, never in release): synthetic devices + mock engine.
-/// * debug + `CAMDECK_E2E=1`: synthetic devices (nine online H.264 tiles) + the **real**
-///   engine supervisor from `CAMDECK_ENGINE_BIN` — the C08 loopback E2E posture.
-/// * otherwise: unavailable device service + the real supervisor when a binary is
-///   configured, else the honest "not integrated" engine stub.
-fn build_services(ui_origin: &str) -> (Arc<dyn DeviceService>, Arc<dyn EngineControl>) {
+/// * debug + `CAMDECK_E2E=1`: synthetic devices + the **real** engine supervisor from
+///   `CAMDECK_ENGINE_BIN` — the C08 loopback E2E posture, no cloud egress.
+/// * otherwise (the shipped path): the real Xiaomi cloud account service on top of
+///   `crates/micloud` + the engine supervisor located next to the executable (release) or
+///   from the developer environment (debug).
+fn build_services(
+    ui_origin: &str,
+) -> (
+    Arc<dyn DeviceService>,
+    Arc<dyn EngineControl>,
+    Option<Arc<CloudAccountService>>,
+) {
     #[cfg(feature = "mock-backend")]
     {
         use camdeck_desktop::engine::{MockEngine, MockEngineScenario};
@@ -351,40 +389,87 @@ fn build_services(ui_origin: &str) -> (Arc<dyn DeviceService>, Arc<dyn EngineCon
         return (
             Arc::new(MockDeviceService::new(scenario)),
             Arc::new(MockEngine::new(engine_scenario)),
+            None,
         );
     }
     #[cfg(not(feature = "mock-backend"))]
     {
-        use camdeck_desktop::services::device::{
-            MockDeviceService, MockScenario, UnavailableDeviceService,
-        };
-        let synthetic_devices = e2e_mode().then(|| {
+        use camdeck_desktop::services::device::{MockDeviceService, MockScenario};
+
+        if e2e_mode() {
             let scenario = MockScenario::from_env(mock_scenario_raw().as_deref());
-            Arc::new(MockDeviceService::new(scenario)) as Arc<dyn DeviceService>
-        });
-        let devices: Arc<dyn DeviceService> =
-            synthetic_devices.unwrap_or_else(|| Arc::new(UnavailableDeviceService));
-        let engine: Arc<dyn EngineControl> = match engine_launch_config(ui_origin) {
-            Some(config) => match SupervisorEngine::new(config) {
-                Ok(engine) => Arc::new(engine),
-                Err(error) => {
-                    eprintln!("camdeck-desktop: supervisor init failed: {error:?}");
-                    Arc::new(UnintegratedEngine::new())
-                }
-            },
-            None => Arc::new(UnintegratedEngine::new()),
+            let devices = Arc::new(MockDeviceService::new(scenario)) as Arc<dyn DeviceService>;
+            return (devices, build_engine(ui_origin), None);
+        }
+        let cloud = build_cloud_account();
+        let devices: Arc<dyn DeviceService> = match &cloud {
+            Some(service) => Arc::clone(service) as Arc<dyn DeviceService>,
+            None => {
+                use camdeck_desktop::services::device::UnavailableDeviceService;
+                eprintln!("camdeck-desktop: cloud account service unavailable in this build");
+                Arc::new(UnavailableDeviceService)
+            }
         };
-        (devices, engine)
+        (devices, build_engine(ui_origin), cloud)
+    }
+}
+
+/// Builds the real Xiaomi cloud account service (production transport + OS secret store).
+fn build_cloud_account() -> Option<Arc<CloudAccountService>> {
+    use camdeck_micloud::device::DeviceProfileCatalog;
+    use camdeck_micloud::http::ReqwestTransport;
+    use camdeck_micloud::{AccountSession, SystemClock, Timeouts};
+
+    // The shipped device-profile catalog (capabilities/dual-lens heuristics).
+    let catalog = DeviceProfileCatalog::from_json(include_str!("../../../../device_profiles.json"))
+        .unwrap_or_default();
+    let timeouts = Timeouts::default();
+    let transport = match ReqwestTransport::new(timeouts) {
+        Ok(transport) => Arc::new(transport) as Arc<dyn camdeck_micloud::HttpTransport>,
+        Err(error) => {
+            eprintln!("camdeck-desktop: cloud transport init failed: {error:?}");
+            return None;
+        }
+    };
+    // Tokens persist only in the OS secret store; a failure is closed (no plaintext path).
+    let store = camdeck_security::open_default_store(None);
+    let session = AccountSession::new(
+        store,
+        transport,
+        Arc::new(SystemClock),
+        camdeck_micloud::Region::Cn,
+        catalog,
+    );
+    match CloudAccountService::new(session) {
+        Ok(service) => Some(Arc::new(service)),
+        Err(error) => {
+            eprintln!("camdeck-desktop: account service init failed: {error:?}");
+            None
+        }
+    }
+}
+
+/// Builds the real engine supervisor, or the honest placeholder when no binary is found.
+fn build_engine(ui_origin: &str) -> Arc<dyn EngineControl> {
+    match engine_launch_config(ui_origin) {
+        Some(config) => match SupervisorEngine::new(config) {
+            Ok(engine) => Arc::new(engine),
+            Err(error) => {
+                eprintln!("camdeck-desktop: supervisor init failed: {error:?}");
+                Arc::new(UnintegratedEngine::new())
+            }
+        },
+        None => {
+            eprintln!("camdeck-desktop: no engine binary found next to the executable");
+            Arc::new(UnintegratedEngine::new())
+        }
     }
 }
 
 /// Builds the player bridge + lifecycle. The real implementation needs the engine seam.
 fn build_players(
     engine: Arc<dyn EngineControl>,
-) -> (
-    Arc<dyn PlayerBridge>,
-    Option<Arc<dyn PlayerLifecycle>>,
-) {
+) -> (Arc<dyn PlayerBridge>, Option<Arc<dyn PlayerLifecycle>>) {
     #[cfg(feature = "mock-backend")]
     {
         let mock = Arc::new(camdeck_desktop::player::MockPlayer);
@@ -424,7 +509,6 @@ fn build_players(
         }
     }
 }
-
 /// Debug-only mock scenario name (release builds never read the environment).
 #[cfg(debug_assertions)]
 fn mock_scenario_raw() -> Option<String> {
@@ -450,56 +534,89 @@ fn e2e_mode() -> bool {
     }
 }
 
-/// Builds the supervisor launch configuration from environment variables.
+/// Engine launch configuration: the production path locates the engine **next to the
+/// executable**; debug builds may additionally point at a developer binary via
+/// `CAMDECK_ENGINE_BIN` (release builds never read the environment).
 ///
-/// `CAMDECK_ENGINE_BIN` selects the real engine (absolute path). `CAMDECK_E2E_STREAMS` is
-/// a JSON object `{ "<streamId>": "rtsp://127.0.0.1:<camera_port>/<name>" }` that the
-/// debug-only E2E driver uses to register synthetic loopback streams. `CAMDECK_FFMPEG_BIN`
-/// pins an absolute ffmpeg for snapshots. All values are validated by the engine config
-/// renderer (loopback RTSP only, absolute paths only).
+/// Production layout (the try build and the future installer):
+///
+/// ```text
+/// <app dir>/
+///   camdeck-desktop.exe   (or the app bundle executable)
+///   camdeck-engine.exe    (the pinned C10c engine, renamed)
+///   ffmpeg.exe            (optional; snapshots only)
+/// ```
+///
+/// The binary is always an absolute path inside the executable's directory; nothing is
+/// resolved through `PATH` and an environment variable can never select a binary in a
+/// shipped build.
 fn engine_launch_config(ui_origin: &str) -> Option<EngineLaunchConfig> {
-    // C08-R04: `CAMDECK_ENGINE_BIN` would otherwise be an arbitrary absolute-binary spawn
-    // surface (`exec`) controllable from the environment in a shipped build. It is a
-    // developer/evidence seam only; release builds start no engine from the environment
-    // (engine packaging/launch is C11's decision).
-    #[cfg(not(debug_assertions))]
-    {
-        let _ = ui_origin;
-        return None;
-    }
     #[cfg(debug_assertions)]
     {
-        let binary = std::env::var("CAMDECK_ENGINE_BIN").ok()?;
-        let binary_path = PathBuf::from(binary.trim());
-        if !binary_path.is_absolute() {
-            eprintln!("camdeck-desktop: CAMDECK_ENGINE_BIN must be absolute; engine disabled");
-            return None;
+        if let Some(config) = engine_launch_config_from_env(ui_origin) {
+            return Some(config);
         }
-        let streams = match stream_registrations_from_env() {
-            Ok(streams) => streams,
-            Err(error) => {
-                eprintln!("camdeck-desktop: ignoring CAMDECK_E2E_STREAMS ({error:?})");
-                Vec::new()
-            }
-        };
-        let ffmpeg_bin = std::env::var("CAMDECK_FFMPEG_BIN")
-            .ok()
-            .map(|value| PathBuf::from(value.trim()))
-            .filter(|path| path.is_absolute());
-        let work_dir = std::env::var("CAMDECK_ENGINE_WORKDIR")
-            .ok()
-            .map(|value| PathBuf::from(value.trim()))
-            .filter(|path| path.is_absolute());
-        Some(EngineLaunchConfig {
-            binary_path,
-            app_origin: ui_origin.to_string(),
-            streams,
-            ffmpeg_bin,
-            work_dir,
-        })
     }
+    engine_launch_config_next_to_exe(ui_origin)
 }
 
+/// Locates the engine next to the running executable (production path).
+fn engine_launch_config_next_to_exe(ui_origin: &str) -> Option<EngineLaunchConfig> {
+    let executable = std::env::current_exe().ok()?;
+    let dir = executable.parent()?;
+    let candidates = ["camdeck-engine.exe", "go2rtc.exe", "camdeck-engine"];
+    let binary_path = candidates
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|candidate| candidate.is_file())?;
+    // Only files inside the executable's own directory are accepted; `current_exe` is
+    // canonical enough for this check and the supervisor re-validates the absolute path.
+    if binary_path.parent() != Some(dir) {
+        return None;
+    }
+    let ffmpeg = dir.join("ffmpeg.exe");
+    let ffmpeg_bin = ffmpeg.is_file().then_some(ffmpeg);
+    Some(EngineLaunchConfig {
+        binary_path,
+        app_origin: ui_origin.to_string(),
+        streams: Vec::new(),
+        ffmpeg_bin,
+        work_dir: Some(dir.to_path_buf()),
+    })
+}
+
+/// Debug-only developer override (`CAMDECK_ENGINE_BIN` / E2E streams / ffmpeg / workdir).
+#[cfg(debug_assertions)]
+fn engine_launch_config_from_env(ui_origin: &str) -> Option<EngineLaunchConfig> {
+    let binary = std::env::var("CAMDECK_ENGINE_BIN").ok()?;
+    let binary_path = PathBuf::from(binary.trim());
+    if !binary_path.is_absolute() {
+        eprintln!("camdeck-desktop: CAMDECK_ENGINE_BIN must be absolute; engine disabled");
+        return None;
+    }
+    let streams = match stream_registrations_from_env() {
+        Ok(streams) => streams,
+        Err(error) => {
+            eprintln!("camdeck-desktop: ignoring CAMDECK_E2E_STREAMS ({error:?})");
+            Vec::new()
+        }
+    };
+    let ffmpeg_bin = std::env::var("CAMDECK_FFMPEG_BIN")
+        .ok()
+        .map(|value| PathBuf::from(value.trim()))
+        .filter(|path| path.is_absolute());
+    let work_dir = std::env::var("CAMDECK_ENGINE_WORKDIR")
+        .ok()
+        .map(|value| PathBuf::from(value.trim()))
+        .filter(|path| path.is_absolute());
+    Some(EngineLaunchConfig {
+        binary_path,
+        app_origin: ui_origin.to_string(),
+        streams,
+        ffmpeg_bin,
+        work_dir,
+    })
+}
 fn stream_registrations_from_env() -> IpcResult<Vec<camdeck_engine::StreamRegistration>> {
     // C08-R04: synthetic stream registration is a debug/evidence seam only.
     #[cfg(not(debug_assertions))]
@@ -533,6 +650,11 @@ fn stream_registrations_from_env() -> IpcResult<Vec<camdeck_engine::StreamRegist
 
 fn stream_ids_from_env() -> Vec<String> {
     stream_registrations_from_env()
-        .map(|streams| streams.into_iter().map(|stream| stream.stream_id().to_string()).collect())
+        .map(|streams| {
+            streams
+                .into_iter()
+                .map(|stream| stream.stream_id().to_string())
+                .collect()
+        })
         .unwrap_or_default()
 }

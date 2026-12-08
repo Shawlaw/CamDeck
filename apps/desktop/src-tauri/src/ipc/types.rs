@@ -37,6 +37,9 @@ const MAX_PATH_LEN: usize = 1024;
 /// `issue_capability` remains the only per-stream token source.
 pub const COMMANDS: &[&str] = &[
     "account_logout",
+    "account_qr_poll",
+    "account_qr_start",
+    "account_session_status",
     "account_switch",
     "app_origin",
     "about_info",
@@ -136,10 +139,14 @@ pub enum Region {
     De,
     /// India (i2).
     I2,
+    /// India (i3, pattern-derived; C16 adds it for the real login path).
+    I3,
     /// Russia.
     Ru,
     /// Singapore.
     Sg,
+    /// Taiwan (pattern-derived; C16 adds it for the real login path).
+    Tw,
     /// United States.
     Us,
 }
@@ -615,6 +622,115 @@ pub struct DualLensSwitched {
 /// One `events_poll` response: the frozen core→renderer schema (ADR-0004 §5.1).
 pub type EventsPoll = camdeck_player::events::PollResponse;
 
+// ------------------------------------------------------------- C16 account/login extension
+
+/// Observable state of one QR login (`account_qr_poll`).
+///
+/// `scanned` is part of the frozen C16 contract; the ported Xiaomi long-poll protocol only
+/// distinguishes "waiting" from success/expiry, so this build reports `pending` until it
+/// can report `confirmed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QrLoginState {
+    /// Waiting for the user to scan/confirm.
+    Pending,
+    /// Reserved: scanned but not confirmed (no ported protocol signal yet).
+    Scanned,
+    /// Login completed; the account is signed in.
+    Confirmed,
+    /// Deadline elapsed or the server rejected the QR code.
+    Expired,
+    /// The flow failed; `failure` carries the typed reason.
+    Failed,
+}
+
+/// Typed reason for [`QrLoginState::Failed`]. Never carries server text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QrFailureReason {
+    /// No HTTP response (DNS/connect/reset).
+    Network,
+    /// A deadline elapsed.
+    Timeout,
+    /// The cloud refused the login.
+    Rejected,
+    /// The cloud rate-limited the request.
+    RateLimited,
+    /// The cloud answered a server/TLS error.
+    Upstream,
+    /// The response did not match the protocol.
+    Protocol,
+    /// The OS secret store refused to persist the session (fail closed).
+    SecretStore,
+    /// Local configuration problem.
+    NotConfigured,
+}
+
+/// `account_qr_start` response.
+///
+/// `qr_png_url` is a **same-origin relative** URL (`/api/qr/<sessionId>.png`); the frozen
+/// CSP is `img-src 'self'`, so the QR bytes are served by the shell's loopback server and
+/// never embedded as `data:` or loaded from a remote host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountQrStart {
+    /// Opaque session id to poll.
+    pub session_id: String,
+    /// Same-origin PNG URL for the QR image.
+    pub qr_png_url: String,
+    /// Expiry of the QR session, Unix milliseconds.
+    pub expires_at_ms: u64,
+}
+
+/// `account_qr_poll` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountQrPoll {
+    /// Current state.
+    pub state: QrLoginState,
+    /// Typed failure reason when `state == failed`.
+    pub failure: Option<QrFailureReason>,
+    /// Account when `state == confirmed`.
+    pub account: Option<Account>,
+}
+
+/// `account_session_status` response (never a token).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSessionStatus {
+    /// An account session with a usable token is active.
+    pub signed_in: bool,
+    /// Active account, when known.
+    pub account: Option<Account>,
+    /// Cloud region in use.
+    pub region: Option<Region>,
+}
+
+/// Typed cloud failure class surfaced by the account/device commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudFailure {
+    /// No HTTP response.
+    Network,
+    /// A deadline elapsed.
+    Timeout,
+    /// The token expired; re-login is required.
+    AuthExpired,
+    /// The cloud refused access.
+    Rejected,
+    /// The cloud rate-limited the request.
+    RateLimited,
+    /// The cloud answered a server error.
+    Upstream,
+    /// The response did not match the protocol.
+    Protocol,
+    /// The OS secret store failed (fail closed).
+    SecretStore,
+    /// No account is signed in / local configuration missing.
+    NotConfigured,
+    /// The command needs a signed-in account first.
+    AuthRequired,
+}
 
 /// Upstream pins displayed on the About page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -793,6 +909,11 @@ pub enum IpcError {
         /// Operation.
         operation: PersistOperation,
     },
+    /// A cloud/account operation failed with a typed reason (never server text).
+    Cloud {
+        /// Failure class.
+        reason: CloudFailure,
+    },
     /// An unexpected internal failure (details are only logged locally, redacted).
     Internal {
         /// Fixed reason code.
@@ -813,6 +934,11 @@ impl IpcError {
     pub fn unavailable(component: Component, reason: UnavailableReason) -> Self {
         Self::Unavailable { component, reason }
     }
+
+    /// Convenience constructor for a typed cloud failure.
+    pub fn cloud(reason: CloudFailure) -> Self {
+        Self::Cloud { reason }
+    }
 }
 
 /// Every command returns this result type.
@@ -823,7 +949,10 @@ pub type IpcResult<T> = Result<T, IpcError>;
 /// Returns the payload as an object, rejecting arrays/scalars/null.
 /// Expects an object payload and rejects any field outside `allowed` (closed request
 /// shape). The rejected field name is never echoed back; the error is a fixed code.
-pub fn expect_closed_object<'a>(payload: &'a Value, allowed: &[&str]) -> IpcResult<&'a Map<String, Value>> {
+pub fn expect_closed_object<'a>(
+    payload: &'a Value,
+    allowed: &[&str],
+) -> IpcResult<&'a Map<String, Value>> {
     let map = expect_object(payload)?;
     for key in map.keys() {
         if !allowed.contains(&key.as_str()) {
@@ -870,10 +999,7 @@ pub fn required_str<'a>(map: &'a Map<String, Value>, field: &str) -> IpcResult<&
 }
 
 /// Deserializes a nested member into a closed-shape type.
-pub fn required_typed<T: DeserializeOwned>(
-    map: &Map<String, Value>,
-    field: &str,
-) -> IpcResult<T> {
+pub fn required_typed<T: DeserializeOwned>(map: &Map<String, Value>, field: &str) -> IpcResult<T> {
     let value = map
         .get(field)
         .ok_or_else(|| IpcError::invalid(field, "missing"))?;
@@ -1035,11 +1161,62 @@ mod tests {
         for command in COMMANDS {
             assert!(seen.insert(*command), "duplicate command {command}");
             assert!(
-                command.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_'),
+                command
+                    .chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch == '_'),
                 "command {command} is not snake_case"
             );
         }
-        assert_eq!(COMMANDS.len(), 25);
+        assert_eq!(COMMANDS.len(), 28);
+        for command in [
+            "account_qr_start",
+            "account_qr_poll",
+            "account_session_status",
+        ] {
+            assert!(COMMANDS.contains(&command), "{command} missing");
+        }
+    }
+
+    #[test]
+    fn account_login_wire_values_are_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&QrLoginState::Pending).expect("json"),
+            "\"pending\""
+        );
+        assert_eq!(
+            serde_json::to_string(&QrLoginState::Confirmed).expect("json"),
+            "\"confirmed\""
+        );
+        assert_eq!(
+            serde_json::to_string(&QrFailureReason::SecretStore).expect("json"),
+            "\"secret_store\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CloudFailure::AuthExpired).expect("json"),
+            "\"auth_expired\""
+        );
+        let status = AccountSessionStatus {
+            signed_in: false,
+            account: None,
+            region: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&status).expect("json"),
+            json!({"signedIn": false, "account": null, "region": null})
+        );
+        let start = AccountQrStart {
+            session_id: "abc123".to_string(),
+            qr_png_url: "/api/qr/abc123.png".to_string(),
+            expires_at_ms: 1_765_000_240_000,
+        };
+        assert_eq!(
+            serde_json::to_value(&start).expect("json"),
+            json!({
+                "sessionId": "abc123",
+                "qrPngUrl": "/api/qr/abc123.png",
+                "expiresAtMs": 1_765_000_240_000u64
+            })
+        );
     }
 
     #[test]
@@ -1194,7 +1371,8 @@ mod tests {
 
     #[test]
     fn error_serializes_with_code_and_detail() {
-        let error = IpcError::unavailable(Component::DeviceService, UnavailableReason::NotIntegrated);
+        let error =
+            IpcError::unavailable(Component::DeviceService, UnavailableReason::NotIntegrated);
         let value = serde_json::to_value(&error).expect("serialize");
         assert_eq!(
             value,
@@ -1207,9 +1385,17 @@ mod tests {
 
     #[test]
     fn engine_ready_requires_port() {
-        let status = EngineStatus { state: EngineState::Ready, reason: None, port: None };
+        let status = EngineStatus {
+            state: EngineState::Ready,
+            reason: None,
+            port: None,
+        };
         assert!(validate_engine_status(&status).is_err());
-        let status = EngineStatus { state: EngineState::Ready, reason: None, port: Some(19840) };
+        let status = EngineStatus {
+            state: EngineState::Ready,
+            reason: None,
+            port: Some(19840),
+        };
         assert!(validate_engine_status(&status).is_ok());
     }
 

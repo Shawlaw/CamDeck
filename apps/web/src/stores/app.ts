@@ -23,6 +23,8 @@ import {
   GRID_CAPACITY,
 
   type AboutInfo,
+  type AccountQrPoll,
+  type AccountQrStart,
   type AppOrigin,
   type CommandArgs,
   type CommandName,
@@ -37,6 +39,7 @@ import {
   type PickKind,
   type PlaybackTransport,
   type PollEvent,
+  type QrFailureReason,
   type Settings,
 } from "../ipc/types";
 import { deferred16GridEnabled } from "../config/features";
@@ -100,6 +103,17 @@ export interface BannerState {
   dismissible: boolean;
 }
 
+/** C16: QR login panel state. */
+export interface LoginState {
+  phase: "idle" | "starting" | "waiting" | "confirmed" | "error";
+  sessionId: string | null;
+  /** Same-origin relative URL (`/api/qr/<id>.png`); the CSP allows only `'self'`. */
+  qrUrl: string | null;
+  expiresAtMs: number | null;
+  failure: QrFailureReason | null;
+  errorCode: string | null;
+}
+
 export interface AppStoreState {
   bootPhase: "loading" | "ready";
   view: View;
@@ -123,6 +137,8 @@ export interface AppStoreState {
   tauriShell: boolean;
   /** Real playback is available (desktop shell + a real engine origin, not the mock). */
   playbackEnabled: boolean;
+  /** C16: QR login state (idle unless the user must sign in). */
+  login: LoginState;
   /**
    * Monotonic counter bumped whenever the store wants every tile to (re)attach its player.
    * `CameraTile` watches it, so a recovery path can explicitly re-run the open sequence even
@@ -239,6 +255,14 @@ export interface AppStore {
   takeSnapshot: (slot: number) => Promise<void>;
   ptzMove: (slot: number, pan: number, tilt: number, zoom: number) => Promise<void>;
   dualLensSwitch: (slot: number, lens: number) => Promise<void>;
+  /** C16: true when the live build has no usable account session and the login panel must show. */
+  loginRequired: ComputedRef<boolean>;
+  /** C16: starts the QR login flow and polls until confirmed/expired. */
+  startLogin: () => Promise<void>;
+  /** C16: one poll step (also driven by the internal poll timer). */
+  pollLogin: () => Promise<void>;
+  /** C16: stops polling and clears the QR panel. */
+  cancelLogin: () => void;
   deviceReconnect: (deviceId: string) => Promise<void>;
   switchAccount: (accountId: string) => Promise<void>;
   relogin: () => Promise<void>;
@@ -288,6 +312,14 @@ export function createAppStore(options: StoreOptions): AppStore {
     // the C07 placeholder states instead of trying to fetch from it.
     playbackEnabled: false,
     playbackEpoch: 0,
+    login: {
+      phase: "idle",
+      sessionId: null,
+      qrUrl: null,
+      expiresAtMs: null,
+      failure: null,
+      errorCode: null,
+    },
   });
 
   const tileTimers = new Map<number, ReturnType<typeof setTimeout>>();
@@ -297,6 +329,8 @@ export function createAppStore(options: StoreOptions): AppStore {
   let eventCursorLoaded = false;
   const toastTimers = new Map<number, ReturnType<typeof setTimeout>>();
   let enginePoll: ReturnType<typeof setInterval> | null = null;
+  let loginPoll: ReturnType<typeof setInterval> | null = null;
+  let loginBusy = false;
   let toastSeq = 1;
 
   const slots = computed<(Device | null)[]>(() =>
@@ -305,6 +339,14 @@ export function createAppStore(options: StoreOptions): AppStore {
   const occupiedCount = computed(() => state.layout.slots.filter((slot) => slot !== null).length);
   const gridCapacity = computed(() => GRID_CAPACITY[state.layout.grid]);
   const inGrid = computed(() => new Set(state.layout.slots.filter((slot): slot is string => slot !== null)));
+  /**
+   * C16: the live build needs a signed-in account before it can show cameras. The synthetic
+   * mock build (`dataSource: "mock"`) is always signed in, so previews/tests never see the
+   * login panel.
+   */
+  const loginRequired = computed(
+    () => state.about?.dataSource === "live" && state.account?.authState !== "valid",
+  );
   const engineLabelKey = computed<MessageKey>(() => {
     switch (state.engine.state) {
       case "ready":
@@ -321,7 +363,7 @@ export function createAppStore(options: StoreOptions): AppStore {
   });
   const banners = computed<BannerState[]>(() => {
     const list: BannerState[] = [];
-    if (state.devicePhase === "error" && state.deviceError) {
+    if (!loginRequired.value && state.devicePhase === "error" && state.deviceError) {
       list.push({
         id: "devices",
         kind: "error",
@@ -331,7 +373,7 @@ export function createAppStore(options: StoreOptions): AppStore {
         dismissible: false,
       });
     }
-    if (state.account?.authState === "expired") {
+    if (!loginRequired.value && state.account?.authState === "expired") {
       list.push({
         id: "auth",
         kind: "warning",
@@ -383,6 +425,10 @@ export function createAppStore(options: StoreOptions): AppStore {
         const componentLabel = component ? t(`error.${component}` as MessageKey) : "";
         const reasonLabel = reason ? t(`error.${reason}` as MessageKey) : "";
         return [t("error.unavailable"), componentLabel, reasonLabel].filter(Boolean).join(" · ");
+      }
+      case "cloud": {
+        const reason = String((failure.detail as { reason?: string }).reason ?? "internal");
+        return t(`error.cloud_${reason}` as MessageKey);
       }
       case "persistence":
         return t("error.persistence");
@@ -951,6 +997,111 @@ export function createAppStore(options: StoreOptions): AppStore {
     }
   }
 
+  function stopLoginPoll(): void {
+    if (loginPoll) clearInterval(loginPoll);
+    loginPoll = null;
+  }
+
+  function resetLogin(): void {
+    stopLoginPoll();
+    state.login = {
+      phase: "idle",
+      sessionId: null,
+      qrUrl: null,
+      expiresAtMs: null,
+      failure: null,
+      errorCode: null,
+    };
+  }
+
+  /**
+   * C16: creates a QR session and starts polling. The QR image is loaded by the browser from
+   * the same-origin `/api/qr/<id>.png` route (the CSP has no `data:` and no remote `img-src`).
+   */
+  async function startLogin(): Promise<void> {
+    stopLoginPoll();
+    state.login = {
+      phase: "starting",
+      sessionId: null,
+      qrUrl: null,
+      expiresAtMs: null,
+      failure: null,
+      errorCode: null,
+    };
+    const response = await safeCall("account_qr_start", {});
+    if (!response.ok) {
+      state.login.phase = "error";
+      state.login.errorCode = response.error.code;
+      return;
+    }
+    const start: AccountQrStart = response.value;
+    state.login = {
+      phase: "waiting",
+      sessionId: start.sessionId,
+      qrUrl: start.qrPngUrl,
+      expiresAtMs: start.expiresAtMs,
+      failure: null,
+      errorCode: null,
+    };
+    // Poll immediately: the backend long-polls, so waiting one interval first only adds
+    // latency before the first status is known.
+    void pollLogin();
+    loginPoll = setInterval(() => void pollLogin(), 1500);
+  }
+
+  async function pollLogin(): Promise<void> {
+    if (loginBusy) return;
+    const sessionId = state.login.sessionId;
+    if (!sessionId) {
+      stopLoginPoll();
+      return;
+    }
+    loginBusy = true;
+    try {
+      await pollLoginOnce(sessionId);
+    } finally {
+      loginBusy = false;
+    }
+  }
+
+  async function pollLoginOnce(sessionId: string): Promise<void> {
+    if (state.login.expiresAtMs !== null && Date.now() > state.login.expiresAtMs) {
+      stopLoginPoll();
+      state.login.phase = "error";
+      state.login.failure = "timeout";
+      return;
+    }
+    const response = await safeCall("account_qr_poll", { sessionId });
+    if (!response.ok) {
+      stopLoginPoll();
+      state.login.phase = "error";
+      state.login.errorCode = response.error.code;
+      return;
+    }
+    const poll: AccountQrPoll = response.value;
+    if (poll.state === "confirmed") {
+      stopLoginPoll();
+      state.login.phase = "confirmed";
+      state.login.qrUrl = null;
+      state.account = poll.account;
+      await loadDevices(true);
+      reconcileCurrentLayout();
+      pushToast("success", t("toast.loginSuccess"));
+      return;
+    }
+    if (poll.state === "expired" || poll.state === "failed") {
+      stopLoginPoll();
+      state.login.phase = "error";
+      state.login.failure = poll.failure;
+      return;
+    }
+    state.login.failure = poll.failure;
+  }
+
+  function cancelLogin(): void {
+    resetLogin();
+  }
+
   const store: AppStore = {
     state,
     ipc,
@@ -961,6 +1112,10 @@ export function createAppStore(options: StoreOptions): AppStore {
     banners,
     engineLabelKey,
     t,
+    loginRequired,
+    startLogin,
+    pollLogin,
+    cancelLogin,
     async bootstrap() {
       state.bootPhase = "loading";
       try {
@@ -990,6 +1145,13 @@ export function createAppStore(options: StoreOptions): AppStore {
         // missed (or sees the engine mid-restart) must still open its sessions.
         state.playbackEnabled = playbackAvailable(state.engine);
         await loadDevices(false);
+        // C16: a live build without a stored session opens the QR login automatically. The
+        // synthetic mock build never reaches this branch (`dataSource: "mock"`).
+        if (loginRequired.value) {
+          window.setTimeout(() => {
+            if (loginRequired.value && state.login.phase === "idle") void startLogin();
+          }, 0);
+        }
 
         const persistedOccupied = state.layout.slots.filter((slot) => slot !== null).length;
         const capacityMatches =
@@ -1309,10 +1471,11 @@ export function createAppStore(options: StoreOptions): AppStore {
       pushToast("success", t("toast.accountSwitched"));
     },
     async relogin() {
-      if (!state.account) return;
-      await store.switchAccount(state.account.accountId);
+      // C16: a QR session is the only real login path; `switchAccount` cannot mint one.
+      await startLogin();
     },
     async logout() {
+      resetLogin();
       const response = await safeCall("account_logout", {});
       if (!response.ok) {
         pushToast("error", describeFailure(response.error));
@@ -1377,6 +1540,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       toastTimers.clear();
       if (enginePoll) clearInterval(enginePoll);
       enginePoll = null;
+      stopLoginPoll();
     },
   };
 
