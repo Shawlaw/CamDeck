@@ -43,6 +43,13 @@ use crate::ipc::types::{IpcError, OriginAllocation};
 /// Same-origin control endpoint used by the renderer instead of Tauri IPC.
 pub const CONTROL_PATH: &str = "/api/ipc";
 
+/// Same-origin QR image route prefix (C16).
+///
+/// The frozen CSP is `img-src 'self'` with no `data:` source, so the QR PNG must be served
+/// by this loopback server. The route exists only while a login session is pending; once
+/// the session is confirmed/expired the provider returns `None` and the route is `404`.
+pub const QR_PATH_PREFIX: &str = "/api/qr/";
+
 /// Builds the Content-Security-Policy for one launch from the frozen ADR list.
 ///
 /// ADR-0004 §3.8.1 (merged 721fc84) freezes exactly:
@@ -109,12 +116,12 @@ fn inject_meta_csp(html: &[u8], csp: &str) -> Vec<u8> {
 /// origin (never a wildcard).
 #[derive(Clone, Default)]
 pub struct SharedEngineOrigin {
-    inner: Arc<Mutex<Option<String>,>>,
+    inner: Arc<Mutex<Option<String>>>,
 }
 
 impl SharedEngineOrigin {
     /// Creates the holder with an optional initial origin (normalized).
-    pub fn new(origin: Option<String>,) -> Self {
+    pub fn new(origin: Option<String>) -> Self {
         let inner = Arc::new(Mutex::new(None));
         let holder = Self { inner };
         holder.set(origin);
@@ -122,7 +129,7 @@ impl SharedEngineOrigin {
     }
 
     /// Replaces the current engine origin; an invalid value clears it (fail closed).
-    pub fn set(&self, origin: Option<String>,) {
+    pub fn set(&self, origin: Option<String>) {
         let normalized = origin.as_deref().and_then(normalize_engine_origin);
         *self.inner.lock().expect("engine origin lock") = normalized;
     }
@@ -193,6 +200,15 @@ pub trait ControlHandler: Send + Sync + 'static {
     fn handle(&self, command: &str, payload: &Value) -> String;
 }
 
+/// Same-origin QR image source (C16).
+///
+/// Returns `None` when no login session with that id is pending, which the server maps to
+/// a plain `404` (never a redirect to a remote host).
+pub trait QrImageProvider: Send + Sync + 'static {
+    /// PNG bytes for a pending QR session.
+    fn qr_png(&self, session_id: &str) -> Option<Vec<u8>>;
+}
+
 /// Running UI server.
 pub struct UiServer {
     origin: String,
@@ -260,6 +276,7 @@ impl BoundUiServer {
         self,
         source: Arc<dyn AssetSource>,
         control: Arc<dyn ControlHandler>,
+        qr: Arc<dyn QrImageProvider>,
         engine_origin: SharedEngineOrigin,
     ) -> io::Result<UiServer> {
         let Self {
@@ -281,6 +298,7 @@ impl BoundUiServer {
                         Ok((stream, _addr)) => {
                             let source = Arc::clone(&source);
                             let control = Arc::clone(&control);
+                            let qr = Arc::clone(&qr);
                             let host = expected_host.clone();
                             let origin = expected_origin.clone();
                             let engine_origin = engine_origin.clone();
@@ -288,7 +306,12 @@ impl BoundUiServer {
                                 .name("camdeck-ui-conn".to_string())
                                 .spawn(move || {
                                     let _ = serve_connection(
-                                        stream, source, control, &host, &origin,
+                                        stream,
+                                        source,
+                                        control,
+                                        qr,
+                                        &host,
+                                        &origin,
                                         &engine_origin,
                                     );
                                 });
@@ -316,10 +339,11 @@ impl UiServer {
     pub fn start(
         source: Arc<dyn AssetSource>,
         control: Arc<dyn ControlHandler>,
+        qr: Arc<dyn QrImageProvider>,
         preferred_port: Option<u16>,
         engine_origin: SharedEngineOrigin,
     ) -> io::Result<Self> {
-        BoundUiServer::bind(preferred_port)?.serve(source, control, engine_origin)
+        BoundUiServer::bind(preferred_port)?.serve(source, control, qr, engine_origin)
     }
 
     /// The CSP that would be served right now (rebuilt from the current engine origin).
@@ -417,6 +441,7 @@ fn serve_connection(
     mut stream: TcpStream,
     source: Arc<dyn AssetSource>,
     control: Arc<dyn ControlHandler>,
+    qr: Arc<dyn QrImageProvider>,
     expected_host: &str,
     expected_origin: &str,
     engine_origin: &SharedEngineOrigin,
@@ -457,14 +482,26 @@ fn serve_connection(
         }
     }
 
-    let target_path = request
-        .target
-        .split(['?', '#'])
-        .next()
-        .unwrap_or_default();
+    let target_path = request.target.split(['?', '#']).next().unwrap_or_default();
 
     if target_path == CONTROL_PATH {
         return handle_control(&mut stream, &mut reader, &request, &control, csp);
+    }
+
+    // QR image: same-origin, GET/HEAD only, no-store, 404 once the session is not pending.
+    if let Some(session_id) = qr_session_id(&request.target) {
+        let head_only = request.method.eq_ignore_ascii_case("HEAD");
+        if !request.method.eq_ignore_ascii_case("GET") && !head_only {
+            return write_rejection(&mut stream, csp, &Rejection::MethodNotAllowed, false);
+        }
+        let Some(png) = qr.qr_png(&session_id) else {
+            return write_rejection(&mut stream, csp, &Rejection::NotFound, head_only);
+        };
+        let mut extra = vec![
+            ("Content-Type".to_string(), "image/png".to_string()),
+            ("Cache-Control".to_string(), "no-store".to_string()),
+        ];
+        return write_response(&mut stream, csp, 200, "OK", &png, &mut extra, head_only);
     }
 
     // Static assets: GET/HEAD only.
@@ -658,6 +695,25 @@ fn read_line(reader: &mut BufReader<TcpStream>, limit: usize) -> Result<Option<S
     Ok(Some(buffer))
 }
 
+/// Extracts the session id from a `/api/qr/<id>.png` target (query string ignored).
+///
+/// Strict by construction: one path segment, no percent-encoding, ASCII alphanumerics plus
+/// `-`/`_`, bounded length. Anything else is not a QR route request.
+fn qr_session_id(target: &str) -> Option<String> {
+    let raw_path = target.split(['?', '#']).next().unwrap_or_default();
+    let rest = raw_path.strip_prefix(QR_PATH_PREFIX)?;
+    let id = rest.strip_suffix(".png")?;
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(id.to_string())
+}
+
 /// Maps a request target to a bundle-relative path and the MIME type it must have.
 fn map_path(target: &str) -> Option<(String, &'static str)> {
     if target.len() > 512 || !target.starts_with('/') || target.contains("://") {
@@ -734,10 +790,18 @@ fn hardening_headers(csp: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
-fn write_rejection(stream: &mut TcpStream, csp: &str, rejection: &Rejection, head_only: bool) -> io::Result<()> {
+fn write_rejection(
+    stream: &mut TcpStream,
+    csp: &str,
+    rejection: &Rejection,
+    head_only: bool,
+) -> io::Result<()> {
     let (status, reason) = rejection.status();
     let mut extra = vec![
-        ("Content-Type".to_string(), "text/plain; charset=utf-8".to_string()),
+        (
+            "Content-Type".to_string(),
+            "text/plain; charset=utf-8".to_string(),
+        ),
         ("Cache-Control".to_string(), "no-store".to_string()),
     ];
     write_response(
@@ -751,18 +815,37 @@ fn write_rejection(stream: &mut TcpStream, csp: &str, rejection: &Rejection, hea
     )
 }
 
-fn write_control_error(stream: &mut TcpStream, csp: &str, rejection: &Rejection, body: String) -> io::Result<()> {
+fn write_control_error(
+    stream: &mut TcpStream,
+    csp: &str,
+    rejection: &Rejection,
+    body: String,
+) -> io::Result<()> {
     let (status, reason) = rejection.status();
     let mut extra = vec![
-        ("Content-Type".to_string(), "application/json; charset=utf-8".to_string()),
+        (
+            "Content-Type".to_string(),
+            "application/json; charset=utf-8".to_string(),
+        ),
         ("Cache-Control".to_string(), "no-store".to_string()),
     ];
-    write_response(stream, csp, status, reason, body.as_bytes(), &mut extra, false)
+    write_response(
+        stream,
+        csp,
+        status,
+        reason,
+        body.as_bytes(),
+        &mut extra,
+        false,
+    )
 }
 
 fn write_control_ok(stream: &mut TcpStream, csp: &str, body: String) -> io::Result<()> {
     let mut extra = vec![
-        ("Content-Type".to_string(), "application/json; charset=utf-8".to_string()),
+        (
+            "Content-Type".to_string(),
+            "application/json; charset=utf-8".to_string(),
+        ),
         ("Cache-Control".to_string(), "no-store".to_string()),
     ];
     write_response(stream, csp, 200, "OK", body.as_bytes(), &mut extra, false)
@@ -797,8 +880,8 @@ fn write_response(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use std::sync::Mutex;
     use std::net::TcpStream as ClientStream;
+    use std::sync::Mutex;
 
     struct FixtureAssets(BTreeMap<&'static str, (&'static str, &'static [u8])>);
 
@@ -821,11 +904,17 @@ mod tests {
             );
             map.insert(
                 "assets/app-abc.js",
-                ("text/javascript; charset=utf-8", b"console.log('ui')" as &[u8]),
+                (
+                    "text/javascript; charset=utf-8",
+                    b"console.log('ui')" as &[u8],
+                ),
             );
             map.insert(
                 "assets/app-abc.css",
-                ("text/css; charset=utf-8", b"body{background:#0b0f14}" as &[u8]),
+                (
+                    "text/css; charset=utf-8",
+                    b"body{background:#0b0f14}" as &[u8],
+                ),
             );
             map.insert("favicon.svg", ("image/svg+xml", b"<svg/>" as &[u8]));
             Self(map)
@@ -867,16 +956,104 @@ mod tests {
         }
     }
 
+    /// Synthetic QR provider: one pending session id serves PNG bytes, everything else 404.
+    #[derive(Default)]
+    struct FixtureQr {
+        pending: Mutex<Option<(String, Vec<u8>)>>,
+    }
+
+    impl FixtureQr {
+        fn with_pending(id: &str) -> Self {
+            let holder = Self::default();
+            *holder.pending.lock().unwrap() = Some((
+                id.to_string(),
+                vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
+            ));
+            holder
+        }
+    }
+
+    impl QrImageProvider for FixtureQr {
+        fn qr_png(&self, session_id: &str) -> Option<Vec<u8>> {
+            self.pending
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(id, _)| id == session_id)
+                .map(|(_, bytes)| bytes.clone())
+        }
+    }
+
     fn start() -> (UiServer, Arc<FixtureControl>) {
         let control = Arc::new(FixtureControl::default());
         let server = UiServer::start(
             Arc::new(FixtureAssets::new()),
             control.clone() as Arc<dyn ControlHandler>,
+            Arc::new(FixtureQr::with_pending("pending-session-1")) as Arc<dyn QrImageProvider>,
             None,
             SharedEngineOrigin::new(Some("http://127.0.0.1:39201".to_string())),
         )
         .expect("start server");
         (server, control)
+    }
+
+    #[test]
+    fn qr_route_serves_pending_png_and_404s_otherwise() {
+        let (server, _) = start();
+        let response = get(server.port(), "/api/qr/pending-session-1.png");
+        assert_eq!(status(&response), 200);
+        assert!(response.contains("Content-Type: image/png"));
+        assert!(response.contains("Cache-Control: no-store"));
+        assert!(response.contains("img-src 'self';"));
+        assert!(!response.contains("data:"));
+        assert!(body(&response).contains("PNG"), "PNG body");
+        let head = response.split("\r\n\r\n").next().expect("head");
+        assert!(!head
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin"));
+
+        // Unknown/expired session: plain 404, never a redirect or an HTML fallback.
+        let response = get(server.port(), "/api/qr/expired-session.png");
+        assert_eq!(status(&response), 404);
+        assert!(!response.contains("text/html"));
+
+        // Traversal / encoded / absolute targets are not the QR route.
+        for target in [
+            "/api/qr/../index.html",
+            "/api/qr/pending-session-1.png/extra",
+            "/api/qr/%2e%2e.png",
+            "/api/qr/.png",
+        ] {
+            assert_eq!(status(&get(server.port(), target)), 404, "{target}");
+        }
+
+        // POST is refused.
+        let response = raw_request(
+            server.port(),
+            &format!(
+                "POST /api/qr/pending-session-1.png HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\n\r\n",
+                server.port()
+            ),
+        );
+        assert_eq!(status(&response), 405);
+    }
+
+    #[test]
+    fn qr_route_requires_the_exact_loopback_host_and_same_origin() {
+        let (server, _) = start();
+        let response = raw_request(
+            server.port(),
+            "GET /api/qr/pending-session-1.png HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+        );
+        assert_eq!(status(&response), 403);
+        let response = raw_request(
+            server.port(),
+            &format!(
+                "GET /api/qr/pending-session-1.png HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://evil.example\r\n\r\n",
+                server.port()
+            ),
+        );
+        assert_eq!(status(&response), 403);
     }
 
     #[test]
@@ -930,9 +1107,10 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
         stream.write_all(request.as_bytes()).expect("write");
-        let mut response = String::new();
-        let _ = stream.read_to_string(&mut response);
-        response
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        // Some responses carry binary bodies (the QR PNG route); keep the head readable.
+        String::from_utf8_lossy(&raw).into_owned()
     }
 
     fn get(port: u16, path: &str) -> String {
@@ -977,16 +1155,16 @@ mod tests {
         assert!(response.contains(&format!(
             "media-src 'self' blob: {app} http://127.0.0.1:39201;"
         )));
-        assert!(response.contains(&format!(
-            "connect-src 'self' {app} http://127.0.0.1:39201;"
-        )));
+        assert!(response.contains(&format!("connect-src 'self' {app} http://127.0.0.1:39201;")));
         assert!(!response.contains("127.0.0.1:*"));
         assert!(!response.contains("ipc.localhost"));
         // The frozen ADR requires a <meta> CSP copy as well as the response header.
         assert!(response.contains("http-equiv=\"Content-Security-Policy\""));
         assert!(response.contains("X-Content-Type-Options: nosniff"));
         assert!(response.contains("Cross-Origin-Opener-Policy: same-origin"));
-        assert!(!response.to_ascii_lowercase().contains("access-control-allow-origin"));
+        assert!(!response
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin"));
         assert!(response.contains("<div id=\"app\">"));
     }
 
@@ -1004,7 +1182,10 @@ mod tests {
     #[test]
     fn rejects_foreign_host_for_dns_rebinding() {
         let (server, _) = start();
-        let response = raw_request(server.port(), "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+        let response = raw_request(
+            server.port(),
+            "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+        );
         assert_eq!(status(&response), 403);
         assert!(response.contains("forbidden host"));
     }
@@ -1088,7 +1269,10 @@ mod tests {
         let (server, _) = start();
         let response = raw_request(
             server.port(),
-            &format!("HEAD / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", server.port()),
+            &format!(
+                "HEAD / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                server.port()
+            ),
         );
         assert_eq!(status(&response), 200);
         let head = response.split("\r\n\r\n").next().expect("head");
@@ -1102,7 +1286,10 @@ mod tests {
         let (server, control) = start();
         let response = raw_request(
             server.port(),
-            &format!("GET /api/ipc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", server.port()),
+            &format!(
+                "GET /api/ipc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                server.port()
+            ),
         );
         assert_eq!(status(&response), 405);
 

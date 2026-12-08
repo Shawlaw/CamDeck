@@ -11,6 +11,9 @@ import App from "../src/App.vue";
 import { IpcFailure, type IpcClient } from "../src/ipc/client";
 import type {
   Account,
+  AccountQrPoll,
+  AccountQrStart,
+  AccountSessionStatus,
   CommandArgs,
   CommandName,
   CommandResult,
@@ -111,6 +114,25 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
         state.account = { ...state.account, authState: "signed_out", displayName: "" };
         state.devices = [];
         return clone(state.account);
+      case "account_session_status":
+        return {
+          signedIn: state.account?.authState === "valid",
+          account: state.account?.authState === "valid" ? clone(state.account) : null,
+          region: "cn",
+        } satisfies AccountSessionStatus;
+      case "account_qr_start":
+        return {
+          sessionId: "fixture-qr-session",
+          qrPngUrl: "/api/qr/fixture-qr-session.png",
+          expiresAtMs: Date.now() + 240_000,
+        } satisfies AccountQrStart;
+      case "account_qr_poll":
+        state.account = { ...state.account, authState: "valid", displayName: "Fixture account" };
+        return {
+          state: "confirmed",
+          failure: null,
+          account: clone(state.account),
+        } satisfies AccountQrPoll;
       case "engine_status":
         return clone(state.engine);
       case "layout_get":

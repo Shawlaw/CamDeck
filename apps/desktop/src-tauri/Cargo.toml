@@ -27,8 +27,17 @@ thiserror = "2"
 # dependencies; it remains its own workspace so `cargo test` on crates/** never builds
 # the desktop shell (ADR-0001 §7).
 camdeck-security = { path = "../../../crates/security" }
+camdeck-core = { path = "../../../crates/core" }
 camdeck-engine = { path = "../../../crates/engine" }
 camdeck-player = { path = "../../../crates/player" }
+# C16: real Xiaomi cloud login/device list. The crate ships the production reqwest/rustls
+# transport by default; the desktop shell never builds a second cloud path.
+camdeck-micloud = { path = "../../../crates/micloud" }
+# QR image encoding for the synthetic/mock login path (the real path serves the SSO PNG
+# bytes unchanged). MIT OR Apache-2.0 (recorded in THIRD_PARTY_NOTICES.txt).
+qrcode = { version = "0.15", default-features = false, features = ["std", "image"] }
+# PNG encoder for the same mock path and decoder for its test. MIT OR Apache-2.0.
+image = { version = "0.25", default-features = false, features = ["png"] }
 # Blocking lifecycle waits for the async supervisor (start/stop/snapshot) run on a small
 # private runtime owned by the shell; no renderer code is async.
 tokio = { version = "1.48", features = ["rt-multi-thread", "time"] }
@@ -42,6 +51,8 @@ rfd = { version = "0.15", default-features = false, features = ["common-controls
 [dev-dependencies]
 urlpattern = "0.6"
 tempfile = "3"
+# QR decoder used to prove the same-origin route serves a scannable code (MIT OR Apache-2.0).
+rqrr = "0.11"
 
 [features]
 default = []

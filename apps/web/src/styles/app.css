@@ -1754,3 +1754,84 @@ kbd {
   z-index: 2;
 }
 
+
+/* ---------------------------------------------------------------- C16 QR login panel */
+
+.login {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 60vh;
+  padding: 24px;
+}
+
+.login__card {
+  width: min(420px, 100%);
+  background: var(--surface-1, #111820);
+  border: 1px solid var(--border, #223040);
+  border-radius: 14px;
+  padding: 24px;
+  text-align: center;
+  box-shadow: 0 18px 48px rgb(0 0 0 / 35%);
+}
+
+.login__head h2 {
+  margin: 0 0 8px;
+  font-size: 1.15rem;
+}
+
+.login__hint {
+  margin: 0;
+  color: var(--text-muted, #8fa3b8);
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+
+.login__qr {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 260px;
+  height: 260px;
+  margin: 20px auto;
+  background: #fff;
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.login__qr img {
+  width: 240px;
+  height: 240px;
+  image-rendering: pixelated;
+}
+
+.login__qr-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: #223040;
+  background: #eef2f6;
+}
+
+.login__status {
+  min-height: 2.6em;
+  margin: 0 0 16px;
+  color: var(--text-muted, #8fa3b8);
+  font-size: 0.85rem;
+  line-height: 1.4;
+}
+
+.login__actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
+.login__foot {
+  margin: 18px 0 0;
+  color: var(--text-faint, #62768a);
+  font-size: 0.72rem;
+  line-height: 1.5;
+}

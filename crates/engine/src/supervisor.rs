@@ -38,7 +38,9 @@
 //!   terminated and the last job handle close is a second kill switch.
 
 use crate::client::{HttpClient, HttpClientError, HttpTimeouts, LoopbackEndpoint};
-use crate::config::{ConfigError, EngineConfig, LOOPBACK_HOST, StreamRegistration};
+use crate::config::{
+    ConfigError, EngineConfig, LOOPBACK_HOST, StreamRegistration, engine_config_account,
+};
 use crate::job::{CHILD_CREATION_FLAGS, JobError, JobHandle, resume_primary_thread};
 use async_trait::async_trait;
 use camdeck_security::SessionKey;
@@ -119,8 +121,12 @@ pub struct SupervisorConfig {
     /// for the production renderer path (ADR-0004 §3.8.2); `None` keeps the C05
     /// lifecycle behaviour (no engine-side CORS).
     pub app_origin: Option<String>,
-    /// Streams the Rust core registers with the engine (opaque id → loopback RTSP).
+    /// Streams the Rust core registers with the engine (opaque id → loopback RTSP or
+    /// Xiaomi cloud source).
     pub streams: Vec<StreamRegistration>,
+    /// Account pass token for the engine's native `xiaomi:` source (rendered only into the
+    /// in-memory YAML on the inherited pipe; never persisted, never logged).
+    pub xiaomi_account: Option<(String, String)>,
     /// Absolute ffmpeg binary pinned for the engine snapshot helper.
     pub ffmpeg_bin: Option<String>,
 }
@@ -152,6 +158,7 @@ impl SupervisorConfig {
             working_dir: None,
             app_origin: None,
             streams: Vec::new(),
+            xiaomi_account: None,
             ffmpeg_bin: None,
         })
     }
@@ -168,6 +175,22 @@ impl SupervisorConfig {
     pub fn with_streams(mut self, streams: Vec<StreamRegistration>) -> Self {
         self.streams = streams;
         self
+    }
+
+    /// Installs the signed-in account's pass token for the engine `xiaomi:` section.
+    ///
+    /// It is rendered into the in-memory YAML that is written to the child's inherited
+    /// stdin and then closed; it is never written to a file, argv, the environment or a log.
+    pub fn with_xiaomi_account(
+        mut self,
+        user_id: impl Into<String>,
+        pass_token: impl Into<String>,
+    ) -> Result<Self, SupervisorError> {
+        let user_id = user_id.into();
+        let pass_token = pass_token.into();
+        engine_config_account(&user_id, &pass_token)?;
+        self.xiaomi_account = Some((user_id, pass_token));
+        Ok(self)
     }
 
     /// Pins the absolute ffmpeg binary used by the engine snapshot helper.
@@ -718,6 +741,9 @@ async fn spawn_once(config: &SupervisorConfig) -> Result<RunningChild, Superviso
     let mut engine_config = EngineConfig::new(port)?.with_streams(config.streams.clone());
     if let Some(origin) = &config.app_origin {
         engine_config = engine_config.with_app_origin(origin.clone())?;
+    }
+    if let Some((user_id, pass_token)) = &config.xiaomi_account {
+        engine_config = engine_config.with_xiaomi_account(user_id.clone(), pass_token.clone())?;
     }
     if let Some(ffmpeg) = &config.ffmpeg_bin {
         engine_config = engine_config.with_ffmpeg_bin(ffmpeg.clone())?;

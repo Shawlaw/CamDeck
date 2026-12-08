@@ -676,6 +676,19 @@ the implemented channel).
      are a **recorded inventory extension** on the same control API (§5.1), not a second channel;
      `shutdown`, `issue_capability` and `report_player_stats` already cover the close/token/stats
      bridge.
+   - **C16 amendment (real-account login, owner-authorized 2026-12-08).** Three commands are
+     added as a second **recorded inventory extension** on the same control API (28 commands
+     total, no second channel, no new token path): `account_qr_start {} →
+     {sessionId, qrPngUrl, expiresAtMs}`, `account_qr_poll {sessionId} → {state, failure?,
+     account?}` and `account_session_status {} → {signedIn, account?, region?}`. `qrPngUrl`
+     is a **same-origin relative** path (`/api/qr/<sessionId>.png`) served by the loopback
+     asset server with `Cache-Control: no-store` and `404` once the session is no longer
+     pending; the frozen CSP (`img-src 'self'`, no `data:`) therefore needs no widening and
+     the QR image is never loaded from a remote host. The account session persists only in
+     the OS secret store. The real media path reuses the engine's native `xiaomi:` source
+     (account pass token rendered only into the in-memory engine YAML on the inherited
+     stdin pipe) and the existing `issue_capability` per-stream token; there is still no
+     media proxy and no second capability source.
    - **Window-creation order is constrained.** Tauri 2.13's `app::setup` creates every
      `tauri.conf.json` window with `create: true` *before* the user setup closure runs. The production
      config therefore keeps `app.windows` empty (or `create: false`), binds the app port/control

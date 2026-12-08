@@ -55,7 +55,7 @@ describe("Rust ↔ TypeScript IPC contract", () => {
   it("exposes exactly the same 25 command names on both sides", () => {
     expect(fixture.schemaVersion).toBe(1);
     expect(fixture.commands).toEqual([...COMMAND_NAMES]);
-    expect(fixture.commands).toHaveLength(25);
+    // 25 frozen commands + C16 account_qr_start/account_qr_poll/account_session_status.\n    expect(fixture.commands).toHaveLength(28);
   });
 
   it("validates every Rust-generated fixture with the TS schemas", () => {
@@ -154,6 +154,9 @@ describe("Rust ↔ TypeScript IPC contract", () => {
       app_origin: {},
       about_info: {},
       account_logout: {},
+      account_qr_start: {},
+      account_qr_poll: { sessionId: "mock-qr-session-0001" },
+      account_session_status: {},
       account_switch: { accountId: "demo-account-01" },
       device_list: { refresh: true },
       device_reconnect: { deviceId: "demo-cam-03" },

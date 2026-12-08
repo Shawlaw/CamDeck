@@ -12,8 +12,13 @@
 //!   rendered YAML before it is sent, so a future edit that introduces a wildcard
 //!   bind or an external ICE server fails closed at startup instead of silently
 //!   opening a network surface.
-//! - The configuration contains no credential material. Account/stream secrets travel
-//!   separately (session key on the same pipe, capability tokens per request).
+//! - The configuration contains no credential material, with exactly one reviewed exception: when
+//!   the user is signed in, the account **pass token** is rendered into the engine's
+//!   `xiaomi:` section because the engine's native Xiaomi source resolves the camera with
+//!   it (upstream CamDeck stores it in `go2rtc.yaml`; here it exists only in the in-memory
+//!   YAML on the inherited stdin pipe, which is the same channel that carries the session
+//!   key). It is never written to disk, argv, the environment or a log, and
+//!   [`EngineConfig::with_xiaomi_account`] refuses values that cannot be rendered safely.
 //! - **C08 additive requirement (ADR-0004 §3.8.2, C10 §9.3):** the exact loopback app
 //!   origin is rendered as `api.origin`, the registered synthetic/real stream ids are
 //!   rendered under `streams:` and — only when a snapshot path is requested — an
@@ -60,6 +65,15 @@ pub enum ConfigError {
     /// A stream source is not a loopback RTSP source.
     #[error("engine config stream source is not loopback RTSP")]
     NonLoopbackStream,
+    /// A Xiaomi stream source is malformed (scheme, authority, uid/region, did/model).
+    #[error("engine config has an invalid Xiaomi stream source")]
+    InvalidXiaomiStream,
+    /// The account pass token contains characters that cannot be rendered safely in YAML.
+    #[error("engine config Xiaomi pass token is not renderable")]
+    InvalidXiaomiToken,
+    /// The account user id is not a plain numeric Xiaomi id.
+    #[error("engine config Xiaomi account id is invalid")]
+    InvalidXiaomiAccount,
     /// `ffmpeg.bin` must be an absolute path.
     #[error("engine config ffmpeg.bin must be absolute")]
     RelativeFfmpeg,
@@ -81,17 +95,13 @@ pub struct StreamRegistration {
 
 impl StreamRegistration {
     /// Registers one stream, validating the opaque id and the loopback RTSP source.
-    pub fn new(stream_id: impl Into<String>, source: impl Into<String>) -> Result<Self, ConfigError> {
+    pub fn new(
+        stream_id: impl Into<String>,
+        source: impl Into<String>,
+    ) -> Result<Self, ConfigError> {
         let stream_id = stream_id.into();
         let source = source.into();
-        // Same id rule as `camdeck_security::token::validate_stream_id`, without a
-        // dependency cycle: 1..=128 printable ASCII, no space/control.
-        if stream_id.is_empty()
-            || stream_id.len() > 128
-            || !stream_id.bytes().all(|b| (0x21..=0x7e).contains(&b))
-        {
-            return Err(ConfigError::InvalidStream);
-        }
+        validate_stream_id(&stream_id)?;
         let loopback_rtsp = source
             .strip_prefix("rtsp://")
             .and_then(|rest| rest.strip_prefix("127.0.0.1:"))
@@ -101,6 +111,72 @@ impl StreamRegistration {
             });
         if !loopback_rtsp {
             return Err(ConfigError::NonLoopbackStream);
+        }
+        Ok(Self { stream_id, source })
+    }
+
+    /// Registers one Xiaomi cloud stream the core constructed from the account's device list.
+    ///
+    /// The source is `xiaomi://<uid>:<region>@<camera ip>?did=…&model=…` exactly as the
+    /// patched engine expects (upstream CamDeck builds it at `server.py:1374`; the engine's
+    /// `internal/camdeck/config.go` allows the `xiaomi` scheme). It carries **no token**:
+    /// the account pass token travels in the engine `xiaomi:` config section, which the
+    /// supervisor renders only into the in-memory YAML on the inherited pipe.
+    ///
+    /// Validation here is structural and fail-closed: scheme, authority, no whitespace, no
+    /// quotes/YAML metacharacters, no control characters, bounded length. The host/did/model
+    /// were already validated by the core when it built the URL.
+    pub fn xiaomi(
+        stream_id: impl Into<String>,
+        source: impl Into<String>,
+    ) -> Result<Self, ConfigError> {
+        let stream_id = stream_id.into();
+        let source = source.into();
+        validate_stream_id(&stream_id)?;
+        let rest = source
+            .strip_prefix("xiaomi://")
+            .ok_or(ConfigError::InvalidXiaomiStream)?;
+        if rest.is_empty()
+            || source.len() > 512
+            || source
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\'))
+        {
+            return Err(ConfigError::InvalidXiaomiStream);
+        }
+        let (authority, query) = rest
+            .split_once('?')
+            .ok_or(ConfigError::InvalidXiaomiStream)?;
+        let (userinfo, host) = authority
+            .rsplit_once('@')
+            .ok_or(ConfigError::InvalidXiaomiStream)?;
+        let (uid, region) = userinfo
+            .split_once(':')
+            .ok_or(ConfigError::InvalidXiaomiStream)?;
+        if uid.is_empty()
+            || !uid.bytes().all(|byte| byte.is_ascii_digit())
+            || !matches!(
+                region,
+                "cn" | "de" | "i2" | "i3" | "ru" | "tw" | "sg" | "us"
+            )
+            || host.is_empty()
+        {
+            return Err(ConfigError::InvalidXiaomiStream);
+        }
+        let mut has_did = false;
+        let mut has_model = false;
+        for pair in query.split('&') {
+            let (key, value) = pair
+                .split_once('=')
+                .ok_or(ConfigError::InvalidXiaomiStream)?;
+            if key == "did" && !value.is_empty() {
+                has_did = true;
+            } else if key == "model" && !value.is_empty() {
+                has_model = true;
+            }
+        }
+        if !has_did || !has_model {
+            return Err(ConfigError::InvalidXiaomiStream);
         }
         Ok(Self { stream_id, source })
     }
@@ -116,6 +192,17 @@ impl StreamRegistration {
     }
 }
 
+/// Engine stream id rule: 1..=128 printable ASCII, no space/control.
+fn validate_stream_id(stream_id: &str) -> Result<(), ConfigError> {
+    if stream_id.is_empty()
+        || stream_id.len() > 128
+        || !stream_id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return Err(ConfigError::InvalidStream);
+    }
+    Ok(())
+}
+
 /// In-memory engine configuration (one loopback API listener).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
@@ -123,6 +210,7 @@ pub struct EngineConfig {
     app_origin: Option<String>,
     streams: Vec<StreamRegistration>,
     ffmpeg_bin: Option<String>,
+    xiaomi_account: Option<(String, String)>,
 }
 
 impl EngineConfig {
@@ -136,6 +224,7 @@ impl EngineConfig {
             app_origin: None,
             streams: Vec::new(),
             ffmpeg_bin: None,
+            xiaomi_account: None,
         })
     }
 
@@ -163,6 +252,35 @@ impl EngineConfig {
             return Err(ConfigError::RelativeFfmpeg);
         }
         self.ffmpeg_bin = Some(path);
+        Ok(self)
+    }
+
+    /// Installs the account pass token the engine's native `xiaomi:` source needs.
+    ///
+    /// The token is rendered into the **in-memory** YAML that the supervisor sends over the
+    /// inherited pipe and is never written to disk, argv, the environment or a log (the
+    /// engine's config validator explicitly allows a `xiaomi:` pass-token section and the
+    /// config is delivered only on stdin). The value is checked to be plain printable ASCII
+    /// without quotes/backslash/control characters so it cannot break out of the YAML string.
+    pub fn with_xiaomi_account(
+        mut self,
+        user_id: impl Into<String>,
+        pass_token: impl Into<String>,
+    ) -> Result<Self, ConfigError> {
+        let user_id = user_id.into();
+        let pass_token = pass_token.into();
+        if user_id.is_empty() || !user_id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(ConfigError::InvalidXiaomiAccount);
+        }
+        if pass_token.is_empty()
+            || pass_token.len() > 2048
+            || !pass_token
+                .bytes()
+                .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b'"' && byte != b'\\')
+        {
+            return Err(ConfigError::InvalidXiaomiToken);
+        }
+        self.xiaomi_account = Some((user_id, pass_token));
         Ok(self)
     }
 
@@ -197,7 +315,10 @@ impl EngineConfig {
              # Generated in memory by the supervisor and delivered on the inherited pipe.\n\
              # Loopback only: no wildcard bind, no external ICE server.\n",
         );
-        yaml.push_str(&format!("api:\n  listen: \"{LOOPBACK_HOST}:{port}\"", port = self.api_port));
+        yaml.push_str(&format!(
+            "api:\n  listen: \"{LOOPBACK_HOST}:{port}\"",
+            port = self.api_port
+        ));
         if let Some(origin) = &self.app_origin {
             // `origin` is validated as a bare loopback http origin, so quoting is safe.
             yaml.push_str(&format!("\n  origin: \"{origin}\""));
@@ -206,7 +327,10 @@ impl EngineConfig {
         if let Some(ffmpeg) = &self.ffmpeg_bin {
             // YAML double-quoted strings interpret `\` escapes on Windows, so forward
             // slashes are used (accepted by the engine's validator).
-            yaml.push_str(&format!("ffmpeg:\n  bin: \"{}\"\n", ffmpeg.replace('\\', "/")));
+            yaml.push_str(&format!(
+                "ffmpeg:\n  bin: \"{}\"\n",
+                ffmpeg.replace('\\', "/")
+            ));
         }
         if !self.streams.is_empty() {
             yaml.push_str("streams:\n");
@@ -217,6 +341,11 @@ impl EngineConfig {
                     stream.source().replace('"', "")
                 ));
             }
+        }
+        if let Some((user_id, pass_token)) = &self.xiaomi_account {
+            // Values are validated ASCII without quotes/backslashes, so the quoted scalars
+            // cannot be escaped out of.
+            yaml.push_str(&format!("xiaomi:\n  \"{user_id}\": \"{pass_token}\"\n"));
         }
         yaml
     }
@@ -309,6 +438,16 @@ pub fn validate_app_origin(origin: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Validates an account id + pass-token pair for the engine `xiaomi:` section.
+///
+/// Used by [`crate::supervisor::SupervisorConfig::with_xiaomi_account`] so an invalid value
+/// is refused when it is configured, not only when the engine is about to spawn.
+pub fn engine_config_account(user_id: &str, pass_token: &str) -> Result<(), ConfigError> {
+    EngineConfig::new(1)?
+        .with_xiaomi_account(user_id.to_string(), pass_token.to_string())
+        .map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,7 +477,9 @@ mod tests {
             .expect("origin");
         let yaml = config.render_validated_yaml().expect("valid config");
         assert!(
-            yaml.contains("api:\n  listen: \"127.0.0.1:4711\"\n  origin: \"http://127.0.0.1:53001\""),
+            yaml.contains(
+                "api:\n  listen: \"127.0.0.1:4711\"\n  origin: \"http://127.0.0.1:53001\""
+            ),
             "{yaml}"
         );
         assert!(!yaml.contains("origin: \"*\""));
@@ -412,7 +553,10 @@ mod tests {
             .with_ffmpeg_bin(r"C:\tools\ffmpeg.exe")
             .expect("absolute");
         let yaml = config.render_validated_yaml().expect("valid config");
-        assert!(yaml.contains("ffmpeg:\n  bin: \"C:/tools/ffmpeg.exe\""), "{yaml}");
+        assert!(
+            yaml.contains("ffmpeg:\n  bin: \"C:/tools/ffmpeg.exe\""),
+            "{yaml}"
+        );
         assert!(!yaml.contains(r"C:\tools"));
     }
 
@@ -458,9 +602,90 @@ mod tests {
     #[test]
     fn validation_rejects_wildcard_origin_in_yaml() {
         let wildcard = "api:\n  listen: \"127.0.0.1:4711\"\n  origin: \"*\"\n";
-        assert_eq!(validate_yaml(wildcard).unwrap_err(), ConfigError::InvalidOrigin);
+        assert_eq!(
+            validate_yaml(wildcard).unwrap_err(),
+            ConfigError::InvalidOrigin
+        );
         let foreign = "api:\n  listen: \"127.0.0.1:4711\"\n  origin: \"http://evil.example\"\n";
-        assert_eq!(validate_yaml(foreign).unwrap_err(), ConfigError::InvalidOrigin);
+        assert_eq!(
+            validate_yaml(foreign).unwrap_err(),
+            ConfigError::InvalidOrigin
+        );
+    }
+
+    #[test]
+    fn xiaomi_stream_and_account_are_rendered_without_a_token_in_the_url() {
+        let stream = StreamRegistration::xiaomi(
+            "cam_did-1",
+            "xiaomi://12345:cn@192.168.1.50?did=did-1&model=chuangmi.camera.ipc019",
+        )
+        .expect("valid xiaomi stream");
+        let config = EngineConfig::new(4711)
+            .expect("port")
+            .with_streams(vec![stream])
+            .with_xiaomi_account("12345", "V1:placeholder-token")
+            .expect("account");
+        let yaml = config.render_validated_yaml().expect("valid config");
+        assert!(
+            yaml.contains(
+                "streams:\n  cam_did-1: \"xiaomi://12345:cn@192.168.1.50?did=did-1&model=chuangmi.camera.ipc019\""
+            ),
+            "{yaml}"
+        );
+        assert!(
+            yaml.contains("xiaomi:\n  \"12345\": \"V1:placeholder-token\""),
+            "{yaml}"
+        );
+        // The token is only in that one section; the source URL carries no token.
+        assert_eq!(
+            yaml.matches("V1:placeholder-token").count(),
+            1,
+            "the token appears once, in the xiaomi section: {yaml}"
+        );
+        assert!(!yaml.contains("0.0.0.0"));
+    }
+
+    #[test]
+    fn xiaomi_sources_and_account_values_fail_closed() {
+        for bad in [
+            "rtsp://10.0.0.2:8554/x",
+            "xiaomi://uid:cn@192.168.1.50?did=1&model=m",
+            "xiaomi://12345:xx@192.168.1.50?did=1&model=m",
+            "xiaomi://12345:cn@192.168.1.50?model=m",
+            "xiaomi://12345:cn@192.168.1.50?did=1",
+            "xiaomi://12345:cn@192.168.1.50?did=1&model=m extra",
+            "xiaomi://12345:cn@192.168.1.50?did=1&model=m\"",
+        ] {
+            assert_eq!(
+                StreamRegistration::xiaomi("cam_1", bad).err(),
+                Some(ConfigError::InvalidXiaomiStream),
+                "must reject {bad:?}"
+            );
+        }
+        for token in [
+            "",
+            "has space",
+            "with\"quote",
+            "with\\backslash",
+            "line\nbreak",
+        ] {
+            assert!(
+                EngineConfig::new(4711)
+                    .expect("port")
+                    .with_xiaomi_account("12345", token)
+                    .is_err(),
+                "must reject token {token:?}"
+            );
+        }
+        for uid in ["", "12a", "user-1"] {
+            assert!(
+                EngineConfig::new(4711)
+                    .expect("port")
+                    .with_xiaomi_account(uid, "token")
+                    .is_err(),
+                "must reject account id {uid:?}"
+            );
+        }
     }
 
     #[test]

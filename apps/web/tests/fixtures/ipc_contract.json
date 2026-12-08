@@ -1,6 +1,9 @@
 {
   "commands": [
     "account_logout",
+    "account_qr_poll",
+    "account_qr_start",
+    "account_session_status",
     "account_switch",
     "app_origin",
     "about_info",
@@ -75,6 +78,48 @@
       "displayName": "Demo account",
       "region": "cn",
       "sharedDeviceCount": 1
+    },
+    "accountQrPollConfirmed": {
+      "account": {
+        "accountId": "demo-account-01",
+        "authState": "valid",
+        "displayName": "Demo account",
+        "region": "cn",
+        "sharedDeviceCount": 1
+      },
+      "failure": null,
+      "state": "confirmed"
+    },
+    "accountQrPollFailed": {
+      "account": null,
+      "failure": "secret_store",
+      "state": "failed"
+    },
+    "accountQrPollPending": {
+      "account": null,
+      "failure": null,
+      "state": "pending"
+    },
+    "accountQrStart": {
+      "expiresAtMs": 1765000240000,
+      "qrPngUrl": "/api/qr/mock-qr-session-0001.png",
+      "sessionId": "mock-qr-session-0001"
+    },
+    "accountSessionStatus": {
+      "account": {
+        "accountId": "demo-account-01",
+        "authState": "valid",
+        "displayName": "Demo account",
+        "region": "cn",
+        "sharedDeviceCount": 1
+      },
+      "region": "cn",
+      "signedIn": true
+    },
+    "accountSessionStatusSignedOut": {
+      "account": null,
+      "region": "cn",
+      "signedIn": false
     },
     "appOrigin": {
       "allocation": "ephemeral",

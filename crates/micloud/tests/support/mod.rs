@@ -44,6 +44,19 @@ pub const SYNTHETIC_REFRESHED_TOKEN: &str = "test-service-token-refreshed";
 /// Synthetic account id.
 pub const SYNTHETIC_USER_ID: &str = "synthetic-uid-42";
 
+/// Synthetic 1x1 PNG served as the QR image by the mock (`qr_image_url = "loopback"`).
+///
+/// It is only a valid PNG signature/IHDR/IDAT/IEND; the QR *content* is produced by the
+/// desktop shell's mock account service, which encodes a real QR code and is decoded in
+/// that crate's tests.
+pub const SYNTHETIC_QR_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc, 0xcf, 0xc0, 0x50,
+    0x0f, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xa9, 0x8c, 0x21, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
 /// One device-list page.
 #[derive(Debug, Clone)]
 pub struct DevicePage {
@@ -153,6 +166,13 @@ pub struct MockConfig {
     pub check_headers: bool,
     /// Artificial delay before answering `pass/serviceLogin` (sign-out race test).
     pub refresh_delay: Option<Duration>,
+    /// QR image URL returned by the create step.
+    ///
+    /// `None` keeps the historical `https://qr.xiaomi.com/mock-qr.png` value. The sentinel
+    /// `"loopback"` returns `http://<mock>/sso/qr.png`, which the mock serves as a synthetic
+    /// PNG so the account-session tests can exercise the same-origin QR image fetch without
+    /// any external host.
+    pub qr_image_url: Option<String>,
 }
 
 impl Default for MockConfig {
@@ -175,6 +195,7 @@ impl Default for MockConfig {
             login: LoginOutcomeScript::Success,
             check_headers: true,
             refresh_delay: None,
+            qr_image_url: None,
         }
     }
 }
@@ -388,6 +409,13 @@ fn route(inner: &mut Inner, request: &RecordedRequest) -> Action {
     if path == "/sso/longPolling/loginUrl" {
         return Action::Respond(qr_start(inner));
     }
+    if path == "/sso/qr.png" {
+        return Action::Respond(MockResponse {
+            status: 200,
+            headers: vec![("content-type".to_string(), "image/png".to_string())],
+            body: SYNTHETIC_QR_PNG.to_vec(),
+        });
+    }
     if path.starts_with("/sso/lp/") {
         return Action::Respond(long_poll(inner));
     }
@@ -437,9 +465,14 @@ fn host_of(inner: &Inner, request: &RecordedRequest) -> String {
 fn qr_start(inner: &mut Inner) -> MockResponse {
     let request = inner.requests.last().expect("request recorded").clone();
     let base = format!("http://{}", host_of(inner, &request));
+    let qr_url = match inner.config.qr_image_url.clone() {
+        None => "https://qr.xiaomi.com/mock-qr.png".to_string(),
+        Some(value) if value == "loopback" => format!("{base}/sso/qr.png"),
+        Some(value) => value,
+    };
     MockResponse::sso_json(&json!({
         "code": 0,
-        "qr": "https://qr.xiaomi.com/mock-qr.png",
+        "qr": qr_url,
         "loginUrl": format!("{base}/sso/login"),
         "lp": format!("{base}/sso/lp/1"),
     }))

@@ -16,6 +16,9 @@ import {
   GRID_CAPACITY,
   type AboutInfo,
   type Account,
+  type AccountQrPoll,
+  type AccountQrStart,
+  type AccountSessionStatus,
   type AppOrigin,
   type Capabilities,
   type CapabilityGrant,
@@ -170,7 +173,7 @@ export const hexSha1: Schema<string> = (value, path) => {
 export const gridSize = oneOf(["one", "four", "nine", "sixteen"] as const);
 export const cameraState = oneOf(["loading", "online", "offline", "error"] as const);
 export const authState = oneOf(["valid", "expired", "signed_out"] as const);
-export const region = oneOf(["cn", "de", "i2", "ru", "sg", "us"] as const);
+export const region = oneOf(["cn", "de", "i2", "i3", "ru", "sg", "tw", "us"] as const);
 export const dataSource = oneOf(["mock", "live"] as const);
 export const theme = oneOf(["dark", "light"] as const);
 export const locale = oneOf(["zh_cn", "en_us"] as const);
@@ -497,6 +500,67 @@ export const aboutInfoSchema: Schema<AboutInfo> = object({
   dataSource,
 });
 
+// --------------------------------------------------------------- C16 account/login schemas
+
+export const qrLoginState = oneOf([
+  "pending",
+  "scanned",
+  "confirmed",
+  "expired",
+  "failed",
+] as const);
+
+export const qrFailureReason = oneOf([
+  "network",
+  "timeout",
+  "rejected",
+  "rate_limited",
+  "upstream",
+  "protocol",
+  "secret_store",
+  "not_configured",
+] as const);
+
+export const cloudFailure = oneOf([
+  "network",
+  "timeout",
+  "auth_expired",
+  "rejected",
+  "rate_limited",
+  "upstream",
+  "protocol",
+  "secret_store",
+  "not_configured",
+  "auth_required",
+] as const);
+
+/** The QR PNG URL must be same-origin relative (`img-src 'self'`; no `data:`/remote URL). */
+export const sameOriginQrUrl: Schema<string> = (value, path) => {
+  const parsed = string(value, path);
+  return /^\/api\/qr\/[A-Za-z0-9_-]{1,64}\.png$/.test(parsed)
+    ? parsed
+    : fail(path, "expected a same-origin /api/qr/<id>.png URL");
+};
+
+export const accountQrStartSchema: Schema<AccountQrStart> = object({
+  sessionId: opaqueId,
+  qrPngUrl: sameOriginQrUrl,
+  expiresAtMs: nonNegativeInteger,
+});
+
+export const accountQrPollSchema: Schema<AccountQrPoll> = object({
+  state: qrLoginState,
+  failure: nullable(qrFailureReason),
+  account: nullable(accountSchema),
+});
+
+export const accountSessionStatusSchema: Schema<AccountSessionStatus> = object({
+  signedIn: boolean,
+  account: nullable(accountSchema),
+  region: nullable(region),
+});
+
+
 const errorDetailSchemas: Record<IpcErrorPayload["code"], Schema<Record<string, unknown>>> = {
   invalid_argument: object({ field: string, reason: string }),
   not_picked: object({ kind: pickKind }),
@@ -508,6 +572,7 @@ const errorDetailSchemas: Record<IpcErrorPayload["code"], Schema<Record<string, 
   persistence: object({
     operation: oneOf(["load_settings", "save_settings", "load_layout", "save_layout"] as const),
   }),
+  cloud: object({ reason: cloudFailure }),
   internal: object({ reason: string }),
 };
 
@@ -535,6 +600,9 @@ export const commandResultSchemas: Record<CommandName, Schema<unknown>> = {
   device_reconnect: deviceSchema,
   account_switch: accountSchema,
   account_logout: accountSchema,
+  account_qr_start: accountQrStartSchema,
+  account_qr_poll: accountQrPollSchema,
+  account_session_status: accountSessionStatusSchema,
   engine_status: engineStatusSchema,
   layout_get: layoutSchema,
   layout_set: layoutSchema,
@@ -575,6 +643,9 @@ export const commandArgSchemas: Record<CommandName, Schema<unknown>> = {
   device_reconnect: object({ deviceId: opaqueId }),
   account_switch: object({ accountId: opaqueId }),
   account_logout: emptyArgs,
+  account_qr_start: emptyArgs,
+  account_qr_poll: object({ sessionId: opaqueId }),
+  account_session_status: emptyArgs,
   engine_status: emptyArgs,
   layout_get: emptyArgs,
   layout_set: object({ layout: layoutSchema }),

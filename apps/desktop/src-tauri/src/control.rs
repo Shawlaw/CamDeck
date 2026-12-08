@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::ipc::{dispatch, WindowControl};
-use crate::server::ControlHandler;
+use crate::server::{ControlHandler, QrImageProvider};
 use crate::state::AppState;
 
 /// Production control handler.
@@ -32,12 +32,21 @@ impl ControlHandler for IpcControl {
     }
 }
 
+impl QrImageProvider for IpcControl {
+    fn qr_png(&self, session_id: &str) -> Option<Vec<u8>> {
+        // Any typed failure (unknown/expired session, allowlist refusal, transport error)
+        // is a plain 404 to the renderer: no error text, no redirect, no cross-origin image.
+        self.state.qr_png(session_id).ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::{MockEngine, MockEngineScenario};
+    use crate::ipc::types::IpcResult;
     use crate::ipc::types::{AppOrigin, IpcError, OriginAllocation, PickKind, WindowState};
-    use crate::ipc::types::IpcResult;    use crate::services::device::UnavailableDeviceService;
+    use crate::services::device::UnavailableDeviceService;
     use serde_json::json;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -50,7 +59,9 @@ mod tests {
     impl WindowControl for FakeWindows {
         fn set_fullscreen(&self, enabled: bool) -> IpcResult<WindowState> {
             *self.fullscreen.lock().unwrap() = enabled;
-            Ok(WindowState { fullscreen: enabled })
+            Ok(WindowState {
+                fullscreen: enabled,
+            })
         }
 
         fn pick_directory(&self, kind: PickKind) -> IpcResult<PathBuf> {
