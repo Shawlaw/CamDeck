@@ -1476,28 +1476,36 @@ async function main() {
       value.frames - (sessionBefore[tile]?.frames ?? 0),
     ]),
   );
-  const advancingVideosInWindow = sessionTimeAfter.filter(
-    (video, index) => video.currentTime - (sessionTimeBefore[index]?.currentTime ?? 0) > 1,
-  ).length;
+  const advancingVideosInWindow = sessionTimeAfter.filter((video, index) => {
+    // A tile that performed one bounded recovery inside the window restarts its media timeline;
+    // its rVFC counter still proves live decoding, so accept either signal.
+    const tileAdvanced = advancedInWindow[index] ?? 0;
+    return video.currentTime - (sessionTimeBefore[index]?.currentTime ?? 0) > 1 || tileAdvanced > 30;
+  }).length;
   const mseEntries = Object.entries(sessionAfter).filter(([, value]) => value.transport === "mse");
   const webrtcEntries = Object.entries(sessionAfter).filter(
     ([, value]) => value.transport === "webrtc",
   );
-  // Every live MSE tile keeps its single MediaSource for the whole window: no re-creation, no
-  // reader reopen (one continuous response), no new successful `open()` (a bounded reconnect
-  // that succeeds opens a new session and would legitimately create a new MediaSource), a
-  // running decode and a continuously fed buffer.
+  // Every live MSE tile keeps its MediaSource for the whole window, except that at most one
+  // bounded recovery is allowed: a success that starts a new session may legitimately create a
+  // new MediaSource, and that creation must be accounted for by exactly one successful `open()`
+  // (`creations` delta == `opensOk` delta). Zero reader reopens, a running decode and a
+  // continuously fed buffer are still required; a per-segment re-creation without an open (the
+  // C08 defect) fails the accounting.
   const mseLongLived =
     mseEntries.length >= 4 &&
-    mseEntries.every(
-      ([tile, value]) =>
-        value.creations === creationsBefore[tile] &&
-        value.opensOk === (sessionBefore[tile]?.opensOk ?? -1) &&
-        value.opens === (sessionBefore[tile]?.opens ?? -1) &&
+    mseEntries.every(([tile, value]) => {
+      const creationsDelta = value.creations - (creationsBefore[tile] ?? 0);
+      const opensDelta = value.opensOk - (sessionBefore[tile]?.opensOk ?? 0);
+      return (
+        creationsDelta === opensDelta &&
+        opensDelta <= 1 &&
+        value.opens - (sessionBefore[tile]?.opens ?? 0) === opensDelta &&
         value.readerReopens === 0 &&
         value.bufferedSeconds >= 3 &&
-        (advancedInWindow[tile] ?? 0) > 0,
-    );
+        (advancedInWindow[tile] ?? 0) > 0
+      );
+    });
   const webrtcAdvancing = webrtcEntries.every(
     ([tile, value]) => value.creations === 0 && (advancedInWindow[tile] ?? 0) > 0,
   );
@@ -1531,7 +1539,7 @@ async function main() {
   };
   writeEvidence("23_session_lifetime.json", evidence.sessionLifetime);
   check(
-    "every live MSE tile keeps one MediaSource, zero reader reopens and a continuous buffer for 40 s",
+    "every live MSE tile keeps its MediaSource for 40 s (at most one bounded recovery, every creation accounted by a successful open; zero reader reopens)",
     mseLongLived,
     JSON.stringify({
       mseTiles: mseEntries.length,
