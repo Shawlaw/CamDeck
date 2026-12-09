@@ -114,8 +114,12 @@ pub enum QrPollOutcome {
 /// |---|---|
 /// | `ssecurity` | body → `location` query → cookie jar |
 /// | `passToken` | body → cookie jar |
-/// | `userId` | body `userId` → body `cUserId` → cookie `userId` → cookie `cUserId` |
+/// | `userId` | body `userId` → cookie `userId` (**never** `cUserId`, see below) |
 /// | `serviceToken` | cookie jar (after following `location`) → body |
+///
+/// Upstream reads these with `str()` (`micloud.py:262-264`), so a JSON **number** counts as a
+/// value; `SsoJson::scalar_field` reproduces that (C16e repair R1). `cUserId` is a different
+/// identifier and is never accepted as the authentication identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PayloadSource {
     /// A top-level field of the JSON body.

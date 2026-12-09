@@ -736,20 +736,23 @@ impl MiCloudClient {
 
     /// Installs the credential set of a completed QR login, refreshing it first (C16e).
     ///
-    /// # Why this exists (the live defect)
+    /// # Why this exists (a deliberate fork deviation)
     ///
-    /// The QR confirm payload carries a `serviceToken`, but it is an **intermediate SSO**
-    /// artifact. The business API (device list, RPC, MIoT) wants the token the
-    /// `passToken` → `GET pass/serviceLogin` exchange issues (`micloud.py:260-296`). Upstream
-    /// always runs that exchange for a client it builds from stored credentials when the
-    /// pair is missing (`server.py:1475-1479`) and again on a 401 (`micloud.py:343-346`).
+    /// **Upstream does not do this.** Its QR flow stores the confirm payload's service token set
+    /// and signs business requests with it (`server.py:2091-2100`); it runs the
+    /// `passToken` → `GET pass/serviceLogin` exchange only when that pair is *missing*
+    /// (`server.py:1468-1479`, `micloud.py:306-308`) or when a request is answered with **401**
+    /// (`micloud.py:343-346`).
     ///
-    /// The port installed the confirm payload's own pair and never refreshed, so the first
-    /// `device_list` was signed with the intermediate token. Xiaomi answers that with
-    /// `{"code":70016}` and **HTTP 200** — a business rejection, not a 401 — so the client's
-    /// only refresh call site (the 401 branch) never ran, on that request or any later one.
-    /// That is the "flash the home screen, fall back to login" the owner saw after a *fresh*
-    /// scan.
+    /// The port reproduced that faithfully, and the live cloud refused the confirm payload's
+    /// token: the owner's log shows `class=invalid_credentials cloud_code=70016`, a class that
+    /// only `perform_refresh` (and the login-only `classify_sso_failure`) can produce. So the
+    /// 401 branch *was* running, refreshing, and being refused — not skipped.
+    ///
+    /// The fork therefore exchanges the pair **at install time**, so the first signed call
+    /// already uses a token the business API accepts. It costs one extra SSO request per login —
+    /// the same request upstream makes on the first 401 — and it is validated on a real account
+    /// (fresh QR scan, 21 devices, `token_source=refreshed`).
     ///
     /// # Contract
     ///
@@ -757,10 +760,11 @@ impl MiCloudClient {
     ///   signed call already uses the accepted pair.
     /// * On success the fresh `serviceToken` (and `ssecurity`, when the response carries one)
     ///   are persisted and recorded as [`TokenSource::Refreshed`].
-    /// * On failure the confirm payload's pair is installed as the fallback — exactly what
-    ///   upstream does (it falls back to what it has and only raises when the pair is entirely
-    ///   missing) — and recorded as [`TokenSource::ConfirmPayload`]. The login still succeeds,
-    ///   because the confirm pair is *usable*; it is the business API that may refuse it.
+    /// * On failure the confirm payload's pair is installed as the fallback — *this* part is
+    ///   upstream's behaviour (it falls back to what it has and only raises when the pair is
+    ///   entirely missing) — and recorded as [`TokenSource::ConfirmPayload`]. The login still
+    ///   succeeds, because the confirm pair is *usable*; it is the business API that may refuse
+    ///   it.
     /// * A credential-store failure is **never** masked: persistence stays fail-closed.
     pub async fn install_login_credentials(
         &self,
@@ -974,15 +978,18 @@ impl MiCloudClient {
 
     /// [`Self::post_envelope`] plus the bounded, single-shot authentication recovery (C16e).
     ///
-    /// # Why a replay exists at all (the deviation from upstream)
+    /// # Why a replay exists at all (a second, independent fork deviation)
     ///
-    /// Upstream only re-refreshes on **HTTP 401** (`micloud.py:343-346`) and once when the
-    /// token pair is *missing* (`micloud.py:306-308`, `server.py:1475-1479`). Neither guard
-    /// covers the failure the owner actually hit: a token pair that **exists but is not the one
-    /// the business API accepts**. Xiaomi answers that with `{"code":70016}` and **HTTP 200**,
-    /// so a literal port of upstream never refreshes and every later request repeats the same
-    /// rejection (30 consecutive `class=invalid_credentials cloud_code=70016` lines in the
-    /// owner's log).
+    /// Upstream re-refreshes only on **HTTP 401** (`micloud.py:343-346`) and once when the token
+    /// pair is *missing* (`micloud.py:306-308`, `server.py:1475-1479`). Neither guard covers a
+    /// pair that **exists and is refused by a business envelope**: a `{"code":70016}` in an
+    /// HTTP 200 body never reaches the 401 branch, so a literal port of upstream would never
+    /// refresh for it and every later call would repeat the same refusal.
+    ///
+    /// Note what this does *not* claim: the owner's live failure was **not** that shape. Their
+    /// `class=invalid_credentials` proves a 401 with a *refused* refresh (see
+    /// [`Self::install_login_credentials`]); the install-time exchange is what fixed it. The
+    /// replay covers the remaining case, and is kept deliberately narrow for that reason.
     ///
     /// # Why it cannot loop
     ///

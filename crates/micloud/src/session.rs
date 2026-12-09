@@ -760,18 +760,24 @@ impl AccountSession {
 
     /// Installs a completed QR login and reports it as successful.
     ///
-    /// # C16e: the token pair is refreshed **before** the login is announced
+    /// # C16e: the token pair is refreshed **before** the login is announced (a fork deviation)
     ///
-    /// The confirm payload's own `serviceToken`/`ssecurity` are an intermediate SSO artifact;
-    /// the business API wants the pair the `passToken` → `pass/serviceLogin` exchange issues.
-    /// Installing the payload's pair and reporting success is what produced the owner's
-    /// "home screen flashes, falls back to login": the first `device_list` was signed with the
-    /// intermediate token, Xiaomi answered `{"code":70016}` with HTTP 200 (a business
-    /// rejection, not a 401), and the client's only refresh call site never ran.
+    /// Upstream's QR flow stores the confirm payload's pair and signs business requests with it
+    /// (`server.py:2091-2100`), exchanging it only when the pair is missing
+    /// (`server.py:1468-1479`) or on a 401 (`micloud.py:343-346`). The port reproduced that, and
+    /// the live cloud refused the pair: the owner's log shows
+    /// `class=invalid_credentials cloud_code=70016`, a class only `perform_refresh` (and the
+    /// login-only `classify_sso_failure`) can produce — so the 401 branch was running and being
+    /// refused, not skipped.
+    ///
+    /// The fork therefore exchanges the pair here, before the login is reported successful, so
+    /// the first signed call already uses a token the business API accepts. It costs one extra
+    /// SSO request per login — the same request upstream makes on its first 401 — and is
+    /// validated on a real account (fresh scan, 21 devices, `token_source=refreshed`).
     ///
     /// [`MiCloudClient::install_login_credentials`] runs the exchange and persists the fresh
-    /// pair, falling back to the confirm payload's pair when the exchange fails (upstream
-    /// behaviour). The winning source is kept on the client for diagnostics.
+    /// pair, falling back to the confirm payload's pair when the exchange fails (that fallback
+    /// *is* upstream's behaviour). The winning source is kept on the client for diagnostics.
     ///
     /// A secret-store failure still fails the whole login (fail closed): no in-memory token
     /// survives a persistence error.

@@ -1,34 +1,41 @@
-//! C16e: the login path must refresh the service token, and a business authentication
-//! rejection must get exactly one bounded refresh + replay.
+//! C16e: the login path refreshes the service token (a fork deviation), and a business
+//! authentication rejection gets exactly one bounded refresh + replay.
 //!
-//! # The live defect these tests encode
+//! # The live failure these tests encode
 //!
-//! After a **fresh** QR scan the owner's build flashed the home screen and fell back to the
-//! login page. Their `device-diagnostics.log` held 30 identical lines:
+//! After a fresh QR scan the owner's build flashed the home screen and fell back to the login
+//! page. Their `device-diagnostics.log` carried `stage=device_list
+//! class=invalid_credentials cloud_code=70016` on every device-list failure of that session.
 //!
-//! ```text
-//! stage=device_list class=invalid_credentials cloud_code=70016 message=""
-//! ```
+//! **Upstream is faithful without an install-time refresh**: its QR flow stores the confirm
+//! payload's token pair and signs business requests with it (`server.py:2091-2100`), exchanging
+//! it only when the pair is *missing* (`server.py:1468-1479`, `micloud.py:306-308`) or on a 401
+//! (`micloud.py:343-346`). The port reproduced exactly that — and the live cloud refused the
+//! pair it installed.
 //!
-//! The QR confirm payload carries a `serviceToken`, but it is an **intermediate SSO** artifact;
-//! the business API wants the token the `passToken` → `pass/serviceLogin` exchange issues. The
-//! port installed the payload's own pair and never refreshed (the only refresh call site was
-//! the HTTP 401 branch), and Xiaomi answers the intermediate token with `{"code":70016}` and
-//! **HTTP 200** — a business rejection, so the 401 branch never ran, then or later.
+//! The `invalid_credentials` class is the decoder ring: it can only come from
+//! `perform_refresh` (whose `serviceLogin` response carried a non-zero code) or the login-only
+//! `classify_sso_failure`, never from a 200 `{"code":70016}` device-list envelope (that would be
+//! `rejected`). So the 401 branch *was* running, refreshing, and being refused. Refreshing at
+//! install time — a deliberate fork deviation, validated on the owner's real account (21 devices,
+//! `token_source=refreshed`) — is what makes the first signed call use an accepted token.
 //!
 //! # What is proven here (no real account, no network: loopback mock only)
 //!
 //! 1. An install-time refresh rewrites the pair, so the **first** device call already uses the
 //!    accepted token and needs no replay.
-//! 2. A failed install-time refresh falls back to the confirm payload's pair (upstream
-//!    behaviour) and reports the source honestly instead of pretending it has a fresh one.
+//! 2. A failed install-time refresh falls back to the confirm payload's pair (upstream's
+//!    fallback) and reports the source honestly instead of pretending it has a fresh one.
 //! 3. A business authentication rejection triggers **exactly one** refresh and **one** replay,
 //!    then surfaces the error annotated with the names/codes-only evidence.
-//! 4. A 401 still takes the pre-existing path (one refresh + one replay inside `signed_call`).
+//! 4. A 401 still takes the pre-existing path (one refresh + one replay inside `signed_call`),
+//!    and a *refused* 401 refresh carries its evidence — that is the owner's live shape.
 //! 5. There is no infinite retry: a cloud that refuses forever is asked a bounded number of
 //!    times and the error comes back with `replay=unchanged`.
 //! 6. Concurrent calls share **one** refresh: two in-flight device lists do not multiply the
 //!    `pass/serviceLogin` exchanges.
+//! 7. Confirm-payload scalars are coerced like Python's `str()`, and `cUserId` is never used as
+//!    the authentication identity (repair R1).
 
 #![allow(clippy::field_reassign_with_default)] // scenarios set one field at a time
 
@@ -675,6 +682,64 @@ async fn a_401_still_takes_the_existing_refresh_and_replay_path() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_refresh_after_a_401_carries_its_evidence() {
+    // C16E-R1-04: this is the owner's **live** shape, and until repair R2 it had no test.
+    //
+    // `device_list` is answered with 401, the client refreshes, and SSO refuses the refresh
+    // with 70016. `class=invalid_credentials` is what made the original diagnosis confusing;
+    // the annotation is what makes it actionable. Deleting the wrapper in `signed_call`'s 401
+    // branch leaves the rest of this suite green, so this test is the one that holds it.
+    let mut config = MockConfig::default();
+    config.require_refresh = true;
+    config.refresh_failure_code = Some(70016);
+    let mock = MockCloud::start(config).await;
+    let client = stale_client(&mock);
+
+    let error = client.device_list().await.expect_err("refused refresh");
+    assert_eq!(
+        error.class(),
+        camdeck_micloud::ErrorClass::InvalidCredentials,
+        "the class that made the live log ambiguous"
+    );
+    assert_eq!(error.business_code(), Some(70016));
+
+    let evidence = error
+        .auth_recovery()
+        .expect("a refused 401 refresh must carry its evidence");
+    assert_eq!(
+        evidence.refresh,
+        RefreshOutcome::Failed(camdeck_micloud::ErrorClass::InvalidCredentials)
+    );
+    assert!(
+        !evidence.replay_attempted,
+        "the annotation must not introduce a replay: the bound is unchanged"
+    );
+    let summary = evidence.summary();
+    assert!(summary.contains("class=invalid_credentials"), "{summary}");
+    assert!(summary.contains("code=70016"), "{summary}");
+    assert!(summary.contains("refresh=failed"), "{summary}");
+    assert!(
+        summary.contains("refresh_class=invalid_credentials"),
+        "{summary}"
+    );
+    assert!(summary.contains("replay=not-run"), "{summary}");
+    assert!(summary.contains("identity=-"), "{summary}");
+
+    // Bounded: one original request, one refresh attempt, and it stops.
+    assert_eq!(
+        mock.count_requests("/v2/home/device_list_page"),
+        1,
+        "a refused refresh is not retried"
+    );
+    assert_eq!(
+        mock.count_requests("/sso/pass/serviceLogin"),
+        1,
+        "exactly one refresh attempt"
+    );
+    mock.assert_no_violations();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_401_after_refresh_is_auth_expired_and_does_not_loop() {
     // Existing C06 behaviour, re-asserted here because C16e touches the same request loop.
     let mut config = MockConfig::default();
@@ -703,13 +768,26 @@ async fn a_second_401_after_refresh_is_auth_expired_and_does_not_loop() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn two_inflight_calls_share_one_refresh() {
-    // Both calls meet the same business rejection. Single-flight means only one of them issues
-    // the `pass/serviceLogin` exchange; the other observes the moved generation and reuses the
-    // pair. A per-call refresh would multiply the SSO traffic the owner's account sees.
+    // Two concurrent callers meet the same business rejection. The invariant that matters is
+    // that the `pass/serviceLogin` exchange happens **once**, and that neither caller replays
+    // more than its own request.
+    //
+    // The exact interleaving is *not* asserted: a caller may start after the other already
+    // refreshed, in which case its first attempt simply succeeds and it never enters the
+    // recovery at all. An earlier version of this test required both to recover
+    // (`auth_recoveries == 2`) and was flaky for exactly that reason (C16E-R1-03). These
+    // assertions hold under every schedule:
+    //
+    //   * one shared exchange, always;
+    //   * every signed device-list attempt is either an original (one per caller) or a single
+    //     replay belonging to a caller that recovered, so
+    //     `device_list requests == 2 + auth_recoveries`;
+    //   * every recovery's replay succeeds, so `successes == recoveries`;
+    //   * no caller can recover more than once, so `recoveries <= 2` and `requests <= 4`.
     let mut config = MockConfig::default();
     config.device_list_rejection_until_refresh = Some((70016, String::new()));
-    // A delay widens the window so the second caller really is in flight when the first
-    // refreshes; without it the test would pass trivially on a fast loopback.
+    // Widen the window so the overlapping schedule is the common case; the assertions do not
+    // depend on it.
     config.refresh_delay = Some(Duration::from_millis(150));
     let mock = MockCloud::start(config).await;
     let client = Arc::new(stale_client(&mock));
@@ -727,20 +805,33 @@ async fn two_inflight_calls_share_one_refresh() {
     }
     assert_eq!(ok, 2, "both callers must succeed");
 
+    let refreshes = mock.count_requests("/sso/pass/serviceLogin");
+    let attempts = mock.count_requests("/v2/home/device_list_page");
+    let stats = client.stats();
+
     assert_eq!(
-        mock.count_requests("/sso/pass/serviceLogin"),
-        1,
-        "single-flight: one shared refresh, never two"
+        refreshes, 1,
+        "single-flight: one shared exchange, never two (attempts={attempts}, \
+         recoveries={})",
+        stats.auth_recoveries
+    );
+    assert!(
+        (1..=2).contains(&stats.auth_recoveries),
+        "at least one caller must have recovered, and never more than one per caller: {}",
+        stats.auth_recoveries
     );
     assert_eq!(
-        client.stats().auth_recoveries,
-        2,
-        "both calls ran the recovery"
+        stats.auth_recovery_successes, stats.auth_recoveries,
+        "every replay in this scenario succeeds against the shared pair"
     );
     assert_eq!(
-        client.stats().auth_recovery_successes,
-        2,
-        "both replays succeeded against the shared pair"
+        attempts,
+        2 + stats.auth_recoveries as usize,
+        "each caller sends one original attempt plus at most one replay"
+    );
+    assert!(
+        attempts <= 4,
+        "no caller may replay more than once: {attempts}"
     );
     mock.assert_no_violations();
 }

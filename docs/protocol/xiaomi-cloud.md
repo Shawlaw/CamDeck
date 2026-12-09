@@ -242,7 +242,7 @@ Init ──start()──► Waiting ──poll_once()──► Waiting (transien
   |---|---|
   | `ssecurity` | JSON body → `location` query parameter → cookie jar |
   | `passToken` | JSON body → cookie jar |
-  | `userId` | body `userId` → body `cUserId` → cookie `userId` → cookie `cUserId` |
+  | `userId` | body `userId` → cookie `userId` (never `cUserId`; see §8.5.3) |
   | `serviceToken` | cookie jar (after following `location`) → JSON body |
 
   Every value moves into `camdeck_security::Secret` immediately, so no token is ever copied
@@ -510,24 +510,39 @@ can return a different code, and the UI must keep showing whatever number arrive
 
 ### 8.4 The login path refreshes the token, and a rejection gets one bounded replay (C16e)
 
-The C16d repair above read the `invalid_credentials` class as "a stale stored token". That was
-incomplete: the owner re-scanned a **fresh** QR code and still flashed the home screen and fell
-back to login.
+> **Corrected in repair R2.** Earlier revisions of this section claimed the port's defect was
+> that "the 401 branch never ran because Xiaomi answers the intermediate token with
+> `{"code":70016}` at HTTP 200". **That mechanism claim was wrong and is withdrawn.** The
+> owner's evidence (`class=invalid_credentials`) proves the 401 branch *did* run and that SSO
+> refused the refresh; and the install-time refresh is a **deliberate fork deviation**, not
+> upstream behaviour. What follows is the corrected account.
 
-#### 8.4.1 Root cause
+#### 8.4.1 Why the port failed, and why the fix deviates from upstream
 
-The QR confirm payload carries a `serviceToken`, but it is an **intermediate SSO** artifact.
-Upstream never signs business requests with it when it can avoid doing so: a client built from
-stored credentials runs the exchange `GET pass/serviceLogin?…&passive=true…` + follow
-`location` when the pair is missing (`micloud.py:260-296`, `server.py:1475-1479`), and the
-request path runs it again on a **401** (`micloud.py:343-346`).
+**What upstream does.** The QR flow stores the confirm payload's service token set and signs
+business requests with it (`server.py:2091-2100`). It only runs the
+`GET pass/serviceLogin?…&passive=true…` + follow-`location` exchange when that pair is *missing*
+(`server.py:1468-1479`, `micloud.py:306-308`) or when a request is answered with **401**
+(`micloud.py:343-346`).
 
-The port implemented `perform_refresh` but called it from exactly one place — the HTTP 401
-branch of `signed_call` — and the QR login installed the confirm payload's own pair without
-ever running the exchange. Xiaomi answers the intermediate token with `{"code":70016}` and
-**HTTP 200**: a business rejection, not a 401. The refresh branch therefore never ran, on that
-request or any later one — hence one flash and an immediate bounce back to login, on every
-fresh scan.
+**What the port did.** It reproduced that faithfully: the login installed the confirm payload's
+pair, and the 401 branch was the only refresh call site — exactly upstream's shape.
+
+**Why that failed anyway.** The live cloud does not accept the confirm payload's token for
+business requests. The owner's `device-diagnostics.log` proves the *shape* of the failure rather
+than the absence of a refresh: `class=invalid_credentials` can only be produced by
+`CloudError::InvalidCredentials`, which has exactly two production constructors —
+`perform_refresh` when the `serviceLogin` response carries a non-zero code, and
+`classify_sso_failure`, which only runs during the login flow and never at `stage=device_list`.
+A `device_list` that received `{"code":70016}` in an HTTP 200 body would be class `rejected`,
+not `invalid_credentials`. So those lines mean: **the request got a 401, the client refreshed,
+and SSO refused the refresh with `70016`** — the one call site was firing, and failing.
+
+**The fork deviation.** Because the cloud refuses the pair the confirm payload hands over, this
+fork runs the exchange **at install time**, before the login is reported successful, so the
+session starts with a token the business API accepts. Upstream does not do this. The deviation is
+deliberate, minimal (one extra SSO request per login, the same one upstream makes on the first
+401) and is validated on a real account: see §8.4.5.
 
 #### 8.4.2 Install-time refresh (the fix)
 
@@ -537,25 +552,25 @@ exchange **before** the login is reported successful:
 - success → the fresh `serviceToken` (and `ssecurity`, when the response carries one) is
   persisted and recorded as `TokenSource::Refreshed`; the first signed call already uses it;
 - failure → the confirm payload's pair is installed as the fallback and recorded as
-  `TokenSource::ConfirmPayload`. This mirrors upstream, which falls back to what it has and
-  only raises when the pair is missing entirely. The login still succeeds, because the pair is
-  *usable*; it is the business API that may refuse it;
+  `TokenSource::ConfirmPayload`. *This* part matches upstream, which falls back to what it has
+  and only raises when the pair is missing entirely. The login still succeeds, because the pair
+  is *usable*; it is the business API that may refuse it;
 - a secret-store failure still fails the whole login (fail closed).
 
 `login-diagnostics.log` gains one line per login, names only:
 
 ```text
-2026-01-01T00:00:00.000Z stage=install_refresh token_source=refreshed refresh=succeeded
+2026-01-01T00:00:00.000Z stage=install_refresh identity=body-userId token_source=refreshed refresh=succeeded sso_code=-
 ```
 
-That line is the direct answer to "which token did this session sign with", which is the fact
-`cloud_code=70016` cannot express.
+That line is the direct answer to "which token did this session sign with, and with which
+identity", which is what `cloud_code=70016` cannot express.
 
-#### 8.4.3 Bounded replay on a business rejection — and why it deviates from upstream
+#### 8.4.3 Bounded replay on a business rejection — a second, independent deviation
 
-Handling only the install path would leave a stale-but-present pair stuck forever, because
-upstream's guard is `if not service_token`: it covers a **missing** pair, never a pair that
-exists and is refused. So the port adds a single-shot recovery:
+Handling only the install path would leave a stale-but-present pair stuck, because upstream's
+guard is `if not service_token`: it covers a **missing** pair, never a pair that exists and is
+refused. So the port *also* adds a single-shot recovery — a second deliberate deviation:
 
 - trigger: `ErrorClass::Rejected` with a code in `error::AUTHENTICATION_BUSINESS_CODES`
   (currently `70016` only) **and** a `passToken` on the session;
@@ -570,7 +585,7 @@ exists and is refused. So the port adds a single-shot recovery:
   two in-flight calls that both meet the rejection share one `pass/serviceLogin` exchange
   (proved by `two_inflight_calls_share_one_refresh`);
 - regression risk accepted: one extra signed request on a permanent authentication refusal.
-  The alternative — the live behaviour — was an infinite refusal the user could not diagnose.
+  The alternative is the un-diagnosable refusal the owner hit, which is worse.
 
 Evidence travels with the failure as `CloudError::AuthenticationRejected { source, evidence }`,
 a **transparent** wrapper: `class()`, `rejection()`, `business_code()` and `Display` all
@@ -687,6 +702,29 @@ Read the next scan like this:
 | `body-userId` / `cookie-userId` | `failed` + `70016` | the identity was found and SSO still refused the pass token → the account/session is genuinely rejected |
 | `-` | `not-attempted` | the payload had no `userId`; the confirm-time line names what it had instead |
 | `body-userId` | `succeeded` | the refresh worked; a later `70016` is about the business token, not the identity |
+
+#### 8.4.5 Live validation, and a warning about isolating the profile
+
+The install-time refresh is **validated on the owner's real account**: a fresh QR scan loaded
+**21 devices**, and `login-diagnostics.log` recorded
+
+```text
+stage=install_refresh identity=body-userId token_source=refreshed refresh=succeeded sso_code=-
+```
+
+So the exchange runs, it takes the `userId` from the confirm-payload body, and the token it
+installs is accepted by the business API. The contract analysis around `invalid_credentials`
+was independently reproduced during review.
+
+**Warning — do not try to isolate the app profile by redirecting `%APPDATA%`.** A review attempt
+started the release binary with an isolated `%APPDATA%` and `-Verify` expecting a clean session.
+It did **not** isolate: the shell resolves its data directory through the Windows known-folder
+API rather than the environment variable, so the run picked up the real profile, restored the
+stale Credential Manager session, and performed one read-only `device_list` plus one SSO refresh
+attempt before it was stopped. That is exactly why live probing must stay out of automated
+evidence collection: a "sandboxed" copy of the app can still spend the owner's session. It did,
+however, independently corroborate the §8.5.4 annotation on a real refusal:
+`refresh=failed … replay=not-run`.
 
 ### 8.3 The device-list request is byte-identical to upstream v0.4.4
 
