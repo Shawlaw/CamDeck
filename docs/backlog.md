@@ -61,6 +61,16 @@ stream id) and, before registering a new one, **deletes the previous go2rtc stre
 before opening another". So the vendor question is not answered by upstream — it is *avoided* by
 upstream.
 
+### Owner decision on probing the vendor limit (2026-12-09)
+
+I offered a minimal, abortable probe (deliberately holding two sessions on one camera to see
+whether Xiaomi refuses, ejects one, or does nothing). **The owner declined: "不用实测，就按你修正后的
+方案来后续再实施好了."**
+
+So do **not** probe this. The conservative design below is the agreed answer, and a future agent
+must not "just try it" to find out — the experiment risks the owner's real account and device
+behaviour for information that would not change the implementation either way.
+
 ### Resulting design constraint
 
 A quality switch must be **close → wait → open**, mirroring that teardown gap, and the core must
