@@ -7,15 +7,65 @@ afterEach(() => {
 });
 
 describe("camera tiles", () => {
-  it("renders honest placeholder states: ready, unsupported H.265, offline and error", async () => {
+  it("renders honest placeholder states: ready, offline and error", async () => {
     const { wrapper } = await mountApp();
     expect(wrapper.find('[data-testid="tile-phase-0"]').text()).toBe("播放器接口就绪");
     expect(wrapper.find('[data-testid="tile-0"]').text()).toContain("C08 接入");
     expect(wrapper.find('[data-testid="tile-phase-2"]').text()).toBe("视频暂不可用");
     expect(wrapper.find('[data-testid="tile-2"]').text()).toContain("设备离线");
-    expect(wrapper.find('[data-testid="tile-phase-4"]').text()).toBe("H.265 条件支持");
-    // Unsupported codec is terminal: no retry storm.
+    wrapper.unmount();
+  });
+
+  it("shows the measured H.265 codec as a terminal state naming the remedy", async () => {
+    // C16g: the `unsupported` phase is reached from the *measured* codec (the controller),
+    // never from `device.capabilities.h265`, so the store/UI contract is asserted here with
+    // the exact patch the controller publishes and `CameraTile` must render.
+    const { wrapper, store } = await mountApp();
+    // The H.265 demo device is tile 4; `startTile` no longer short-circuits it.
+    expect(wrapper.find('[data-testid="tile-phase-4"]').text()).toBe("播放器接口就绪");
+    store.setTilePlayback(4, {
+      phase: "unsupported",
+      codec: "h265",
+      errorCode: "codec_unsupported_h265",
+      playing: false,
+    });
+    await settle();
+    expect(wrapper.find('[data-testid="tile-phase-4"]').text()).toBe("H.265 无法解码");
+    const hint = wrapper.find('[data-testid="tile-unsupported-hint-4"]').text();
+    expect(hint).toContain("H.265");
+    expect(hint).toContain("HEVC");
+    expect(hint).toContain("HEVC 视频扩展");
+    // The generic "retry" of the error state must not appear: retrying cannot fix a codec.
     expect(wrapper.find('[data-testid="tile-retry-4"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("does not let a generic error patch overwrite the honest codec terminal state", async () => {
+    // C16g regression: `CameraTile` used to wire `onTerminal` to
+    // `setTilePlayback(index, { phase: "error", errorCode: code })`. Because the controller
+    // publishes its `unsupported` phase first, that second write clobbered it back to the
+    // generic "video unavailable" error — exactly the state that hid the owner's H.265
+    // failure. The store now refuses that downgrade for a tile with a measured codec.
+    const { wrapper, store } = await mountApp();
+    store.setTilePlayback(4, {
+      phase: "unsupported",
+      codec: "h265",
+      errorCode: "codec_unsupported_h265",
+      playing: false,
+    });
+    await settle();
+    expect(wrapper.find('[data-testid="tile-phase-4"]').text()).toBe("H.265 无法解码");
+
+    // A late/duplicate generic terminal callback must not replace the codec state.
+    store.setTilePlayback(4, { phase: "error", errorCode: "codec_unsupported_h265" });
+    await settle();
+    expect(wrapper.find('[data-testid="tile-phase-4"]').text()).toBe("H.265 无法解码");
+    expect(wrapper.find('[data-testid="tile-unsupported-hint-4"]').text()).toContain("HEVC");
+
+    // An explicit restart still leaves the terminal state (the owner installed the extension).
+    store.setTilePlayback(4, { phase: "connecting" });
+    await settle();
+    expect(wrapper.find('[data-testid="tile-phase-4"]').text()).not.toBe("H.265 无法解码");
     wrapper.unmount();
   });
 

@@ -125,7 +125,12 @@ function ensurePlayer(): void {
     video: videoEl.value,
     audio: audioEl.value,
     onUpdate: (patch) => store.setTilePlayback(props.index, patch),
-      onTerminal: (code) => store.setTilePlayback(props.index, { phase: "error", errorCode: code }),
+    // C16g: record *why* the tile stopped, but never override the phase the controller already
+    // published. A codec this machine cannot decode is not a generic error: the controller
+    // reports `unsupported` (with the H.265 remedy) via `onUpdate` first, and writing
+    // `phase: "error"` here clobbered that honest state back to "video unavailable" — the exact
+    // symptom that hid the owner's H.265 failure.
+    onTerminal: (code) => store.setTilePlayback(props.index, { errorCode: code }),
     });
   } catch (error) {
     return block(`create_fail:${String(error)}`);
@@ -225,6 +230,33 @@ const failureText = computed(() =>
   props.tile.failure === "device_offline"
     ? store.t("grid.tile.offlineReason")
     : store.t("grid.tile.errorReason"),
+);
+
+/**
+ * C16g: the honest terminal message for a codec this machine cannot decode.
+ *
+ * A generic "no video data, retry" is exactly what made the H.265 failure invisible: it told
+ * the owner to retry a stream that could never play. This names the codec and the remedy.
+ */
+const unsupportedText = computed(() => {
+  // H.265 has a concrete, actionable remedy (install the OS HEVC extension), so it gets the
+  // specific message; any other undecodable codec names itself.
+  if (props.tile.codec === "h265") return store.t("grid.tile.unsupportedHint");
+  if (props.tile.codec && props.tile.codec !== "unknown") {
+    return store.t("grid.tile.unsupportedCodecHint", { codec: codecLabel(props.tile.codec) });
+  }
+  return store.t("grid.tile.unsupportedHint");
+});
+
+/** `h265` → `H.265`, `h264` → `H.264`: the name the owner recognises. */
+function codecLabel(codec: string): string {
+  const match = /^h(26[45])$/i.exec(codec);
+  return match ? `H.${match[1]}` : codec.toUpperCase();
+}
+
+/** Whether retrying this tile can plausibly change anything (C16g: codec errors cannot). */
+const retryable = computed(
+  () => props.tile.errorCode !== "codec_unsupported_h265" && props.tile.errorCode !== "codec_unsupported",
 );
 
 const ariaLabel = computed(() => {
@@ -350,7 +382,15 @@ function remove(): void {
       <template v-else-if="tile.phase === 'unsupported'">
         <Icon name="warning" :size="22" />
         <span class="tile__ready-title">{{ store.t('grid.tile.unsupported') }}</span>
-        <span class="tile__hint">{{ store.t('grid.tile.unsupportedHint') }}</span>
+        <span class="tile__hint" :data-testid="`tile-unsupported-hint-${index}`">{{ unsupportedText }}</span>
+        <button
+          type="button"
+          class="btn btn--small btn--outline"
+          :data-testid="`tile-unsupported-retry-${index}`"
+          @click="store.retryTile(index)"
+        >
+          <Icon name="retry" :size="13" /> {{ store.t('action.retry') }}
+        </button>
       </template>
 
       <template v-else-if="tile.phase === 'error'">
@@ -358,6 +398,7 @@ function remove(): void {
         <span class="tile__ready-title">{{ failureText }}</span>
         <span class="tile__hint">{{ store.t('grid.tile.retryHint') }}</span>
         <button
+          v-if="retryable"
           type="button"
           class="btn btn--small btn--outline"
           :data-testid="`tile-retry-${index}`"

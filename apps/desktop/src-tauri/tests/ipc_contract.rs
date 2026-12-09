@@ -25,12 +25,32 @@ use camdeck_desktop::ipc::types::{
     OriginAllocation, PickKind, PickedDir, PlaybackTransport, PlayerAudioState, PlayerStatsDto,
     PtzMoved, QrFailureReason, QrLoginState, RecordingActive, RecordingResult, RecordingStarted,
     RecordingStatus, RecordingStopReason, Region, SdLive, SdPlayback, SdSegment, SdTimeline,
-    Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed, StreamOpened,
-    StreamReconnect, Theme, WindowState,
+    Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed, StreamCodecDto,
+    StreamOpened, StreamReconnect, Theme, WindowState,
 };
 
 fn fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/tests/fixtures/ipc_contract.json")
+}
+
+/// The H.264 codec shape the core reports for an `avc1` stream (C16g).
+fn sample_stream_codec_h264() -> StreamCodecDto {
+    StreamCodecDto {
+        family: "h264".to_string(),
+        codec_string: Some("avc1.42E01E".to_string()),
+        mse_mime: "video/mp4; codecs=\"avc1.42E01E\"".to_string(),
+        probed: true,
+    }
+}
+
+/// The H.265 codec shape the core reports for the owner's real camera (C16g).
+fn sample_stream_codec_h265() -> StreamCodecDto {
+    StreamCodecDto {
+        family: "h265".to_string(),
+        codec_string: Some("hvc1.1.6.L153.B0".to_string()),
+        mse_mime: "video/mp4; codecs=\"hvc1.1.6.L153.B0\"".to_string(),
+        probed: true,
+    }
 }
 
 fn sample_device() -> Device {
@@ -152,12 +172,32 @@ fn build_fixture() -> Value {
                 tile: 0,
                 transport: PlaybackTransport::Mse,
                 accepted: true,
+                codec: sample_stream_codec_h264(),
             },
             "streamOpenedWebRtc": StreamOpened {
                 stream_id: "demo-cam-01".to_string(),
                 tile: 0,
                 transport: PlaybackTransport::WebRtc,
                 accepted: true,
+                codec: sample_stream_codec_h264(),
+            },
+            // C16g: the codec an H.265 camera really carries, as measured from the engine's
+            // `Content-Type` (the owner's exact announcement).
+            "streamOpenedH265": StreamOpened {
+                stream_id: "demo-cam-01".to_string(),
+                tile: 0,
+                transport: PlaybackTransport::Mse,
+                accepted: true,
+                codec: sample_stream_codec_h265(),
+            },
+            // C16g: a stream the core could not ask the engine about yet. `probed: false`
+            // with the historical default MIME is the honest "not measured" shape.
+            "streamOpenedUnprobed": StreamOpened {
+                stream_id: "demo-cam-01".to_string(),
+                tile: 0,
+                transport: PlaybackTransport::Mse,
+                accepted: true,
+                codec: StreamCodecDto::default_mse(),
             },
             "streamClosed": StreamClosed { tile: 0, accepted: true },
             "streamReconnect": StreamReconnect {

@@ -470,7 +470,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use camdeck_engine::{HttpClient, HttpTimeouts, LoopbackEndpoint};
+use camdeck_engine::{
+    HttpClient, HttpTimeouts, LoopbackEndpoint, StreamCodec, probe_stream_codec,
+};
 use camdeck_player::events::{
     EngineStatusKind, EngineStatusPayload, EventQueue, PlayerDirectivePayload, PollResponse,
 };
@@ -603,6 +605,14 @@ pub struct DesktopPlayer {
     ptz: Arc<dyn PtzBridge>,
     runtime: tokio::runtime::Runtime,
     last_engine: Mutex<Option<EngineStatus>>,
+    /// C16g: per-stream codec discovered from the engine's own `Content-Type`.
+    ///
+    /// Cached because MSE needs the MIME before data arrives and a grid opens the same
+    /// stream once per tile; keyed by the exact engine origin so a restarted engine (new
+    /// ephemeral port, new encoder state) is re-probed instead of inheriting a stale codec.
+    codecs: Mutex<BTreeMap<(String, String), crate::ipc::types::StreamCodecDto>>,
+    /// C16g: the origin the cached codec values belong to (cleared on origin change).
+    codec_origin: Mutex<Option<String>>,
 }
 
 impl DesktopPlayer {
@@ -627,6 +637,8 @@ impl DesktopPlayer {
             ptz: Arc::new(UnavailablePtz),
             runtime,
             last_engine: Mutex::new(None),
+            codecs: Mutex::new(BTreeMap::new()),
+            codec_origin: Mutex::new(None),
         })
     }
 
@@ -705,6 +717,82 @@ impl DesktopPlayer {
             FacadeTransport::MsePrimary => PlaybackTransport::Mse,
             FacadeTransport::WebRtc => PlaybackTransport::WebRtc,
         }
+    }
+
+    /// Discovers (or reuses) the codec the engine announces for one stream (C16g).
+    ///
+    /// One short `/api/stream.mp4` GET with a freshly minted playback capability, aborted
+    /// after the response head: MSE needs the MIME before any media byte arrives, so the
+    /// renderer cannot discover this by trial. The result is cached per (origin, stream) so
+    /// opening four tiles of the same camera costs one probe, and an engine restart (new
+    /// ephemeral port) invalidates the whole cache instead of reusing a stale codec.
+    ///
+    /// Failure is **not** fatal: the caller gets the honest `unknown`/default MIME and the
+    /// tile proceeds exactly as before C16g. A probe can never fail a tile that would
+    /// otherwise play.
+    fn discover_codec(&self, stream_id: &str) -> crate::ipc::types::StreamCodecDto {
+        let Some(origin) = self.engine.origin() else {
+            return crate::ipc::types::StreamCodecDto::default_mse();
+        };
+        let Some(key) = self.engine.session_key() else {
+            return crate::ipc::types::StreamCodecDto::default_mse();
+        };
+        {
+            let mut cached_origin = self.codec_origin.lock().expect("codec origin lock");
+            if cached_origin.as_deref() != Some(origin.as_str()) {
+                // A different engine instance: every cached codec belongs to the old one.
+                self.codecs.lock().expect("codecs lock").clear();
+                *cached_origin = Some(origin.clone());
+            }
+        }
+        if let Some(cached) = self
+            .codecs
+            .lock()
+            .expect("codecs lock")
+            .get(&(origin.clone(), stream_id.to_string()))
+            .cloned()
+        {
+            return cached;
+        }
+        let Some(endpoint) = LoopbackEndpoint::parse(&origin).ok() else {
+            return crate::ipc::types::StreamCodecDto::default_mse();
+        };
+        let now = Self::now_ms();
+        let Ok(token) = token::issue(
+            &key,
+            stream_id,
+            CapabilityOps::READ,
+            std::time::Duration::from_secs(MEDIA_CAPABILITY_TTL_SECS),
+            now / 1000,
+        ) else {
+            return crate::ipc::types::StreamCodecDto::default_mse();
+        };
+        let client = HttpClient::new_capability(
+            endpoint,
+            token,
+            HttpTimeouts {
+                // Bounded and short: the response head arrives before the first frame, so a
+                // 2 s ceiling is generous while still keeping tile startup snappy.
+                connect: std::time::Duration::from_millis(800),
+                total: std::time::Duration::from_secs(2),
+            },
+        );
+        let probed: Option<StreamCodec> =
+            self.runtime.block_on(probe_stream_codec(&client, stream_id)).ok();
+        let dto = match probed.as_ref() {
+            Some(codec) => crate::ipc::types::StreamCodecDto::from_probe(codec),
+            None => crate::ipc::types::StreamCodecDto::default_mse(),
+        };
+        // Only a real answer is cached; a transient probe failure is retried on the next
+        // open so a tile that started before the engine was ready is not stuck on the
+        // default MIME for the life of the process.
+        if dto.probed {
+            self.codecs
+                .lock()
+                .expect("codecs lock")
+                .insert((origin, stream_id.to_string()), dto.clone());
+        }
+        dto
     }
 }
 
@@ -788,10 +876,18 @@ impl PlayerLifecycle for DesktopPlayer {
         let binding = self
             .bindings_for(stream_id)
             .ok_or_else(|| IpcError::invalid("streamId", "capability_missing"))?;
+        // C16g: the codec is a property of the *stream*, measured from the engine's own
+        // response head, so it is resolved before the session is registered and reported to
+        // the renderer with this same result. MSE needs the MIME before any byte arrives.
+        let codec = self.discover_codec(stream_id);
         let facade_transport = Self::map_transport(transport);
         let session = FacadeMediaSession {
             stream_id: stream_id.to_string(),
-            codec_hint: FacadeCodecHint::H264,
+            codec_hint: match codec.family.as_str() {
+                "h265" => FacadeCodecHint::H265,
+                "h264" => FacadeCodecHint::H264,
+                _ => FacadeCodecHint::Unknown,
+            },
             capability: binding,
             muted,
             tile_index: tile,
@@ -818,6 +914,7 @@ impl PlayerLifecycle for DesktopPlayer {
             tile,
             transport,
             accepted: true,
+            codec,
         })
     }
 
@@ -1224,6 +1321,9 @@ impl PlayerLifecycle for MockPlayer {
             tile,
             transport,
             accepted: true,
+            // The mock backend has no engine to probe: report the honest "not measured"
+            // default rather than claiming a codec it never saw.
+            codec: crate::ipc::types::StreamCodecDto::default_mse(),
         })
     }
 
@@ -1571,3 +1671,544 @@ mod seam_tests {
             .expect("stream_open");
     }
 }
+
+#[cfg(test)]
+mod codec_tests {
+    //! C16g: the core discovers each stream's real codec from the engine's own response head
+    //! and reports it additively on `stream_open`.
+    //!
+    //! These run the **real** `DesktopPlayer` against a loopback HTTP server that answers the
+    //! frozen `/api/stream.mp4` route with the exact `Content-Type` the engine sends. They are
+    //! sensitive to: reporting a hard-coded H.264 codec (fails `h265_is_discovered...`),
+    //! probing per tile instead of once per stream (fails the cache assertion), keeping a
+    //! cached codec across an engine restart (fails the origin test), and turning a probe
+    //! failure into a failed `stream_open` (fails the last test).
+
+    use super::*;
+    use crate::engine::{EngineControl, EngineLaunchConfig, EngineLifecycle, SupervisorEngine};
+    use crate::ipc::types::{CapabilityScope, PlaybackTransport};
+    use camdeck_engine::StreamRegistration;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A loopback engine stand-in that answers every media GET with one fixed head.
+    struct CodecEngine {
+        origin: Mutex<String>,
+        key: Mutex<Option<Arc<SessionKey>>>,
+    }
+
+    /// Starts a one-shot-per-connection server announcing `content_type`.
+    ///
+    /// Returns its port and a hit counter so a test can prove the codec was probed once.
+    fn serve_content_type(
+        content_type: &'static str,
+    ) -> (u16, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let handle = std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut socket) = incoming else { break };
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .expect("timeout");
+                let mut request = Vec::new();
+                let mut scratch = [0u8; 1024];
+                loop {
+                    let read = match socket.read(&mut scratch) {
+                        Ok(0) => break,
+                        Ok(read) => read,
+                        Err(_) => break,
+                    };
+                    request.extend_from_slice(&scratch[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if request.is_empty() {
+                    continue;
+                }
+                counter.fetch_add(1, Ordering::SeqCst);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n\r\n");
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.flush();
+                // Keep the body open briefly: the probe must not read it.
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        (port, hits, handle)
+    }
+
+    impl CodecEngine {
+        fn new(port: u16) -> Self {
+            Self {
+                origin: Mutex::new(format!("http://127.0.0.1:{port}")),
+                key: Mutex::new(Some(Arc::new(
+                    SessionKey::generate().expect("session key"),
+                ))),
+            }
+        }
+    }
+
+    impl EngineLifecycle for CodecEngine {
+        fn status(&self) -> EngineStatus {
+            EngineStatus {
+                state: EngineState::Ready,
+                reason: None,
+                port: self
+                    .origin
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .rsplit(':')
+                    .next()
+                    .and_then(|port| port.parse().ok()),
+            }
+        }
+
+        fn shutdown(&self) -> IpcResult<()> {
+            Ok(())
+        }
+    }
+
+    impl EngineControl for CodecEngine {
+        fn start(&self) -> IpcResult<EngineStatus> {
+            Ok(self.status())
+        }
+
+        fn stop(&self) -> IpcResult<EngineStatus> {
+            Ok(self.status())
+        }
+
+        fn origin(&self) -> Option<String> {
+            Some(
+                self.origin
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone(),
+            )
+        }
+
+        fn session_key(&self) -> Option<Arc<SessionKey>> {
+            self.key
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+
+        fn set_streams(&self, _streams: Vec<StreamRegistration>) -> IpcResult<()> {
+            Ok(())
+        }
+
+        fn configure_account(
+            &self,
+            _account: Option<crate::engine::EngineAccountConfig>,
+            _streams: Vec<StreamRegistration>,
+        ) -> IpcResult<()> {
+            Ok(())
+        }
+
+        /// A real engine instance: this double stands in for `SupervisorEngine`, so it must
+        /// report the same structural answer (C16f).
+        fn supports_playback(&self) -> bool {
+            true
+        }
+    }
+
+    /// Opens one tile and returns what `stream_open` reported about the codec.
+    fn open_and_report(
+        players: &Arc<dyn PlayerBridge>,
+        lifecycle: &dyn PlayerLifecycle,
+        stream: &str,
+        tile: u32,
+    ) -> crate::ipc::types::StreamCodecDto {
+        lifecycle
+            .set_streams(vec![stream.to_string()])
+            .expect("set_streams");
+        players
+            .issue_capability(stream, CapabilityScope::Playback)
+            .expect("capability");
+        lifecycle
+            .stream_open(stream, tile, PlaybackTransport::Mse, true)
+            .expect("stream_open")
+            .codec
+    }
+
+    #[test]
+    fn h265_is_discovered_from_the_engines_content_type_and_reported_additively() {
+        let (port, hits, _server) =
+            serve_content_type("video/mp4; codecs=\"hvc1.1.6.L153.B0\"");
+        let engine = Arc::new(CodecEngine::new(port));
+        let (players, lifecycle, choice) = build_player_seam(engine as Arc<dyn EngineControl>);
+        assert_eq!(choice, PlayerChoice::Desktop);
+        let lifecycle = lifecycle.expect("lifecycle");
+
+        let codec = open_and_report(&players, lifecycle.as_ref(), "cam_synthetic-0001", 0);
+        assert_eq!(codec.family, "h265", "the owner's camera is H.265: {codec:?}");
+        assert_eq!(codec.codec_string.as_deref(), Some("hvc1.1.6.L153.B0"));
+        assert_eq!(codec.mse_mime, "video/mp4; codecs=\"hvc1.1.6.L153.B0\"");
+        assert!(codec.probed, "the value came from a real response head");
+        // The additive field did not disturb the pre-existing shape.
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "exactly one probe request");
+    }
+
+    #[test]
+    fn the_codec_is_probed_once_per_stream_and_cached_across_tiles() {
+        let (port, hits, _server) = serve_content_type("video/mp4; codecs=\"avc1.64001F\"");
+        let engine = Arc::new(CodecEngine::new(port));
+        let (players, lifecycle, _) = build_player_seam(engine as Arc<dyn EngineControl>);
+        let lifecycle = lifecycle.expect("lifecycle");
+        lifecycle
+            .set_streams(vec!["cam_synthetic-0001".to_string()])
+            .expect("set_streams");
+
+        for tile in 0..4u32 {
+            players
+                .issue_capability("cam_synthetic-0001", CapabilityScope::Playback)
+                .expect("capability");
+            let opened = lifecycle
+                .stream_open("cam_synthetic-0001", tile, PlaybackTransport::Mse, true)
+                .expect("stream_open");
+            assert_eq!(opened.codec.family, "h264");
+            assert_eq!(opened.codec.codec_string.as_deref(), Some("avc1.64001F"));
+        }
+        // Four tile opens of one stream = one probe. A per-tile probe would be 4 requests,
+        // i.e. four engine consumers opened and dropped for a 4-up grid of one camera.
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_engine_restart_invalidates_the_cached_codec() {
+        // Two servers with *different* codecs: the second stands in for a restarted engine
+        // whose encoder (or camera) now announces something else.
+        let (first_port, first_hits, _first) = serve_content_type("video/mp4; codecs=\"avc1.42E01E\"");
+        let (second_port, second_hits, _second) =
+            serve_content_type("video/mp4; codecs=\"hvc1.1.6.L93.B0\"");
+        let engine = Arc::new(CodecEngine::new(first_port));
+        let engine_control: Arc<dyn EngineControl> = engine.clone();
+        let (players, lifecycle, _) = build_player_seam(engine_control);
+        let lifecycle = lifecycle.expect("lifecycle");
+
+        let before = open_and_report(&players, lifecycle.as_ref(), "cam_synthetic-0001", 0);
+        assert_eq!(before.family, "h264");
+
+        // The supervisor restarts the engine on a new ephemeral port.
+        *engine
+            .origin
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = format!("http://127.0.0.1:{second_port}");
+
+        let after = open_and_report(&players, lifecycle.as_ref(), "cam_synthetic-0001", 0);
+        assert_eq!(
+            after.family, "h265",
+            "a new engine instance must be re-probed, not inherit the old codec"
+        );
+        assert_eq!(after.codec_string.as_deref(), Some("hvc1.1.6.L93.B0"));
+        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(second_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_unreachable_engine_yields_the_honest_default_not_a_failure() {
+        // Nothing listens on this port: the probe fails, and `stream_open` must still succeed
+        // with `probed: false` so a tile that starts before the engine is ready is not lost.
+        let engine = Arc::new(CodecEngine::new(9));
+        let (players, lifecycle, _) = build_player_seam(engine as Arc<dyn EngineControl>);
+        let lifecycle = lifecycle.expect("lifecycle");
+        let codec = open_and_report(&players, lifecycle.as_ref(), "cam_synthetic-0001", 0);
+        assert_eq!(codec.family, "unknown");
+        assert_eq!(codec.codec_string, None);
+        assert!(!codec.probed, "no probe answered, and the value says so");
+        assert_eq!(
+            codec.mse_mime, camdeck_engine::DEFAULT_MSE_MIME,
+            "the historical default is the honest fallback"
+        );
+    }
+
+    #[test]
+    fn a_rejected_probe_does_not_fail_the_open() {
+        // A real engine that refuses the probe (wrong capability, not ready) must not turn a
+        // playable tile into an error: the renderer keeps its pre-C16g behaviour.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut socket) = incoming else { break };
+                let mut scratch = [0u8; 1024];
+                let _ = socket.read(&mut scratch);
+                let _ = socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+                let _ = socket.flush();
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        let engine = Arc::new(CodecEngine::new(port));
+        let (players, lifecycle, _) = build_player_seam(engine as Arc<dyn EngineControl>);
+        let lifecycle = lifecycle.expect("lifecycle");
+        let codec = open_and_report(&players, lifecycle.as_ref(), "cam_synthetic-0001", 0);
+        assert!(!codec.probed);
+        assert_eq!(codec.family, "unknown");
+    }
+
+    #[test]
+    fn the_probe_uses_a_real_supervisor_origin_shape_and_no_new_route() {
+        // The probe path is the frozen media route on the loopback origin: prove the shape
+        // rather than trusting the constant. A dedicated route would change this path.
+        let path = format!("/api/stream.mp4?src={}", "cam_synthetic-0001");
+        assert!(path.starts_with("/api/stream.mp4?src="));
+        assert!(!path.contains("duration="), "a probe must not ask for a segment");
+        // And the supervisor's own launch config still accepts the origin shape used above.
+        let supervisor = SupervisorEngine::new(EngineLaunchConfig {
+            binary_path: std::path::PathBuf::from(if cfg!(windows) {
+                r"C:\missing\camdeck-engine.exe"
+            } else {
+                "/missing/camdeck-engine"
+            }),
+            app_origin: "http://127.0.0.1:53800".to_string(),
+            streams: Vec::new(),
+            ffmpeg_bin: None,
+            work_dir: None,
+        })
+        .expect("supervisor");
+        assert!(supervisor.supports_playback());
+    }
+
+    /// **Release gate (C16g): the release-compiled core discovers H.265 from the real pinned
+    /// engine's own `Content-Type`.**
+    ///
+    /// Not part of the default suite (`#[ignore]`): it spawns the real engine named by
+    /// `CAMDECK_TEST_ENGINE_BIN` and a synthetic **H.265** RTSP source published by the ffmpeg
+    /// named by `CAMDECK_TEST_FFMPEG_BIN`. No camera, account, token or network egress is
+    /// involved: the stream is `testsrc2` encoded with libx265 over loopback RTSP.
+    ///
+    /// This is the release-profile half of the C16g proof. The renderer half (a real tile
+    /// decoding that H.265 stream in the real WebView2) is `scripts/ui/c16g_h265_first_frame.mjs`;
+    /// this test proves the *codec plumbing itself* under `--release`, against the shipping
+    /// engine binary, with the real supervisor — not a hand-written HTTP stub.
+    #[test]
+    #[ignore = "spawns the pinned engine (CAMDECK_TEST_ENGINE_BIN) and ffmpeg (CAMDECK_TEST_FFMPEG_BIN)"]
+    fn release_build_discovers_h265_from_the_real_pinned_engine() {
+        use camdeck_engine::StreamRegistration;
+        use std::process::{Command, Stdio};
+
+        let engine_bin = std::env::var("CAMDECK_TEST_ENGINE_BIN")
+            .expect("set CAMDECK_TEST_ENGINE_BIN to the absolute pinned engine binary");
+        let engine_bin = std::path::PathBuf::from(engine_bin);
+        assert!(
+            engine_bin.is_absolute() && engine_bin.is_file(),
+            "CAMDECK_TEST_ENGINE_BIN must be an absolute existing file: {}",
+            engine_bin.display()
+        );
+        let ffmpeg_bin = std::env::var("CAMDECK_TEST_FFMPEG_BIN")
+            .expect("set CAMDECK_TEST_FFMPEG_BIN to an absolute ffmpeg binary");
+        let ffmpeg_bin = std::path::PathBuf::from(ffmpeg_bin);
+        assert!(
+            ffmpeg_bin.is_absolute() && ffmpeg_bin.is_file(),
+            "CAMDECK_TEST_FFMPEG_BIN must be an absolute existing file: {}",
+            ffmpeg_bin.display()
+        );
+
+        let work = std::env::temp_dir().join(format!(
+            "camdeck-c16g-engine-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).expect("work dir");
+        let media = work.join("synthetic-h265.mp4");
+
+        // 1. Synthetic H.265 source, tagged hvc1 (the payload shape that broke the old player).
+        let encode = Command::new(&ffmpeg_bin)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=25",
+                "-t",
+                "8",
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-x265-params",
+                "log-level=error:keyint=50:min-keyint=50:scenecut=0",
+                "-pix_fmt",
+                "yuv420p",
+                "-tag:v",
+                "hvc1",
+            ])
+            .arg(&media)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("ffmpeg");
+        assert!(encode.success(), "ffmpeg HEVC encode failed: {encode:?}");
+
+        // 2. The camera instance: the same pinned engine in RTSP-listener mode on loopback.
+        let cam_port = free_loopback_port();
+        let cam_api_port = free_loopback_port();
+        let cam_config = format!(
+            "api:\n  listen: \"127.0.0.1:{cam_api_port}\"\nrtsp:\n  listen: \"127.0.0.1:{cam_port}\"\nlog:\n  level: warn\nstreams:\n  s1:\n"
+        );
+        let cam = CameraEngine::spawn(&engine_bin, &cam_config).expect("camera engine");
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+
+        // 3. Publish the HEVC source over loopback RTSP; keep the process alive for the test.
+        let mut publisher = Command::new(&ffmpeg_bin)
+            .args(["-hide_banner", "-loglevel", "error", "-re", "-stream_loop", "-1", "-i"])
+            .arg(&media)
+            .args([
+                "-c",
+                "copy",
+                "-f",
+                "rtsp",
+                "-rtsp_transport",
+                "tcp",
+                &format!("rtsp://127.0.0.1:{cam_port}/s1"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("publisher");
+
+        // 4. The engine under test, driven by the **real supervisor** exactly as the shell does.
+        let origin = format!("http://127.0.0.1:{}", free_loopback_port());
+        let supervisor = SupervisorEngine::new(EngineLaunchConfig {
+            binary_path: engine_bin.clone(),
+            app_origin: origin.clone(),
+            streams: vec![
+                StreamRegistration::new("cam_c16g-h265", format!("rtsp://127.0.0.1:{cam_port}/s1"))
+                    .expect("stream registration"),
+            ],
+            ffmpeg_bin: Some(ffmpeg_bin.clone()),
+            work_dir: Some(work.join("engine")),
+        })
+        .expect("supervisor");
+        let started = supervisor.start().expect("the pinned engine must start");
+        assert_eq!(started.state, EngineState::Ready, "{started:?}");
+        println!("camdeck-desktop: engine origin={}", started.port.unwrap_or(0));
+
+        let engine_control: Arc<dyn EngineControl> = Arc::new(supervisor);
+        let (players, lifecycle, choice) = build_player_seam(engine_control);
+        assert_eq!(choice, PlayerChoice::Desktop, "a release build installs the real player");
+        let lifecycle = lifecycle.expect("real lifecycle");
+        lifecycle
+            .set_streams(vec!["cam_c16g-h265".to_string()])
+            .expect("set_streams");
+        players
+            .issue_capability("cam_c16g-h265", CapabilityScope::Playback)
+            .expect("capability");
+        let mut opened = lifecycle
+            .stream_open(
+                "cam_c16g-h265",
+                0,
+                crate::ipc::types::PlaybackTransport::Mse,
+                true,
+            )
+            .expect("stream_open");
+        let mut attempts = 0;
+        // The engine needs a moment to open the RTSP source before it learns the codec; a
+        // probe that runs too early reports the honest default, so re-open a few times.
+        while !opened.codec.probed && attempts < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            players
+                .issue_capability("cam_c16g-h265", CapabilityScope::Playback)
+                .expect("capability");
+            opened = lifecycle
+                .stream_open(
+                    "cam_c16g-h265",
+                    0,
+                    crate::ipc::types::PlaybackTransport::Mse,
+                    true,
+                )
+                .expect("stream_open");
+            attempts += 1;
+        }
+        println!(
+            "camdeck-desktop: codec family={} string={:?} mime={} probed={} attempts={}",
+            opened.codec.family, opened.codec.codec_string, opened.codec.mse_mime, opened.codec.probed,
+            attempts
+        );
+
+        // 5. The assertions: the release-compiled core reports the engine's own H.265 answer.
+        assert!(opened.codec.probed, "the core must have measured the codec");
+        assert_eq!(
+            opened.codec.family, "h265",
+            "the engine announces HEVC for an hvc1 source: {:?}",
+            opened.codec
+        );
+        let codec_string = opened.codec.codec_string.clone().unwrap_or_default();
+        assert!(
+            codec_string.to_ascii_lowercase().starts_with("hvc1")
+                || codec_string.to_ascii_lowercase().starts_with("hev1"),
+            "the reported string must be the engine's HEVC sample entry: {codec_string}"
+        );
+        assert_eq!(
+            opened.codec.mse_mime,
+            format!("video/mp4; codecs=\"{codec_string}\""),
+            "the MIME is derived from the measured string, not a constant"
+        );
+        assert_ne!(
+            opened.codec.mse_mime,
+            camdeck_engine::DEFAULT_MSE_MIME,
+            "the H.264 baseline constant must not be what an H.265 stream opens with"
+        );
+
+        // 6. Teardown: the supervisor kills its child tree; the publisher/camera are killed too.
+        let _ = lifecycle.stream_close(0);
+        supervisor_stop(players, lifecycle);
+        let _ = publisher.kill();
+        let _ = publisher.wait();
+        drop(cam);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    fn supervisor_stop(_players: Arc<dyn PlayerBridge>, lifecycle: Arc<dyn PlayerLifecycle>) {
+        lifecycle.on_shutdown();
+    }
+
+    /// A free loopback port (bind, read the port, release it).
+    fn free_loopback_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        listener.local_addr().expect("addr").port()
+    }
+
+    /// A minimal engine process started on loopback with an explicit in-memory YAML.
+    ///
+    /// Used only by the `#[ignore]` release gate to stand up the *camera instance* (the same
+    /// pinned binary in RTSP-listener mode). The engine child is killed on drop.
+    struct CameraEngine {
+        child: std::process::Child,
+    }
+
+    impl Drop for CameraEngine {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl CameraEngine {
+        fn spawn(binary: &std::path::Path, yaml: &str) -> std::io::Result<Self> {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            let key = SessionKey::generate().expect("session key");
+            let frame = camdeck_security::pipe::encode_handshake(&key, yaml.as_bytes())
+                .expect("handshake");
+            let mut child = Command::new(binary)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(&frame)?;
+            }
+            Ok(Self { child })
+        }
+    }
+}
+

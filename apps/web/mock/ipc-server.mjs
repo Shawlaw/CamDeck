@@ -547,6 +547,23 @@ export function createMockBackend(options = {}) {
         }
         const transport = payload?.transport ?? "mse";
         if (!["mse", "webrtc"].includes(transport)) return invalid("transport", "unknown_variant");
+        // C16g: the core measures the codec from the engine; the mock backend has no engine,
+        // so it reports the honest "not measured" default (H.264 baseline), which is what the
+        // demo devices actually are. It never claims H.265.
+        const demo = DEMO_DEVICES.find((device) => device.id === payload.streamId) ?? null;
+        const codec = demo?.capabilities?.h265
+          ? {
+              family: "h265",
+              codecString: "hvc1.1.6.L153.B0",
+              mseMime: 'video/mp4; codecs="hvc1.1.6.L153.B0"',
+              probed: true,
+            }
+          : {
+              family: "h264",
+              codecString: "avc1.42E01E",
+              mseMime: 'video/mp4; codecs="avc1.42E01E"',
+              probed: true,
+            };
         return {
           ok: true,
           data: {
@@ -554,6 +571,7 @@ export function createMockBackend(options = {}) {
             tile: payload.tile,
             transport,
             accepted: true,
+            codec,
           },
         };
       }

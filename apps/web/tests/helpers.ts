@@ -22,6 +22,7 @@ import type {
   Layout,
   PickedDir,
   Settings,
+  StreamCodec,
 } from "../src/ipc/types";
 import { createAppStore, type AppStore } from "../src/stores/app";
 import { STORE_KEY } from "../src/stores/context";
@@ -76,6 +77,8 @@ export interface FakeIpc {
       complete: boolean;
       reason: string;
     } | null;
+    /** C16g: per-stream codec answers (`stream_open.codec`); default H.264 baseline. */
+    codecs: Map<string, StreamCodec>;
   };
   failNext: (command: CommandName, error: IpcFailure) => void;
   callsFor: (command: CommandName) => unknown[];
@@ -97,6 +100,7 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
     pickedDirs: new Set<string>(),
     recordings: new Map<string, { tile: number; startedAtMs: number; bytes: number }>(),
     lastRecording: null as FakeIpc["state"]["lastRecording"],
+    codecs: new Map<string, StreamCodec>(),
   };
   const calls: RecordedCall[] = [];
 
@@ -228,7 +232,15 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
         const streamId = String(args.streamId);
         const tile = Number(args.tile);
         const transport = (args.transport as "mse" | "webrtc" | undefined) ?? "mse";
-        return { streamId, tile, transport, accepted: true };
+        // C16g: the measured codec. The fake mirrors the core's shape; tests that care about
+        // negotiation override it through `state.codecs`.
+        const codec = state.codecs.get(streamId) ?? {
+          family: "h264" as const,
+          codecString: "avc1.42E01E",
+          mseMime: 'video/mp4; codecs="avc1.42E01E"',
+          probed: true,
+        };
+        return { streamId, tile, transport, accepted: true, codec };
       }
       case "stream_close": {
         const tile = Number(args.tile);

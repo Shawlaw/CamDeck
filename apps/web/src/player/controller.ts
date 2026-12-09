@@ -9,19 +9,37 @@
  *    request header (never a URL/log/error).
  *  * a 401/403 is a token problem, not a fallback trigger: refresh once, then terminal.
  *  * at most one MSE→WebRTC fallback per open; a second transport failure is terminal.
- *  * reconnect uses the core's bounded backoff (`stream_reconnect`), never a hot loop.
+ *  * reconnect uses the core's bounded backoff (`stream_reconnect`), never a hot loop, and
+ *    the renderer's own budget is only reset by a decoded frame (C16g) — so an unfixable
+ *    stream can never reconnect forever.
  *  * mute is per tile and defaults to muted; the audio consumer exists only when unmuted.
+ *
+ * C16g codec handling: the MIME is negotiated from the codec the **core measured** for this
+ * stream (`stream_open.codec`), and a codec this runtime cannot decode reaches a terminal,
+ * honest `unsupported` state naming H.265 — it never enters the reconnect loop at all.
  */
 
 import type { IpcClient } from "../ipc/client";
 import { IpcFailure } from "../ipc/client";
-import type { CapabilityScope, PlaybackTransport, PlayerStats } from "../ipc/types";
+import type {
+  CapabilityScope,
+  PlaybackTransport,
+  PlayerStats,
+  StreamOpened,
+} from "../ipc/types";
 import { E2E_SEAMS_ENABLED } from "../config/e2e-seams";
+import {
+  H264_BASELINE_MIME,
+  negotiateMime,
+  type CodecDecision,
+  type StreamCodec,
+} from "./capabilities";
 import {
   MseSession,
   acquireMseSessionSlot,
   releaseMseSessionSlot,
 } from "./mse";
+import { ReconnectBudget, TimerBag, MAX_RECONNECT_CYCLES } from "./retry";
 import { WebRtcSession } from "./webrtc";
 
 export type TilePlaybackPatch = {
@@ -33,6 +51,13 @@ export type TilePlaybackPatch = {
   audioState?: "muted" | "playing" | "unavailable";
   errorCode?: string | null;
   fallbackCount?: number;
+  /** C16g: the codec actually in use for this tile (`h264`/`h265`/`unknown`). */
+  codec?: string | null;
+  /**
+   * C16g: the current reconnect attempt, so the tile can say *which* attempt it is on
+   * instead of a frozen "reconnecting" that looks identical to an endless loop.
+   */
+  attempt?: number;
 };
 
 export type TileDiagnostics = {
@@ -66,6 +91,16 @@ export type TileDiagnostics = {
   videoConnected: boolean;
   videoDomIndex: number;
   capabilityExpiresAtMs: number | null;
+  /** C16g: the codec the core measured for this stream (never a model table). */
+  codec: string;
+  /** C16g: the exact `codecs="…"` string the engine announced (absent when unmeasured). */
+  codecString: string | null;
+  /** C16g: the MIME this tile's MediaSource was opened with. */
+  mseMime: string;
+  /** C16g: whether the codec was measured (`false` = the historical default). */
+  codecProbed: boolean;
+  /** C16g: reconnect attempts spent without a decoded frame (bounded by the budget). */
+  reconnectAttempts: number;
 };
 
 export type ControllerOptions = {
@@ -113,10 +148,16 @@ function trace(message: string): void {
   if (scope.__CAMDECK_OPEN_LOG__.length < 240) scope.__CAMDECK_OPEN_LOG__.push(message);
 }
 
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Renderer-side safety ceiling on reconnect cycles without a decoded frame.
+ *
+ * The budget (`ReconnectBudget`) is the authority; this alias exists so diagnostics/log lines
+ * and the ADR's "bounded reconnect" vocabulary keep one name.
+ */
+const MAX_LOCAL_RECONNECT_CYCLES = MAX_RECONNECT_CYCLES;
 
-/** Renderer-side safety ceiling on reconnect cycles without a decoded frame (see `reconnect`). */
-const MAX_LOCAL_RECONNECT_CYCLES = 8;
+/** How often the reconnecting UI is refreshed while a tile waits out its backoff. */
+const RECONNECT_ATTEMPT_TICK_MS = 750;
 
 export class TileController {
   private mse: MseSession | null = null;
@@ -140,7 +181,6 @@ export class TileController {
   private firstFrameTimer: ReturnType<typeof setTimeout> | null = null;
   private video!: HTMLVideoElement;
   private rtcStream: MediaStream | null = null;
-  private reconnectAttempts = 0;
   private lastOrigin: string | null = null;
   private mseSlotOrigin: string | null = null;
   private mseSlotHeld = false;
@@ -149,6 +189,21 @@ export class TileController {
   private reportTimer: ReturnType<typeof setInterval> | null = null;
   private muted: boolean;
   private audioState: "muted" | "playing" | "unavailable" = "muted";
+  /** C16g: exhaustive reconnect budget; only a decoded frame resets it. */
+  private readonly retry = new ReconnectBudget(MAX_LOCAL_RECONNECT_CYCLES);
+  /** C16g: every timer this tile owns; `dispose()` on close/terminal leaves none firing. */
+  private readonly timers = new TimerBag();
+  /** C16g: the codec the core measured for this stream (null until `stream_open`). */
+  private codec: StreamCodec | null = null;
+  /** C16g: the MIME negotiation decision for this tile. */
+  private decision: CodecDecision | null = null;
+  /**
+   * The diagnostics snapshot this controller last published into the E2E registry.
+   *
+   * Tracked by identity so a *stale* controller's `close()` cannot delete the entry a newer
+   * controller for the same tile has published.
+   */
+  private publishedDiagnostics: TileDiagnostics | null = null;
 
   constructor(private readonly options: ControllerOptions) {
     this.video = options.video;
@@ -164,7 +219,10 @@ export class TileController {
 
   private syncDiagnostics(): void {
     if (this.closed) return;
-    diagnosticsRegistry()[this.options.tileIndex] = this.diagnostics();
+    const snapshot = this.diagnostics();
+    // Remember which snapshot is ours: `close()` will only remove *that* one.
+    this.publishedDiagnostics = snapshot;
+    diagnosticsRegistry()[this.options.tileIndex] = snapshot;
   }
 
   /** Live element this controller is attached to (used by the store rebind invariant). */
@@ -217,10 +275,33 @@ export class TileController {
       videoConnected: this.video.isConnected,
       videoDomIndex: Array.from(document.querySelectorAll("video")).indexOf(this.video),
       capabilityExpiresAtMs: this.capabilityExpiresAtMs,
+      codec: this.codec?.family ?? "unknown",
+      codecString: this.codec?.codecString ?? null,
+      mseMime: this.decision?.mime ?? H264_BASELINE_MIME,
+      codecProbed: this.codec?.probed ?? false,
+      reconnectAttempts: this.retry.used,
     };
   }
 
-  /** Opens the tile: capability → stream_open → MSE (or the fault-injected fallback). */
+  /** C16g: the MIME this tile negotiated (diagnostics/E2E only). */
+  negotiatedMime(): string {
+    return this.decision?.mime ?? H264_BASELINE_MIME;
+  }
+
+  /** C16g: the codec family the core measured for this stream. */
+  negotiatedCodec(): string {
+    return this.codec?.family ?? "unknown";
+  }
+
+  /** C16g: whether this tile reached the terminal "codec unsupported" state. */
+  codecUnsupported(): boolean {
+    return this.decision?.kind === "unsupported";
+  }
+
+  /**
+   * Opens the tile: capability → stream_open (which carries the measured codec) → codec
+   * negotiation → MSE (or the fault-injected fallback).
+   */
   private armFirstFrameWatchdog(): void {
     this.clearFirstFrameWatchdog();
     this.firstFrameTimer = setTimeout(() => {
@@ -277,8 +358,11 @@ export class TileController {
     const origin = this.options.engineOrigin();
     if (origin && this.lastOrigin && origin !== this.lastOrigin) {
       // Engine restart: the old consumer/budget does not apply to the new port.
-      this.reconnectAttempts = 0;
+      this.retry.reset();
       this.fallbackCount = 0;
+      // The measured codec belonged to the old engine instance as well.
+      this.codec = null;
+      this.decision = null;
     }
     this.lastOrigin = origin ?? this.lastOrigin;
     trace(`open tile=${this.options.tileIndex} stream=${this.options.streamId}`);
@@ -300,6 +384,11 @@ export class TileController {
     // connections per engine origin (measured; see `MSE_MAX_SESSIONS_PER_ORIGIN`). One socket
     // is kept free for WebRTC signalling/reader recovery, so tiles beyond the budget use the
     // permitted WebRTC transport instead of queueing an MSE request forever.
+    //
+    // C16g: the pre-check no longer probes the hard-coded H.264 MIME. The measured codec is
+    // not known until `stream_open` answers, so MSE capability is confirmed there; a tile
+    // that reserves a slot and then finds its codec undecodable goes terminal and releases
+    // the slot instead of opening a SourceBuffer nobody can decode.
     const transport: PlaybackTransport =
       MseSession.supported() && this.acquireMseSlot(origin) ? "mse" : "webrtc";
     trace(`transport=${transport} mse=${this.mseSlotHeld} tile=${this.options.tileIndex}`);
@@ -312,8 +401,9 @@ export class TileController {
       this.fail(error);
       return;
     }
+    let opened: StreamOpened | null = null;
     try {
-      await this.options.ipc.call("stream_open", {
+      opened = await this.options.ipc.call("stream_open", {
         streamId: this.options.streamId,
         tile: this.options.tileIndex,
         transport,
@@ -325,8 +415,29 @@ export class TileController {
       this.fail(error);
       return;
     }
+    // C16g: the core measured this stream's codec from the engine's own `Content-Type`.
+    // Negotiate the MIME *before* any MediaSource exists — MSE requires the exact MIME at
+    // `addSourceBuffer`, which happens before the first media byte.
+    const openedCodec = opened?.codec ?? null;
+    this.codec = openedCodec;
+    if (transport === "mse") {
+      this.decision = negotiateMime(openedCodec);
+      if (this.decision.kind === "unsupported") {
+        // Terminal, honest state: never enter the reconnect loop for a codec this runtime
+        // cannot decode (the owner's "一直重连中" symptom).
+        this.terminalCodecUnsupported(this.decision);
+        return;
+      }
+    } else {
+      // WebRTC carries H.264; the measured codec is still reported for UI/diagnostics.
+      this.decision = { kind: "open", mime: H264_BASELINE_MIME, family: openedCodec?.family ?? "unknown" };
+    }
     this.transport = transport;
-    this.update({ transport, phase: "connecting" });
+    this.update({
+      transport,
+      phase: "connecting",
+      codec: openedCodec?.family ?? null,
+    });
     try {
       if (transport === "webrtc") {
         await this.startWebRtc(token);
@@ -363,6 +474,9 @@ export class TileController {
     if (this.closed) return;
     const wasTerminated = this.terminated;
     this.closed = true;
+    // C16g: no timer may outlive the tile. Draining here (before any await) means a queued
+    // reconnect wake-up can never resurrect a session that this close() already tore down.
+    this.timers.dispose();
     this.releaseMseSlot();
     this.stopStats();
     this.mse?.close();
@@ -378,8 +492,14 @@ export class TileController {
         /* teardown is best effort; the core also closes on shutdown */
       }
     }
-    // A closed controller must never look decoded: drop its diagnostics entry.
-    delete diagnosticsRegistry()[this.options.tileIndex];
+    // A closed controller must never look decoded — but only drop *our own* entry. A tile that
+    // was stopped and restarted replaces the registry slot with a fresh controller while the
+    // old one is still awaiting `stream_close`; deleting unconditionally erased the live
+    // controller's diagnostics and made a working tile look like it had none.
+    if (diagnosticsRegistry()[this.options.tileIndex] === this.publishedDiagnostics) {
+      delete diagnosticsRegistry()[this.options.tileIndex];
+    }
+    this.publishedDiagnostics = null;
     // A terminal tile keeps showing its error; a normal close reports `stopped`.
     this.update(wasTerminated ? { playing: false } : { playing: false, phase: "stopped" });
   }
@@ -427,31 +547,45 @@ export class TileController {
     }
   }
 
-  /** Explicit reconnect command path (bounded backoff). */
+  /**
+   * Explicit reconnect command path with a bounded, exhaustible budget (C16g).
+   *
+   * Why this cannot loop forever: the allowance comes from [`ReconnectBudget`], which only a
+   * **decoded frame** refills. The core's plan (`stream_reconnect`) is still honoured as the
+   * delay authority, but it can no longer *extend* the budget: every attempt the core grants
+   * is an attempt this tile spends, so `MAX_LOCAL_RECONNECT_CYCLES` failures without a frame
+   * always end in `terminal`, whatever the core answers. Previously each successful
+   * `stream_open` gave the core a fresh session handle, its attempt counter restarted, and a
+   * permanently broken stream produced 231 `open()` cycles (the observed loop).
+   */
   async reconnect(): Promise<void> {
     if (this.closed) return;
-    // The core's plan is the authority, but each successful `stream_open` gives the core a
-    // fresh session handle, so a permanently unreachable media origin would otherwise reset
-    // the budget and loop forever (observed once as 231 open() cycles on a stale-CSP page).
-    // Keep a local ceiling for the renderer's own safety; it is reset by a decoded frame.
-    this.reconnectAttempts += 1;
-    if (this.reconnectAttempts > MAX_LOCAL_RECONNECT_CYCLES) {
+    const decision = this.retry.next();
+    if (decision.kind === "terminal") {
+      // Spend the last attempt on an honest terminal state, not on another open().
       this.terminal("reconnect_exhausted");
       return;
     }
-    let plan = { attempt: 0, delayMs: 500, terminal: false, accepted: true };
+    let planDelay: number | null = null;
     try {
-      plan = await this.options.ipc.call("stream_reconnect", { tile: this.options.tileIndex });
+      const plan = await this.options.ipc.call("stream_reconnect", { tile: this.options.tileIndex });
+      if (plan.terminal) {
+        this.terminal("reconnect_exhausted");
+        return;
+      }
+      if (Number.isFinite(plan.delayMs) && plan.delayMs > 0) planDelay = plan.delayMs;
     } catch {
-      /* the core may not know the tile yet; fall back to the local bounded delay */
+      /* the core may not know the tile yet; the renderer's own backoff applies */
     }
-    if (plan.terminal) {
-      this.terminal("reconnect_exhausted");
-      return;
-    }
-    this.update({ phase: "reconnecting" });
-    await sleep(plan.delayMs || 500);
-    if (this.closed) return;
+    // The core's delay is authoritative when it has one, but it is capped by the renderer's
+    // own bounded backoff so a core that answers a huge delay cannot park the tile.
+    const delay = Math.min(planDelay ?? decision.delayMs, 8000);
+    this.update({ phase: "reconnecting", errorCode: null, attempt: decision.attempt });
+    trace(
+      `reconnect tile=${this.options.tileIndex} attempt=${decision.attempt}/${MAX_LOCAL_RECONNECT_CYCLES} delay=${delay}`,
+    );
+    await this.sleepWhileOpen(delay);
+    if (this.closed || this.terminated) return;
     this.mse?.close();
     this.mse = null;
     this.rtc?.close();
@@ -460,6 +594,34 @@ export class TileController {
     // released first (it may legitimately come back as WebRTC if the budget is taken).
     this.releaseMseSlot();
     await this.open();
+  }
+
+  /**
+   * Waits `ms` without leaving a timer behind after teardown.
+   *
+   * A plain `sleep()` would resolve into a callback that still runs after `close()`; this
+   * registers the wake-up with the tile's [`TimerBag`], which `dispose()` drains, and also
+   * publishes the attempt counter so the tile shows "reconnecting (attempt n)" honestly.
+   */
+  private sleepWhileOpen(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      // Teardown releases the waiter instead of leaving it pending: a cancelled backoff must
+      // unwind this await, and the caller then sees `closed`/`terminated` and stops.
+      const release = this.timers.onDispose(resolve);
+      this.timers.schedule(() => {
+        release();
+        resolve();
+      }, ms);
+      // Progress tick: the UI keeps saying *which* attempt it is on instead of a frozen
+      // "reconnecting" that looks identical to an endless loop.
+      let elapsed = 0;
+      const tick = (): void => {
+        elapsed += RECONNECT_ATTEMPT_TICK_MS;
+        if (this.closed || this.terminated || elapsed >= ms) return;
+        this.timers.schedule(tick, RECONNECT_ATTEMPT_TICK_MS);
+      };
+      if (ms > RECONNECT_ATTEMPT_TICK_MS) this.timers.schedule(tick, RECONNECT_ATTEMPT_TICK_MS);
+    });
   }
 
   private originOrFail(): string {
@@ -484,9 +646,16 @@ export class TileController {
     const session = new MseSession(this.video, {
       onFirstFrame: (elapsed) => {
         this.clearFirstFrameWatchdog();
-        this.reconnectAttempts = 0;
+        // C16g: only a decoded frame proves the stream works, so only a decoded frame may
+        // refill the reconnect budget.
+        this.retry.onDecodedFrame();
         if (this.firstFrameMs === null) this.firstFrameMs = elapsed;
-        this.update({ phase: "ready", playing: true, firstFrameMs: this.firstFrameMs });
+        this.update({
+          phase: "ready",
+          playing: true,
+          firstFrameMs: this.firstFrameMs,
+          codec: this.codec?.family ?? null,
+        });
       },
       onError: (stage, status) => {
         void this.onMseError(stage, status);
@@ -508,6 +677,8 @@ export class TileController {
       streamId: this.options.streamId,
       token,
       mint: () => this.mint("playback"),
+      // C16g: the negotiated MIME (`avc1…` for H.264, the engine's exact `hvc1…` for H.265).
+      mime: this.decision?.mime ?? H264_BASELINE_MIME,
     });
     // A successful session start is the only thing that may legitimately create a MediaSource;
     // failed `open()` attempts (origin/mint/stream_open) must never inflate this counter
@@ -527,7 +698,6 @@ export class TileController {
       onTrack: (stream) => {
         this.clearFirstFrameWatchdog();
         this.rtcStream = stream;
-        this.reconnectAttempts = 0;
         this.video.srcObject = stream;
         void this.video.play().catch(() => undefined);
         this.update({ phase: "ready", playing: true });
@@ -543,6 +713,22 @@ export class TileController {
     this.mseFailures += 1;
     trace(`mse_error tile=${this.options.tileIndex} stage=${stage} status=${status ?? 0} fallback=${this.fallbackCount}`);
     this.lastError = `mse_${stage}${status ? `_${status}` : ""}`;
+    if (stage === "codec") {
+      // C16g: the MediaSource refused the negotiated MIME outright. A retry would make the
+      // identical request, and WebRTC cannot carry HEVC either, so this is terminal — never
+      // a fallback and never a reconnect. The message names the codec and the remedy.
+      const decision: CodecDecision = this.decision?.kind === "unsupported"
+        ? this.decision
+        : {
+            kind: "unsupported",
+            mime: this.decision?.mime ?? H264_BASELINE_MIME,
+            family: this.codec?.family ?? "unknown",
+            reason: this.codec?.family === "h265" ? "h265_no_os_decoder" : "codec_not_supported",
+            codecString: this.codec?.codecString ?? null,
+          };
+      this.terminalCodecUnsupported(decision);
+      return;
+    }
     if (status === 401 || status === 403) {
       // Token problem: refresh once, then terminal (never a fallback trigger). The MSE
       // connection reservation is kept: the retry reuses the same transport slot.
@@ -556,6 +742,16 @@ export class TileController {
         this.fail(error);
         return;
       }
+    }
+    if (this.codec?.family === "h265" && this.codec.probed) {
+      // C16g / ADR-0004 §5.2: WebView2's WebRTC receiver offers no H.265 codec and the
+      // engine refuses to transcode, so the one permitted fallback cannot carry this stream.
+      // Spending it would only burn the single fallback and then reconnect — the loop this
+      // task exists to remove. A transient MSE failure on a measured H.265 stream therefore
+      // stays on MSE under the bounded reconnect budget, and ends in a terminal state.
+      this.lastError = `mse_${stage}`;
+      await this.reconnect();
+      return;
     }
     // Recoverable MSE-class failure: the single permitted WebRTC fallback.
     if (this.transport === "mse" && this.fallbackCount === 0) {
@@ -639,12 +835,67 @@ export class TileController {
     this.releaseMseSlot();
     this.stopStats();
     this.clearFirstFrameWatchdog();
+    // C16g: a terminal tile has no pending wake-up. Without this a backoff timer scheduled
+    // just before the error could fire afterwards and call open() again — the loop.
+    this.timers.dispose();
     this.terminated = true;
     // Release the core's consumer even though the UI keeps the error tile.
     void this.options.ipc
       .call("stream_close", { tile: this.options.tileIndex })
       .catch(() => undefined);
     this.update({ phase: "error", errorCode: code, playing: false });
+    this.options.onTerminal(code);
+    this.diagnostics();
+  }
+
+  /**
+   * Terminal state for a codec this runtime cannot decode (C16g).
+   *
+   * This is the honest replacement for the endless reconnect: the payload is H.265, no
+   * MediaSource on this machine can open it, and retrying changes nothing. The tile shows
+   * `unsupported` with a message naming H.265 and what to do about it (install the OS HEVC
+   * decoder / use a machine that has one), releases its engine consumer and MSE slot, and
+   * schedules nothing.
+   *
+   * The `errorCode` vocabulary is deliberately distinct from a transient failure so the UI
+   * never offers a "retry" that is guaranteed to fail identically.
+   */
+  private terminalCodecUnsupported(decision: Extract<CodecDecision, { kind: "unsupported" }>): void {
+    if (this.closed) return;
+    // Record the decision that produced the terminal state, so diagnostics/UI report the
+    // same codec fact this method acted on (a `codec`-stage failure arrives with the
+    // negotiation decision still set to `open`).
+    this.decision = decision;
+    const code =
+      decision.reason === "h265_no_os_decoder" ? "codec_unsupported_h265" : "codec_unsupported";
+    this.lastError = code;
+    trace(
+      // The code is part of the line so an evidence run can read the terminal decision from the
+      // same record as the codec it refused (the diagnostics entry is removed when the store
+      // detaches the terminated controller).
+      `codec_unsupported tile=${this.options.tileIndex} code=${code} codec=${decision.codecString ?? decision.family} mime=${decision.mime}`,
+    );
+    // Release everything the tile held before it ever created a MediaSource.
+    this.mse?.close();
+    this.mse = null;
+    this.rtc?.close();
+    this.rtc = null;
+    this.audioRtc?.close();
+    this.audioRtc = null;
+    this.releaseMseSlot();
+    this.stopStats();
+    this.clearFirstFrameWatchdog();
+    this.timers.dispose();
+    this.terminated = true;
+    void this.options.ipc
+      .call("stream_close", { tile: this.options.tileIndex })
+      .catch(() => undefined);
+    this.update({
+      phase: "unsupported",
+      errorCode: code,
+      playing: false,
+      codec: this.codec?.family ?? null,
+    });
     this.options.onTerminal(code);
     this.diagnostics();
   }

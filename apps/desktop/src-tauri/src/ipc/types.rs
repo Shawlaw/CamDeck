@@ -556,7 +556,52 @@ pub struct StreamOpened {
     pub transport: PlaybackTransport,
     /// Accepted by the core.
     pub accepted: bool,
+    /// C16g (additive): the codec this stream really carries, discovered from the engine's
+    /// own `Content-Type` for this stream — never from a device-model table.
+    pub codec: StreamCodecDto,
 }
+
+/// Additively reported codec facts for one stream (C16g).
+///
+/// This is what makes the renderer's MIME choice honest: it opens the `MediaSource` for the
+/// codec the engine said it will send, instead of one hard-coded H.264 string. MSE needs the
+/// MIME before any media byte arrives, so the value cannot be discovered by trial.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamCodecDto {
+    /// Closed vocabulary: `h264` | `h265` | `unknown` (`crates/engine` `CodecFamily::wire`).
+    pub family: String,
+    /// The exact `codecs="…"` parameter the engine announced (absent when unknown).
+    pub codec_string: Option<String>,
+    /// The `MediaSource` MIME the renderer must open for this stream.
+    pub mse_mime: String,
+    /// Whether the probe actually ran and answered (false when the engine could not be
+    /// asked, so the renderer knows it is looking at a default rather than a measurement).
+    pub probed: bool,
+}
+
+impl StreamCodecDto {
+    /// The renderer-side default: no probe result (the historical H.264 baseline string).
+    pub fn default_mse() -> Self {
+        Self {
+            family: "unknown".to_string(),
+            codec_string: None,
+            mse_mime: camdeck_engine::DEFAULT_MSE_MIME.to_string(),
+            probed: false,
+        }
+    }
+
+    /// Projects a probed codec onto the wire shape.
+    pub fn from_probe(codec: &camdeck_engine::StreamCodec) -> Self {
+        Self {
+            family: codec.family().wire().to_string(),
+            codec_string: codec.codec_string().map(str::to_string),
+            mse_mime: codec.mime(),
+            probed: true,
+        }
+    }
+}
+
 
 /// Result of `stream_close`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

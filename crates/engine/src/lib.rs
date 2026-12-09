@@ -43,6 +43,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod client;
+pub mod codec;
 pub mod config;
 pub mod job;
 pub mod stream;
@@ -52,6 +53,10 @@ pub use client::{
     HttpClient, HttpClientError, HttpResponse, HttpTimeouts, LoopbackEndpoint, LoopbackHost,
     MAX_RESPONSE_BODY_BYTES, MAX_RESPONSE_HEAD_BYTES, ResponseHead, parse_response_head,
     validate_request_path,
+};
+pub use codec::{
+    CodecFamily, CodecProbeError, DEFAULT_MSE_MIME, MAX_CODECS_BYTES, MAX_CONTENT_TYPE_BYTES,
+    StreamCodec, parse_mp4_content_type, probe_stream_codec,
 };
 pub use config::{
     ConfigError, EngineConfig, LOOPBACK_HOST, StreamRegistration, validate_app_origin,
