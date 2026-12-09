@@ -42,6 +42,34 @@ So the cost of pre-registration is four extra YAML lines and four extra entries 
 allowed-id set — **not** four extra camera connections. The cap that matters is per stream and is
 not reached.
 
+### Vendor-side session counting (the owner's real question)
+
+The owner asked whether **Xiaomi's relay/business layer** can see one account holding several
+streams at once, count them, and refuse later opens. That is a different limit from the local
+engine caps above, and the honest answer is split:
+
+| Question | Answer | Basis |
+|---|---|---|
+| Does pre-registering `hd` + `sd` create a vendor-visible session? | **No** | Registration does not dial: the producer dial is in `addConsumer`'s `isNew` path, so a registered stream with no consumer never contacts the camera. |
+| Does *switching* create a second session? | **Yes, if it overlaps** | `hd` and `sd` are different stream ids, hence different producers and therefore **different camera connections** — unlike live + recording + snapshot, which share one session through the engine's fan-out. |
+| Can Xiaomi count sessions and limit later opens? | **No evidence either way** | Nothing in `server.py`/`micloud.py` documents a per-account session cap or a "device busy / too many viewers" error path. This is unverified. |
+
+What *is* documented is that upstream treats concurrent sessions on one camera as a hazard: for SD
+playback it keeps exactly one active pipeline per camera (`_SD_ACTIVE_STREAMS[sid]`, one entry per
+stream id) and, before registering a new one, **deletes the previous go2rtc stream and sleeps
+0.14 s** (`server.py:2350-2356`). That gap only makes sense as "let the device-side session close
+before opening another". So the vendor question is not answered by upstream — it is *avoided* by
+upstream.
+
+### Resulting design constraint
+
+A quality switch must be **close → wait → open**, mirroring that teardown gap, and the core must
+guarantee at most one camera session per device per tile. Opening the new variant before the old
+one is torn down would be the only way this feature could hold two sessions on one physical
+camera, and it must not be possible by construction — not merely avoided by the UI. Whether the
+switch needs the same 0.14 s gap, or a shorter one, is something only a real camera can answer, so
+it belongs with B3's real-device verification.
+
 ### Control-plane requirement (owner's second question)
 
 Yes — opening a stream id must stay in the core's control plane, and the existing architecture
