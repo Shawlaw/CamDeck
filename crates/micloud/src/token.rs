@@ -93,10 +93,11 @@ impl RefreshSchedule {
 
 /// Where the installed `serviceToken`/`ssecurity` pair came from (C16e).
 ///
-/// The QR confirm payload hands out an **intermediate SSO** `serviceToken`; the business API
-/// (device list, RPC, MIoT) wants the one the `pass/serviceLogin` refresh issues
-/// (`micloud.py:260-296`). Recording which pair is installed turns "the cloud says the
-/// credentials are invalid" into an answerable question, without ever logging a value.
+/// The QR confirm payload hands out a `serviceToken` that upstream signs business requests
+/// with directly (`server.py:2091-2100`). This fork instead exchanges it at login time
+/// (`passToken` → `pass/serviceLogin`, `micloud.py:260-296`) because that account's cloud
+/// refused the confirm-payload pair. Recording which pair is installed turns "the cloud says
+/// the credentials are invalid" into an answerable question, without ever logging a value.
 ///
 /// This is diagnostics metadata only: it is **not** persisted in the credential blob, so a
 /// session restored from the OS secret store reports [`Self::Persisted`] regardless of which

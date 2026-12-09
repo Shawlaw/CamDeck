@@ -612,7 +612,7 @@ next live run:
 | `token_source` / `refresh` | Reading |
 |---|---|
 | `refreshed` / `succeeded` | the freshly issued token was refused too — the account or the client identity is the problem, not staleness |
-| `confirm-payload` / `failed` | the exchange itself failed, so the session is signing with the intermediate token |
+| `confirm-payload` / `failed` | the exchange itself failed, so the session is signing with the pair the confirm payload supplied |
 | `any` / `not-attempted` | no `passToken` was available, so no recovery was possible from this session |
 
 ### 8.5 Confirm-payload scalars are coerced with `str()` (C16e repair R1)

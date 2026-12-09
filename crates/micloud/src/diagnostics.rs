@@ -254,11 +254,12 @@ pub fn format_login_event_line(
 /// 2026-01-01T00:00:00.000Z stage=install_refresh identity=body-userId token_source=refreshed refresh=succeeded sso_code=-
 /// ```
 ///
-/// This exists because the token *source* is the thing the old code could not tell: a session
-/// signing with the QR confirm payload's **intermediate** token fails on the business API in a
-/// way `70016` alone does not explain. `identity` names which field supplied the `userId` that
-/// `serviceLogin` received (C16e repair R1: a numeric `userId` used to fall through to
-/// `cUserId`, a different identifier), and `sso_code` is the number the exchange returned.
+/// This exists because the token *source* is the thing the old code could not tell: whether a
+/// session signed with the pair the QR confirm payload supplied or with an exchanged one, which
+/// is what decides how to read a later refusal. `identity` names which field supplied the
+/// `userId` that `serviceLogin` received (C16e repair R1: a numeric `userId` used to fall
+/// through to `cUserId`, a different identifier), and `sso_code` is the number the exchange
+/// returned.
 ///
 /// Carries no token, `ssecurity`, cookie or account id — only names and numbers.
 pub fn format_install_refresh_line(

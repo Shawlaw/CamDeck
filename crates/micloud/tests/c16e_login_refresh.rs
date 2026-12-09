@@ -132,8 +132,10 @@ async fn login_capturing(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn install_time_refresh_rewrites_the_token_and_the_first_device_call_uses_it() {
-    // The mock refuses the confirm payload's intermediate token with the live envelope shape
-    // (`200 + {"code":70016}`) and accepts the token a refresh installs.
+    // The mock refuses the confirm payload's pair with a live-shaped business envelope
+    // (`200 + {"code":70016}`) and accepts the pair a refresh installs. This models the fork's
+    // premise — that this account's cloud refuses what the payload hands over — without
+    // claiming that is what upstream receives.
     let mut config = qr_config(vec![LongPollOutcome::Success]);
     config.device_list_rejection_until_refresh = Some((70016, String::new()));
     let mock = MockCloud::start(config).await;
@@ -188,7 +190,7 @@ async fn install_time_refresh_persists_the_refreshed_pair() {
     assert_ne!(
         stored.expose_service_token(),
         Some(SYNTHETIC_SERVICE_TOKEN),
-        "the intermediate confirm-payload token must not be persisted as the winner"
+        "the confirm-payload token must not be persisted as the winner"
     );
 
     // ...and a restored session therefore starts from the accepted pair.
@@ -422,8 +424,8 @@ async fn a_c_user_id_payload_never_reaches_the_refresh() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_login_log_records_a_failed_refresh_honestly() {
-    // When the exchange fails, the log must say so — never present the confirm payload's
-    // intermediate token as a refreshed one.
+    // When the exchange fails, the log must say so — never present the confirm payload's pair
+    // as a refreshed one.
     let mut config = qr_config(vec![LongPollOutcome::Success]);
     config.refresh_failure_code = Some(70016);
     let mock = MockCloud::start(config).await;
@@ -784,8 +786,16 @@ async fn two_inflight_calls_share_one_refresh() {
     //     `device_list requests == 2 + auth_recoveries`;
     //   * every recovery's replay succeeds, so `successes == recoveries`;
     //   * no caller can recover more than once, so `recoveries <= 2` and `requests <= 4`.
+    //
+    // C16E-R2-01: `attempts == 2 + recoveries` is only exact when the *other* legal retry path
+    // cannot fire. A `device_list` signed before the shared refresh but delivered after it gets
+    // a 401 (stale cookie) and is retried by the 401 branch, which `auth_recoveries` does not
+    // count. Switching the mock's stale-token 401 off makes that interleaving impossible here,
+    // so the equality is true in every remaining schedule; the mixed case is covered by
+    // `a_stale_request_delivered_after_the_shared_refresh_stays_bounded`.
     let mut config = MockConfig::default();
     config.device_list_rejection_until_refresh = Some((70016, String::new()));
+    config.accept_any_service_token = true;
     // Widen the window so the overlapping schedule is the common case; the assertions do not
     // depend on it.
     config.refresh_delay = Some(Duration::from_millis(150));
@@ -832,6 +842,115 @@ async fn two_inflight_calls_share_one_refresh() {
     assert!(
         attempts <= 4,
         "no caller may replay more than once: {attempts}"
+    );
+    mock.assert_no_violations();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn two_callers_share_one_refresh_on_the_401_path() {
+    // The other pure path: the mock answers 401 until a refresh happens, so every caller takes
+    // `signed_call`'s 401 branch and no business rejection is ever scripted. One shared
+    // exchange; each caller retries at most once; the business recovery never runs.
+    let mut config = MockConfig::default();
+    config.require_refresh = true;
+    config.refresh_delay = Some(Duration::from_millis(150));
+    let mock = MockCloud::start(config).await;
+    let client = Arc::new(stale_client(&mock));
+
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..2 {
+        let client = Arc::clone(&client);
+        set.spawn(async move { client.device_list().await.map(|devices| devices.len()) });
+    }
+    let mut ok = 0;
+    while let Some(result) = set.join_next().await {
+        assert_eq!(result.expect("task").expect("both callers recover"), 1);
+        ok += 1;
+    }
+    assert_eq!(ok, 2, "both callers must succeed");
+
+    let refreshes = mock.count_requests("/sso/pass/serviceLogin");
+    let attempts = mock.count_requests("/v2/home/device_list_page");
+    let stats = client.stats();
+
+    assert_eq!(
+        refreshes, 1,
+        "the two 401s share one exchange (attempts={attempts})"
+    );
+    assert_eq!(
+        stats.auth_recoveries, 0,
+        "the 401 path must not be routed through the business recovery"
+    );
+    assert_eq!(stats.auth_recovery_successes, 0);
+    // A caller that starts after the shared refresh already holds the accepted pair and needs
+    // one attempt; one that starts before it needs two. Both are legal.
+    assert!(
+        (3..=4).contains(&attempts),
+        "each caller sends at most two attempts, and at least one had to retry: {attempts}"
+    );
+    mock.assert_no_violations();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_stale_request_delivered_after_the_shared_refresh_stays_bounded() {
+    // C16E-R2-01, permanently. This is the mixed scenario the reviewer reproduced: a
+    // `device_list` signed before the other caller's shared refresh can be delivered *after*
+    // it, so the mock answers 401 for the stale cookie and that caller takes the 401
+    // reuse-and-retry path — 2 attempts, 0 business recoveries — while the other may take the
+    // business-recovery path. Both are legal, so the assertions are the ones that hold under
+    // **every** schedule:
+    //
+    //   refreshes == 1                      one shared exchange, always;
+    //   2 + recoveries <= attempts <= 4     each caller sends at most its own original plus one
+    //                                       retry, and every counted recovery adds one attempt;
+    //   successes == recoveries             a counted recovery's replay always succeeds here.
+    //
+    // The exact `attempts == 2 + recoveries` equality is deliberately **not** asserted: it is
+    // the assertion the counterexample falsified (`refreshes=1 attempts=4 recoveries=1`).
+    let mut config = MockConfig::default();
+    config.device_list_rejection_until_refresh = Some((70016, String::new()));
+    config.refresh_delay = Some(Duration::from_millis(150));
+    let mock = MockCloud::start(config).await;
+    let client = Arc::new(stale_client(&mock));
+
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..2 {
+        let client = Arc::clone(&client);
+        set.spawn(async move { client.device_list().await.map(|devices| devices.len()) });
+    }
+    let mut ok = 0;
+    while let Some(result) = set.join_next().await {
+        assert_eq!(result.expect("task").expect("both callers recover"), 1);
+        ok += 1;
+    }
+    assert_eq!(ok, 2, "both callers must succeed");
+
+    let refreshes = mock.count_requests("/sso/pass/serviceLogin");
+    let attempts = mock.count_requests("/v2/home/device_list_page");
+    let stats = client.stats();
+    let recoveries = stats.auth_recoveries as usize;
+
+    assert_eq!(
+        refreshes, 1,
+        "one shared exchange regardless of which legal retry path each caller takes \
+         (attempts={attempts}, recoveries={recoveries})"
+    );
+    assert_eq!(
+        stats.auth_recovery_successes, stats.auth_recoveries,
+        "a counted recovery's replay succeeds against the shared pair"
+    );
+    assert!(
+        2 + recoveries <= attempts,
+        "each recovery contributes its own replay attempt: attempts={attempts} \
+         recoveries={recoveries}"
+    );
+    assert!(
+        attempts <= 4,
+        "no caller may replay more than its own request: attempts={attempts}"
+    );
+    assert!(
+        recoveries <= 2,
+        "at most one business recovery per caller: recoveries={recoveries}"
     );
     mock.assert_no_violations();
 }

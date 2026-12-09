@@ -408,7 +408,7 @@ pub struct MiCloudClient {
     ///
     /// This is *not* part of the persisted credential blob: it describes this process's
     /// knowledge of the installed pair, so the diagnostics can say whether a failed call was
-    /// signed with the QR confirm payload's intermediate token or with a refreshed one.
+    /// signed with the pair the QR confirm payload supplied or with a refreshed one.
     token_source: RwLock<TokenSource>,
     /// Which field supplied the authentication identity (C16e repair R1, diagnostics only).
     ///
