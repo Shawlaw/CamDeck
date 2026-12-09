@@ -1,5 +1,5 @@
 /**
- * C18 — tile layout invariant: in the single-camera view the picture must not own the tile.
+ * C18/C19 — tile layout invariant: in **every** grid the picture must not own the tile.
  *
  * The owner's 1-up screenshot showed the header floating on the video's own letterbox band,
  * the toolbar painted over the picture and the camera's burned-in timestamp OSD (and its
@@ -8,26 +8,31 @@
  * child of the tile**, so the picture's containing block was the whole tile — header,
  * toolbar and the tile's unused height included.
  *
+ * C18 fixed that for 1-up and single-tile focus only, on the assumption that the multi-camera
+ * grids read as a normal overlay. The owner's live 4-up grid disproved it (measured
+ * `video.top === head.top`, so the OSD was under the header and the toolbar sat on the
+ * picture), so C19 makes the same containment structural in 4/9/16-up and adds a compact
+ * chrome tier so the reserved space stays proportionate in a small tile.
+ *
  * This is a layout **contract** test (not a pixel snapshot and not a jsdom geometry
- * measurement, which jsdom cannot do): it checks the invariant that makes the geometry
+ * measurement, which jsdom cannot do): it checks the invariants that make the geometry
  * correct —
  *
  *   1. the video's containing block is a `.tile__stage`, never the `.tile` itself;
- *   2. in 1-up (and single-tile focus, which is a CSS focus of the same mounted tile) the
- *      stage is a **normal-flow flex row** (`position: relative`, `flex: 1 1 0`), so it
- *      occupies only the space the chrome left over;
- *   3. the 1-up header and toolbar stay in flow and become bars of their own, so the stage
- *      sits between them and any burned-in OSD inside the picture cannot reach the header;
- *   4. in the 4/9/16 grids the stage stays an absolute overlay (the unchanged look), so the
- *      fix cannot silently restyle the multi-camera grids.
+ *   2. the stage is a **normal-flow flex row** (`position: relative`, `flex: 1 1 0`) in
+ *      every grid, 1-up, focus, 4-up, 9-up and the deferred 16-up included, and no rule may
+ *      promote it back to an absolute overlay;
+ *   3. the header and toolbar are non-shrinkable rows that consume a per-grid compact tier,
+ *      with single-tile focus reset to the 1-up tier;
+ *   4. every tile surface (test ids, roles, ARIA names, keyboard stop) still renders.
  *
  * The real-renderer harness (`scripts/ui/c18_tile_layout.mjs`) measures the same invariant
- * in Chromium at several window sizes; this test is the fast gate.
+ * in Chromium in every grid at several window sizes; this test is the fast gate.
  *
- * Proven to fail on the C18 base commit (`cb3039a`): the old component has no stage, so
- * assertion 1 fails ("the video is a direct child of the tile"), and the old stylesheet has
- * no 1-up stage/chrome rules, so assertions 2–3 fail as well. See
- * `.agent-local/evidence/C18/` for the failing runs.
+ * Proven to fail on the C18/C19 base source (`ba3f5a5`): the base stylesheet still makes
+ * `.tile__stage` an `absolute; inset: 0` overlay, so assertion 2 fails ("the stage must be a
+ * normal-flow row in every grid"), and there is no compact tier, so assertion 3 fails. See
+ * `.agent-local/evidence/C19/`.
  */
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -126,10 +131,6 @@ function declarationsFor(rules: CssRule[], predicate: (selector: string) => bool
   return merged;
 }
 
-const isOneUpStage = (selector: string): boolean =>
-  selector.includes(".grid--one") && selector.includes(".tile__stage");
-const isFocusStage = (selector: string): boolean =>
-  selector.includes(".grid--focused") && selector.includes(".tile__stage");
 const isOneUpHead = (selector: string): boolean =>
   selector.includes(".grid--one") && selector.includes(".tile__head");
 const isFocusHead = (selector: string): boolean =>
@@ -151,7 +152,7 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-describe("C18 1-up tile layout invariant", () => {
+describe("C18/C19 tile layout invariant (the picture never owns the tile)", () => {
   const css = readFileSync(stylesheetPath, "utf8");
   const component = readFileSync(componentPath, "utf8");
   const rules = parseRules(css);
@@ -194,28 +195,130 @@ describe("C18 1-up tile layout invariant", () => {
     wrapper.unmount();
   });
 
-  it("makes the 1-up stage a normal-flow flex row between the chrome", () => {
-    for (const [label, predicate] of [
-      [".grid--one .tile__stage", isOneUpStage],
-      [".grid--focused .tile__stage", isFocusStage],
-    ] as const) {
-      const declarations = declarationsFor(rules, predicate);
-      expect(declarations, `${label} rule is missing: the picture would cover the tile again`).not.toEqual({});
-      expect(declarations["position"], `${label} must establish the stage's containing block`).toBe(
-        "relative",
+  it("makes the stage a normal-flow flex row in every grid", () => {
+    // The base rule is what every grid inherits: it must put the stage in normal flow.
+    const stage = declarationsFor(rules, (selector) => selector === ".tile__stage");
+    expect(stage, "the .tile__stage rule is missing: the picture would cover the tile again").not.toEqual(
+      {},
+    );
+    expect(stage["position"], "the stage must establish the video's containing block").toBe(
+      "relative",
+    );
+    expect(stage["inset"], "the stage must not be pinned over the tile").toBe("auto");
+    expect(stage["flex"], "the stage must take exactly the chrome-free space").toBe("1 1 0");
+    expect(stage["min-height"], "the stage must be allowed to shrink").toBe("0");
+    expect(stage["min-width"], "the stage must not widen the tile").toBe("0");
+
+    // No rule — 1-up, focus, 4-up, 9-up or the deferred 16-up — may turn the stage back into
+    // an overlay. This is the C19 invariant: one absolute `inset: 0` override in any grid is
+    // enough to paint the picture under that grid's chrome again.
+    for (const rule of rules) {
+      const selectors = selectorsOf(rule).filter((selector) => selector.includes(".tile__stage"));
+      if (selectors.length === 0) continue;
+      expect(
+        rule.declarations["position"] ?? "",
+        `a rule makes the stage an overlay again (${selectors.join(", ")})`,
+      ).not.toMatch(/^(absolute|fixed)$/);
+      expect(
+        rule.declarations["inset"] ?? "",
+        `a rule pins the stage over the tile again (${selectors.join(", ")})`,
+      ).not.toBe("0");
+    }
+  });
+
+  it("gives the multi-camera grids a compact chrome tier (and focus the 1-up tier)", () => {
+    const base = declarationsFor(rules, (selector) => selector === ".tile");
+    const four = declarationsFor(rules, (selector) => selector === ".grid--four > .tile");
+    const nine = declarationsFor(rules, (selector) => selector === ".grid--nine > .tile");
+    const sixteen = declarationsFor(
+      rules,
+      (selector) => selector === ".grid--sixteen > .tile",
+    );
+    const focus = declarationsFor(
+      rules,
+      (selector) => selector === ".grid--focused > .tile--focused",
+    );
+
+    const tierKeys = [
+      "--tile-head-pad-y",
+      "--tile-head-pad-x",
+      "--tile-head-gap",
+      "--tile-head-font",
+      "--tile-index-size",
+      "--tile-chip-font",
+      "--tile-foot-pad-y",
+      "--tile-foot-pad-x",
+      "--tile-foot-gap",
+      "--tile-cap-gap",
+      "--tile-cap-w",
+      "--tile-cap-h",
+      "--tile-cap-icon",
+    ] as const;
+
+    const px = (value: string | undefined): number => Number.parseFloat(value ?? "0");
+    for (const key of tierKeys) {
+      expect(base[key], `the base (1-up/focus) tier must declare ${key}`).toBeTruthy();
+      expect(Number.isFinite(px(base[key])), `the base tier must express ${key} in pixels`).toBe(
+        true,
       );
-      expect(declarations["inset"], `${label} must not be an absolute overlay`).toBe("auto");
-      expect(declarations["flex"], `${label} must take exactly the chrome-free space`).toBe("1 1 0");
-      expect(declarations["min-height"], `${label} must be allowed to shrink`).toBe("0");
+      // A multi-camera tile must not inherit the 1-up chrome: that is the measured defect
+      // (75 px of chrome in a 502x335 tile) this tier exists to remove.
+      expect(px(four[key]), `the 4-up tier must shrink ${key} below the 1-up tier`).toBeLessThan(
+        px(base[key]),
+      );
+      // 9-up is denser than 4-up, and 16-up never larger than 9-up (its tiles are smallest).
+      expect(px(nine[key]), `the 9-up tier must not be larger than 4-up (${key})`).toBeLessThanOrEqual(
+        px(four[key]),
+      );
+      expect(px(sixteen[key]), `the 16-up tier must not be larger than 9-up (${key})`).toBeLessThanOrEqual(
+        px(nine[key]),
+      );
+      // Single-tile focus is a 1-up-sized surface: it must reset to the measured 1-up chrome.
+      expect(focus[key], `single-tile focus must reset ${key} to the 1-up tier`).toBe(base[key]);
+    }
+    // The dense tier must actually be denser, not merely equal, where the header is tightest.
+    for (const key of [
+      "--tile-head-pad-y",
+      "--tile-foot-pad-y",
+      "--tile-cap-w",
+      "--tile-cap-h",
+      "--tile-chip-font",
+    ] as const) {
+      expect(px(nine[key]), `${key} must be denser in 9-up than in 4-up`).toBeLessThan(px(four[key]));
     }
 
-    // The default (4/9/16-up) stage stays the absolute overlay the grids already had.
-    const overlay = declarationsFor(
-      rules,
-      (selector) => selector === ".tile__stage",
+    // The tiers must stay materially smaller than the 1-up chrome, not merely different.
+    for (const [label, tier] of [
+      ["4-up", four],
+      ["9-up", nine],
+      ["16-up", sixteen],
+    ] as const) {
+      const head = px(tier["--tile-head-pad-y"]) * 2 + px(tier["--tile-head-font"]);
+      const foot =
+        px(tier["--tile-foot-pad-y"]) * 2 + px(tier["--tile-cap-h"]) + 1; /* top border */
+      expect(head, `the ${label} header must be compact`).toBeLessThanOrEqual(24);
+      expect(foot, `the ${label} toolbar must be compact`).toBeLessThanOrEqual(28);
+    }
+
+    // The header and toolbar must consume the tier (a rule that ignores the variables would
+    // silently keep 1-up metrics everywhere) and must not be shrinkable by the picture stage.
+    for (const selector of [".tile__head", ".tile__foot"]) {
+      const rule = rules.find((entry) => selectorsOf(entry).some((s) => s === selector));
+      expect(rule, `the ${selector} rule is missing`).toBeTruthy();
+      expect(rule?.declarations["flex"], `${selector} must keep its own height`).toBe("none");
+    }
+    const head = declarationsFor(rules, (selector) => selector === ".tile__head");
+    expect(head["padding"], "the header must take its height from the tier").toContain(
+      "var(--tile-head-pad-y",
     );
-    expect(overlay["position"], "the multi-camera stage must remain an overlay").toBe("absolute");
-    expect(overlay["inset"], "the multi-camera stage must still cover the tile").toBe("0");
+    const foot = declarationsFor(rules, (selector) => selector === ".tile__foot");
+    expect(foot["padding"], "the toolbar must take its height from the tier").toContain(
+      "var(--tile-foot-pad-y",
+    );
+    const cap = declarationsFor(rules, (selector) => selector === ".cap-btn");
+    expect(cap["height"], "the icon buttons must take their size from the tier").toContain(
+      "var(--tile-cap-h",
+    );
   });
 
   it("keeps the 1-up header and toolbar as in-flow bars of their own", () => {

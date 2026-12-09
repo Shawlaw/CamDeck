@@ -1,47 +1,76 @@
 #!/usr/bin/env node
 /**
- * C18 — 1-up tile layout harness (real renderer, synthetic media, no mock DOM).
+ * C18/C19 — tile layout harness: the picture gets its own stage, the chrome its own space,
+ * in **every** grid (real renderer, synthetic media, no mock DOM).
  *
  * ## What this drives
  *
- * The **production web bundle** (`apps/web/dist`) is served over loopback in front of the
- * repo's synthetic `POST /api/ipc` backend (the same mock the C07 harness uses) and rendered
- * by **headless Edge/Chromium over CDP**. The tiles really play: the harness runs a tiny
- * loopback "engine" that serves a **synthetic H.264 fMP4** (ffmpeg `testsrc2`, no camera, no
- * room, no real frame) at the origin the core announces, so the real controller, the real
- * MSE session and the real CSS decide the layout. Nothing is mocked inside the DOM.
+ * The **production web bundle** (`apps/web/dist`, or the flag-16 build `apps/web/dist-flag16`)
+ * is served over loopback in front of the repo's synthetic `POST /api/ipc` backend and
+ * rendered by **headless Edge/Chromium over CDP**. The tiles really play: the harness runs a
+ * tiny loopback "engine" that serves a **synthetic H.264 fMP4** (ffmpeg `testsrc2`, no
+ * camera, no room, no real frame) at the origin the core announces, so the real controller,
+ * the real MSE session and the real CSS decide the layout. Nothing is mocked inside the DOM.
  *
  * ## What it proves (per grid and window size)
  *
- * The owner's 1-up defects were geometric: `.tile__video` was `position: absolute; inset: 0`
- * as a direct child of the `.tile`, so the picture owned the whole tile — the header floated
- * on the video's own letterbox band, the toolbar was painted over the picture, the camera's
- * burned-in timestamp/OSD reached into the header row and the bottom letterbox band was the
- * tile's unused height.
+ * C18 fixed the 1-up grid and deliberately left 4/9/16-up on the old absolute overlay. The
+ * owner's live 4-up grid measured `video.top === head.top` there: the camera's burned-in OSD
+ * was painted under the header, the toolbar icons sat on the picture and each tile kept a
+ * chrome-sized dead band (`.agent-local/evidence/C19/02_live_four_up_geometry.json`). C19
+ * makes the C18 invariant structural in every grid, so for every playing tile the harness
+ * asserts:
  *
- * For every captured state the harness measures the real boxes and asserts:
+ *  * the stage is a normal-flow row between `head` and `foot` (`position: relative`), never an
+ *    overlay of the tile;
+ *  * `|video.top - head.bottom| <= 0.6` and `|video.bottom - foot.top| <= 0.6`;
+ *  * `|video box - stage box| <= 1` (the video fills exactly the chrome-free box);
+ *  * the aspect-fit picture is centred in the stage (symmetric bands), so any residual
+ *    letterboxing is aspect-fit, not chrome;
+ *  * 1-up and single-tile focus keep C18's geometry (the picture never covers the tile) — the
+ *    regression gate for the already-verified layout;
+ *  * the multi-camera grids use a compact chrome tier: measured `head.height + foot.height`
+ *    is at most 56 px (1-up measures 74.5 px) and, in 1/4/9-up, the widest realistic control
+ *    set (5 capability buttons + 5 tile actions) stays inside the toolbar at every size;
+ *  * every slot is filled in 4/9/16-up (synthetic catalogue) and the 9-up-with-5-empty-slots
+ *    case keeps an intact, non-broken empty slot;
+ *  * every existing `data-testid`, role, tab stop, ARIA name, keyboard grid shortcut and mute
+ *    action still works, and the header/toolbar are hit-testable where they are drawn.
  *
- *  * 1-up: `stage` is a normal-flow row between `head` and `foot`, and the `<video>` box is
- *    the stage box — never the tile box (`video.height <= tile.height - head.height - foot.height`),
- *    so the picture starts below the header (no OSD/timestamp collision) and above the
- *    toolbar;
- *  * 1-up: the aspect-fit picture is centred inside the stage (symmetric bands), i.e. there
- *    is no chrome-sized dead band;
- *  * 4/9-up: the stage is still the absolute overlay those grids already had (the picture
- *    covers the tile, chrome on top) — the fix must not restyle them;
- *  * every grid: chrome is hit-testable at its own place, and the existing test ids, roles,
- *    keyboard grid shortcuts and mute action still work.
+ * ## Synthetic device catalogue
+ *
+ * The stock mock backend has 7 demo devices, which is enough for 4-up but not for a full
+ * 9-up or the deferred 16-up grid. The harness answers `device_list` itself with a synthetic
+ * catalogue (`--devices`, default 16) whose first device carries **all five** capability
+ * buttons, so the widest toolbar is measured, not assumed. Every device is synthetic
+ * (id `harness-cam-NN`, model `harness.camera.h264`) and every frame is ffmpeg `testsrc2`.
+ *
+ * ## The live-MSE budget, and how every slot still gets a picture
+ *
+ * The renderer deliberately keeps at most **5** live MSE sessions per engine origin
+ * (`apps/web/src/player/mse.ts`; measured in C08b — WebView2 allows 6 concurrent HTTP/1.1
+ * connections per origin and one is kept free for WebRTC signalling). Further tiles take the
+ * real WebRTC transport, which this synthetic engine cannot serve, so in a full 9-up/16-up
+ * grid only five tiles can decode at once. The harness therefore:
+ *
+ *  * fills every slot (9 devices in 9-up, 16 in 16-up) and asserts the C19 invariant on
+ *    every **decoding** tile, plus the honest fallback phase and identical chrome tier of
+ *    the rest;
+ *  * runs **slot-offset passes** that hydrate a persisted layout with the pictures in other
+ *    slots (the exact restart path the product uses) — so slots 5-8 of the 9-up grid are
+ *    measured with live pictures at all four sizes, and slots 5-15 of the 16-up grid at
+ *    desktop. Every slot of every grid is measured with a real picture at least once.
  *
  * ## Before/after
  *
- * `--web-dist` is a parameter, so the same assertions run against the pre-fix bundle
- * (base commit `cb3039a`, built in a separate worktree): the run still captures the real
+ * `--web-dist` is a parameter, so the same assertions run against the pre-fix bundle (main
+ * `ba3f5a5`, built in `.agent-local/build/c19-before`): the run still captures the real
  * screenshots and records the measured geometry, then exits non-zero because the invariant
- * fails. That is the before/after evidence; see `.agent-local/evidence/C18/`.
+ * fails. That is the before/after evidence; see `.agent-local/evidence/C19/`.
  *
  * Usage:
  *   node scripts/ui/c18_tile_layout.mjs --web-dist apps/web/dist \
- *        --outdir <dir> --label after [--keep]
+ *        --outdir <dir> --label after [--devices 16] [--grids one,four,nine] [--keep]
  *
  * Exit codes: 0 = every assertion passed, 1 = an assertion failed, 2 = setup/environment.
  */
@@ -80,6 +109,13 @@ const args = {
   // (`MOCK_ENGINE_PORT`), which the store refuses to dial. This is a real local media origin.
   "engine-port": 39202,
   "media-dir": resolve(tmpdir(), "camdeck-c18-media"),
+  /**
+   * Size of the synthetic device catalogue answered for `device_list`. Default 16: enough to
+   * fill the 4-up, the 9-up and the deferred 16-up grid in one page lifetime.
+   */
+  devices: 16,
+  /** Comma-separated grid subset (e.g. "four,nine,sixteen"); empty = every grid the build offers. */
+  grids: "",
   /** Debug/evidence helper: only run scenarios whose name contains this substring. */
   filter: "",
   keep: false,
@@ -89,7 +125,7 @@ for (let index = 2; index < process.argv.length; index += 1) {
   if (!flag.startsWith("--")) throw new Error(`unexpected argument ${flag}`);
   const name = flag.slice(2);
   if (name in args && typeof args[name] === "boolean") args[name] = true;
-  else if (name === "engine-port") args[name] = Number(process.argv[++index]);
+  else if (name === "engine-port" || name === "devices") args[name] = Number(process.argv[++index]);
   else if (name in args) args[name] = process.argv[++index];
   else throw new Error(`unknown argument ${flag}`);
 }
@@ -116,11 +152,66 @@ const SIZES = [
   { name: "narrow", width: MIN_WINDOW.width, height: 900 },
   { name: "tall", width: MIN_WINDOW.width, height: 1180 },
 ];
-const GRIDS = [
+/**
+ * Every grid this app can render. A build exposes `grid-size-nine` and, only with
+ * `VITE_DEFERRED_16_GRID=1` (`npm run build:flag16`), `grid-size-sixteen`; the matrix is
+ * filtered against the buttons actually present, so the same harness runs on both bundles.
+ */
+const ALL_GRIDS = [
   { name: "one", capacity: 1 },
   { name: "four", capacity: 4 },
   { name: "nine", capacity: 9 },
+  { name: "sixteen", capacity: 16 },
 ];
+
+/**
+ * Synthetic device catalogue. The stock mock backend ships 7 demo fixtures — enough for
+ * 4-up but not to fill 9-up (owner case: 4 devices, 5 empty slots) or the deferred 16-up
+ * grid. Every entry is synthetic; the first device carries **every** capability so the
+ * toolbar is measured at its widest, and later devices vary so badges/branches still show.
+ */
+function syntheticDevices(size) {
+  return Array.from({ length: size }, (_, index) => {
+    const number = String(index + 1).padStart(2, "0");
+    const allCapabilities = index === 0;
+    return {
+      id: `harness-cam-${number}`,
+      name: `Synthetic camera ${number}`,
+      model: "harness.camera.h264",
+      state: "online",
+      capabilities: {
+        ptz: allCapabilities || index % 3 === 0,
+        dualLens: allCapabilities || index % 4 === 1,
+        sdPlayback: allCapabilities || index % 3 === 0,
+        audio: true,
+        talk: false,
+        h265: false,
+        snapshot: allCapabilities || index % 3 !== 2,
+        recording: allCapabilities || index % 3 === 0,
+      },
+      lensCount: allCapabilities || index % 4 === 1 ? 2 : 1,
+      shared: index % 5 === 2,
+    };
+  });
+}
+
+/** How many synthetic devices the current page pass should be offered. */
+let catalogueSize = args.devices;
+const syntheticCatalogue = () => syntheticDevices(catalogueSize);
+
+/**
+ * Persisted layout the current page pass should hydrate from (`layout_get`). Used for the
+ * slot-offset passes: the renderer keeps at most 5 live MSE sessions per engine origin
+ * (`apps/web/src/player/mse.ts`, measured in C08b: WebView2 allows 6 HTTP/1.1 connections
+ * per origin and one is kept free for WebRTC signalling), so a synthetic MSE-only engine can
+ * decode at most five tiles at once. Hydrating a layout with the pictures in *different*
+ * slots — the exact persisted-layout path the product uses — lets every slot of a 9/16-up
+ * grid be measured with a live picture across passes.
+ */
+let layoutOverride = null;
+
+/** The renderer's measured per-origin live-MSE budget (apps/web/src/player/mse.ts). */
+const MSE_SESSION_BUDGET = 5;
 
 // ------------------------------------------------------------------ static server + CSP
 
@@ -466,7 +557,7 @@ async function waitPage(cdp, expression, timeoutMs = 20000, label = expression) 
  * Measures one grid state in the live page. Every number is a real `getBoundingClientRect`
  * from Chromium's layout of the production component tree.
  */
-function measureExpression(capacity) {
+function measureExpression() {
   return `(() => {
     const round = (value) => Math.round(value * 100) / 100;
     const rect = (el) => {
@@ -480,7 +571,7 @@ function measureExpression(capacity) {
     const hit = (x, y) => {
       const el = document.elementFromPoint(x, y);
       if (!el) return null;
-      const tile = el.closest('[data-testid^="tile-"]');
+      const tile = el.closest('.tile');
       return {
         tag: el.tagName.toLowerCase(),
         className: typeof el.className === 'string' ? el.className : '',
@@ -490,9 +581,33 @@ function measureExpression(capacity) {
         tileId: tile ? tile.getAttribute('data-testid') : null,
       };
     };
+    /** Real overflow of a bar: content wider/taller than the box it is drawn in. */
+    const overflowOf = (el) => el
+      ? {
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          overflowingX: el.scrollWidth > el.clientWidth + 1,
+          overflowingY: el.scrollHeight > el.clientHeight + 1,
+        }
+      : null;
+    /** Every toolbar button must be drawn inside its own toolbar (nothing clipped). */
+    const controlsInside = (buttons, barRect) => {
+      if (!barRect) return null;
+      const outside = buttons
+        .filter((button) => {
+          const box = button.getBoundingClientRect();
+          return box.left < barRect.left - 0.5 || box.right > barRect.right + 0.5;
+        })
+        .map((button) => button.getAttribute('data-testid'));
+      return { buttons: buttons.length, outside, allInside: outside.length === 0 };
+    };
     const tiles = [];
-    for (let index = 0; index < ${capacity}; index += 1) {
-      const tileEl = document.querySelector('[data-testid="tile-' + index + '"]');
+    // Iterate the tiles the grid actually rendered (never an assumed capacity), so the same
+    // measurement works for 1, 4, 9 or 16 slots.
+    for (const tileEl of [...document.querySelectorAll('[data-testid="camera-grid"] .tile')]) {
+      const index = Number((tileEl.getAttribute('data-testid') ?? '').replace('tile-', ''));
       const head = tileEl ? tileEl.querySelector('.tile__head') : null;
       const stage = tileEl ? tileEl.querySelector('.tile__stage') : null;
       const video = tileEl ? tileEl.querySelector('[data-testid="tile-video-' + index + '"]') : null;
@@ -514,17 +629,25 @@ function measureExpression(capacity) {
           aspect: round(video.videoWidth / video.videoHeight),
         };
       })();
+      const footRect = rect(foot);
+      const footButtons = tileEl
+        ? [...tileEl.querySelectorAll('.tile__foot .cap-btn')]
+        : [];
       tiles.push({
         index,
         testId: tileEl ? tileEl.getAttribute('data-testid') : null,
         role: tileEl ? tileEl.getAttribute('role') : null,
         tabIndex: tileEl ? tileEl.getAttribute('tabindex') : null,
+        ariaLabel: tileEl ? tileEl.getAttribute('aria-label') : null,
+        ariaBusy: tileEl ? tileEl.getAttribute('aria-busy') : null,
         phase: tileEl
           ? (tileEl.querySelector('[data-testid="tile-phase-' + index + '"]')?.textContent ?? '').trim()
           : '',
         phaseTestId: Boolean(tileEl && tileEl.querySelector('[data-testid="tile-phase-' + index + '"]')),
         playing: Boolean(tileEl && tileEl.classList.contains('tile--playing')),
+        focused: Boolean(tileEl && tileEl.classList.contains('tile--focused')),
         hasDevice: Boolean(tileEl && tileEl.querySelector('[data-testid="tile-remove-' + index + '"]')),
+        emptySlotSurface: Boolean(tileEl && tileEl.querySelector('.tile__empty-title')),
         muted: tileEl
           ? (tileEl.querySelector('[data-testid="tile-mute-' + index + '"]')?.getAttribute('aria-pressed') ?? null)
           : null,
@@ -533,6 +656,11 @@ function measureExpression(capacity) {
           fullscreen: Boolean(tileEl && tileEl.querySelector('[data-testid="tile-fullscreen-' + index + '"]')),
           remove: Boolean(tileEl && tileEl.querySelector('[data-testid="tile-remove-' + index + '"]')),
           snapshot: Boolean(tileEl && tileEl.querySelector('[data-testid="tile-snapshot-' + index + '"]')),
+          reconnect: Boolean(tileEl && tileEl.querySelector('[data-testid="tile-reconnect-' + index + '"]')),
+          // C19: the widest realistic toolbar is 5 capability buttons + 5 tile actions.
+          caps: tileEl ? tileEl.querySelectorAll('.tile__caps .cap-btn').length : 0,
+          actions: tileEl ? tileEl.querySelectorAll('.tile__actions .cap-btn').length : 0,
+          ...controlsInside(footButtons, footRect),
         },
         media: video
           ? {
@@ -545,30 +673,54 @@ function measureExpression(capacity) {
               objectFit: getComputedStyle(video).objectFit,
             }
           : null,
+        // The stage's computed position is the C19 invariant: 'relative' (a real row between
+        // the chrome) in every grid; 'absolute' is the old overlay that painted the picture
+        // under the chrome.
+        stagePosition: stage ? getComputedStyle(stage).position : null,
+        stageDisplay: stage ? getComputedStyle(stage).display : null,
+        headOverflow: overflowOf(head),
+        // What is actually inside the bar: the tier must keep every child unclipped and the
+        // bar height independent of which optional chip (transport/recording/shared) is up.
+        headChildren: head
+          ? [...head.children].map((child) => {
+              const box = child.getBoundingClientRect();
+              const style = getComputedStyle(child);
+              return {
+                cls: typeof child.className === 'string' && child.className ? child.className : child.tagName.toLowerCase(),
+                text: (child.textContent ?? '').trim().slice(0, 24),
+                left: round(box.left),
+                right: round(box.right),
+                width: round(box.width),
+                height: round(box.height),
+                fontSize: style.fontSize,
+                lineHeight: style.lineHeight,
+                paddingTop: style.paddingTop,
+                paddingBottom: style.paddingBottom,
+              };
+            })
+          : null,
+        footOverflow: overflowOf(foot),
         rects: {
           tile: rect(tileEl),
           head: headRect,
           stage: stageRect,
           video: videoRect,
-          foot: rect(foot),
+          foot: footRect,
         },
         picture,
         hitTest: headRect
           ? hit(headRect.left + headRect.width / 2, headRect.top + headRect.height / 2)
           : null,
-        footHitTest: tileEl && tileEl.querySelector('.tile__foot')
-          ? hit(
-              tileEl.querySelector('.tile__foot').getBoundingClientRect().left +
-                tileEl.querySelector('.tile__foot').getBoundingClientRect().width / 2,
-              tileEl.querySelector('.tile__foot').getBoundingClientRect().top +
-                tileEl.querySelector('.tile__foot').getBoundingClientRect().height / 2,
-            )
+        footHitTest: footRect
+          ? hit(footRect.left + footRect.width / 2, footRect.top + footRect.height / 2)
           : null,
       });
     }
     return {
       viewport: { width: window.innerWidth, height: window.innerHeight },
       tileCount: document.querySelectorAll('[data-testid="camera-grid"] .tile').length,
+      occupancyText: (document.querySelector('[data-testid="grid-occupancy"]')?.textContent ?? '').trim(),
+      deferredNotice: Boolean(document.querySelector('[data-testid="grid16-deferred-notice"]')),
       // Renderer-side diagnostics: the player trace (bounded) and the per-tile controller
       // snapshot. Both are the app's own diagnostic surfaces; no tokens, no media frames.
       openLog: (window.__CAMDECK_OPEN_LOG__ ?? []).slice(-40),
@@ -698,7 +850,27 @@ async function main() {
   // media origin instead, so the shipping player path runs against synthetic media.
   backend = createMockBackend({ scenario: "ready" });
   const mockHandle = backend.handle.bind(backend);
-  backend.handle = (command, payload = {}) => {
+  backend.handle = async (command, payload = {}) => {
+    if (command === "device_list") {
+      // C19: answer with the synthetic catalogue instead of the mock's 7 demo fixtures, so a
+      // single page lifetime can fill 4-up (4), 9-up (9) and the deferred 16-up (16) grid.
+      // The account/source fields still come from the mock, so the response shape is intact.
+      const answer = await mockHandle(command, payload);
+      if (!answer?.ok) return answer;
+      return {
+        ok: true,
+        data: {
+          ...answer.data,
+          devices: syntheticCatalogue(),
+          fetchedAtMs: 1_765_000_000_000,
+        },
+      };
+    }
+    if (command === "layout_get" && layoutOverride) {
+      // Slot-offset pass: the app hydrates the persisted layout exactly as it does after a
+      // restart. Every referenced device id is in the current catalogue.
+      return { ok: true, data: layoutOverride };
+    }
     if (command === "engine_status") {
       return { ok: true, data: { state: "ready", reason: null, port: ENGINE_PORT } };
     }
@@ -707,7 +879,7 @@ async function main() {
       // A real core measures the codec from the engine, so the harness announces the same
       // measurement for every stream — including the fixture device that advertises H.265,
       // which must not negotiate an `hvc1` MediaSource against an H.264 payload.
-      const answer = mockHandle(command, payload);
+      await mockHandle(command, payload);
       return {
         ok: true,
         data: {
@@ -892,170 +1064,410 @@ async function main() {
   );
   log("a tile is playing synthetic media");
 
-  const measure = () => cdp.evaluate(measureExpression(9), 20000);
+  const measure = () => cdp.evaluate(measureExpression(), 30000);
 
+  /**
+   * The C19 layout invariant, applied to every playing tile of any grid:
+   *
+   *     |video.top - head.bottom| <= 0.6   and   |video.bottom - foot.top| <= 0.6
+   *
+   * plus the supporting geometry (the stage is a normal-flow row, the video fills exactly the
+   * stage, any residual letterboxing is symmetric aspect-fit), the compact-chrome bound, the
+   * tile surfaces that must survive and the shape of an empty slot.
+   */
   const geometryChecksFor = (scenario, state) => {
     const label = scenario.name;
+    const round = (value) => Math.round(value * 100) / 100;
+    const playing = state.tiles.filter(
+      (tile) => tile.playing && tile.rects.video && tile.rects.head && tile.rects.foot,
+    );
+    const filledTiles = state.tiles.filter((tile) => tile.hasDevice);
+    // The renderer decodes at most MSE_SESSION_BUDGET tiles per engine origin; any further
+    // filled slot takes the (real) WebRTC transport, which the synthetic MSE-only engine
+    // cannot serve. Those slots are asserted separately below, and the slot-offset passes
+    // cover them with a live picture.
+    const expectedPlaying = Math.min(scenario.filled, MSE_SESSION_BUDGET);
+
     check(
       `${label}: the grid renders the expected tile count`,
       state.tileCount === scenario.capacity,
       { tiles: state.tileCount, expected: scenario.capacity },
     );
-    if (scenario.grid === "one" || scenario.focused) {
-      const tile = state.tiles[0];
-      const rects = tile?.rects ?? {};
-      // The invariant the C18 test guards: the picture must not own the tile.
-      if (!tile || !rects.head || !rects.foot || !rects.video) {
-        check(`${label}: the 1-up tile has head/video/foot boxes`, false, {
-          head: Boolean(rects.head),
-          video: Boolean(rects.video),
-          foot: Boolean(rects.foot),
-        });
-      } else {
-        const chromeHeight = rects.head.height + rects.foot.height;
-        check(
-          `${label}: the 1-up picture does not cover the full tile (chrome has its own space)`,
-          rects.video.height <= rects.tile.height - chromeHeight + 1,
-          {
-            tile: rects.tile,
-            video: rects.video,
-            head: rects.head,
-            foot: rects.foot,
-            chromeHeight: Math.round(chromeHeight * 100) / 100,
-          },
-        );
-        check(
-          `${label}: the picture starts below the header row (no OSD/timestamp collision)`,
-          rects.video.top >= rects.head.bottom - 0.5,
-          { videoTop: rects.video.top, headBottom: rects.head.bottom },
-        );
-        check(
-          `${label}: the picture ends above the toolbar`,
-          rects.video.bottom <= rects.foot.top + 0.5,
-          { videoBottom: rects.video.bottom, footTop: rects.foot.top },
-        );
-        check(
-          `${label}: the picture fills a real stage, not an overlay`,
-          Boolean(rects.stage) &&
-            Math.abs(rects.video.left - rects.stage.left) <= 1 &&
-            Math.abs(rects.video.top - rects.stage.top) <= 1 &&
-            Math.abs(rects.video.width - rects.stage.width) <= 1 &&
-            Math.abs(rects.video.height - rects.stage.height) <= 1,
-          { stage: rects.stage, video: rects.video },
-        );
-        check(
-          `${label}: the video really plays synthetic media`,
-          tile.playing === true &&
+    check(
+      `${label}: the grid class is the requested layout`,
+      scenario.focused
+        ? (state.gridClass ?? "").includes("grid--focused")
+        : (state.gridClass ?? "").split(/\s+/).includes(`grid--${scenario.grid}`),
+      state.gridClass,
+    );
+    check(
+      `${label}: every expected slot is filled`,
+      filledTiles.length === scenario.filled,
+      { filled: filledTiles.length, expected: scenario.filled },
+    );
+    check(
+      `${label}: every decodable slot plays synthetic media`,
+      playing.length === expectedPlaying &&
+        playing.every(
+          (tile) =>
             (tile.media?.readyState ?? 0) >= 2 &&
             (tile.media?.currentTime ?? 0) > 0 &&
-            (tile.media?.videoWidth ?? 0) > 0,
-          tile.media,
-        );
-        const picture = tile.picture;
-        check(
-          `${label}: the aspect-fit picture is centred in the stage (no chrome-sized dead band)`,
-          Boolean(picture) &&
-            Math.abs(picture.bandTop - picture.bandBottom) <= 1.5 &&
-            Math.abs(picture.bandLeft - picture.bandRight) <= 1.5,
-          picture,
-        );
-        check(
-          `${label}: the header is hit-testable where it is drawn (not under the picture)`,
-          Boolean(tile.hitTest?.inHead),
-          tile.hitTest,
-        );
-        check(
-          `${label}: the toolbar is hit-testable where it is drawn`,
-          Boolean(tile.footHitTest?.inFoot),
-          tile.footHitTest,
-        );
-      }
+            (tile.media?.videoWidth ?? 0) > 0 &&
+            (tile.media?.videoHeight ?? 0) > 0,
+        ),
+      {
+        playing: playing.length,
+        expected: scenario.filled,
+        sample: playing.slice(0, 2).map((tile) => tile.media),
+      },
+    );
+
+    // ---- THE C19 INVARIANT: the picture is bounded by the chrome, in every grid ----------
+    check(
+      `${label}: the picture starts at the header's bottom edge (|video.top - head.bottom| <= 0.6)`,
+      playing.length === expectedPlaying &&
+        playing.every((tile) => Math.abs(tile.rects.video.top - tile.rects.head.bottom) <= 0.6),
+      playing.slice(0, 2).map((tile) => ({
+        tile: tile.index,
+        videoTop: tile.rects.video.top,
+        headBottom: tile.rects.head.bottom,
+        delta: round(tile.rects.video.top - tile.rects.head.bottom),
+      })),
+    );
+    check(
+      `${label}: the picture ends at the toolbar's top edge (|video.bottom - foot.top| <= 0.6)`,
+      playing.length === expectedPlaying &&
+        playing.every((tile) => Math.abs(tile.rects.video.bottom - tile.rects.foot.top) <= 0.6),
+      playing.slice(0, 2).map((tile) => ({
+        tile: tile.index,
+        videoBottom: tile.rects.video.bottom,
+        footTop: tile.rects.foot.top,
+        delta: round(tile.rects.video.bottom - tile.rects.foot.top),
+      })),
+    );
+    check(
+      `${label}: the stage is a normal-flow row in every tile (never an absolute overlay)`,
+      playing.length === expectedPlaying &&
+        playing.every((tile) => tile.stagePosition === "relative"),
+      playing.slice(0, 2).map((tile) => `${tile.index}:${tile.stagePosition}:${tile.stageDisplay}`),
+    );
+    check(
+      `${label}: the video fills exactly its stage (the chrome-free box is the picture box)`,
+      playing.length > 0 &&
+        playing.every(
+          (tile) =>
+            Math.abs(tile.rects.video.left - tile.rects.stage.left) <= 1 &&
+            Math.abs(tile.rects.video.top - tile.rects.stage.top) <= 1 &&
+            Math.abs(tile.rects.video.width - tile.rects.stage.width) <= 1 &&
+            Math.abs(tile.rects.video.height - tile.rects.stage.height) <= 1,
+        ),
+      playing.slice(0, 2).map((tile) => ({ stage: tile.rects.stage, video: tile.rects.video })),
+    );
+    check(
+      `${label}: every stage keeps a usable height (the chrome did not eat the picture)`,
+      playing.length > 0 && playing.every((tile) => tile.rects.stage.height > 0),
+      { minStageHeight: round(Math.min(...playing.map((tile) => tile.rects.stage.height))) },
+    );
+
+    // ---- no dead bands: residual letterboxing is symmetric aspect-fit ---------------------
+    check(
+      `${label}: the aspect-fit picture is centred in its stage (symmetric bands, no chrome-sized dead band)`,
+      playing.length > 0 &&
+        playing.every(
+          (tile) =>
+            tile.picture &&
+            Math.abs(tile.picture.bandTop - tile.picture.bandBottom) <= 1.5 &&
+            Math.abs(tile.picture.bandLeft - tile.picture.bandRight) <= 1.5,
+        ),
+      playing.slice(0, 2).map((tile) => tile.picture),
+    );
+    check(
+      `${label}: every video still preserves the aspect ratio (object-fit: contain)`,
+      playing.length > 0 && playing.every((tile) => tile.media?.objectFit === "contain"),
+      playing.slice(0, 2).map((tile) => tile.media?.objectFit),
+    );
+
+    // ---- chrome sizing -------------------------------------------------------------------
+    const chromeHeights = playing.map((tile) => round(tile.rects.head.height + tile.rects.foot.height));
+    scenario.chrome = {
+      head: playing.length ? round(playing[0].rects.head.height) : null,
+      foot: playing.length ? round(playing[0].rects.foot.height) : null,
+      total: chromeHeights.length ? round(Math.max(...chromeHeights)) : null,
+      shareOfTile: playing.length
+        ? round((playing[0].rects.head.height + playing[0].rects.foot.height) / playing[0].rects.tile.height)
+        : null,
+    };
+    if (scenario.grid === "one" || scenario.focused) {
+      const tile = scenario.focused ? playing.find((entry) => entry.focused) : playing[0];
+      check(
+        `${label}: the 1-up picture does not cover the full tile (C18 geometry kept)`,
+        Boolean(tile) &&
+          tile.rects.video.height <=
+            tile.rects.tile.height - (tile.rects.head.height + tile.rects.foot.height) + 1,
+        tile
+          ? { tile: tile.rects.tile, video: tile.rects.video, head: tile.rects.head, foot: tile.rects.foot }
+          : null,
+      );
     } else {
-      // 4-up / 9-up must keep the multi-camera overlay look: picture covers the tile, chrome
-      // is painted on top of it and stays hit-testable/legible.
-      const playingTiles = state.tiles.filter((tile) => tile.playing);
-      const devices = state.tiles.filter((tile) => tile.hasDevice);
-      // The tile's 1px border sits outside the picture box, hence the 2px tolerance.
-      const covered = playingTiles.filter(
-        (tile) =>
-          tile.rects.video &&
-          tile.rects.tile &&
-          Math.abs(tile.rects.video.width - tile.rects.tile.width) <= 2.5 &&
-          Math.abs(tile.rects.video.height - tile.rects.tile.height) <= 2.5,
-      );
       check(
-        `${label}: the multi-camera grids keep their unchanged overlay stage`,
-        playingTiles.length > 0 && covered.length === playingTiles.length,
-        { covered: covered.length, playing: playingTiles.length },
-      );
-      check(
-        `${label}: the chrome stays hit-testable above the overlay picture`,
-        playingTiles.length > 0 && playingTiles.every((tile) => tile.hitTest?.inHead === true),
-        playingTiles.slice(0, 2).map((tile) => tile.hitTest),
-      );
-      check(
-        `${label}: the toolbar stays hit-testable above the overlay picture`,
-        playingTiles.length > 0 && playingTiles.every((tile) => tile.footHitTest?.inFoot === true),
-        playingTiles.slice(0, 2).map((tile) => tile.footHitTest),
-      );
-      check(
-        `${label}: the multi-camera tiles still play synthetic media`,
-        playingTiles.length > 0 && !state.tiles.some((tile) => /重连|Reconnect/i.test(tile.phase)),
-        {
-          playing: playingTiles.length,
-          devices: devices.length,
-          phases: state.tiles.map((tile) => tile.phase).filter(Boolean),
-        },
-      );
-      check(
-        `${label}: offline/error devices still show their honest phase`,
-        state.tiles
-          .filter((tile) => tile.hasDevice && !tile.playing)
-          .every((tile) => tile.phase.length > 0),
-        state.tiles.filter((tile) => tile.hasDevice && !tile.playing).map((tile) => tile.phase),
+        `${label}: the multi-tile chrome is a compact tier (head+foot <= 56 px; 1-up measures 74.5 px)`,
+        chromeHeights.length > 0 && Math.max(...chromeHeights) <= 56,
+        scenario.chrome,
       );
     }
-    const renderedTiles = state.tiles.filter((tile) => tile.testId !== null);
+
+    // ---- chrome hit-testable, and its own content not clipped -----------------------------
+    // In single-tile focus the other tiles are `visibility: hidden` underneath the lifted
+    // tile (C08b-R05), so only the focused tile's chrome is on screen to be hit-tested.
+    const onScreen = scenario.focused ? playing.filter((tile) => tile.focused) : playing;
     check(
-      `${label}: every rendered tile keeps its role, tab stop and chrome test ids`,
-      renderedTiles.length === state.tileCount &&
-        renderedTiles.every(
+      `${label}: the header is hit-testable where it is drawn (not under the picture)`,
+      onScreen.length > 0 && onScreen.every((tile) => tile.hitTest?.inHead === true),
+      onScreen.slice(0, 2).map((tile) => tile.hitTest),
+    );
+    check(
+      `${label}: the toolbar is hit-testable where it is drawn`,
+      onScreen.length > 0 && onScreen.every((tile) => tile.footHitTest?.inFoot === true),
+      onScreen.slice(0, 2).map((tile) => tile.footHitTest),
+    );
+    check(
+      `${label}: the header content fits its bar (no clipped camera name or state chip)`,
+      playing.length > 0 &&
+        playing.every(
+          (tile) =>
+            tile.headOverflow && !tile.headOverflow.overflowingX && !tile.headOverflow.overflowingY,
+        ),
+      playing.slice(0, 2).map((tile) => tile.headOverflow),
+    );
+    const widestToolbar = Math.max(0, ...playing.map((tile) => tile.controls?.buttons ?? 0));
+    const clippedControls = playing.filter((tile) => tile.controls?.allInside === false);
+    scenario.controls = {
+      widestToolbar,
+      clipped: clippedControls.map((tile) => ({ tile: tile.index, outside: tile.controls?.outside })),
+    };
+    if (["one", "four", "nine"].includes(scenario.grid)) {
+      check(
+        `${label}: every toolbar button is drawn inside its toolbar (no clipped control)`,
+        playing.length > 0 && clippedControls.length === 0,
+        scenario.controls,
+      );
+    } else {
+      // The deferred 16-up grid is flag-only: at minimised window sizes a ~158 px tile cannot
+      // hold a one-line toolbar. The measured overflow is recorded (the C19 invariant above
+      // still holds there, and the pre-fix overlay layout is strictly worse); it is not a
+      // product surface this task may change.
+      evidence.toolbarOverflow ??= [];
+      evidence.toolbarOverflow.push({
+        label,
+        widestToolbar,
+        clippedTiles: clippedControls.length,
+        footWidth: playing.length ? round(playing[0].rects.foot.width) : null,
+      });
+      log(
+        `${label}: 16-up toolbar measurement — ${clippedControls.length}/${playing.length} tiles cannot fit ${widestToolbar} buttons in a ${playing.length ? round(playing[0].rects.foot.width) : "?"} px toolbar (deferred grid, recorded)`,
+      );
+    }
+
+    // ---- the deferred 16-up notice is still the fork's own surface ------------------------
+    if (scenario.grid === "sixteen") {
+      check(`${label}: the deferred 16-up grid keeps its fork notice`, state.deferredNotice === true, state.deferredNotice);
+    }
+
+    // ---- surfaces that must survive -------------------------------------------------------
+    check(
+      `${label}: every rendered tile keeps its role, tab stop, phase chip and chrome test ids`,
+      state.tiles.length === state.tileCount &&
+        state.tiles.every(
           (tile) =>
             tile.testId === `tile-${tile.index}` &&
             tile.role === "group" &&
             tile.tabIndex === "0" &&
-            // Empty slots have no device, so the phase chip is correctly absent there.
-            (!tile.hasDevice || tile.phaseTestId),
-        ),
-      renderedTiles.slice(0, 3).map((tile) => ({
+            (!tile.hasDevice ||
+              (tile.phaseTestId &&
+                tile.controls.mute &&
+                tile.controls.fullscreen &&
+                tile.controls.remove &&
+                tile.controls.reconnect)),
+        ) &&
+        filledTiles.every((tile) => (tile.controls.caps ?? 0) + (tile.controls.actions ?? 0) >= 5),
+      state.tiles.slice(0, 2).map((tile) => ({
         testId: tile.testId,
         role: tile.role,
         tabIndex: tile.tabIndex,
         phase: tile.phaseTestId,
+        caps: tile.controls.caps,
+        actions: tile.controls.actions,
       })),
     );
+    check(
+      `${label}: every tile keeps a non-empty accessible name`,
+      state.tiles.every(
+        (tile) => typeof tile.ariaLabel === "string" && tile.ariaLabel.trim().length > 0,
+      ),
+      state.tiles.slice(0, 2).map((tile) => tile.ariaLabel),
+    );
+
+    // ---- filled slots past the renderer's live-MSE budget --------------------------------
+    // Tiles past the fifth concurrent MSE session use the real WebRTC transport; this
+    // synthetic engine is MSE-only by design, so those slots legitimately show the honest
+    // fallback phase instead of a picture. The C19 invariant on them follows structurally —
+    // same grid class, same component, identical measured chrome tier — so once a picture
+    // arrives its box is the same chrome-free box. The slot-offset passes measure exactly
+    // those slots with a live picture.
+    const fallbackTiles = filledTiles.filter((tile) => !tile.playing);
+    if (scenario.filled > expectedPlaying) {
+      const tier = playing.length
+        ? `${round(playing[0].rects.head.height)}x${round(playing[0].rects.foot.height)}`
+        : null;
+      check(
+        `${label}: the ${fallbackTiles.length} slots past the ${MSE_SESSION_BUDGET}-MSE budget keep an honest phase and the same chrome tier (so the picture box is identical)`,
+        fallbackTiles.length === scenario.filled - expectedPlaying &&
+          fallbackTiles.every(
+            (tile) =>
+              tile.phase.length > 0 &&
+              tile.controls.reconnect === true &&
+              tile.rects.head &&
+              tile.rects.foot &&
+              tier === `${round(tile.rects.head.height)}x${round(tile.rects.foot.height)}`,
+          ),
+        fallbackTiles.slice(0, 3).map((tile) => ({
+          tile: tile.index,
+          phase: tile.phase,
+          head: round(tile.rects.head?.height ?? 0),
+          foot: round(tile.rects.foot?.height ?? 0),
+          tier,
+        })),
+      );
+    }
+
+    // ---- empty slots (the owner's case: 4 cameras in a 9-up grid) -------------------------
+    if (scenario.emptySlots > 0) {
+      const empty = state.tiles.filter((tile) => !tile.hasDevice);
+      check(
+        `${label}: the grid keeps ${scenario.emptySlots} intact empty slots`,
+        empty.length === scenario.emptySlots &&
+          empty.every(
+            (tile) =>
+              tile.emptySlotSurface === true &&
+              tile.playing === false &&
+              tile.rects.foot === null &&
+              (!tile.rects.video || tile.rects.video.height === 0) &&
+              tile.headOverflow &&
+              !tile.headOverflow.overflowingX,
+          ),
+        empty.map((tile) => ({
+          tile: tile.index,
+          emptySlotSurface: tile.emptySlotSurface,
+          playing: tile.playing,
+          foot: tile.rects.foot,
+          video: tile.rects.video,
+        })),
+      );
+      check(
+        `${label}: the occupancy readout counts the empty slots`,
+        state.occupancyText.replace(/\s+/g, "") === `${scenario.filled}/${scenario.capacity}`,
+        state.occupancyText,
+      );
+    }
     return state;
   };
 
+  /** Waits until the layout has settled, measures, checks and screenshots one scenario. */
+  const captureScenario = async (scenario) => {
+    if (args.filter && !scenario.name.includes(args.filter)) return null;
+    log(`scenario ${scenario.name}`);
+    await sleep(600);
+    const state = await measure();
+    scenario.measurement = geometryChecksFor(scenario, state);
+    evidence.scenarios.push(scenario);
+    await screenshot(scenario.shot);
+    return scenario;
+  };
+
+  const setViewport = async (size) => {
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: size.width,
+      height: size.height,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+  };
+
+  const waitForPlaying = async (count, label) => {
+    await waitPage(
+      cdp,
+      `document.querySelectorAll('.tile--playing').length >= ${count}`,
+      60000,
+      label,
+    );
+  };
+
+  const reloadPage = async (reason) => {
+    await cdp.send("Page.navigate", { url: `${origin}/?c19pass=${encodeURIComponent(reason)}` });
+    await waitPage(
+      cdp,
+      `Boolean(document.querySelector('[data-testid="camera-grid"]'))`,
+      30000,
+      "camera grid after reload",
+    );
+    await waitPage(
+      cdp,
+      `document.querySelectorAll('[data-testid^="device-row-"]').length > 0`,
+      20000,
+      "device list after reload",
+    );
+  };
+
+  // ---- which grids does this build expose? --------------------------------------------
+  const availableGrids =
+    (await cdp.evaluate(
+      `[...document.querySelectorAll('[data-testid^="grid-size-"]')].map((el) => el.getAttribute('data-testid').replace('grid-size-', ''))`,
+    )) ?? [];
+  const requestedGrids = args.grids
+    ? args.grids.split(",").map((value) => value.trim()).filter(Boolean)
+    : availableGrids;
+  const missingGrids = requestedGrids.filter((name) => !availableGrids.includes(name));
+  check("the build under test exposes every requested grid", missingGrids.length === 0, {
+    available: availableGrids,
+    requested: requestedGrids,
+    missing: missingGrids,
+  });
+  const grids = ALL_GRIDS.filter((grid) => requestedGrids.includes(grid.name));
+  check(
+    "the synthetic device catalogue can fill the largest grid under test",
+    grids.length > 0 && catalogueSize >= Math.max(...grids.map((grid) => grid.capacity)),
+    { devices: catalogueSize, grids: grids.map((grid) => grid.name) },
+  );
+  evidence.grids = {
+    available: availableGrids,
+    requested: requestedGrids,
+    tested: grids.map((grid) => grid.name),
+    catalogue: catalogueSize,
+  };
+  evidence.mseBudget = {
+    liveSessionsPerOrigin: MSE_SESSION_BUDGET,
+    source: "apps/web/src/player/mse.ts (measured in C08b: 6 HTTP/1.1 connections per origin, 1 kept free for WebRTC signalling)",
+    note: "tiles past the budget take the real WebRTC transport; this synthetic engine is MSE-only, so the slot-offset passes hydrate the other slots instead",
+  };
+
   // ---- grid x window-size matrix ------------------------------------------------------
-  for (const grid of GRIDS) {
+  for (const grid of grids) {
     for (const size of SIZES) {
+      const filled = Math.min(grid.capacity, catalogueSize);
       const scenario = {
         name: `${grid.name}-up @ ${size.name} (${size.width}x${size.height})`,
         grid: grid.name,
         capacity: grid.capacity,
+        filled,
+        emptySlots: grid.capacity - filled,
         size: size.name,
         width: size.width,
         height: size.height,
+        shot: `${grid.name}_${size.name}`,
       };
-      log(`scenario ${scenario.name}`);
       if (args.filter && !scenario.name.includes(args.filter)) continue;
-      await cdp.send("Emulation.setDeviceMetricsOverride", {
-        width: size.width,
-        height: size.height,
-        deviceScaleFactor: 1,
-        mobile: false,
-      });
+      log(`scenario ${scenario.name}`);
+      await setViewport(size);
       const clicked = await click(`[data-testid="grid-size-${grid.name}"]`);
       check(`${scenario.name}: the grid button is present`, clicked);
       await waitPage(
@@ -1064,63 +1476,44 @@ async function main() {
         15000,
         `${grid.capacity} tiles`,
       );
-      if (grid.name === "one") {
-        await waitPage(
-          cdp,
-          `document.querySelector('[data-testid="tile-0"]')?.classList.contains('tile--playing') === true`,
-          30000,
-          "1-up tile playing",
-        );
-      } else {
-        await sleep(900);
-      }
-      const state = await measure();
-      scenario.measurement = geometryChecksFor(scenario, state);
-      evidence.scenarios.push(scenario);
-      await screenshot(`${grid.name}_${size.name}`);
+      await waitForPlaying(
+        Math.min(filled, MSE_SESSION_BUDGET),
+        `${Math.min(filled, MSE_SESSION_BUDGET)} playing tile(s)`,
+      );
+      await captureScenario(scenario);
     }
   }
 
   // ---- single-tile focus (CSS focus of the same mounted tile) -------------------------
   // The focused tile is a 1-up-sized surface, so it must reserve chrome space exactly like
-  // 1-up; the grid stays `four` underneath and every session is kept mounted.
-  await cdp.send("Emulation.setDeviceMetricsOverride", {
-    width: DEFAULT_WINDOW.width,
-    height: DEFAULT_WINDOW.height,
-    deviceScaleFactor: 1,
-    mobile: false,
-  });
-  await click('[data-testid="grid-size-four"]');
-  await waitPage(
-    cdp,
-    `document.querySelector('[data-testid="tile-0"]')?.classList.contains('tile--playing') === true`,
-    30000,
-    "four-up tile playing before focus",
-  );
-  await click('[data-testid="tile-fullscreen-0"]');
-  await waitPage(
-    cdp,
-    `document.querySelector('[data-testid="camera-grid"]')?.classList.contains('grid--focused') === true`,
-    15000,
-    "single-tile focus",
-  );
-  await sleep(500);
-  {
-    const scenario = {
-      name: "tile focus @ desktop (1360x860)",
+  // 1-up, with the 1-up chrome tier; the grid stays `four` underneath and every session is
+  // kept mounted (C08b-R05).
+  for (const size of [SIZES[0], SIZES[1]]) {
+    if (args.filter && !`tile focus @ ${size.name}`.includes(args.filter)) continue;
+    await setViewport(size);
+    await click('[data-testid="grid-size-four"]');
+    await waitForPlaying(4, "four-up tiles playing before focus");
+    await click('[data-testid="tile-fullscreen-0"]');
+    await waitPage(
+      cdp,
+      `document.querySelector('[data-testid="camera-grid"]')?.classList.contains('grid--focused') === true`,
+      15000,
+      "single-tile focus",
+    );
+    await captureScenario({
+      name: `tile focus @ ${size.name} (${size.width}x${size.height})`,
       grid: "one",
       capacity: 4,
+      filled: 4,
+      emptySlots: 0,
       focused: true,
-      size: "desktop",
-      width: DEFAULT_WINDOW.width,
-      height: DEFAULT_WINDOW.height,
-    };
-    const state = await measure();
-    scenario.measurement = geometryChecksFor(scenario, state);
-    evidence.scenarios.push(scenario);
-    await screenshot("focus_desktop");
+      size: size.name,
+      width: size.width,
+      height: size.height,
+      shot: `focus_${size.name}`,
+    });
     const exited = await click('[data-testid="tile-fullscreen-exit"]');
-    check("the focus overlay exit control still exits the focused tile", exited);
+    check(`tile focus @ ${size.name}: the focus overlay exit control still exits`, exited);
     await waitPage(
       cdp,
       `document.querySelector('[data-testid="camera-grid"]')?.classList.contains('grid--focused') === false`,
@@ -1155,6 +1548,23 @@ async function main() {
   );
   check("Ctrl+1 still switches back to 1-up", afterCtrl1 === "true", afterCtrl1);
 
+  // The flag-16 build exposes a fourth grid: the deferred 16-up must keep its shortcut too.
+  let afterCtrl4 = null;
+  if (availableGrids.includes("sixteen")) {
+    await press({ key: "4", code: "Digit4", virtualKeyCode: 52, modifiers: 2 });
+    afterCtrl4 = await cdp.evaluate(
+      `document.querySelector('[data-testid="grid-size-sixteen"]')?.getAttribute('aria-pressed')`,
+    );
+    check("Ctrl+4 still switches to the deferred sixteen grid", afterCtrl4 === "true", afterCtrl4);
+    await press({ key: "1", code: "Digit1", virtualKeyCode: 49, modifiers: 2 });
+    await waitPage(
+      cdp,
+      `document.querySelector('[data-testid="grid-size-one"]')?.getAttribute('aria-pressed') === "true"`,
+      15000,
+      "1-up after Ctrl+4",
+    );
+  }
+
   await waitPage(
     cdp,
     `document.querySelector('[data-testid="tile-0"]')?.classList.contains('tile--playing') === true`,
@@ -1173,7 +1583,119 @@ async function main() {
     mutedBefore !== null && mutedAfter !== null && mutedBefore !== mutedAfter,
     { before: mutedBefore, after: mutedAfter },
   );
-  evidence.keyboardAndActions = { afterCtrl2, afterCtrl3, afterCtrl1, mutedBefore, mutedAfter };
+  evidence.keyboardAndActions = { afterCtrl2, afterCtrl3, afterCtrl1, afterCtrl4, mutedBefore, mutedAfter };
+
+  /**
+   * Runs one extra page pass that hydrates a specific persisted layout, then measures it at
+   * the given window sizes. Two uses:
+   *
+   *  * (a) the owner's shape — four cameras in a 9-up wall, so five empty slots;
+   *  * (b) slot-offset passes — the renderer decodes at most MSE_SESSION_BUDGET tiles per
+   *    engine origin, so a synthetic MSE-only engine can show at most five live pictures at
+   *    once. Hydrating the persisted layout with the pictures in *other* slots (the exact
+   *    restart path the product uses) puts a live picture in every slot across passes.
+   */
+  const runLayoutPass = async ({ gridName, capacity, deviceCount, slots, sizes, namePrefix, shotPrefix }) => {
+    catalogueSize = deviceCount;
+    if (slots) layoutOverride = { grid: gridName, slots, fullscreenSlot: null };
+    try {
+      await reloadPage(`${gridName}-${deviceCount}-${slots ? "offsets" : "auto"}`);
+      for (const size of sizes) {
+        const filled = slots ? slots.filter(Boolean).length : deviceCount;
+        const scenario = {
+          name: `${namePrefix} @ ${size.name} (${size.width}x${size.height})`,
+          grid: gridName,
+          capacity,
+          filled,
+          emptySlots: capacity - filled,
+          size: size.name,
+          width: size.width,
+          height: size.height,
+          shot: `${shotPrefix}_${size.name}`,
+        };
+        if (args.filter && !scenario.name.includes(args.filter)) continue;
+        await setViewport(size);
+        // Re-apply the grid through the real control, so the scenario is a user action and the
+        // store keeps autoLayout off for the passes that follow.
+        const clicked = await click(`[data-testid="grid-size-${gridName}"]`);
+        check(`${scenario.name}: the grid button is present`, clicked);
+        await waitPage(
+          cdp,
+          `document.querySelectorAll('[data-testid="camera-grid"] .tile').length === ${capacity}`,
+          15000,
+          `${capacity} tiles`,
+        );
+        await waitForPlaying(
+          Math.min(filled, MSE_SESSION_BUDGET),
+          `${Math.min(filled, MSE_SESSION_BUDGET)} playing tile(s)`,
+        );
+        await captureScenario(scenario);
+      }
+    } finally {
+      catalogueSize = args.devices;
+      layoutOverride = null;
+    }
+  };
+
+  // ---- (a) the owner's shape: four cameras in a 9-up wall → five intact empty slots -----
+  if (grids.some((grid) => grid.name === "nine")) {
+    await runLayoutPass({
+      gridName: "nine",
+      capacity: 9,
+      deviceCount: Math.min(4, args.devices),
+      slots: null,
+      sizes: [SIZES[0], SIZES[1]],
+      namePrefix: "nine-up with 5 empty slots",
+      shotPrefix: "nine_5empty",
+    });
+
+    // ---- (b) every 9-up slot measured with a live picture ------------------------------
+    // The matrix pass covers slots 0-4 (five live MSE sessions); this pass hydrates the other
+    // four slots, so slots 0..8 have all been measured with a real picture.
+    const offsetDevices = syntheticDevices(4);
+    await runLayoutPass({
+      gridName: "nine",
+      capacity: 9,
+      deviceCount: 4,
+      slots: [
+        null,
+        null,
+        null,
+        null,
+        null,
+        offsetDevices[0].id,
+        offsetDevices[1].id,
+        offsetDevices[2].id,
+        offsetDevices[3].id,
+      ],
+      sizes: SIZES,
+      namePrefix: "nine-up slots 5-8 live",
+      shotPrefix: "nine_slots5to8",
+    });
+  }
+
+  // ---- (c) the deferred 16-up grid: every slot measured with a live picture ------------
+  // The matrix pass covers slots 0-4 at all four window sizes; these passes cover the rest.
+  if (grids.some((grid) => grid.name === "sixteen")) {
+    for (const [first, count] of [
+      [5, 5],
+      [10, 5],
+      [15, 1],
+    ]) {
+      const offsetDevices = syntheticDevices(count);
+      const slots = Array.from({ length: 16 }, () => null);
+      for (let offset = 0; offset < count; offset += 1) slots[first + offset] = offsetDevices[offset].id;
+      await runLayoutPass({
+        gridName: "sixteen",
+        capacity: 16,
+        deviceCount: count,
+        slots,
+        sizes: [SIZES[0]],
+        namePrefix: `sixteen-up slots ${first}-${first + count - 1} live`,
+        shotPrefix: `sixteen_slots${first}`,
+      });
+    }
+  }
 
   // ---- audits -------------------------------------------------------------------------
   check(
@@ -1221,6 +1743,31 @@ try {
 } catch (error) {
   log(`harness error: ${error?.stack ?? error}`);
   evidence.error = String(error?.stack ?? error);
+  // A wait timed out: record what the page was actually showing so a failed evidence run
+  // explains itself (tile classes, phases, <video> state, the app's own bounded open trace).
+  // Layout/player state only — no media frames, no camera data, no tokens.
+  if (cdp) {
+    evidence.failureState = await cdp
+      .evaluate(`(() => ({
+        grid: document.querySelector('[data-testid="camera-grid"]')?.className ?? null,
+        occupancy: (document.querySelector('[data-testid="grid-occupancy"]')?.textContent ?? '').trim(),
+        tiles: [...document.querySelectorAll('[data-testid="camera-grid"] .tile')].map((el) => ({
+          id: el.getAttribute('data-testid'),
+          cls: el.className,
+          phase: (el.querySelector('[data-testid^="tile-phase-"]')?.textContent ?? '').trim(),
+          video: (() => {
+            const v = el.querySelector('video');
+            if (!v) return null;
+            return { readyState: v.readyState, currentTime: Math.round(v.currentTime * 10) / 10, width: v.videoWidth, height: v.videoHeight, errorCode: v.error?.code ?? null };
+          })(),
+        })),
+        openLog: (window.__CAMDECK_OPEN_LOG__ ?? []).slice(-25),
+        diagnostics: Object.values(window.__CAMDECK_E2E__ ?? {}).map((entry) => ({
+          tile: entry.tile, streamId: entry.streamId, frames: entry.frames, opens: entry.opens, lastError: entry.lastError,
+        })),
+      }))()`, 10000)
+      .catch((dumpError) => String(dumpError));
+  }
   code = 2;
 } finally {
   await shutdown();

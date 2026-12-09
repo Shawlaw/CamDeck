@@ -370,11 +370,12 @@ function remove(): void {
     </header>
 
     <!--
-      C18: the live picture owns a dedicated stage instead of the whole tile.
-      In 1-up (and single-tile focus) the stage is a real flex row between the header and the
-      toolbar, so the chrome reserves its own height and the picture is never painted under
-      it; in the multi-camera grids the stage stays an overlay so those layouts look
-      unchanged. The `<video>` element itself is unchanged (same ref, same player binding).
+      C19: the live picture owns a dedicated stage instead of the whole tile, in **every**
+      grid. The stage is a normal-flow flex row between the header and the toolbar, so the
+      chrome reserves its own height and the picture (including the camera's burned-in OSD)
+      is never painted under it; the multi-camera grids get a compact chrome tier so the
+      reserved space stays proportionate in a small tile. The `<video>` element itself is
+      unchanged (same ref, same player binding).
     -->
     <div class="tile__stage" :data-testid="`tile-stage-${index}`">
       <video
