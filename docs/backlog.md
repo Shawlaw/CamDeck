@@ -1,0 +1,113 @@
+# Backlog — agreed, not yet built
+
+Owner decisions and deferred work that are **not** part of the C00–C16g delivery. Each entry
+states what is known, what it costs, and what would have to be true before starting.
+
+---
+
+## B1 — Stream-quality switching (`hd` / `sd` / auto)
+
+**Status:** agreed, queued behind C17/C18. **Upstream has this; we do not.**
+
+Upstream exposes `/api/stream/quality` (`server.py:2443-2469`) accepting
+`subtype: auto | hd | sd | 1 | 2`, rewrites the `subtype` query parameter of the `xiaomi://`
+source and re-registers the go2rtc stream. Our `stream_plan` never sets `subtype` at all, so
+every stream uses the engine's default.
+
+### Why we cannot copy upstream's mechanism
+
+Upstream re-registers at runtime through go2rtc's `/api/streams`. **The minimised engine does not
+have that route** — probed against the shipped binary: `/api/streams` returns **404**, while the
+xiaomi routes return 403 (present but unauthorised). Our supervisor therefore delivers the whole
+YAML on the child's inherited stdin at spawn (`state.rs:321`), and changing a stream means
+restarting the engine, which drops every tile.
+
+### The chosen approach
+
+Pre-register both variants per camera (`cam_<did>` and `cam_<did>_sd`) and switch by opening the
+other stream id — no engine restart, no runtime API.
+
+### The stream-count question, answered with evidence
+
+The owner asked whether pre-registering doubles a backend limit. It does not:
+
+| Concern | Finding |
+|---|---|
+| Is there a global stream-count cap? | **No.** Nothing in the patches limits the number of registered streams. |
+| Is there a per-stream cap? | Yes: `MaxConsumersPerStream = 16` (`04-minimal.patch:1704`), enforced at `Stream.addConsumer` by reserving a slot *before* dialing (`:1555-1574`) so concurrent attaches cannot race past it. |
+| Does registering a stream open a connection? | **No.** The producer dial happens in `addConsumer` (the `isNew` path); a registered stream with no consumer never dials the camera. |
+| Does switching affect the other caps? | The WebView2 per-origin limit is **6 concurrent HTTP connections** (measured, `C08b/05_connection_limit_probe.json`). A switch closes the old consumer before opening the new one, so the steady-state count is unchanged. |
+
+So the cost of pre-registration is four extra YAML lines and four extra entries in the core's
+allowed-id set — **not** four extra camera connections. The cap that matters is per stream and is
+not reached.
+
+### Control-plane requirement (owner's second question)
+
+Yes — opening a stream id must stay in the core's control plane, and the existing architecture
+already requires it: the renderer may only open ids in `set_streams`'s allowlist and only with a
+capability minted by `issue_capability`. A `stream_quality` IPC command should therefore validate
+that the requested variant is registered for that camera, mint the capability for it, and return
+the new id plus its measured codec. The renderer must never invent a stream id.
+
+### Known consequence
+
+Switching tears the tile's session down and reopens it, so expect a brief reconnect. C17's stall
+and reconnect observability is what makes that visible rather than mysterious.
+
+---
+
+## B2 — Show whether a stream is direct (LAN) or relayed (WAN/P2P)
+
+**Status:** deferred by the owner on 2026-12-09: "显示出来是什么更重要……但你说成本高，好，我接受，那等前面几个任务都做完了我们再考虑".
+
+**Upstream does not have this feature at all**, so there is nothing to align to.
+
+The engine knows: `Conn.Protocol()` returns `cs2+udp` (LAN direct), `cs2+p2p`, `cs2+relay`
+(Xiaomi cloud relay) or `cs2+tcp`, decided in `DialOptions` (`01-camdeck.patch` ~2083-2120) which
+prefers LAN then falls back to WAN. It also accepts `transport=lan|wan|p2p|relay` in the source
+URL to force a path.
+
+But **nothing exposes the resulting mode**: no API response carries it and no log line prints it
+(checked in the patches). Surfacing it therefore requires an engine patch change, which changes
+the engine binary hash and invalidates the pin-bound verification of C02, C10 and C16g — the pin
+in `engine/upstream.lock.toml` (`424e5291…fb16`, 13,954,048 B) and everything that asserts it would
+have to be re-pinned and re-verified, including the layered patch hashes.
+
+**Owner's framing, recorded:** automatic LAN-first-then-WAN is the natural behaviour and there is
+no real scenario where a user should choose the path; only the *display* is wanted. So when this is
+picked up, prefer the indicator alone and do not add a user-facing transport selector.
+
+**Precondition before starting:** the current round of work (C17, C18, B1) merged and reviewed,
+and an explicit decision to spend the engine re-pin.
+
+---
+
+## B3 — Real-device SD playback verification
+
+**Status:** implemented (C09b), **unverified against a real camera SD card**; the owner will verify
+manually once the current batch lands and explicitly asked that agents not intervene.
+
+What exists: `sd_timeline` / `sd_seek` / `sd_live` IPC commands, `SdDrawer.vue`, and calls to the
+engine's `/api/xiaomi/timeline` and `/api/xiaomi/playback`. Those engine routes were probed on the
+shipped binary and return **403 (present, unauthorised)** rather than 404 — so the minimisation did
+not remove them.
+
+What is unproven: that a real camera answers the RDT timeline request, that timestamps map to real
+recordings, that 4x/16x speeds work (they are `deferred` in the UI rather than faked), and that the
+seek bounds match the device. Recorded as `C14` work. The manual procedure is in
+`docs/integration/real-account-smoke.md` §5.10.
+
+---
+
+## B4 — Dual-lens per-device override is a dead path
+
+Found 2026-12-09 while verifying C16f. Upstream's `is_dual_lens_camera(model, did, camera_meta)`
+(`server.py:213-222`) gives a per-device `camera_meta` override precedence over the model
+heuristics. Our port keeps the parameter (`dual_lens_override: Option<bool>`) but **nothing ever
+populates it**, so the override never applies.
+
+No effect on the owner's four single-lens `chuangmi.camera.81ac1` cameras. It would matter for a
+dual-lens camera whose model is neither in the 26-model list nor contains `dual`: its second lens
+(and `channel=2` stream) would be missing. The model list itself is byte-identical to upstream's
+(26 entries, verified by set comparison).

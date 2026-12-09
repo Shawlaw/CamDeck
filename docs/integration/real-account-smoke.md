@@ -291,6 +291,32 @@ rather than assuming the run is expected to be flaky:
 | `codec: {family: "h265", probed: true}` on `stream_open` | IPC response |
 | picture, not an endless "重连中" | the tile |
 
+## 5.10 Optional: verify SD-card playback yourself (owner, manual)
+
+C09b implemented SD timeline and seek, but it has **only been exercised against synthetic
+fixtures**. Nobody has yet proven that a real camera answers the timeline request, that the
+timestamps map to real recordings, or that a seek lands where it should. This section is for the
+owner to check that by hand; agents should not interfere.
+
+What to do:
+
+1. Open one camera tile that has been recording to its SD card for at least a few hours.
+2. Open the SD drawer for that tile. Expect a loading phase, then a timeline with days and
+   segments. If it errors, note the code shown and the `sd_timeline` result.
+3. Seek to a point inside a segment. Expect the tile to switch from live to the recording and the
+   position indicator to follow.
+4. Try the offered speeds. 1x is expected to work; 4x and 16x are shown as `deferred` rather than
+   faked, so a refusal there is the intended behaviour, not a bug.
+5. Return to live and confirm the tile resumes the live picture.
+
+What would count as a defect: a timeline that claims segments the camera does not have; a seek
+that plays unrelated footage; a position that drifts away from the requested timestamp; or the tile
+failing to return to live.
+
+**Capture only de-identified facts** - the command's typed error code, counts of segments/days, the
+requested versus reported timestamps, and the speed label. Do not send timestamps that identify
+your home, camera names, or any frame from the recording.
+
 ## 6. What this build can and cannot do (set expectations)
 
 Can:
@@ -309,7 +335,7 @@ Cannot (by design in C16):
 * no region selector: the region is **fixed to `cn`** (upstream's default). A non-`cn`
   account signs in but cannot list devices; the UI shows a typed cloud error instead of an
   empty list. No shared/family accounts;
-* no cloud recording/SD playback, event timeline or talk-back in this build;
+* SD-card playback is implemented (`sd_timeline` / `sd_seek` / `sd_live`, the SD drawer) but has **not been verified against a real camera's SD card** - see §5.10. Cloud event timeline and talk-back are not implemented at all;
 * no guarantee for any specific camera model (engine `xiaomi:` support decides); a camera
   that the Mi Home app plays may still fail here and that is a recorded blocker, not a
   silent success;
