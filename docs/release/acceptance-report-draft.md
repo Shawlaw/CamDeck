@@ -105,12 +105,41 @@ the owner's own account.
 | Decode cost of 9 simultaneous streams on target hardware | **unmeasured** → C14 |
 | 16-up grid | deferred/placeholder only (needs Q1 + ADR update + C14) |
 | macOS runtime (WKWebView, Keychain) | **unverified** → C14 |
-| Login | QR only; region fixed to `cn`; no password/2FA/captcha UI. A cloud **refusal** is enforced by test to surface as a typed error rather than an empty list; a real non-`cn` cloud answering `200` with an empty list would still surface as empty, so real non-`cn` behaviour stays owner-manual. The owner's real scan is still **pending**. |
+| Login | QR only; region fixed to `cn`; no password/2FA/captcha UI. A cloud **refusal** is enforced by test to surface as a typed error rather than an empty list; a real non-`cn` cloud answering `200` with an empty list would still surface as empty, so real non-`cn` behaviour stays owner-manual. **Confirmed on the owner's real account on 2026-12-09** (see §4.1). |
 | Loopback control API | same-user non-browser processes can reach it (browser-origin protections only); recorded residual for C14 to reopen |
 | Distribution | no installer, no signing, no notarisation, no attestations; packaging workflows unproven until the first owner-dispatched run |
 | Test stability | The C08b playback campaign is 6×64/64 by both author and reviewer, but two earlier attempts were disclosed and aborted: one **63/64** on a pre-existing `events_poll` ack-quiescence assumption (a legitimate refresh directive landed between the drain and the stability poll) and one **46/64** where the first WebView2 document froze its timers (environment). Both are recorded rather than hidden. |
 | Cross-repo callers (UpstreamSync watch, AgentLoop) | `BLOCKED_DEPENDENCY`: neither authority publishes a `workflow_call` reusable workflow; AgentLoop also has no repository-level licence |
-| Real-device acceptance | the owner's own smoke run is the only real-device evidence path today |
+| Real-device acceptance | the owner's own smoke run is the only real-device evidence path. **2026-12-09: live playback of real cameras confirmed by the owner** (§4.1). Still open: a second/offline device, macOS, 24 h soak, 9-up decode cost. |
+
+### 4.1 Confirmed on the owner's real account (2026-12-09)
+
+This is the first end-to-end success on real hardware and a real Xiaomi account, and it
+supersedes the earlier "unverified" state for the main path. What was actually observed, in the
+order it was found:
+
+1. **QR sign-in succeeded** (`signedIn: true`, `authState: valid`, `region: cn`) once the confirm
+   payload was read the way upstream reads it and the token exchange ran at install time (C16c,
+   C16e). `login-diagnostics.log` records `stage=install_refresh identity=body-userId
+   token_source=refreshed refresh=succeeded`.
+2. **The device list loaded: 21 records, 4 of them cameras.** The other 17 are a speaker, a
+   vacuum, a TV, lamps, a smart plug and a scale, all correctly filtered out by the upstream
+   `camera`/`ipc` model rule (C16f). The four cameras are `chuangmi.camera.81ac1`, all
+   single-lens, none shared: `stage=stream_plan total=21 filtered=17 cameras=4 built=4 skipped=0`.
+3. **The shipped release build installed the real player and registered all four streams**
+   (`player=DesktopPlayer registered_streams=4`) — before C16f it installed the unintegrated
+   placeholder and could never play at all.
+4. **A stream was fetched directly and decoded**: the engine answered
+   `200`, `Content-Type: video/mp4; codecs="hvc1.1.6.L153.B0"`, i.e. H.265. The renderer had
+   hard-coded an H.264 `MediaSource` MIME, which is why every tile had reconnected forever.
+5. **After codec negotiation (C16g) the owner confirmed the picture appeared.** The main path —
+   account → device list → engine stream → decoded frames — is proven end to end on real input.
+
+What this does **not** establish: a second or offline camera, macOS, a 24 h soak, 9-up decode
+cost, or anything about installer/signing. Those stay in C14 and in the release checklist below.
+The 2 s codec-probe ceiling is also uncalibrated against a cold cloud start; if a real engine ever
+needs longer to announce the head the tile falls back to `avc1` and would fail, which is recorded
+rather than hidden.
 
 ## 5. Local try build (owner, unsigned)
 
@@ -130,8 +159,9 @@ separately against the running release build in the C16 evidence. Runbook: `docs
 
 1. **Owner authorization** for a release (never granted; the ADR is PROVISIONAL and the 9-up
    transport decision is the only design authorization on record).
-2. **C14 evidence on target hardware**: real camera frames, macOS runtime, 9-up decode cost,
-   24 h soak, against `docs/decisions/player-device-test-plan.md`.
+2. **C14 evidence on target hardware**: ~~real camera frames~~ (confirmed 2026-12-09, §4.1),
+   still open: macOS runtime, 9-up decode cost, 24 h soak, a second/offline device, against
+   `docs/decisions/player-device-test-plan.md`.
 3. Installer + signing + notarisation + attestations, with the release workflow reviewed and
    SHA-pinned; Actions enabled by the owner under the documented permission model.
 4. ~~C09b (recording/SD) accepted with its feature-disposition table~~ - **done** (`#25`), with

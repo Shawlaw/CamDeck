@@ -263,6 +263,34 @@ close every tile session (`stream_close`), which is the regression the C16d repa
 guard test is
 `apps/web/tests/home-state.spec.ts` → *"home screen: a refresh failure preserves the live wall (R1)"*.
 
+## 5.9 Known-good result (2026-12-09)
+
+Recorded so a future regression is recognisable as a regression rather than "it never worked".
+
+The owner ran this runbook in person and the main path worked end to end:
+
+- Sign-in succeeded: `signedIn: true`, `authState: valid`, `region: cn`. The install-time
+  exchange logged `stage=install_refresh identity=body-userId token_source=refreshed
+  refresh=succeeded`.
+- The device list loaded **21** records and the model filter kept **4** cameras
+  (`chuangmi.camera.81ac1`, single-lens, none shared): `stage=stream_plan total=21 filtered=17
+  cameras=4 built=4 skipped=0 cloud_only_cameras=0`.
+- The release build reported `player=DesktopPlayer registered_streams=4` — the real player, not
+  the placeholder.
+- The engine announced `Content-Type: video/mp4; codecs="hvc1.1.6.L153.B0"`; after codec
+  negotiation the **owner confirmed the picture appeared**.
+
+If you repeat this run and any of the following differ, capture the diagnostics line and report it
+rather than assuming the run is expected to be flaky:
+
+| Expect to see | Where |
+|---|---|
+| `stage=install_refresh identity=body-userId token_source=refreshed refresh=succeeded` | `login-diagnostics.log` |
+| `player=DesktopPlayer registered_streams=<n>` with `n > 0` | startup stderr |
+| `stage=stream_plan total= filtered= cameras= built= skipped=` | startup stderr |
+| `codec: {family: "h265", probed: true}` on `stream_open` | IPC response |
+| picture, not an endless "重连中" | the tile |
+
 ## 6. What this build can and cannot do (set expectations)
 
 Can:
