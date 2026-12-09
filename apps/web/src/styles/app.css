@@ -995,11 +995,14 @@ button:focus-visible,
 .tile__head {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 8px 10px;
-  font-size: 11.5px;
+  gap: var(--tile-head-gap, 7px);
+  padding: var(--tile-head-pad-y, 8px) var(--tile-head-pad-x, 10px);
+  font-size: var(--tile-head-font, 11.5px);
   background: linear-gradient(180deg, rgba(0, 0, 0, 0.22), transparent);
   min-width: 0;
+  /* C19: the header is chrome, never a shrinkable flex item: in a small tile it must keep
+   * its height and let the picture stage absorb the shortage instead of eating the bars. */
+  flex: none;
 }
 
 .app[data-theme="light"] .tile__head {
@@ -1009,12 +1012,12 @@ button:focus-visible,
 .tile__index {
   display: grid;
   place-items: center;
-  width: 17px;
-  height: 17px;
+  width: var(--tile-index-size, 17px);
+  height: var(--tile-index-size, 17px);
   border-radius: 5px;
   background: var(--surface-3);
   color: var(--text-faint);
-  font-size: 10px;
+  font-size: var(--tile-index-font, 10px);
   font-variant-numeric: tabular-nums;
   flex: none;
 }
@@ -1024,17 +1027,21 @@ button:focus-visible,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  /* C19: shrink the *name* (ellipsis) before any chip in a narrow multi-tile header. */
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .state-chip {
   margin-left: auto;
-  padding: 1px 7px;
+  padding: 1px var(--tile-chip-pad-x, 7px);
   border-radius: 999px;
-  font-size: 10px;
+  font-size: var(--tile-chip-font, 10px);
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text-muted);
   white-space: nowrap;
+  flex: none;
 }
 
 .state-chip--ready {
@@ -1096,35 +1103,56 @@ button:focus-visible,
 .tile__foot {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
+  gap: var(--tile-foot-gap, 6px);
+  padding: var(--tile-foot-pad-y, 6px) var(--tile-foot-pad-x, 8px);
   border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
   background: color-mix(in srgb, var(--surface) 75%, transparent);
   backdrop-filter: blur(4px);
+  /* C19: same rule as the header — the toolbar keeps its height in a small tile. */
+  flex: none;
+  min-width: 0;
 }
 
 .tile__caps {
   display: flex;
-  gap: 3px;
+  gap: var(--tile-cap-gap, 3px);
 }
 
 .tile__actions {
   display: flex;
-  gap: 3px;
+  gap: var(--tile-cap-gap, 3px);
   margin-left: auto;
+}
+
+/* Keep both control groups reachable when a dense tile or zoomed grid runs out of width. */
+:is(.grid--four, .grid--nine, .grid--sixteen) > .tile:not(.tile--focused) > .tile__foot {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
+:is(.grid--four, .grid--nine, .grid--sixteen) > .tile:not(.tile--focused) > .tile__foot > div {
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 
 .cap-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 24px;
-  border-radius: 6px;
+  width: var(--tile-cap-w, 26px);
+  height: var(--tile-cap-h, 24px);
+  border-radius: var(--tile-cap-radius, 6px);
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-muted);
   cursor: pointer;
+  flex: none;
+}
+
+/* C19: the icon scales with the button tier; CSS wins over the SVG size attribute. */
+.tile .cap-btn .icon {
+  width: var(--tile-cap-icon, 14px);
+  height: var(--tile-cap-icon, 14px);
 }
 
 .cap-btn:hover {
@@ -1725,17 +1753,27 @@ kbd {
 
 /* ---------------------------------------------------------------- C08 live video */
 /*
- * C18 tile geometry: the picture lives in a stage of its own.
+ * C19 tile geometry: in **every** grid the picture lives in a stage of its own.
  *
- * The old rule put `.tile__video` at `inset: 0` of the whole `.tile`, so the picture was
- * painted underneath the header and the toolbar and the letterbox bands came from the
- * tile's unused height rather than from the picture's own box. The stage is now the
- * video's containing block: as a flex row between the chrome in 1-up, and as an overlay
- * (the unchanged multi-camera look) in the 4/9/16 grids.
+ * C18 introduced the stage but promoted it to a real layout row only in 1-up/focus, leaving
+ * the 4/9/16 grids on the old `position: absolute; inset: 0` overlay. Measured in the
+ * owner's live 4-up grid (`.agent-local/evidence/C19/02_live_four_up_geometry.json`), the
+ * stage still covered the whole tile: `video.top = head.top`, so the camera's burned-in OSD
+ * was painted underneath the header, the toolbar icons sat on the picture, and each tile
+ * kept a chrome-sized dead band from aspect-fitting 16:9 into the taller tile.
+ *
+ * The stage is now a normal-flow flex row in **all** layouts, so its box is exactly the
+ * space the header and toolbar leave: `video.top === head.bottom` and
+ * `video.bottom === foot.top` are structural, not a per-grid special case. The multi-camera
+ * grids get a compact chrome tier (below) so that reserved space stays proportionate in a
+ * 502x335 (4-up) or 330x250 (9-up) tile instead of eating a 1-up-sized 75 px of it.
  */
 .tile__stage {
-  position: absolute;
-  inset: 0;
+  position: relative;
+  inset: auto;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
   display: none;
   overflow: hidden;
   background: #000;
@@ -1743,17 +1781,6 @@ kbd {
 
 .tile--playing .tile__stage {
   display: block;
-}
-
-/* 1-up and single-tile focus: the stage is a real layout row, so the chrome reserves its
- * own space and the picture can never be drawn underneath it. */
-.grid--one > .tile > .tile__stage,
-.grid--focused > .tile--focused .tile__stage {
-  position: relative;
-  inset: auto;
-  flex: 1 1 0;
-  min-height: 0;
-  min-width: 0;
 }
 
 .tile__video {
@@ -1805,6 +1832,129 @@ kbd {
   backdrop-filter: none;
 }
 
+/*
+ * C19 chrome tiers: the header/toolbar keep their own space in every grid, so the tier only
+ * decides *how much* space that is. The base tier is C18's measured 1-up chrome (a 38 px
+ * header + a 37 px toolbar, 75 px total). Reusing it verbatim in a 4-up tile (502x335) would
+ * eat 22% of the tile, and in a 9-up tile (330x250) 30% — the owner's "the picture is
+ * squeezed" complaint with extra steps. So the multi-camera grids use a compact tier
+ * (4-up) and a dense tier (9/16-up), and single-tile focus resets to the base tier because
+ * a focused tile is a 1-up-sized surface.
+ *
+ * Measured heights and resulting picture boxes are recorded in
+ * `.agent-local/evidence/C19/` (per grid and window size, real Chromium boxes).
+ */
+.tile {
+  /* base tier — 1-up and single-tile focus */
+  --tile-head-pad-y: 8px;
+  --tile-head-pad-x: 10px;
+  --tile-head-gap: 7px;
+  --tile-head-font: 11.5px;
+  --tile-index-size: 17px;
+  --tile-index-font: 10px;
+  --tile-chip-font: 10px;
+  --tile-chip-pad-x: 7px;
+  --tile-foot-pad-y: 6px;
+  --tile-foot-pad-x: 8px;
+  --tile-foot-gap: 6px;
+  --tile-cap-gap: 3px;
+  --tile-cap-w: 26px;
+  --tile-cap-h: 24px;
+  --tile-cap-radius: 6px;
+  --tile-cap-icon: 14px;
+}
+
+/* 4-up: compact — the tile is ~502x335, so the chrome has to be ~1/3 of the 1-up height. */
+.grid--four > .tile {
+  --tile-head-pad-y: 3px;
+  --tile-head-pad-x: 8px;
+  --tile-head-gap: 5px;
+  --tile-head-font: 10.5px;
+  --tile-index-size: 15px;
+  --tile-index-font: 9px;
+  --tile-chip-font: 9px;
+  --tile-chip-pad-x: 5px;
+  --tile-foot-pad-y: 3px;
+  --tile-foot-pad-x: 6px;
+  --tile-foot-gap: 5px;
+  --tile-cap-gap: 2px;
+  --tile-cap-w: 22px;
+  --tile-cap-h: 20px;
+  --tile-cap-radius: 5px;
+  --tile-cap-icon: 13px;
+}
+
+/* 9/16-up: dense — a 9-up tile is ~330x220 (and 214x147 at the 960x640 minimum), so this is
+ * the smallest tier that still renders the widest realistic control set (5 capability
+ * buttons + 5 tile actions) *unclipped* in a 9-up tile at the minimum window width. */
+.grid--nine > .tile,
+.grid--sixteen > .tile {
+  --tile-head-pad-y: 2px;
+  --tile-head-pad-x: 6px;
+  --tile-head-gap: 4px;
+  --tile-head-font: 10px;
+  --tile-index-size: 13px;
+  --tile-index-font: 8px;
+  --tile-chip-font: 8.5px;
+  --tile-chip-pad-x: 4px;
+  --tile-foot-pad-y: 2px;
+  --tile-foot-pad-x: 4px;
+  --tile-foot-gap: 4px;
+  --tile-cap-gap: 2px;
+  --tile-cap-w: 18px;
+  --tile-cap-h: 18px;
+  --tile-cap-radius: 5px;
+  --tile-cap-icon: 11px;
+}
+
+/* The deferred 16-up grid has the smallest tiles of all: at a 960 px window a tile is ~156 px
+ * wide, where the widest header (shared badge + transport chip + state chip) does not fit at
+ * the 9-up tier. Tighten the chips and the index once more; this is still the same tier
+ * system, so a focused tile and a 1-up tile are unaffected. */
+.grid--sixteen > .tile {
+  --tile-head-gap: 3px;
+  --tile-index-size: 12px;
+  --tile-index-font: 8px;
+  --tile-chip-font: 7.5px;
+  --tile-chip-pad-x: 3px;
+}
+
+/* Single-tile focus is a 1-up-sized surface drawn over a multi-camera grid: reset the tier
+ * (same specificity as the grid rules above, later in source order). */
+.grid--focused > .tile--focused {
+  --tile-head-pad-y: 8px;
+  --tile-head-pad-x: 10px;
+  --tile-head-gap: 7px;
+  --tile-head-font: 11.5px;
+  --tile-index-size: 17px;
+  --tile-index-font: 10px;
+  --tile-chip-font: 10px;
+  --tile-chip-pad-x: 7px;
+  --tile-foot-pad-y: 6px;
+  --tile-foot-pad-x: 8px;
+  --tile-foot-gap: 6px;
+  --tile-cap-gap: 3px;
+  --tile-cap-w: 26px;
+  --tile-cap-h: 24px;
+  --tile-cap-radius: 6px;
+  --tile-cap-icon: 14px;
+}
+
+/* Badges and chips inside a tile header follow the tier, and never shrink to an unreadable
+ * sliver: the name ellipsizes first (`.tile__name` above). Their vertical padding is reduced
+ * to the state chip's 1 px in the multi-camera tiers so the bar height does not change by
+ * 2 px when the transport/recording chip appears — a jitter the C19 harness caught by
+ * comparing the chrome tier of decoding and non-decoding tiles. */
+.tile__head .chip,
+.tile__head .badge {
+  flex: none;
+}
+
+:is(.grid--four, .grid--nine, .grid--sixteen) > .tile:not(.tile--focused) .tile__head .chip,
+:is(.grid--four, .grid--nine, .grid--sixteen) > .tile:not(.tile--focused) .tile__head .badge {
+  font-size: var(--tile-chip-font, 9px);
+  padding: 1px var(--tile-chip-pad-x, 5px);
+}
 
 /* ---------------------------------------------------------------- C16 QR login panel */
 
