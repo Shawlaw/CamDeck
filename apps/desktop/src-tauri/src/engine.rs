@@ -83,6 +83,17 @@ pub trait EngineControl: EngineLifecycle {
         account: Option<EngineAccountConfig>,
         streams: Vec<StreamRegistration>,
     ) -> IpcResult<()>;
+
+    /// Whether this implementation is a real supervisor that can mint playback
+    /// capabilities once started.
+    ///
+    /// This is a **structural** property of the concrete type, not a runtime observation:
+    /// the answer must not depend on whether the engine happens to be running (its origin is
+    /// `None` until [`EngineControl::start`]) and it must never be controlled by an
+    /// environment variable. The player seam uses it to choose the real player before the
+    /// engine is started; keying that choice off `origin()/session_key()` installed the
+    /// unintegrated placeholder permanently in release builds (C16f).
+    fn supports_playback(&self) -> bool;
 }
 
 /// Release-build placeholder: no engine is started by this implementation.
@@ -150,6 +161,10 @@ impl EngineControl for UnintegratedEngine {
         _streams: Vec<StreamRegistration>,
     ) -> IpcResult<()> {
         Err(supervisor_unavailable())
+    }
+
+    fn supports_playback(&self) -> bool {
+        false
     }
 }
 
@@ -271,6 +286,11 @@ impl EngineControl for MockEngine {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             streams.iter().map(|s| s.stream_id().to_string()).collect();
         Ok(())
+    }
+
+    fn supports_playback(&self) -> bool {
+        // The mock engine has no session key: capability minting is the mock player's job.
+        false
     }
 }
 
@@ -528,6 +548,12 @@ impl EngineControl for SupervisorEngine {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = account;
         self.config.lock().expect("engine config lock").streams = streams;
         Ok(())
+    }
+
+    fn supports_playback(&self) -> bool {
+        // A real supervisor mints the session key at start; that is structural, not a
+        // function of whether the engine is currently running.
+        true
     }
 }
 

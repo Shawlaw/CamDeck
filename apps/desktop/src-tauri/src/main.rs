@@ -40,7 +40,7 @@ use camdeck_desktop::ipc::WindowControl;
 use camdeck_desktop::ipc::types::{
     AppOrigin, IpcError, IpcResult, Layout, PickKind, Settings, WindowState,
 };
-use camdeck_desktop::player::{DesktopPlayer, PlayerBridge, PlayerLifecycle, UnintegratedPlayer};
+use camdeck_desktop::player::build_player_seam;
 use camdeck_desktop::recording::{DesktopRecording, RecordingControl};
 use camdeck_desktop::sd::{DesktopSd, SdControl};
 use camdeck_desktop::server::{BoundUiServer, QrImageProvider, SharedEngineOrigin, UiServer};
@@ -129,7 +129,11 @@ fn main() {
             let (devices, engine, cloud_account) =
                 build_services(&origin.origin, config_dir.as_deref());
             let engine_origin = SharedEngineOrigin::default();
-            let (players, lifecycle) = build_players(Arc::clone(&engine));
+            // C16f: the player is chosen structurally (real supervisor present in the build),
+            // not from `origin()/session_key()`. At this point the engine has not started yet —
+            // the account plan must be applied to the engine before its first spawn — so a
+            // runtime-state check always selected the unintegrated placeholder in release.
+            let (players, lifecycle, player_choice) = build_player_seam(Arc::clone(&engine));
             // C09b: recording capture and SD playback are core services over the same
             // engine seam. They fail closed with typed errors when the engine placeholder
             // (no origin/session key) is in use.
@@ -193,11 +197,22 @@ fn main() {
             if let Some(origin) = &current_engine_origin {
                 eprintln!("camdeck-desktop: engine origin={origin}");
             }
+            // C16f diagnostic: state the resolved player implementation and how many stream
+            // ids it holds. A release run that registers zero streams now says so explicitly
+            // (and the stream-plan line above says whether that is the cloud's shape or a
+            // mapping failure).
+            eprintln!(
+                "camdeck-desktop: {}",
+                camdeck_desktop::player::player_diagnostic_line(
+                    player_choice,
+                    state.registered_stream_count()
+                )
+            );
             eprintln!(
                 "camdeck-desktop: data_source={:?} channel={} streams={}",
                 state.data_source(),
                 camdeck_desktop::buildinfo::app_channel(),
-                stream_ids.len()
+                state.registered_stream_count()
             );
 
             // 5. Serve assets + the same-origin control API + the same-origin QR image.
@@ -508,49 +523,6 @@ fn build_engine(ui_origin: &str) -> Arc<dyn EngineControl> {
     }
 }
 
-/// Builds the player bridge + lifecycle. The real implementation needs the engine seam.
-fn build_players(
-    engine: Arc<dyn EngineControl>,
-) -> (Arc<dyn PlayerBridge>, Option<Arc<dyn PlayerLifecycle>>) {
-    #[cfg(feature = "mock-backend")]
-    {
-        let mock = Arc::new(camdeck_desktop::player::MockPlayer);
-        return (
-            mock.clone() as Arc<dyn PlayerBridge>,
-            Some(mock as Arc<dyn PlayerLifecycle>),
-        );
-    }
-    #[cfg(not(feature = "mock-backend"))]
-    {
-        // The real player service needs a supervisor that can mint tokens. When the engine
-        // seam is the placeholder the app stays honest: capability/stats commands return a
-        // typed "not integrated" error instead of a fake token.
-        if engine.origin().is_none() && engine.session_key().is_none() {
-            if !e2e_mode() {
-                return (
-                    Arc::new(UnintegratedPlayer) as Arc<dyn PlayerBridge>,
-                    Some(Arc::new(UnintegratedPlayer) as Arc<dyn PlayerLifecycle>),
-                );
-            }
-        }
-        match DesktopPlayer::new(engine) {
-            Ok(player) => {
-                let player = Arc::new(player);
-                (
-                    player.clone() as Arc<dyn PlayerBridge>,
-                    Some(player as Arc<dyn PlayerLifecycle>),
-                )
-            }
-            Err(error) => {
-                eprintln!("camdeck-desktop: player init failed: {error:?}");
-                (
-                    Arc::new(UnintegratedPlayer) as Arc<dyn PlayerBridge>,
-                    Some(Arc::new(UnintegratedPlayer) as Arc<dyn PlayerLifecycle>),
-                )
-            }
-        }
-    }
-}
 /// Debug-only mock scenario name (release builds never read the environment).
 #[cfg(debug_assertions)]
 fn mock_scenario_raw() -> Option<String> {

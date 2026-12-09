@@ -81,6 +81,10 @@ impl EngineControl for ProbeEngine {
     ) -> IpcResult<()> {
         Ok(())
     }
+
+    fn supports_playback(&self) -> bool {
+        true
+    }
 }
 
 fn usage() -> ! {

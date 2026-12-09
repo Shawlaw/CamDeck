@@ -334,8 +334,17 @@ constant.
   fields per device are `did`, `name`, `model`, `localip`, `isOnline`
   (`micloud.py:353-375`, `server.py:1301-1410`). `isOnline` accepts `true/false`,
   `1/0` and `"true"/"false"` because older payloads use numbers.
-- Cloud-only devices are filtered to models containing `camera` or `ipc`
-  (`server.py:1375`).
+- Cloud records are filtered to models containing `camera` or `ipc`
+  (`server.py:1371`, case-insensitive substring; the port applies it in
+  `device::expand_dual_lens` via `CloudDevice::looks_like_camera`). There is no richer
+  allowlist: a record whose model fails the test is not a camera and is not listed anywhere in
+  the app — no device row, tile, layout slot or engine stream. The raw record still exists in
+  the Mi Home account; the app only reports it in the plan diagnostic as `filtered`.
+- A camera whose `localip` is empty is a **cloud-only** camera: `streams_for_device` builds the
+  upstream `xiaomi://<uid>:<region>@?did=…&model=…` source with an empty host, the engine's
+  `xiaomi://` handler resolves MISS/P2P credentials from the cloud, and the patched CS2
+  producer uses WAN direct / relay (`cs2.DialOptions`). A non-empty `localip` must be an IP
+  literal; anything else is skipped as `unsafe_lan_host`.
 - Capability derivation (`DeviceProfileCatalog::derive_camera`):
   - `ptz` ← `device_profiles.json` `ptz_direction`, default `1`
     (`bool(profile.get("ptz_direction", 1))`, `server.py:1362`, `:1392`);

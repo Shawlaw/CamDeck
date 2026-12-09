@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { Settings } from "../src/ipc/types";
+import { fixtureAbout } from "./fixtures";
 import { createFakeIpc, mountApp, settle } from "./helpers";
 
 afterEach(() => {
@@ -106,6 +107,19 @@ describe("settings", () => {
     expect(text).toContain("不加载远程页面");
     expect(text).toContain("目录只能通过系统选择器指定");
     expect(text).toContain("系统应用配置目录");
+    // C16f: the default (mock) build discloses synthetic data; the live build must not.
+    expect(text).toContain("演示构建使用合成数据");
+    wrapper.unmount();
+  });
+
+  it("describes the live account path instead of synthetic data in a live build", async () => {
+    const ipc = createFakeIpc({ about: { ...fixtureAbout, dataSource: "live" } });
+    const { wrapper } = await mountApp(ipc);
+    await wrapper.find('[data-testid="nav-settings"]').trigger("click");
+    await settle();
+    const text = wrapper.find('[data-testid="settings-view"]').text();
+    expect(text).toContain("只用于小米账户服务");
+    expect(text).not.toContain("演示构建使用合成数据");
     wrapper.unmount();
   });
 });

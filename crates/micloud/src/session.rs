@@ -46,9 +46,15 @@
 //! `xiaomi://<uid>:<region>@<camera local IP>?did=<did>&model=<model>` (the exact format
 //! upstream CamDeck builds at `server.py:1374`; the engine-side shape is validated by
 //! `internal/camdeck/config.go` in the C10 patch). [`AccountSession::stream_plan`] builds
-//! that plan from the cached device list. Cameras without a usable LAN address or with a
-//! model/id outside the safe alphabet are skipped: the renderer cannot play them, but they
-//! still appear in the device list with their cloud state.
+//! that plan from the cached device list.
+//!
+//! Not every cloud record is a camera: upstream keeps a record only when its model contains
+//! `camera` or `ipc` (`server.py:1371`), so the same filter gates the device list and the plan.
+//! A camera with no usable LAN address is still supported: the source is rendered without a
+//! host (`xiaomi://<uid>:<region>@?did=…&model=…`) and the engine's CS2 producer falls back to
+//! WAN direct / Xiaomi cloud relay (the patched `cs2.DialOptions`). A camera with a
+//! *malformed* host or an id/model outside the safe alphabet is skipped, and the plan reports
+//! a per-reason breakdown ([`StreamPlanDiagnostics`]) instead of swallowing the failure.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -279,8 +285,110 @@ pub struct EngineStreamPlan {
     pub pass_token: Arc<SecretBytes>,
     /// Stream registrations in device-list order.
     pub streams: Vec<EngineStream>,
-    /// Cameras skipped because they had no usable LAN address / safe identifier.
+    /// Names/codes-only summary of how the plan was built (what was filtered/skipped and why).
+    pub diagnostics: StreamPlanDiagnostics,
+}
+
+/// Why one cloud camera record could not become an engine stream.
+///
+/// Each value is a stable, low-cardinality code suitable for a log line; no device name,
+/// id, account id or token appears in [`StreamSkipReason::as_code`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamSkipReason {
+    /// `did` is empty or outside the engine-safe opaque-id alphabet.
+    UnsafeId,
+    /// `model` is empty or outside the engine-safe model alphabet.
+    UnsafeModel,
+    /// The account id is not all ASCII digits, which the engine `xiaomi:` section requires.
+    NonNumericUid,
+    /// `localip` is present but is not an IPv4/IPv6 literal (an empty address is *not* a
+    /// skip: it is a cloud-only camera and is rendered as a hostless source).
+    UnsafeLanHost,
+}
+
+impl StreamSkipReason {
+    /// Stable snake_case code for diagnostics.
+    pub fn as_code(self) -> &'static str {
+        match self {
+            Self::UnsafeId => "unsafe_id",
+            Self::UnsafeModel => "unsafe_model",
+            Self::NonNumericUid => "non_numeric_uid",
+            Self::UnsafeLanHost => "unsafe_lan_host",
+        }
+    }
+}
+
+/// Names/codes-only build summary of an [`EngineStreamPlan`].
+///
+/// This is the line the desktop shell logs on every account reconcile; it must stay free of
+/// device names, ids, account ids and tokens so it can be pasted into an issue. The counts
+/// answer the owner's question "why did my 21 devices produce N tiles?":
+///
+/// * `total_devices` — cloud records on the account;
+/// * `filtered` — records whose model is not a camera (`camera`/`ipc` substring rule);
+/// * `cameras` — records that passed the filter;
+/// * `built` — engine streams produced (a dual-lens camera yields two);
+/// * `skipped` — cameras that could not be streamed, split by `reasons=…`;
+/// * `cloud_only_cameras` — cameras whose streams were built without a LAN host (engine
+///   WAN/cloud-relay path). This counts **cameras**, not streams: a cloud-only dual-lens
+///   camera contributes two streams to `built` but one to this counter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamPlanDiagnostics {
+    /// Cloud records in the cached device list.
+    pub total_devices: usize,
+    /// Records filtered out because their model is not a camera.
+    pub filtered: usize,
+    /// Records that passed the camera-model filter.
+    pub cameras: usize,
+    /// Engine streams produced.
+    pub built: usize,
+    /// Cameras skipped (sum of the per-reason counters).
     pub skipped: usize,
+    /// Cameras whose streams were built without a LAN host (cloud-only cameras).
+    ///
+    /// Unit: **cameras**, not streams. A cloud-only dual-lens camera is one camera here and
+    /// two entries in [`Self::built`]. The diagnostic label is `cloud_only_cameras` so the two
+    /// units cannot be confused when reading the line.
+    pub cloud_only_cameras: usize,
+    /// Skipped because `did` is outside the safe alphabet.
+    pub skipped_unsafe_id: usize,
+    /// Skipped because `model` is outside the safe alphabet.
+    pub skipped_unsafe_model: usize,
+    /// Skipped because the account id is not all ASCII digits.
+    pub skipped_non_numeric_uid: usize,
+    /// Skipped because `localip` is present but is not an IP literal.
+    pub skipped_unsafe_lan_host: usize,
+}
+
+impl StreamPlanDiagnostics {
+    /// Records one skipped camera under its reason.
+    pub fn record_skip(&mut self, reason: StreamSkipReason) {
+        self.skipped = self.skipped.saturating_add(1);
+        let counter = match reason {
+            StreamSkipReason::UnsafeId => &mut self.skipped_unsafe_id,
+            StreamSkipReason::UnsafeModel => &mut self.skipped_unsafe_model,
+            StreamSkipReason::NonNumericUid => &mut self.skipped_non_numeric_uid,
+            StreamSkipReason::UnsafeLanHost => &mut self.skipped_unsafe_lan_host,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    /// One-line, names/codes-only diagnostic for the shell log.
+    pub fn diagnostic_line(&self) -> String {
+        format!(
+            "stage=stream_plan total={} filtered={} cameras={} built={} skipped={} cloud_only_cameras={} reasons=unsafe_id:{},unsafe_model:{},non_numeric_uid:{},unsafe_lan_host:{}",
+            self.total_devices,
+            self.filtered,
+            self.cameras,
+            self.built,
+            self.skipped,
+            self.cloud_only_cameras,
+            self.skipped_unsafe_id,
+            self.skipped_unsafe_model,
+            self.skipped_non_numeric_uid,
+            self.skipped_unsafe_lan_host,
+        )
+    }
 }
 
 impl std::fmt::Debug for EngineStreamPlan {
@@ -291,7 +399,7 @@ impl std::fmt::Debug for EngineStreamPlan {
             .field("region", &self.region)
             .field("pass_token", &"<redacted>")
             .field("streams", &self.streams.len())
-            .field("skipped", &self.skipped)
+            .field("diagnostics", &self.diagnostics)
             .finish()
     }
 }
@@ -966,11 +1074,29 @@ impl AccountSession {
             return Ok(None);
         };
         let mut streams = Vec::new();
-        let mut skipped = 0usize;
+        let mut diagnostics = StreamPlanDiagnostics {
+            total_devices: devices.len(),
+            ..StreamPlanDiagnostics::default()
+        };
         for device in &devices {
+            // Upstream's device filter (`server.py:1371`): only camera records are listed or
+            // streamed. A filtered record is counted here and appears nowhere else — no tile,
+            // no rail row, no slot, no engine stream.
+            if !device.looks_like_camera() {
+                diagnostics.filtered = diagnostics.filtered.saturating_add(1);
+                continue;
+            }
+            diagnostics.cameras = diagnostics.cameras.saturating_add(1);
             match streams_for_device(device, &account_id, region) {
-                Ok(mut device_streams) => streams.append(&mut device_streams),
-                Err(_) => skipped += 1,
+                Ok(built) => {
+                    diagnostics.built = diagnostics.built.saturating_add(built.streams.len());
+                    if built.cloud_only {
+                        diagnostics.cloud_only_cameras =
+                            diagnostics.cloud_only_cameras.saturating_add(1);
+                    }
+                    streams.extend(built.streams);
+                }
+                Err(reason) => diagnostics.record_skip(reason),
             }
         }
         Ok(Some(EngineStreamPlan {
@@ -978,7 +1104,7 @@ impl AccountSession {
             region,
             pass_token,
             streams,
-            skipped,
+            diagnostics,
         }))
     }
 
@@ -1058,28 +1184,54 @@ pub fn validate_png(bytes: &[u8]) -> Result<(), CloudError> {
     Ok(())
 }
 
-/// Builds the engine stream registrations for one cloud device.
+/// One camera's engine streams plus whether they were built without a LAN host.
+#[derive(Debug)]
+struct BuiltDeviceStreams {
+    streams: Vec<EngineStream>,
+    cloud_only: bool,
+}
+
+/// Builds the engine stream registrations for one cloud camera.
+///
+/// Returns a typed [`StreamSkipReason`] instead of a bare error so
+/// [`AccountSession::stream_plan`] can report a per-reason breakdown. An empty `localip` is a
+/// **cloud-only** camera, not a skip: the source is rendered hostless and the engine's CS2
+/// producer uses its WAN direct / Xiaomi relay path (see
+/// [`StreamPlanDiagnostics::cloud_only_cameras`]).
 fn streams_for_device(
     device: &CloudDevice,
     uid: &str,
     region: Region,
-) -> Result<Vec<EngineStream>, CloudError> {
+) -> Result<BuiltDeviceStreams, StreamSkipReason> {
     let did = device.did.trim();
     let model = device.model.trim();
-    let host = device.localip.trim();
-    if !safe_engine_id(did) || !safe_model(model) {
-        return Err(CloudError::NotConfigured(
-            "device id or model is not engine-safe",
-        ));
+    if !safe_engine_id(did) {
+        return Err(StreamSkipReason::UnsafeId);
     }
-    let address: std::net::IpAddr = host
-        .parse()
-        .map_err(|_| CloudError::NotConfigured("camera has no usable LAN address"))?;
-    let host = match address {
-        std::net::IpAddr::V4(ip) => ip.to_string(),
-        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+    if !safe_model(model) {
+        return Err(StreamSkipReason::UnsafeModel);
+    }
+    // The engine renders the account id into its `xiaomi:` section and `xiaomi://` sources;
+    // a non-numeric id is not a Xiaomi user id and would be refused at registration time.
+    if uid.is_empty() || !uid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(StreamSkipReason::NonNumericUid);
+    }
+    let host = device.localip.trim();
+    let (host, cloud_only) = if host.is_empty() {
+        (None, true)
+    } else {
+        let address: std::net::IpAddr =
+            host.parse().map_err(|_| StreamSkipReason::UnsafeLanHost)?;
+        let host = match address {
+            std::net::IpAddr::V4(ip) => ip.to_string(),
+            std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        (Some(host), false)
     };
-    let mut base = format!("xiaomi://{uid}:{region}@{host}");
+    let mut base = format!("xiaomi://{uid}:{region}@");
+    if let Some(host) = host {
+        base.push_str(&host);
+    }
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("did", did)
         .append_pair("model", model)
@@ -1096,7 +1248,10 @@ fn streams_for_device(
             source: format!("{base}&channel=2"),
         });
     }
-    Ok(streams)
+    Ok(BuiltDeviceStreams {
+        streams,
+        cloud_only,
+    })
 }
 
 /// Engine-safe opaque id alphabet (no query separators, no whitespace).
@@ -1147,6 +1302,33 @@ mod tests {
         }
     }
 
+    /// A session with an installed account and a cached device list (no network I/O).
+    fn signed_in_session(devices: Vec<CloudDevice>) -> AccountSession {
+        let session = session();
+        let client = session.builder().build().expect("client");
+        *session.lock_active() = Some(ActiveAccount {
+            account: SessionAccount {
+                account_id: "12345".to_string(),
+                display_name: String::new(),
+                region: Region::Cn,
+            },
+            client: Arc::new(client),
+            pass_token: Some(Arc::new(
+                SecretBytes::from_utf8("synthetic-pass-token").expect("secret"),
+            )),
+            expired: AtomicBool::new(false),
+        });
+        *session
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(DeviceCache {
+            devices,
+            slots: Vec::new(),
+            fetched_at_ms: 0,
+        });
+        session
+    }
+
     #[test]
     fn png_signature_is_enforced() {
         assert!(validate_png(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0]).is_ok());
@@ -1156,58 +1338,235 @@ mod tests {
 
     #[test]
     fn stream_source_matches_the_upstream_shape() {
-        let plan = streams_for_device(
+        let built = streams_for_device(
             &device("did-1", "chuangmi.camera.ipc019", "192.168.1.50"),
             "12345",
             Region::Cn,
         )
         .expect("streams");
-        assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].stream_id, "cam_did-1");
+        assert!(!built.cloud_only);
+        assert_eq!(built.streams.len(), 1);
+        assert_eq!(built.streams[0].stream_id, "cam_did-1");
         assert_eq!(
-            plan[0].source,
+            built.streams[0].source,
             "xiaomi://12345:cn@192.168.1.50?did=did-1&model=chuangmi.camera.ipc019"
         );
     }
 
     #[test]
     fn dual_lens_device_gets_a_channel_two_stream() {
-        let plan = streams_for_device(
+        let built = streams_for_device(
             &device("did-2", "chuangmi.camera.dual", "10.0.0.2"),
             "9",
             Region::Us,
         )
         .expect("streams");
-        assert_eq!(plan.len(), 2);
-        assert_eq!(plan[1].stream_id, "cam_did-2_ch2");
-        assert!(plan[1].source.ends_with("&channel=2"), "{}", plan[1].source);
-        assert!(plan[1].source.starts_with("xiaomi://9:us@10.0.0.2?"));
+        assert_eq!(built.streams.len(), 2);
+        assert_eq!(built.streams[1].stream_id, "cam_did-2_ch2");
+        assert!(
+            built.streams[1].source.ends_with("&channel=2"),
+            "{}",
+            built.streams[1].source
+        );
+        assert!(
+            built.streams[1]
+                .source
+                .starts_with("xiaomi://9:us@10.0.0.2?")
+        );
     }
 
     #[test]
     fn ipv6_lan_address_is_bracketed_and_encoded() {
-        let plan = streams_for_device(
+        let built = streams_for_device(
             &device("did-3", "chuangmi.camera.ipc019", "fe80::1"),
             "1",
             Region::Cn,
         )
         .expect("streams");
-        assert!(plan[0].source.contains("@[fe80::1]?"), "{}", plan[0].source);
+        assert!(
+            built.streams[0].source.contains("@[fe80::1]?"),
+            "{}",
+            built.streams[0].source
+        );
     }
 
     #[test]
-    fn unsafe_identifiers_and_missing_lan_address_are_skipped() {
-        for device in [
-            device("did 1", "chuangmi.camera.ipc019", "192.168.1.50"),
-            device("did-1", "chuangmi camera", "192.168.1.50"),
-            device("did-1", "chuangmi.camera.ipc019", ""),
-            device("did-1", "chuangmi.camera.ipc019", "camera.local"),
+    fn every_stream_skip_reason_is_typed() {
+        for (device, expected) in [
+            (
+                device("did 1", "chuangmi.camera.ipc019", "192.168.1.50"),
+                StreamSkipReason::UnsafeId,
+            ),
+            (
+                device("did-1", "chuangmi camera", "192.168.1.50"),
+                StreamSkipReason::UnsafeModel,
+            ),
+            (
+                device("did-1", "chuangmi.camera.ipc019", "camera.local"),
+                StreamSkipReason::UnsafeLanHost,
+            ),
         ] {
+            assert_eq!(
+                streams_for_device(&device, "1", Region::Cn).unwrap_err(),
+                expected,
+                "{device:?}"
+            );
             assert!(
-                streams_for_device(&device, "1", Region::Cn).is_err(),
-                "{device:?} must not become an engine source"
+                !format!("{expected:?}").contains("did"),
+                "no ids in the reason"
             );
         }
+        // The account id is validated before the source is rendered: the engine's `xiaomi:`
+        // section only accepts a numeric user id.
+        assert_eq!(
+            streams_for_device(
+                &device("did-1", "chuangmi.camera.ipc019", "192.168.1.50"),
+                "account-abc",
+                Region::Cn
+            )
+            .unwrap_err(),
+            StreamSkipReason::NonNumericUid
+        );
+        assert_eq!(StreamSkipReason::NonNumericUid.as_code(), "non_numeric_uid");
+        assert_eq!(StreamSkipReason::UnsafeLanHost.as_code(), "unsafe_lan_host");
+    }
+
+    #[test]
+    fn a_cloud_only_camera_is_built_without_a_lan_host() {
+        // Empty `localip` is not a skip: the engine's CS2 producer falls back to WAN direct /
+        // Xiaomi cloud relay when the `xiaomi://` source has no host. The upstream handler
+        // only calls the cloud MISS/P2P lookup when the userinfo is present, which it is.
+        let built = streams_for_device(
+            &device("did-4", "chuangmi.camera.ipc019", ""),
+            "12345",
+            Region::Cn,
+        )
+        .expect("cloud-only camera");
+        assert!(built.cloud_only);
+        assert_eq!(
+            built.streams[0].source,
+            "xiaomi://12345:cn@?did=did-4&model=chuangmi.camera.ipc019"
+        );
+        // A dual-lens cloud-only camera keeps the channel query parameter.
+        let dual = streams_for_device(
+            &device("did-5", "chuangmi.camera.dual", ""),
+            "12345",
+            Region::Cn,
+        )
+        .expect("cloud-only dual lens");
+        assert_eq!(dual.streams.len(), 2);
+        assert!(dual.streams[1].source.ends_with("&channel=2"));
+        assert!(dual.streams[1].source.starts_with("xiaomi://12345:cn@?"));
+    }
+
+    /// C16F-R03: `built` counts streams, `cloud_only_cameras` counts cameras. A cloud-only
+    /// dual-lens camera must therefore show `built=2` next to `cloud_only_cameras=1`, and the
+    /// diagnostic label names the unit so the line cannot be misread.
+    #[test]
+    fn cloud_only_cameras_are_counted_as_cameras_while_built_counts_streams() {
+        let session = signed_in_session(vec![
+            device("did-dual-cloud", "chuangmi.camera.dual", ""),
+            device("did-single-cloud", "chuangmi.camera.ipc019", ""),
+        ]);
+        let plan = session.stream_plan().expect("plan").expect("signed in");
+        assert_eq!(plan.diagnostics.cameras, 2);
+        assert_eq!(
+            plan.diagnostics.built, 3,
+            "the dual-lens camera yields 2 streams"
+        );
+        assert_eq!(
+            plan.diagnostics.cloud_only_cameras, 2,
+            "two cloud-only cameras, not three streams"
+        );
+        let line = plan.diagnostics.diagnostic_line();
+        assert!(line.contains("built=3"), "{line}");
+        assert!(line.contains("cloud_only_cameras=2"), "{line}");
+        assert!(
+            !line.contains("cloud_only="),
+            "the old ambiguous label is gone: {line}"
+        );
+    }
+
+    /// The owner's 21-device account, reduced to the cases that matter: camera records,
+    /// non-camera records, and each skip reason. The diagnostic line must explain all of it
+    /// without naming a device, id or account.
+    #[test]
+    fn plan_reports_the_device_filter_and_every_skip_reason() {
+        let devices = vec![
+            device("did-cam-lan", "chuangmi.camera.81acl", "192.168.1.50"),
+            device("did-cam-cloud", "chuangmi.camera.ipc019", ""),
+            device("did-cam-bad-host", "chuangmi.camera.ipc019", "camera.local"),
+            device("did 1", "chuangmi.camera.ipc019", "192.168.1.50"),
+            device("owner-speaker", "xiaomi.wifispeaker.l06a", ""),
+            device("owner-vacuum", "xiaomi.vacuum.c101", ""),
+            device("owner-lamp", "yeelink.light.lamp15", ""),
+            device("owner-tv", "mitv.tv.ir01", ""),
+            device("owner-plug", "cuco.plug.cp1d", ""),
+            device("owner-scale", "yunmai.scales.m1690", ""),
+        ];
+        let session = signed_in_session(devices);
+        let plan = session.stream_plan().expect("plan").expect("signed in");
+        let diagnostics = &plan.diagnostics;
+        assert_eq!(diagnostics.total_devices, 10);
+        assert_eq!(diagnostics.filtered, 6, "six non-camera records");
+        assert_eq!(diagnostics.cameras, 4);
+        assert_eq!(diagnostics.built, 2, "LAN + cloud-only streams");
+        assert_eq!(
+            diagnostics.cloud_only_cameras, 1,
+            "cloud-only cameras (unit: cameras, not streams)"
+        );
+        assert_eq!(diagnostics.skipped, 2);
+        assert_eq!(diagnostics.skipped_unsafe_id, 1);
+        assert_eq!(diagnostics.skipped_unsafe_lan_host, 1);
+        assert_eq!(diagnostics.skipped_unsafe_model, 0);
+        assert_eq!(diagnostics.skipped_non_numeric_uid, 0);
+        assert_eq!(plan.streams.len(), 2);
+        assert!(
+            plan.streams
+                .iter()
+                .all(|stream| stream.stream_id.starts_with("cam_")),
+            "filtered records never become streams: {plan:?}"
+        );
+
+        let line = diagnostics.diagnostic_line();
+        assert!(line.contains("stage=stream_plan"), "{line}");
+        assert!(
+            line.contains("total=10 filtered=6 cameras=4 built=2 skipped=2 cloud_only_cameras=1"),
+            "{line}"
+        );
+        assert!(
+            line.contains("reasons=unsafe_id:1,unsafe_model:0"),
+            "{line}"
+        );
+        assert!(
+            line.contains("non_numeric_uid:0,unsafe_lan_host:1"),
+            "{line}"
+        );
+        assert!(!line.contains("did-cam"), "never a device id: {line}");
+        assert!(!line.contains("192.168.1.50"), "never an address: {line}");
+        assert!(!line.contains("12345"), "never an account id: {line}");
+    }
+
+    #[test]
+    fn a_non_numeric_account_id_skips_every_camera_with_its_own_reason() {
+        let session = signed_in_session(vec![
+            device("did-1", "chuangmi.camera.ipc019", "192.168.1.50"),
+            device("did-2", "chuangmi.camera.ipc019", ""),
+        ]);
+        if let Some(active) = session.lock_active().as_mut() {
+            active.account.account_id = "account-abc".to_string();
+        }
+        let plan = session.stream_plan().expect("plan").expect("signed in");
+        assert!(plan.streams.is_empty());
+        assert_eq!(plan.diagnostics.cameras, 2);
+        assert_eq!(plan.diagnostics.built, 0);
+        assert_eq!(plan.diagnostics.skipped_non_numeric_uid, 2);
+        assert_eq!(plan.diagnostics.skipped, 2);
+        assert!(
+            plan.diagnostics
+                .diagnostic_line()
+                .contains("non_numeric_uid:2")
+        );
     }
 
     #[test]

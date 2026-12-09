@@ -233,13 +233,17 @@ impl StreamRegistration {
     ///
     /// The source is `xiaomi://<uid>:<region>@<camera ip>?did=…&model=…` exactly as the
     /// patched engine expects (upstream CamDeck builds it at `server.py:1374`; the engine's
-    /// `internal/camdeck/config.go` allows the `xiaomi` scheme). It carries **no token**:
-    /// the account pass token travels in the engine `xiaomi:` config section, which the
-    /// supervisor renders only into the in-memory YAML on the inherited pipe.
+    /// `internal/camdeck/config.go` allows the `xiaomi` scheme). A camera that reported no
+    /// `localip` keeps the same shape with an **empty host** (`xiaomi://<uid>:<region>@?did=…`);
+    /// the engine's patched CS2 producer then uses WAN direct / Xiaomi cloud relay instead of
+    /// a LAN dial. It carries **no token**: the account pass token travels in the engine
+    /// `xiaomi:` config section, which the supervisor renders only into the in-memory YAML on
+    /// the inherited pipe.
     ///
     /// Validation here is structural and fail-closed: scheme, authority, no whitespace, no
-    /// quotes/YAML metacharacters, no control characters, bounded length. The host/did/model
-    /// were already validated by the core when it built the URL.
+    /// quotes/YAML metacharacters, no control characters, bounded length, numeric user id, a
+    /// known region and (when present) an IP-literal host. The did/model were already
+    /// validated by the core when it built the URL.
     pub fn xiaomi(
         stream_id: impl Into<String>,
         source: impl Into<String>,
@@ -273,7 +277,17 @@ impl StreamRegistration {
                 region,
                 "cn" | "de" | "i2" | "i3" | "ru" | "tw" | "sg" | "us"
             )
-            || host.is_empty()
+        {
+            return Err(ConfigError::InvalidXiaomiStream);
+        }
+        // An **empty** host is a cloud-only camera: the engine's `xiaomi://` handler performs
+        // its cloud MISS/P2P lookup from the userinfo and the patched CS2 producer then uses
+        // WAN direct / Xiaomi cloud relay (there is no LAN host to dial). A non-empty host
+        // must be an IP literal — the source is built by the core from the cloud `localip`,
+        // and a hostname/arbitrary authority is refused.
+        if !host.is_empty()
+            && host.parse::<std::net::IpAddr>().is_err()
+            && strip_ipv6_brackets(host).is_none()
         {
             return Err(ConfigError::InvalidXiaomiStream);
         }
@@ -315,6 +329,11 @@ fn validate_stream_id(stream_id: &str) -> Result<(), ConfigError> {
         return Err(ConfigError::InvalidStream);
     }
     Ok(())
+}
+
+/// Parses a bracketed IPv6 literal (`[fe80::1]`) as the engine's source form uses it.
+fn strip_ipv6_brackets(host: &str) -> Option<std::net::IpAddr> {
+    host.strip_prefix('[')?.strip_suffix(']')?.parse().ok()
 }
 
 /// In-memory engine configuration (one loopback API listener).
@@ -822,6 +841,48 @@ mod tests {
                     .with_xiaomi_secret(uid, Arc::clone(&valid_secret))
                     .is_err(),
                 "must reject account id {uid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xiaomi_cloud_only_sources_and_ip_literal_hosts_are_validated() {
+        // A camera with no LAN address keeps the upstream URL shape with an empty host; the
+        // engine's CS2 producer then uses WAN direct / Xiaomi cloud relay. The source must
+        // still render as one quoted YAML scalar.
+        let cloud_only = StreamRegistration::xiaomi(
+            "cam_did-9",
+            "xiaomi://12345:cn@?did=did-9&model=chuangmi.camera.ipc019",
+        )
+        .expect("valid cloud-only source");
+        let config = EngineConfig::new(4711)
+            .expect("port")
+            .with_streams(vec![cloud_only])
+            .with_xiaomi_secret(
+                "12345",
+                Arc::new(SecretBytes::from_utf8("V1:synthetic-token").expect("secret")),
+            )
+            .expect("account");
+        let yaml = config.render_validated_yaml().expect("valid config");
+        assert!(
+            yaml.contains(
+                "cam_did-9: \"xiaomi://12345:cn@?did=did-9&model=chuangmi.camera.ipc019\""
+            ),
+            "{yaml}"
+        );
+
+        // Both IP literal forms are accepted; anything else is not a camera host.
+        StreamRegistration::xiaomi("cam_6", "xiaomi://1:us@[fe80::1]?did=d6&model=m.camera.x")
+            .expect("bracketed IPv6 host");
+        for bad in [
+            "xiaomi://12345:cn@camera.local?did=1&model=m",
+            "xiaomi://12345:cn@10.0.0.2:8080?did=1&model=m",
+            "xiaomi://12345:cn@@192.168.1.50?did=1&model=m",
+        ] {
+            assert_eq!(
+                StreamRegistration::xiaomi("cam_1", bad).err(),
+                Some(ConfigError::InvalidXiaomiStream),
+                "must reject {bad:?}"
             );
         }
     }

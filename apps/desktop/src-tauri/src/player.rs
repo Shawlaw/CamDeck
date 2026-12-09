@@ -329,6 +329,118 @@ impl PlayerBridge for MockPlayer {
     }
 }
 
+/// Which player implementation [`build_player_seam`] installed.
+///
+/// The diagnostic line in the shell names this so a startup log states, without guessing,
+/// whether the real player or the honest placeholder is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerChoice {
+    /// The real [`DesktopPlayer`] (engine supervisor present in the build).
+    Desktop,
+    /// The release placeholder ([`UnintegratedPlayer`]): no engine supervisor is wired.
+    Placeholder,
+    /// The synthetic mock player (`mock-backend` UI builds only).
+    Mock,
+}
+
+impl PlayerChoice {
+    /// Stable name for the startup diagnostic.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Desktop => "DesktopPlayer",
+            Self::Placeholder => "UnintegratedPlayer",
+            Self::Mock => "MockPlayer",
+        }
+    }
+}
+
+/// Chooses and builds the player seam for this process.
+///
+/// # Why this is not a runtime-state guess (C16f)
+///
+/// The shipped release build used to decide here by asking the engine whether it already had
+/// an `origin()` or a `session_key()`. `main` builds the player **before** the engine is
+/// started (the account plan has to be applied to the engine before its first spawn), so both
+/// answers were always `None` in release and the unintegrated placeholder was installed
+/// permanently — every stream registration and capability mint then failed with
+/// `NotIntegrated` and the owner's tiles could never play.
+///
+/// The decision is now **structural**: [`EngineControl::supports_playback`] is implemented by
+/// the concrete engine type. A real supervisor returns `true` whether or not it is running; a
+/// placeholder or mock returns `false`. No environment variable participates, so a release
+/// build cannot be switched into a synthetic posture and cannot inherit a synthetic one.
+///
+/// The returned [`PlayerLifecycle`] is `Some` for every implementation today; the `Option` is
+/// kept from the original seam signature so a future player without lifecycle commands can
+/// still be installed without giving it a fake implementation.
+pub fn build_player_seam(
+    engine: Arc<dyn crate::engine::EngineControl>,
+) -> (
+    Arc<dyn PlayerBridge>,
+    Option<Arc<dyn PlayerLifecycle>>,
+    PlayerChoice,
+) {
+    #[cfg(feature = "mock-backend")]
+    {
+        let _ = engine;
+        let mock = Arc::new(MockPlayer);
+        return (
+            mock.clone() as Arc<dyn PlayerBridge>,
+            Some(mock as Arc<dyn PlayerLifecycle>),
+            PlayerChoice::Mock,
+        );
+    }
+    #[cfg(not(feature = "mock-backend"))]
+    {
+        if engine.supports_playback() {
+            return match DesktopPlayer::new(engine) {
+                Ok(player) => {
+                    let player = Arc::new(player);
+                    (
+                        player.clone() as Arc<dyn PlayerBridge>,
+                        Some(player as Arc<dyn PlayerLifecycle>),
+                        PlayerChoice::Desktop,
+                    )
+                }
+                Err(error) => {
+                    // A runtime build failure is real, not structural; stay honest with the
+                    // typed placeholder rather than pretending capabilities can be minted.
+                    eprintln!("camdeck-desktop: player init failed: {error:?}");
+                    placeholder_player()
+                }
+            };
+        }
+        placeholder_player()
+    }
+}
+
+/// The honest "no player integration" seam used when the engine is a placeholder.
+fn placeholder_player() -> (
+    Arc<dyn PlayerBridge>,
+    Option<Arc<dyn PlayerLifecycle>>,
+    PlayerChoice,
+) {
+    let placeholder = Arc::new(UnintegratedPlayer);
+    (
+        placeholder.clone() as Arc<dyn PlayerBridge>,
+        Some(placeholder as Arc<dyn PlayerLifecycle>),
+        PlayerChoice::Placeholder,
+    )
+}
+
+/// Startup diagnostic: the resolved player implementation and the registered stream count.
+///
+/// Emitted once by `main` after the engine start. A release run that installs the wrong player
+/// (C16f: the placeholder) or loses the account plan now says so on stderr instead of only
+/// surfacing as "every tile shows an error".
+pub fn player_diagnostic_line(choice: PlayerChoice, registered_streams: usize) -> String {
+    format!(
+        "player={} registered_streams={}",
+        choice.name(),
+        registered_streams
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,6 +543,12 @@ impl PtzBridge for UnavailablePtz {
 pub trait PlayerLifecycle: Send + Sync {
     /// Registers the stream ids the core owns (the only ids the renderer may ask for).
     fn set_streams(&self, streams: Vec<String>) -> IpcResult<()>;
+    /// How many stream ids the seam currently holds.
+    ///
+    /// The startup diagnostic reports this so a log line states whether the account plan
+    /// actually reached the player (`streams=0` on the owner's release run was the visible
+    /// symptom of the C16f defect). Implementations that do not track ids return `0`.
+    fn registered_stream_count(&self) -> usize;
     /// Registers and opens a tile session. The token came from `issue_capability`.
     fn stream_open(
         &self,
@@ -653,6 +771,10 @@ impl PlayerLifecycle for DesktopPlayer {
         }
         *self.streams.lock().expect("streams lock") = set;
         Ok(())
+    }
+
+    fn registered_stream_count(&self) -> usize {
+        self.streams.lock().expect("streams lock").len()
     }
 
     fn stream_open(
@@ -1017,6 +1139,10 @@ impl PlayerLifecycle for UnintegratedPlayer {
         Err(not_integrated())
     }
 
+    fn registered_stream_count(&self) -> usize {
+        0
+    }
+
     fn stream_open(
         &self,
         _stream_id: &str,
@@ -1078,6 +1204,12 @@ impl PlayerLifecycle for UnintegratedPlayer {
 impl PlayerLifecycle for MockPlayer {
     fn set_streams(&self, _streams: Vec<String>) -> IpcResult<()> {
         Ok(())
+    }
+
+    fn registered_stream_count(&self) -> usize {
+        // The mock seam accepts any id and does not track a set; the mock build's startup
+        // diagnostic therefore reports 0 rather than inventing a count.
+        0
     }
 
     fn stream_open(
@@ -1161,4 +1293,281 @@ impl PlayerLifecycle for MockPlayer {
     fn note_tile_mute(&self, _tile: u32, _muted: bool) {}
 
     fn on_shutdown(&self) {}
+}
+
+#[cfg(test)]
+mod seam_tests {
+    //! C16f: the player seam must be chosen structurally, before the engine starts.
+    //!
+    //! The shipped release build used to ask the engine for `origin()/session_key()` while
+    //! building the player, which happens before `start()` — so a release build always
+    //! installed `UnintegratedPlayer` and every command answered `NotIntegrated`. These tests
+    //! reproduce that startup order (player first, engine start later) and would fail if the
+    //! choice went back to being a runtime-state or environment-variable decision.
+
+    use super::*;
+    use crate::engine::{
+        EngineAccountConfig, EngineControl, EngineLaunchConfig, EngineLifecycle, SupervisorEngine,
+        UnintegratedEngine,
+    };
+    use crate::ipc::types::{
+        CapabilityScope, Component, EngineState, EngineStatus, IpcError, UnavailableReason,
+    };
+    use camdeck_engine::StreamRegistration;
+    use camdeck_security::SessionKey;
+    use std::sync::Mutex;
+
+    /// Engine double with `SupervisorEngine`'s externally observable lifecycle: no origin and
+    /// no session key before `start()`; both exist afterwards. It is deliberately *not* a
+    /// mock player: the real `DesktopPlayer` is installed against it.
+    #[derive(Default)]
+    struct ScriptedEngine {
+        origin: Mutex<Option<String>>,
+        key: Mutex<Option<Arc<SessionKey>>>,
+        streams: Mutex<Vec<String>>,
+    }
+
+    impl EngineLifecycle for ScriptedEngine {
+        fn status(&self) -> EngineStatus {
+            let origin = self
+                .origin
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            match origin {
+                Some(origin) => EngineStatus {
+                    state: EngineState::Ready,
+                    reason: None,
+                    port: origin.rsplit(':').next().and_then(|port| port.parse().ok()),
+                },
+                None => EngineStatus {
+                    state: EngineState::Stopped,
+                    reason: Some(crate::ipc::types::EngineReason::NotStarted),
+                    port: None,
+                },
+            }
+        }
+
+        fn shutdown(&self) -> IpcResult<()> {
+            *self
+                .origin
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            Ok(())
+        }
+    }
+
+    impl EngineControl for ScriptedEngine {
+        fn start(&self) -> IpcResult<EngineStatus> {
+            if self
+                .key
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+            {
+                *self
+                    .key
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some(Arc::new(SessionKey::generate().expect("session key")));
+            }
+            *self
+                .origin
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some("http://127.0.0.1:53999".to_string());
+            Ok(self.status())
+        }
+
+        fn stop(&self) -> IpcResult<EngineStatus> {
+            *self
+                .origin
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            Ok(self.status())
+        }
+
+        fn origin(&self) -> Option<String> {
+            self.origin
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+
+        fn session_key(&self) -> Option<Arc<SessionKey>> {
+            self.key
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+
+        fn set_streams(&self, streams: Vec<StreamRegistration>) -> IpcResult<()> {
+            *self
+                .streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = streams
+                .iter()
+                .map(|stream| stream.stream_id().to_string())
+                .collect();
+            Ok(())
+        }
+
+        fn configure_account(
+            &self,
+            _account: Option<EngineAccountConfig>,
+            streams: Vec<StreamRegistration>,
+        ) -> IpcResult<()> {
+            self.set_streams(streams)
+        }
+
+        fn supports_playback(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn placeholder_engine_keeps_the_honest_placeholder_player() {
+        let engine: Arc<dyn EngineControl> = Arc::new(UnintegratedEngine::new());
+        assert!(!engine.supports_playback());
+        let (players, lifecycle, choice) = build_player_seam(engine);
+        assert_eq!(choice, PlayerChoice::Placeholder);
+        assert_eq!(choice.name(), "UnintegratedPlayer");
+        let lifecycle = lifecycle.expect("placeholder lifecycle");
+        assert_eq!(
+            lifecycle.set_streams(vec!["cam_x".to_string()]),
+            Err(IpcError::unavailable(
+                Component::EngineSupervisor,
+                UnavailableReason::NotIntegrated
+            ))
+        );
+        assert_eq!(
+            players.issue_capability("cam_x", CapabilityScope::Playback),
+            Err(IpcError::unavailable(
+                Component::EngineSupervisor,
+                UnavailableReason::NotIntegrated
+            ))
+        );
+    }
+
+    #[test]
+    fn startup_diagnostic_names_the_player_and_the_registered_stream_count() {
+        assert_eq!(
+            player_diagnostic_line(PlayerChoice::Desktop, 3),
+            "player=DesktopPlayer registered_streams=3"
+        );
+        assert_eq!(
+            player_diagnostic_line(PlayerChoice::Placeholder, 0),
+            "player=UnintegratedPlayer registered_streams=0"
+        );
+    }
+
+    #[cfg(not(feature = "mock-backend"))]
+    #[test]
+    fn a_real_supervisor_is_selected_before_its_first_start() {
+        // The exact release startup order: `build_player_seam` runs before `engine.start()`.
+        let engine = Arc::new(
+            SupervisorEngine::new(EngineLaunchConfig {
+                binary_path: std::path::PathBuf::from(if cfg!(windows) {
+                    r"C:\missing\camdeck-engine.exe"
+                } else {
+                    "/missing/camdeck-engine"
+                }),
+                app_origin: "http://127.0.0.1:53800".to_string(),
+                streams: Vec::new(),
+                ffmpeg_bin: None,
+                work_dir: None,
+            })
+            .expect("supervisor"),
+        );
+        assert!(engine.origin().is_none(), "precondition: not started");
+        assert!(engine.session_key().is_none(), "precondition: no key yet");
+
+        let (players, lifecycle, choice) = build_player_seam(engine);
+        assert_eq!(
+            choice,
+            PlayerChoice::Desktop,
+            "release must install DesktopPlayer structure, not a runtime-state guess"
+        );
+        let lifecycle = lifecycle.expect("real lifecycle");
+        lifecycle
+            .set_streams(vec!["cam_synthetic-0001".to_string()])
+            .expect("set_streams must not answer NotIntegrated");
+        assert_eq!(lifecycle.registered_stream_count(), 1);
+        // The engine is genuinely not started, so minting must fail as *unreachable* — never
+        // as `not_integrated`, which is the placeholder's answer and the C16f live symptom.
+        let error = players
+            .issue_capability("cam_synthetic-0001", CapabilityScope::Playback)
+            .expect_err("cannot mint without a started engine");
+        assert_eq!(
+            error,
+            IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable),
+            "unstarted real engine must read as unreachable: {error:?}"
+        );
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[cfg(not(feature = "mock-backend"))]
+    #[test]
+    fn release_profile_mints_a_capability_after_the_engine_starts_in_mains_order() {
+        // Release-profile regression: this test only exists in a `cargo test --release` build,
+        // where `debug_assertions` is off (the profile the owner actually runs). The player is
+        // built BEFORE the engine starts, exactly as `main` does; after the start, the real
+        // player must accept the account's stream ids and mint a capability.
+        let engine = Arc::new(ScriptedEngine::default());
+        let (players, lifecycle, choice) = build_player_seam(engine.clone());
+        assert_eq!(choice, PlayerChoice::Desktop);
+        let lifecycle = lifecycle.expect("real lifecycle");
+        assert!(engine.session_key().is_none(), "before start");
+
+        // main: restore the account plan, then start the engine (reconcile_account_with_engine).
+        engine.start().expect("engine start");
+        lifecycle
+            .set_streams(vec!["cam_synthetic-0001".to_string()])
+            .expect("set_streams");
+        assert_eq!(lifecycle.registered_stream_count(), 1);
+
+        let grant = players
+            .issue_capability("cam_synthetic-0001", CapabilityScope::Playback)
+            .expect("release build must mint a capability");
+        assert_eq!(grant.stream_id, "cam_synthetic-0001");
+        assert!(!grant.token.is_empty(), "a real capability token is minted");
+        assert!(grant.expires_at_ms > 0);
+
+        let opened = lifecycle
+            .stream_open(
+                "cam_synthetic-0001",
+                0,
+                crate::ipc::types::PlaybackTransport::Mse,
+                true,
+            )
+            .expect("stream_open");
+        assert!(opened.accepted);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_build_can_also_run_the_release_order() {
+        // The same order is exercised in debug (where the old guard only skipped because an
+        // env var happened to be set). Keeping this compiled keeps the regression visible in
+        // the default `cargo test` gate too.
+        let engine = Arc::new(ScriptedEngine::default());
+        let (players, lifecycle, choice) = build_player_seam(engine.clone());
+        assert_eq!(choice, PlayerChoice::Desktop);
+        let lifecycle = lifecycle.expect("real lifecycle");
+        engine.start().expect("engine start");
+        lifecycle
+            .set_streams(vec!["cam_synthetic-0001".to_string()])
+            .expect("set_streams");
+        players
+            .issue_capability("cam_synthetic-0001", CapabilityScope::Playback)
+            .expect("capability");
+        lifecycle
+            .stream_open(
+                "cam_synthetic-0001",
+                0,
+                crate::ipc::types::PlaybackTransport::Mse,
+                true,
+            )
+            .expect("stream_open");
+    }
 }

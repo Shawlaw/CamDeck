@@ -1,9 +1,16 @@
 <script setup lang="ts">
 /** Settings: local-only preferences, picker-only directories, privacy notice. */
+import { computed } from "vue";
+
 import Icon from "../components/Icon.vue";
 import { useAppStore } from "../stores/context";
+import type { MessageKey } from "../i18n/locales";
 
 const store = useAppStore();
+/** C16f: the privacy notice must describe the live account path, not the demo one. */
+const privacyKey = computed<MessageKey>(() =>
+  store.state.about?.dataSource === "mock" ? "settings.privacyText.mock" : "settings.privacyText",
+);
 </script>
 
 <template>
@@ -171,7 +178,7 @@ const store = useAppStore();
 
       <section class="card card--privacy">
         <h3><Icon name="shield" :size="15" /> {{ store.t('settings.privacy') }}</h3>
-        <p>{{ store.t('settings.privacyText') }}</p>
+        <p>{{ store.t(privacyKey) }}</p>
         <p class="card__hint">{{ store.t('settings.storageNote') }}</p>
       </section>
     </div>

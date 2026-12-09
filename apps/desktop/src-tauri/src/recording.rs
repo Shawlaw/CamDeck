@@ -808,6 +808,10 @@ mod tests {
         ) -> IpcResult<()> {
             Ok(())
         }
+
+        fn supports_playback(&self) -> bool {
+            true
+        }
     }
 
     /// Minimal fMP4-looking payload: an init segment plus fragments. The storage crate's
