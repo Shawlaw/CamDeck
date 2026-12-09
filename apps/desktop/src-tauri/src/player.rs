@@ -771,10 +771,14 @@ impl DesktopPlayer {
             endpoint,
             token,
             HttpTimeouts {
-                // Bounded and short: the response head arrives before the first frame, so a
-                // 2 s ceiling is generous while still keeping tile startup snappy.
+                // The probe's ceiling, and the only reason `stream_open` cannot hang on a wedged
+                // engine: this runs synchronously inside that IPC call, before the renderer's
+                // first-frame watchdog is armed, so the whole open (connect + request write +
+                // the entire response-head read) draws from this one absolute budget. A loopback
+                // head arrives in milliseconds; at the ceiling the probe yields `codec: unknown`
+                // and the tile keeps its pre-C16g behaviour instead of freezing.
                 connect: std::time::Duration::from_millis(800),
-                total: std::time::Duration::from_secs(2),
+                total: camdeck_engine::PROBE_TIMEOUT,
             },
         );
         let probed: Option<StreamCodec> =
@@ -1952,7 +1956,85 @@ mod codec_tests {
     }
 
     #[test]
+    fn a_silent_engine_cannot_hang_stream_open() {
+        // C16G-R01, at the layer the owner experiences: `stream_open` runs the codec probe
+        // synchronously, before the renderer's first-frame watchdog is armed. A wedged engine
+        // (accepts the media GET, never answers) therefore used to hang the IPC call itself.
+        //
+        // The probe's ceiling is `camdeck_engine::PROBE_TIMEOUT` (2 s) and it now covers the whole
+        // open — connect, request write and the entire response-head read — not just the connect.
+        // This test holds the connection silent far past that ceiling and asserts the call returns
+        // well before the peer ever speaks.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let silent = std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut socket) = incoming else { break };
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .expect("timeout");
+                // Consume the request head, then never answer.
+                let mut request = Vec::new();
+                let mut scratch = [0u8; 1024];
+                loop {
+                    match socket.read(&mut scratch) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            request.extend_from_slice(&scratch[..read]);
+                            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Hold the socket open for much longer than the probe ceiling.
+                std::thread::sleep(std::time::Duration::from_secs(6));
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+        });
+
+        let engine = Arc::new(CodecEngine::new(port));
+        let (players, lifecycle, _) = build_player_seam(engine as Arc<dyn EngineControl>);
+        let lifecycle = lifecycle.expect("lifecycle");
+        lifecycle
+            .set_streams(vec!["cam_synthetic-0001".to_string()])
+            .expect("set_streams");
+        players
+            .issue_capability("cam_synthetic-0001", CapabilityScope::Playback)
+            .expect("capability");
+
+        let started = std::time::Instant::now();
+        let opened = lifecycle
+            .stream_open(
+                "cam_synthetic-0001",
+                0,
+                PlaybackTransport::Mse,
+                true,
+            )
+            .expect("stream_open must still succeed");
+        let elapsed = started.elapsed();
+
+        // The open is not failed by the slow probe: the tile keeps the pre-C16g behaviour.
+        assert!(opened.accepted, "a slow probe must not reject the open");
+        assert!(!opened.codec.probed, "nothing was measured, and the value says so");
+        assert_eq!(opened.codec.family, "unknown");
+        assert_eq!(opened.codec.mse_mime, camdeck_engine::DEFAULT_MSE_MIME);
+        // The ceiling is 2 s; the peer stays silent for 6 s.
+        assert!(
+            elapsed < camdeck_engine::PROBE_TIMEOUT + std::time::Duration::from_secs(3),
+            "stream_open must return at the probe ceiling ({}), took {elapsed:?}",
+            humantime(camdeck_engine::PROBE_TIMEOUT),
+        );
+        drop(silent);
+    }
+
+    fn humantime(duration: std::time::Duration) -> String {
+        format!("{} ms", duration.as_millis())
+    }
+
+    #[test]
     fn the_probe_uses_a_real_supervisor_origin_shape_and_no_new_route() {
+
         // The probe path is the frozen media route on the loopback origin: prove the shape
         // rather than trusting the constant. A dedicated route would change this path.
         let path = format!("/api/stream.mp4?src={}", "cam_synthetic-0001");

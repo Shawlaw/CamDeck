@@ -22,10 +22,16 @@
 //!
 //! # Invariants
 //!
-//! * **Bounded**: the request reuses [`HttpClient::open_stream`], whose connect / request /
-//!   response-head phases are bounded by [`HttpTimeouts::connect`]. The body is never read
-//!   and the stream is dropped immediately, which closes the socket and cancels the engine
-//!   consumer (see [`crate::stream`]).
+//! * **Time-bounded**: the probe reuses [`HttpClient::open_stream`], whose whole open — TCP
+//!   connect, request write and the entire response-head read — is bounded by one absolute
+//!   deadline of [`HttpTimeouts::total`] (the connect additionally by
+//!   [`HttpTimeouts::connect`], whichever is sooner). The deadline is applied to every
+//!   individual `read` in [`crate::stream::read_stream_head`], so an engine that accepts the
+//!   request and never answers (or dribbles bytes) fails the probe with a typed timeout at the
+//!   ceiling instead of hanging. See [`PROBE_TIMEOUT`] for the value the core uses.
+//! * **No engine consumer left open**: the body is never read and the stream is dropped
+//!   immediately after the head, which closes the socket and cancels the engine consumer
+//!   (see [`crate::stream`]).
 //! * **No new engine route**: the probe uses the frozen media endpoint the renderer already
 //!   uses, authenticated exactly the same way ([`HttpClient::open_stream`] presents the
 //!   capability as a bearer credential). No engine or patch change.
@@ -36,6 +42,16 @@
 
 use crate::client::{HttpClient, HttpClientError};
 use crate::stream::MediaStream;
+
+/// Ceiling for one codec probe, passed to [`HttpTimeouts::total`] by the core.
+///
+/// This is the single number that makes `stream_open` unable to hang on a wedged engine: the
+/// probe runs synchronously inside that IPC call (before the renderer's first-frame watchdog is
+/// armed), so every phase of the open — connect, request write and the whole response-head read —
+/// draws from this one budget. It is generous for a loopback head (the engine answers in
+/// milliseconds) and small enough that a stuck tile reports `codec: unknown` promptly instead of
+/// freezing the tile.
+pub const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Longest `Content-Type` value the parser accepts (the engine sends ~40 bytes).
 pub const MAX_CONTENT_TYPE_BYTES: usize = 256;
@@ -413,6 +429,17 @@ mod tests {
     }
 
     fn capability_client(port: u16) -> (HttpClient, String) {
+        capability_client_with_probe_timeout(port, Duration::from_secs(5))
+    }
+
+    /// A capability client whose `total` ceiling is `probe_timeout`.
+    ///
+    /// The probe's ceiling is [`HttpTimeouts::total`] (see [`PROBE_TIMEOUT`]), so a test can
+    /// shrink it to keep the suite fast while still proving the deadline is enforced.
+    fn capability_client_with_probe_timeout(
+        port: u16,
+        probe_timeout: Duration,
+    ) -> (HttpClient, String) {
         let key = SessionKey::generate().expect("key");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -432,10 +459,87 @@ mod tests {
             token,
             HttpTimeouts {
                 connect: Duration::from_secs(2),
-                total: Duration::from_secs(5),
+                total: probe_timeout,
             },
         );
         (client, encoded)
+    }
+
+    #[tokio::test]
+    async fn a_silent_engine_fails_the_probe_at_the_deadline_instead_of_hanging() {
+        // C16G-R01: the probe must be bounded end to end, not just at the connect.
+        //
+        // This server accepts the request and then answers *nothing at all* — no status line, no
+        // bytes, no FIN. That is the shape of a wedged engine, and it is exactly what the shipped
+        // probe failed to survive: `HttpTimeouts::total` was never applied on the streaming path,
+        // so `read_stream_head` awaited forever and the `stream_open` IPC call that runs the probe
+        // hung with it (before the renderer's first-frame watchdog was even armed).
+        //
+        // The client's ceiling is deliberately short (150 ms) so the suite stays fast; what is
+        // asserted is that the *ceiling is enforced at all* and that it surfaces as a typed error
+        // rather than a codec guess.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            // Consume the request head so the client is definitely past the write, then go
+            // silent and hold the connection open (no status line, no bytes, no FIN).
+            let mut request = Vec::new();
+            let mut scratch = [0u8; 1024];
+            loop {
+                match socket.read(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        request.extend_from_slice(&scratch[..read]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            assert!(
+                String::from_utf8_lossy(&request).starts_with("GET /api/stream.mp4?src=cam_x "),
+                "the probe must reach the request write before the silence"
+            );
+            // Outlive the client's ceiling by a wide margin so the only way the probe returns is
+            // its own deadline.
+            std::thread::sleep(Duration::from_millis(900));
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        });
+
+        let ceiling = Duration::from_millis(150);
+        let (client, _) = capability_client_with_probe_timeout(port, ceiling);
+
+        let started = std::time::Instant::now();
+        let outcome = probe_stream_codec(&client, "cam_x").await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            outcome.err(),
+            Some(CodecProbeError::Request),
+            "a silent engine is a typed probe failure, never a codec guess"
+        );
+        // The ceiling is 150 ms; the silent peer holds the socket for 900 ms. Without a deadline on
+        // the head read this assertion is not reachable at all (the await would never resolve).
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "the probe must return at its ceiling ({ceiling:?}), took {elapsed:?}"
+        );
+        let _ = handle.join();
+    }
+
+    #[tokio::test]
+    async fn the_probe_ceiling_is_the_documented_value() {
+        // The ceiling is one number, [`PROBE_TIMEOUT`], and the core passes it as
+        // `HttpTimeouts::total` (see `DesktopPlayer::discover_codec`). Pin it so a later change
+        // cannot quietly make the probe unbounded again, and keep it small enough that a wedged
+        // engine surfaces `codec: unknown` promptly.
+        assert_eq!(PROBE_TIMEOUT, Duration::from_secs(2));
+        assert!(PROBE_TIMEOUT >= Duration::from_millis(500));
     }
 
     #[tokio::test]

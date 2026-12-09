@@ -418,6 +418,97 @@ describe("bounded reconnect (C16g)", () => {
   });
 });
 
+describe("diagnostics ownership across a tile restart (C16g)", () => {
+  // C16G-R02: `close()` used to delete the tile's E2E diagnostics entry unconditionally. A
+  // stopped-and-restarted tile has *two* controllers alive for a moment: the old one is still
+  // awaiting `stream_close` while the new one has already published. The stale `close()` then
+  // erased the live controller's snapshot, so the tile looked like it had no session at all —
+  // which is exactly what made the C16g runtime harness read `diagnostics: null` after a restart
+  // and made a real defect invisible to the committed suite.
+  //
+  // The fix tracks the published snapshot by identity and removes the entry only when it is still
+  // ours. These tests pin both halves: a stale close must not delete, and an owner close must.
+  function registry(): Record<string, unknown> {
+    const scope = globalThis as unknown as { __CAMDECK_E2E__?: Record<string, unknown> };
+    return scope.__CAMDECK_E2E__ ?? {};
+  }
+
+  /**
+   * Serves a *fresh*, never-ending body per fetch.
+   *
+   * `makeHarness` hands every controller the same `Response` stream, which two concurrent
+   * sessions cannot both read (one would lock the other). These tests only need the session to
+   * open and publish, so each fetch gets its own quiet stream.
+   */
+  function freshBodiesPerFetch(): void {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start() {} }))),
+    );
+  }
+
+  it("a stale controller's close() does not delete the live controller's snapshot", async () => {
+    const ipc = createFakeIpc();
+    const stale = makeHarness({ streamId: "fixture-cam-e", tileIndex: 0, ipc });
+    const live = makeHarness({ streamId: "fixture-cam-e", tileIndex: 0, ipc });
+    freshBodiesPerFetch();
+
+    // Both controllers publish into the same tile slot; the live one wins (it started last).
+    void stale.controller.open().catch(() => undefined);
+    void live.controller.open().catch(() => undefined);
+    await flush();
+    const liveSnapshot = registry()["0"];
+    expect(liveSnapshot).toBeTruthy();
+
+    // The stale controller finishes its teardown *after* the live one published.
+    await stale.controller.close();
+    expect(registry()["0"]).toBe(liveSnapshot);
+    expect(registry()["0"]).toBeTruthy();
+
+    // The owner's own close still removes the entry, so a stopped tile is not reported as live.
+    await live.controller.close();
+    expect(registry()["0"]).toBeUndefined();
+  });
+
+  it("close() removes only its own entry, never one published by a newer session", async () => {
+    const ipc = createFakeIpc();
+    const first = makeHarness({ streamId: "fixture-cam-e", tileIndex: 2, ipc });
+    freshBodiesPerFetch();
+    void first.controller.open().catch(() => undefined);
+    await flush();
+    const firstSnapshot = registry()["2"];
+    expect(firstSnapshot).toBeTruthy();
+
+    // A restart on the same slot: the new controller publishes its own snapshot.
+    const second = makeHarness({ streamId: "fixture-cam-e", tileIndex: 2, ipc });
+    freshBodiesPerFetch();
+    void second.controller.open().catch(() => undefined);
+    await flush();
+    expect(registry()["2"]).not.toBe(firstSnapshot);
+
+    // Closing the old session must leave the new snapshot intact.
+    await first.controller.close();
+    expect(registry()["2"]).toBeTruthy();
+    expect(registry()["2"]).not.toBe(firstSnapshot);
+    await second.controller.close();
+  });
+
+  it("a controller that never published publishes nothing to delete", async () => {
+    const ipc = createFakeIpc();
+    const ipcHarness = makeHarness({ streamId: "fixture-cam-e", tileIndex: 3, ipc });
+    const neighbour = makeHarness({ streamId: "fixture-cam-e", tileIndex: 4, ipc });
+    freshBodiesPerFetch();
+    void neighbour.controller.open().catch(() => undefined);
+    await flush();
+    const neighbourSnapshot = registry()["4"];
+
+    // `ipcHarness` was never opened, so it owns no entry; closing it must not disturb tile 4.
+    await ipcHarness.controller.close();
+    expect(registry()["4"]).toBe(neighbourSnapshot);
+    await neighbour.controller.close();
+  });
+});
+
 describe("teardown leaves no live timer (C16g)", () => {
   it("dispose cancels every scheduled wake-up and refuses new ones", async () => {
     vi.useFakeTimers();

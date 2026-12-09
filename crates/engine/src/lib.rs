@@ -56,7 +56,7 @@ pub use client::{
 };
 pub use codec::{
     CodecFamily, CodecProbeError, DEFAULT_MSE_MIME, MAX_CODECS_BYTES, MAX_CONTENT_TYPE_BYTES,
-    StreamCodec, parse_mp4_content_type, probe_stream_codec,
+    PROBE_TIMEOUT, StreamCodec, parse_mp4_content_type, probe_stream_codec,
 };
 pub use config::{
     ConfigError, EngineConfig, LOOPBACK_HOST, StreamRegistration, validate_app_origin,

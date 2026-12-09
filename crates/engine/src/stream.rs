@@ -400,9 +400,20 @@ pub(crate) struct StreamHead {
     pub(crate) leftover: Vec<u8>,
 }
 
-/// Reads the response head of a streaming request.
+/// Reads the response head of a streaming request, bounded by `deadline`.
+///
+/// **The deadline is absolute and covers the whole head read, not one read call.** Every
+/// individual `read` is armed against the *same* `deadline`, so a server that dribbles one byte
+/// at a time cannot extend the total past the ceiling: once the instant passes, the next read
+/// resolves `HttpClientError::Timeout`. Per-read timeouts alone would not have that property.
+///
+/// This is deliberately enforced here, where the blocking read happens, rather than only around
+/// the connect: C16g shipped a probe that bounded the TCP connect but left the head read with no
+/// deadline at all, so an engine that accepted the request and never answered hung the caller
+/// indefinitely.
 pub(crate) async fn read_stream_head(
     socket: &mut TcpStream,
+    deadline: tokio::time::Instant,
 ) -> Result<StreamHead, HttpClientError> {
     let mut head = Vec::with_capacity(1024);
     let mut scratch = [0u8; 1024];
@@ -413,10 +424,12 @@ pub(crate) async fn read_stream_head(
         if let Some(position) = head.windows(4).position(|window| window == b"\r\n\r\n") {
             break position;
         }
-        let read = socket
-            .read(&mut scratch)
-            .await
-            .map_err(|error| HttpClientError::Io(error.kind()))?;
+        let read = match tokio::time::timeout_at(deadline, socket.read(&mut scratch)).await {
+            Ok(result) => result.map_err(|error| HttpClientError::Io(error.kind()))?,
+            // The absolute deadline elapsed: the peer accepted the request but never completed
+            // the head. A typed timeout, never a hang.
+            Err(_) => return Err(HttpClientError::Timeout),
+        };
         if read == 0 {
             return Err(HttpClientError::Protocol);
         }
