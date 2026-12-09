@@ -55,6 +55,11 @@ export interface FakeIpcOptions {
   qrPolls?: AccountQrPoll[];
   /** Inject a failure for the next N calls of a command. */
   failures?: Partial<Record<CommandName, IpcFailure[]>>;
+  /**
+   * C17: lines the fake `player_diagnostics` returns (the in-app copy path). Defaults to a
+   * realistic redacted pair; no test may put a token/URL here.
+   */
+  diagnosticsLines?: string[];
 }
 
 export interface FakeIpc {
@@ -79,6 +84,8 @@ export interface FakeIpc {
     } | null;
     /** C16g: per-stream codec answers (`stream_open.codec`); default H.264 baseline. */
     codecs: Map<string, StreamCodec>;
+    /** C17: lines returned by the fake `player_diagnostics`. */
+    diagnosticsLines: string[];
   };
   failNext: (command: CommandName, error: IpcFailure) => void;
   callsFor: (command: CommandName) => unknown[];
@@ -101,6 +108,12 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
     recordings: new Map<string, { tile: number; startedAtMs: number; bytes: number }>(),
     lastRecording: null as FakeIpc["state"]["lastRecording"],
     codecs: new Map<string, StreamCodec>(),
+    diagnosticsLines: clone(
+      options.diagnosticsLines ?? [
+        "2026-12-09T12:00:00.000Z source=player event=stream_open tile=0 stream=deadbeef transport=mse codec=h264 probed=true codec_string=avc1.42E01E",
+        "2026-12-09T12:00:15.000Z source=player event=stall tile=0 phase=stalled stall_seconds=13 presented_frames=900 decoded_frames=905 dropped_frames=0 width=640 height=360 code=-",
+      ],
+    ),
   };
   const calls: RecordedCall[] = [];
 
@@ -225,6 +238,12 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
       }
       case "report_player_stats":
         return { accepted: true };
+      case "player_diagnostics":
+        return {
+          logFile: "player-diagnostics.log",
+          lines: [...state.diagnosticsLines],
+          stats: [],
+        };
       case "engine_start":
       case "engine_stop":
         return clone(state.engine);

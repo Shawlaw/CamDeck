@@ -210,6 +210,7 @@ const PHASE_KEYS: Record<TileState["phase"], MessageKey> = {
   connecting: "grid.tile.connecting",
   ready: "grid.tile.ready",
   reconnecting: "status.reconnecting",
+  stalled: "grid.tile.stalled",
   error: "grid.tile.error",
   stopped: "grid.tile.stopped",
   unsupported: "grid.tile.unsupported",
@@ -218,6 +219,13 @@ const PHASE_KEYS: Record<TileState["phase"], MessageKey> = {
 const phaseLabel = computed(() => {
   if (props.tile.phase === "reconnecting") {
     return store.t("grid.tile.reconnecting", { attempt: Math.max(1, props.tile.attempt) });
+  }
+  if (props.tile.phase === "stalled") {
+    // C17: the header chip is what tells a frozen picture from connecting/failed while the
+    // frozen frame stays visible (C18's layout keeps the stage up: `playing` stays true).
+    return store.t("grid.tile.stalledWithSeconds", {
+      seconds: Math.max(1, props.tile.stallSeconds),
+    });
   }
   return store.t(PHASE_KEYS[props.tile.phase]);
 });
@@ -230,6 +238,15 @@ const failureText = computed(() =>
   props.tile.failure === "device_offline"
     ? store.t("grid.tile.offlineReason")
     : store.t("grid.tile.errorReason"),
+);
+
+/**
+ * C17: the stalled label names the elapsed seconds so the owner can tell a slow stream from
+ * a frozen one. The frozen frame itself stays visible (C18's layout), so the diagnosis is
+ * the header chip + its title + the always-visible toolbar reconnect.
+ */
+const stallText = computed(() =>
+  store.t("grid.tile.stalledHint", { seconds: Math.max(1, props.tile.stallSeconds) }),
 );
 
 /**
@@ -339,7 +356,7 @@ function remove(): void {
         :data-testid="`tile-transport-${index}`"
         :title="store.t('grid.tile.transport')"
       >{{ tile.transport.toUpperCase() }}</span>
-      <span v-if="device" class="state-chip" :class="`state-chip--${tile.phase}`" :data-testid="`tile-phase-${index}`">
+      <span v-if="device" class="state-chip" :class="`state-chip--${tile.phase}`" :data-testid="`tile-phase-${index}`" :title="tile.phase === 'stalled' ? stallText : undefined">
         {{ phaseLabel }}
       </span>
       <span
@@ -448,6 +465,18 @@ function remove(): void {
         </button>
       </div>
       <div class="tile__actions">
+        <!-- C17: reconnect is always reachable, even when the tile looks healthy: a frozen
+             picture with no affordance was the defect this task exists to remove. -->
+        <button
+          type="button"
+          class="cap-btn"
+          :data-testid="`tile-reconnect-${index}`"
+          :aria-label="store.t('action.reconnect')"
+          :title="store.t('action.reconnect')"
+          @click="store.retryTile(index)"
+        >
+          <Icon name="retry" :size="14" />
+        </button>
         <button
           type="button"
           class="cap-btn"

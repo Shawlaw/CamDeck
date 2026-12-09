@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** Settings: local-only preferences, picker-only directories, privacy notice. */
-import { computed } from "vue";
+import { computed, ref } from "vue";
 
 import Icon from "../components/Icon.vue";
 import { useAppStore } from "../stores/context";
@@ -11,6 +11,43 @@ const store = useAppStore();
 const privacyKey = computed<MessageKey>(() =>
   store.state.about?.dataSource === "mock" ? "settings.privacyText.mock" : "settings.privacyText",
 );
+
+// ---------------------------------------------------------------- C17 playback diagnostics
+/** Redacted lines of `player-diagnostics.log` (the same lines a support hand-over needs). */
+const diagnosticLines = ref<string[]>([]);
+const diagnosticsBusy = ref(false);
+const diagnosticsMessage = ref<string | null>(null);
+const diagnosticsCopied = ref(false);
+
+/** The preview stays small; copy always uses the full (bounded) tail. */
+const previewLines = computed(() => diagnosticLines.value.slice(-20).join("\n"));
+
+async function readDiagnostics(): Promise<void> {
+  diagnosticsBusy.value = true;
+  diagnosticsMessage.value = null;
+  try {
+    const result = await store.ipc.call("player_diagnostics", {});
+    diagnosticLines.value = result.lines;
+    if (result.lines.length === 0) diagnosticsMessage.value = store.t("settings.diagnosticsEmpty");
+  } catch {
+    diagnosticsMessage.value = store.t("settings.diagnosticsFailed");
+  } finally {
+    diagnosticsBusy.value = false;
+  }
+}
+
+async function copyDiagnostics(): Promise<void> {
+  if (diagnosticLines.value.length === 0) await readDiagnostics();
+  if (diagnosticLines.value.length === 0) return;
+  try {
+    await navigator.clipboard.writeText(diagnosticLines.value.join("\n"));
+    diagnosticsCopied.value = true;
+    diagnosticsMessage.value = store.t("settings.diagnosticsCopied");
+  } catch {
+    diagnosticsCopied.value = false;
+    diagnosticsMessage.value = store.t("settings.diagnosticsCopyFailed");
+  }
+}
 </script>
 
 <template>
@@ -174,6 +211,36 @@ const privacyKey = computed<MessageKey>(() =>
           </div>
         </div>
         <p class="card__hint" data-testid="recording-budget">{{ store.t('settings.recordingBudget') }}</p>
+      </section>
+
+      <section class="card" data-testid="diagnostics-card">
+        <h3><Icon name="warning" :size="15" /> {{ store.t('settings.diagnostics') }}</h3>
+        <p class="card__hint">{{ store.t('settings.diagnosticsHint') }}</p>
+        <div class="dir-row">
+          <div class="dir-row__text">
+            <strong>{{ store.t('settings.diagnosticsPreviewHint', { count: diagnosticLines.length }) }}</strong>
+          </div>
+          <button
+            type="button"
+            class="btn btn--outline btn--small"
+            data-testid="diagnostics-read"
+            :disabled="diagnosticsBusy"
+            @click="readDiagnostics"
+          >
+            <Icon name="refresh" :size="13" /> {{ store.t('settings.diagnosticsRefresh') }}
+          </button>
+          <button
+            type="button"
+            class="btn btn--small btn--outline"
+            data-testid="diagnostics-copy"
+            :disabled="diagnosticsBusy"
+            @click="copyDiagnostics"
+          >
+            <Icon name="retry" :size="13" /> {{ store.t('settings.diagnosticsCopy') }}
+          </button>
+        </div>
+        <pre v-if="previewLines" class="card__hint" data-testid="diagnostics-preview">{{ previewLines }}</pre>
+        <p v-if="diagnosticsMessage" class="card__hint" data-testid="diagnostics-message">{{ diagnosticsMessage }}</p>
       </section>
 
       <section class="card card--privacy">

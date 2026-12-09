@@ -55,6 +55,8 @@ export type TilePhase =
   | "connecting"
   | "ready"
   | "reconnecting"
+  /** C17: frames stopped advancing while the session claimed ready (frozen picture). */
+  | "stalled"
   | "error"
   | "stopped"
   | "unsupported";
@@ -97,6 +99,13 @@ export interface TileState {
    * can name the real codec instead of guessing from the device model.
    */
   codec: string | null;
+  /**
+   * C17: seconds since the last presented frame while the picture is stalled.
+   *
+   * 0 while the tile is healthy. The stalled branch shows it so the owner can tell a slow
+   * stream from a frozen one; reconnect re-opens the session.
+   */
+  stallSeconds: number;
 }
 
 export type ToastKind = "info" | "success" | "warning" | "error";
@@ -293,6 +302,7 @@ function emptyTile(slot: number, muted: boolean): TileState {
     recording: false,
     recordingBytes: 0,
     codec: null,
+    stallSeconds: 0,
   };
 }
 
@@ -1662,6 +1672,16 @@ export function createAppStore(options: StoreOptions): AppStore {
       const device = deviceAtSlot(slot);
       const tile = tileAt(slot);
       if (!device) return;
+      // C17: an explicit reconnect (tile toolbar, stalled banner) must replace the session.
+      // A *stalled* controller is neither closed nor terminated — its transport is still
+      // "healthy" as far as every API knows — so reusing it would keep showing the frozen
+      // picture. Tear it down first; `CameraTile` then opens a fresh session and capability.
+      const existing = controllers.get(slot);
+      if (existing) {
+        controllers.delete(slot);
+        void existing.close();
+      }
+      tile.stallSeconds = 0;
       tile.attempt += 1;
       // An explicit retry always gets a fresh controller/session (a terminated controller
       // has already released its engine connection and must not be reused).
@@ -1763,6 +1783,10 @@ export function createAppStore(options: StoreOptions): AppStore {
       // C16g: a measured codec, and the bounded reconnect attempt the tile is on.
       if (patch.codec !== undefined) tile.codec = patch.codec;
       if (patch.attempt !== undefined) tile.attempt = patch.attempt;
+      // C17: seconds without a new frame while stalled; cleared as soon as frames resume.
+      if (patch.stallSeconds !== undefined && patch.stallSeconds !== null) {
+        tile.stallSeconds = patch.stallSeconds;
+      }
     },
     async takeSnapshot(slot) {
       const device = deviceAtSlot(slot);

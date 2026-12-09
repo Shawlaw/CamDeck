@@ -14,15 +14,15 @@
 //! `AppHandle`; tests use a fake.
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::ipc::types::{
-    AboutInfo, Account, AppOrigin, CapabilityGrant, CapabilityScope, Device, DeviceList,
-    DualLensSwitched, EngineStatus, EventsPoll, Layout, PickKind, PickedDir, PlaybackTransport,
+    expect_closed_object, expect_no_args, optional_bool, required_str, required_typed, AboutInfo,
+    Account, AppOrigin, CapabilityGrant, CapabilityScope, Device, DeviceList, DualLensSwitched,
+    EngineStatus, EventsPoll, Layout, PickKind, PickedDir, PlaybackTransport, PlayerDiagnostics,
     PlayerStatsDto, PtzMoved, RecordingResult, RecordingStarted, RecordingStatus, SdLive,
     SdPlayback, SdTimeline, Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed,
-    StreamOpened, StreamReconnect, WindowState, expect_closed_object, expect_no_args,
-    optional_bool, required_str, required_typed,
+    StreamOpened, StreamReconnect, WindowState,
 };
 pub use crate::ipc::types::{IpcError, IpcResult};
 use crate::state::AppState;
@@ -187,6 +187,17 @@ pub mod core {
         let map = expect_closed_object(payload, &["stats"])?;
         let stats: PlayerStatsDto = required_typed(map, "stats")?;
         state.report_player_stats(&stats)
+    }
+
+    /// Read the latest player statistics and the redacted diagnostics tail; no arguments
+    /// (C17 recorded inventory extension).
+    ///
+    /// This is the read side of the telemetry `report_player_stats` writes: the latest
+    /// accepted sample per tile plus the bounded tail of the player/engine diagnostics log.
+    /// It carries no token, URL, device id or account id by construction.
+    pub fn player_diagnostics(state: &AppState, payload: &Value) -> IpcResult<PlayerDiagnostics> {
+        expect_no_args(payload)?;
+        state.player_diagnostics()
     }
 
     /// Starts the engine; no arguments.
@@ -404,6 +415,8 @@ pub fn dispatch(
         "shutdown" => serialized(core::shutdown(state, payload)),
         "issue_capability" => serialized(core::issue_capability(state, payload)),
         "report_player_stats" => serialized(core::report_player_stats(state, payload)),
+        // C17 recorded inventory extension: read the latest stats + the redacted log tail.
+        "player_diagnostics" => serialized(core::player_diagnostics(state, payload)),
         "snapshot_dir_pick" => serialized(core::snapshot_dir_pick(state, control, payload)),
         "window_set_fullscreen" => serialized(core::window_set_fullscreen(control, payload)),
         // C08 recorded inventory extension (same control API, same envelope).
@@ -709,6 +722,12 @@ mod tests {
         assert_eq!(bad_id["ok"], false);
 
         let stats = json!({
+            "tile": 0,
+            "phase": "ready",
+            "errorCode": null,
+            "readerReopens": 0,
+            "stalled": false,
+            "stallSeconds": null,
             "transport": "mse",
             "firstFrameMs": 420,
             "presentedFrames": 300,
@@ -740,6 +759,39 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(rejected["error"]["code"], "invalid_argument");
+
+        // C17: the read side of the telemetry. MockPlayer keeps no samples, so the command
+        // reports the honest empty list plus the (uninstalled) log file name; the shape is
+        // still validated end to end through the envelope.
+        let diagnostics: Value = serde_json::from_str(&dispatch(
+            &state,
+            &control,
+            "player_diagnostics",
+            &Value::Null,
+        ))
+        .unwrap();
+        assert_eq!(diagnostics["ok"], true);
+        assert_eq!(
+            diagnostics["data"]["logFile"],
+            crate::services::session_diagnostics::file_name()
+        );
+        assert_eq!(
+            diagnostics["data"]["stats"].as_array().map(Vec::len),
+            Some(0)
+        );
+        // The tail depends on whether another test installed the process-wide sink; the
+        // shape is what this test owns.
+        assert!(diagnostics["data"]["lines"].is_array());
+
+        let extra: Value = serde_json::from_str(&dispatch(
+            &state,
+            &control,
+            "player_diagnostics",
+            &json!({"tile": 0}),
+        ))
+        .unwrap();
+        assert_eq!(extra["ok"], false);
+        assert_eq!(extra["error"]["detail"]["reason"], "expected_empty");
     }
 
     #[test]
@@ -749,6 +801,12 @@ mod tests {
         let layout = serde_json::to_value(state.layout_get().expect("layout")).expect("json");
         let settings = serde_json::to_value(state.settings_get().expect("settings")).expect("json");
         let stats = json!({
+            "tile": 0,
+            "phase": "ready",
+            "errorCode": null,
+            "readerReopens": 0,
+            "stalled": false,
+            "stallSeconds": null,
             "transport": "mse",
             "firstFrameMs": 420,
             "presentedFrames": 300,

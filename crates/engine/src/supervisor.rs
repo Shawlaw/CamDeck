@@ -29,9 +29,12 @@
 //!   config has no wildcard bind and no external ICE server.
 //! - The session key reaches the child only over the inherited stdin pipe. It never
 //!   appears in argv, the environment, a file, a log or an error message.
-//! - Child stdout/stderr are discarded (`Stdio::null()`), so engine output cannot leak
-//!   into the application's logs by accident. A redacted structured log pipe is a
-//!   follow-up for C08; see `docs/security/credentials.md`.
+//! - Child stdout/stderr are **captured and redacted** (C17): the supervisor forwards at
+//!   most [`crate::log::ENGINE_OUTPUT_LINE_BUDGET`] bounded lines per child to the
+//!   [`EngineLogSink`] installed in [`SupervisorConfig::log_sink`], then records one
+//!   truncation marker. The default sink discards everything, so a bare supervisor never
+//!   writes a file; the desktop shell installs the rotated sink. Engine output can never
+//!   reach the application log unredacted (see `crate::log`).
 //! - Restarts use bounded exponential backoff and a hard attempt budget; there is no
 //!   busy loop. Every restart uses a fresh port and a fresh handshake.
 //! - No orphan processes: on crash detection, stop and drop, the whole job is
@@ -40,11 +43,16 @@
 use crate::client::{HttpClient, HttpClientError, HttpTimeouts, LoopbackEndpoint};
 use crate::config::{ConfigError, EngineConfig, LOOPBACK_HOST, StreamRegistration, XiaomiAccount};
 use crate::job::{CHILD_CREATION_FLAGS, JobError, JobHandle, resume_primary_thread};
+use crate::log::{
+    EngineLogSink, NoEngineLog, format_engine_lifecycle_line, format_engine_output_line,
+    format_engine_output_truncated_line, supervisor_error_class,
+};
 use async_trait::async_trait;
 use camdeck_security::SessionKey;
 use camdeck_security::pipe;
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -127,6 +135,12 @@ pub struct SupervisorConfig {
     pub xiaomi_account: Option<XiaomiAccount>,
     /// Absolute ffmpeg binary pinned for the engine snapshot helper.
     pub ffmpeg_bin: Option<String>,
+    /// Redacted, bounded sink for engine lifecycle lines and captured stdout/stderr (C17).
+    ///
+    /// Defaults to [`NoEngineLog`]; the desktop shell installs the rotated file sink. The
+    /// supervisor never interprets engine output: it formats a names/codes-only line and
+    /// hands it to the sink, which also owns the wall clock.
+    pub log_sink: Arc<dyn EngineLogSink>,
 }
 
 impl SupervisorConfig {
@@ -158,7 +172,14 @@ impl SupervisorConfig {
             streams: Vec::new(),
             xiaomi_account: None,
             ffmpeg_bin: None,
+            log_sink: Arc::new(NoEngineLog),
         })
+    }
+
+    /// Installs the redacted engine log sink (C17; defaults to [`NoEngineLog`]).
+    pub fn with_log_sink(mut self, sink: Arc<dyn EngineLogSink>) -> Self {
+        self.log_sink = sink;
+        self
     }
 
     /// Pins the exact loopback app origin as the engine's CORS `api.origin`.
@@ -492,20 +513,35 @@ impl EngineSupervisor for LocalEngineSupervisor {
                 });
             }
 
-            let metadata = tokio::fs::metadata(&self.config.binary_path)
-                .await
-                .map_err(|_| {
-                    SupervisorError::BinaryMissing(self.config.binary_path.display().to_string())
-                })?;
+            let metadata = match tokio::fs::metadata(&self.config.binary_path).await {
+                Ok(metadata) => metadata,
+                Err(_) => {
+                    self.config.log_sink.record(&format_engine_lifecycle_line(
+                        "engine_start_rejected",
+                        &[("class", "binary_missing".to_string())],
+                    ));
+                    return Err(SupervisorError::BinaryMissing(
+                        self.config.binary_path.display().to_string(),
+                    ));
+                }
+            };
             if !metadata.is_file() {
+                self.config.log_sink.record(&format_engine_lifecycle_line(
+                    "engine_start_rejected",
+                    &[("class", "binary_missing".to_string())],
+                ));
                 return Err(SupervisorError::BinaryMissing(
                     self.config.binary_path.display().to_string(),
                 ));
             }
-            if let Some(dir) = &self.config.working_dir {
-                tokio::fs::create_dir_all(dir)
-                    .await
-                    .map_err(|error| SupervisorError::Spawn(error.kind()))?;
+            if let Some(dir) = &self.config.working_dir
+                && tokio::fs::create_dir_all(dir).await.is_err()
+            {
+                self.config.log_sink.record(&format_engine_lifecycle_line(
+                    "engine_start_rejected",
+                    &[("class", "working_dir".to_string())],
+                ));
+                return Err(SupervisorError::Spawn(ErrorKind::NotFound));
             }
 
             self.stop_tx.send_replace(false);
@@ -528,6 +564,9 @@ impl EngineSupervisor for LocalEngineSupervisor {
     }
 
     async fn stop(&mut self) -> Result<(), SupervisorError> {
+        self.config
+            .log_sink
+            .record(&format_engine_lifecycle_line("engine_stop_requested", &[]));
         self.stop_tx.send_replace(true);
         if let Some(task) = self.task.take() {
             match timeout(
@@ -614,12 +653,17 @@ async fn run_supervisor(
 ) {
     let mut attempt: u32 = 0;
     let mut delay = config.restart.base_delay;
+    let log = Arc::clone(&config.log_sink);
 
     loop {
         if *stop.borrow() {
             break;
         }
         shared.set_status(EngineStatus::Starting { attempt });
+        log.record(&format_engine_lifecycle_line(
+            "engine_start",
+            &[("attempt", attempt.to_string())],
+        ));
         match spawn_once(&config).await {
             Ok(mut running) => {
                 attempt = 0;
@@ -631,6 +675,14 @@ async fn run_supervisor(
                     port: running.endpoint.port(),
                     attempt,
                 });
+                log.record(&format_engine_lifecycle_line(
+                    "engine_running",
+                    &[
+                        ("attempt", attempt.to_string()),
+                        ("pid", running.pid.to_string()),
+                        ("port", running.endpoint.port().to_string()),
+                    ],
+                ));
 
                 let exit = tokio::select! {
                     _ = stop.changed() => None,
@@ -647,6 +699,14 @@ async fn run_supervisor(
                 let _ = timeout(config.stop_grace, running.child.wait()).await;
                 shared.set_endpoint(None);
                 shared.set_job(None);
+                log.record(&format_engine_lifecycle_line(
+                    "engine_exit",
+                    &[
+                        ("attempt", attempt.to_string()),
+                        ("exit_code", exit_code.to_string()),
+                        ("stop_requested", stop.borrow().to_string()),
+                    ],
+                ));
 
                 if *stop.borrow() {
                     shared.set_status(EngineStatus::Stopped);
@@ -656,12 +716,33 @@ async fn run_supervisor(
                 attempt += 1;
                 let reason = format!("engine exited unexpectedly (exit code {exit_code})");
                 if attempt > config.restart.max_restarts {
+                    log.record(&format_engine_lifecycle_line(
+                        "engine_failed",
+                        &[
+                            ("attempts", attempt.to_string()),
+                            ("class", "exited_unexpectedly".to_string()),
+                            ("exit_code", exit_code.to_string()),
+                        ],
+                    ));
                     shared.set_status(EngineStatus::Failed {
                         attempts: attempt,
                         error: reason,
                     });
                     break;
                 }
+                log.record(&format_engine_lifecycle_line(
+                    "engine_restart",
+                    &[
+                        ("attempt", attempt.to_string()),
+                        (
+                            "delay_ms",
+                            u64::try_from(delay.as_millis())
+                                .unwrap_or(u64::MAX)
+                                .to_string(),
+                        ),
+                        ("reason", "exited_unexpectedly".to_string()),
+                    ],
+                ));
                 shared.set_status(EngineStatus::Restarting {
                     attempt,
                     delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
@@ -675,14 +756,42 @@ async fn run_supervisor(
             }
             Err(error) => {
                 attempt += 1;
+                let class = supervisor_error_class(&error);
+                log.record(&format_engine_lifecycle_line(
+                    "engine_start_failed",
+                    &[
+                        ("attempt", attempt.to_string()),
+                        ("class", class.to_string()),
+                    ],
+                ));
                 let reason = error.to_string();
                 if attempt > config.restart.max_restarts {
+                    log.record(&format_engine_lifecycle_line(
+                        "engine_failed",
+                        &[
+                            ("attempts", attempt.to_string()),
+                            ("class", class.to_string()),
+                        ],
+                    ));
                     shared.set_status(EngineStatus::Failed {
                         attempts: attempt,
                         error: reason,
                     });
                     break;
                 }
+                log.record(&format_engine_lifecycle_line(
+                    "engine_restart",
+                    &[
+                        ("attempt", attempt.to_string()),
+                        (
+                            "delay_ms",
+                            u64::try_from(delay.as_millis())
+                                .unwrap_or(u64::MAX)
+                                .to_string(),
+                        ),
+                        ("reason", class.to_string()),
+                    ],
+                ));
                 shared.set_status(EngineStatus::Restarting {
                     attempt,
                     delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
@@ -698,6 +807,7 @@ async fn run_supervisor(
     }
     shared.set_endpoint(None);
     shared.set_job(None);
+    log.record(&format_engine_lifecycle_line("engine_stopped", &[]));
 }
 
 /// Sleeps for `delay`, returning `false` if a stop was requested instead.
@@ -709,6 +819,55 @@ async fn sleep_or_stop(stop: &mut watch::Receiver<bool>, delay: Duration) -> boo
         _ = tokio::time::sleep(delay) => !*stop.borrow(),
         _ = stop.changed() => false,
     }
+}
+
+/// Maximum bytes read from the engine's pipes per read (a line longer than this is
+/// forwarded as several bounded records instead of being buffered without limit).
+#[cfg(windows)]
+const ENGINE_OUTPUT_CHUNK_BYTES: usize = 4 * 1024;
+
+/// Forwards one engine stdio stream to the redacted sink with a shared line budget (C17).
+///
+/// The reader is deliberately not awaited: it ends when the pipe closes (child exit or
+/// teardown), and it can never fail the supervisor. Memory per read is bounded by
+/// `ENGINE_OUTPUT_CHUNK_BYTES`; the persisted line is bounded by the log module.
+#[cfg(windows)]
+fn spawn_engine_output_reader<R>(
+    reader: R,
+    stream_name: &'static str,
+    sink: Arc<dyn EngineLogSink>,
+    forwarded: Arc<AtomicUsize>,
+) where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let mut reader = BufReader::new(reader);
+        let mut chunk = Vec::with_capacity(1024);
+        loop {
+            chunk.clear();
+            let mut limited = (&mut reader).take(ENGINE_OUTPUT_CHUNK_BYTES as u64);
+            match limited.read_until(b'\n', &mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let text = String::from_utf8_lossy(&chunk);
+                    let trimmed = text.trim_end_matches(['\r', '\n']);
+                    if trimmed.trim().is_empty() {
+                        continue;
+                    }
+                    let index = forwarded.fetch_add(1, Ordering::Relaxed) + 1;
+                    if index <= crate::log::ENGINE_OUTPUT_LINE_BUDGET {
+                        sink.record(&format_engine_output_line(stream_name, trimmed));
+                    } else if index == crate::log::ENGINE_OUTPUT_LINE_BUDGET + 1 {
+                        // One marker, then silence: the sink's rotation cap still applies.
+                        sink.record(&format_engine_output_truncated_line(
+                            crate::log::ENGINE_OUTPUT_LINE_BUDGET,
+                        ));
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Spawns the engine, injects the handshake and verifies health once.
@@ -751,12 +910,14 @@ async fn spawn_once(config: &SupervisorConfig) -> Result<RunningChild, Superviso
     //    child cannot run any code.
     let job = Arc::new(JobHandle::create()?);
 
-    // 4. Spawn suspended, with stdin as an anonymous pipe.
+    // 4. Spawn suspended, with stdin as an anonymous pipe and stdout/stderr captured by
+    //    bounded, redacted readers (C17). Before C17 these were `Stdio::null()`, so a
+    //    release build (no console) lost every engine-side diagnostic.
     let mut command = Command::new(&config.binary_path);
     command
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .creation_flags(CHILD_CREATION_FLAGS);
     if let Some(dir) = &config.working_dir {
@@ -766,6 +927,22 @@ async fn spawn_once(config: &SupervisorConfig) -> Result<RunningChild, Superviso
         .spawn()
         .map_err(|error| SupervisorError::Spawn(error.kind()))?;
     let pid = child.id().ok_or(SupervisorError::Spawn(ErrorKind::Other))?;
+
+    // Capture the child's own output before anything can block on the pipes. One shared
+    // line budget covers both streams: a chatty engine is cut off at
+    // `ENGINE_OUTPUT_LINE_BUDGET` forwarded lines, and one truncation marker is recorded.
+    let forwarded = Arc::new(AtomicUsize::new(0));
+    if let Some(stdout) = child.stdout.take() {
+        spawn_engine_output_reader(
+            stdout,
+            "stdout",
+            Arc::clone(&config.log_sink),
+            Arc::clone(&forwarded),
+        );
+    }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_engine_output_reader(stderr, "stderr", Arc::clone(&config.log_sink), forwarded);
+    }
 
     // 5. Assign the suspended child to the job, then resume it. Fail closed: a child we
     //    cannot contain is never allowed to run.

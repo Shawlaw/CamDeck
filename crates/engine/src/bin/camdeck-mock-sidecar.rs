@@ -147,6 +147,23 @@ fn run_sidecar() -> i32 {
     if cwd.join("crash-always").exists() {
         return CRASH_EXIT_CODE;
     }
+    // C17: emit engine-side output the way a real engine does, so the supervisor's bounded,
+    // redacted capture can be proven end to end. The values are synthetic and must never
+    // survive into the persisted record.
+    println!(
+        "camdeck-mock-sidecar: ready port={port} pid={}",
+        std::process::id()
+    );
+    eprintln!(
+        "camdeck-mock-sidecar: synthetic-warning source=rtsp://fixture-user:fixture-synthetic-rtsp-password@127.0.0.1:{port}/s1 passToken=fixture-synthetic-service-token-0123456789abcdef"
+    );
+    // A "chatty engine" marker: print past the supervisor's per-child forwarding budget so a
+    // test can prove the output pipe is cut off instead of filling the disk.
+    if cwd.join("chatty-output").exists() {
+        for line in 0..2_500 {
+            println!("camdeck-mock-sidecar: synthetic-chatty line={line}");
+        }
+    }
     // `crash-now` is created by the test *after* it observed a healthy engine, so the
     // crash is deterministic instead of racing the startup/health-check window. The
     // watcher removes the marker before exiting, so the restarted instance stays up.

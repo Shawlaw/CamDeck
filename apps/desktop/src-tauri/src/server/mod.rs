@@ -948,7 +948,7 @@ fn write_response(
     status: u16,
     reason: &str,
     body: &[u8],
-    extra: &mut Vec<(String, String)>,
+    extra: &mut [(String, String)],
     head_only: bool,
 ) -> io::Result<()> {
     let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
@@ -1509,7 +1509,10 @@ mod tests {
             "/favicon.svg",
             "/",
         ];
-        assert!(paths.len() >= 8, "the regression requires at least 8 connections");
+        assert!(
+            paths.len() >= 8,
+            "the regression requires at least 8 connections"
+        );
 
         // Fresh server per iteration: the defect only shows before any keep-alive/handshake
         // warm-up, and a spent server would hide a regression.

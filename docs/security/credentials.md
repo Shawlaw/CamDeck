@@ -222,8 +222,11 @@ Error values carry only `io::ErrorKind`, status codes or a proof condition.
 2. Render + validate the in-memory YAML (loopback only, no ICE servers).
 3. Create a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (non-inheritable handle).
 4. Spawn the absolute binary with `CREATE_SUSPENDED | CREATE_NO_WINDOW`, stdin = pipe,
-   stdout/stderr = `null` (deliberately discarded: engine output cannot leak into app
-   logs; a redacted structured log pipe is a C08 follow-up).
+   stdout/stderr = **pipes read by a bounded, redacted sink** (C17): each line is
+   control-stripped, URL and `key=value` /credential pairs are redacted, bounded
+   to 512 chars, forwarded at most 2000 lines per child, then persisted to the rotated
+   `player-diagnostics.log` (see `docs/operations/player-diagnostics.md`). The default sink
+   in the library discards everything, so the crate itself never writes a file.
 5. Assign the **suspended** child to the job, then resume its single primary thread
    (`THREAD_SUSPEND_RESUME`): no child code can run before it is inside the job, so no
    grandchild can escape.
@@ -250,7 +253,7 @@ no "run without containment" path. Non-Windows platforms return
 | R4 | Loopback port race: supervisor picks a port before the child binds it | A same-user process could win the port | The session key is never transmitted (§6.2); the fake server cannot produce the server proof, so health fails closed and the supervisor retries with a new port; `lifecycle::fake_engine_without_server_proof_is_rejected` proves detection. Residual: a port thief can observe nonces/signatures (not the key) and deny service. |
 | R5 | Replay of a captured signed request within ±30 s | Replays the same control read | Signature binds method/path/timestamp/nonce/host; nonce is random per request; server proof binds the response. No key disclosure. C14 can add per-endpoint idempotency if a mutating control API appears. |
 | R6 | Capability token sent as a bearer over loopback | A same-user sniffer could reuse it for the same stream/op within ≤60 s | Minimal scope (one stream, one op set), short TTL, no control-API power, revocable by rotating the session key on logout. |
-| R7 | Child stdout/stderr discarded | Engine diagnostics are lost | Deliberate: prevents accidental secret logging from the Go side; C08/C10 will add a structured, redacted log pipe. |
+| R7 | Child stdout/stderr captured into the diagnostics log | Engine output could contain a source URL or token | C17 redacts at the Rust side before any sink sees it: URLs → `<url>`, `key=value` pairs whose key names a credential → `<redacted>`, 32+ char token-shaped runs → `<redacted>`, control characters stripped, 512-char line bound, 2000 lines/child, 256 KiB file + one rotation. Proven by `crates/engine/tests/engine_log.rs` (real child, real pipes) and the per-field token test in `session_diagnostics`. Residual: the real Go engine's log format was not exercised in this environment (mock sidecar only). |
 | R8 | Engine config delivered to the child is in child memory | A same-user process could read it from the child's memory | Config contains only the loopback port; no secret. |
 | R9 | PID-reuse in the liveness assertions of the tests | A recycled PID could make a dead child look alive (test-only) | The window is milliseconds and the tests also assert the supervisor state; acceptable for test evidence. |
 | R10 | macOS Keychain backend unverified | Unknown runtime behaviour (prompts, item limits) | BLOCKED, §9. Must not be treated as implemented. |
@@ -275,8 +278,13 @@ no "run without containment" path. Non-Windows platforms return
 4. **Real-device credentials** — no real Xiaomi account/token was used anywhere; all
    test credentials are random and deleted. Real-account validation belongs to C06/C14
    with the owner's isolated account.
-5. **Engine log redaction pipeline** — stdout/stderr are discarded (§8 R7); a redacted
-   structured log path is C08/C10 work.
+5. **Real-engine log format review** — the supervisor now captures the child's stdout/stderr
+   through the C17 redactor (§7 step 4, §8 R7) and that pipeline is proven against the mock
+   sidecar. The pinned Go engine's own log format was **not** exercised here (no real engine
+   binary run in this task's environment); a C10/real-run review should confirm the Go logger
+   never prints the delivered config or the pass token. The Rust-side redactor is
+   format-agnostic and bounds every line, so a leaked value would be redacted only if it is
+   URL-shaped, key-named or token-shaped.
 
 ## 10. How to reproduce
 
