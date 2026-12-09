@@ -251,27 +251,32 @@ pub fn format_login_event_line(
 /// One line, names and outcome words only:
 ///
 /// ```text
-/// 2026-01-01T00:00:00.000Z stage=install_refresh token_source=refreshed refresh=succeeded
+/// 2026-01-01T00:00:00.000Z stage=install_refresh identity=body-userId token_source=refreshed refresh=succeeded sso_code=-
 /// ```
 ///
 /// This exists because the token *source* is the thing the old code could not tell: a session
 /// signing with the QR confirm payload's **intermediate** token fails on the business API in a
-/// way `70016` alone does not explain. The line carries no token, `ssecurity`, cookie or
-/// account id — only which source won and whether the exchange succeeded.
+/// way `70016` alone does not explain. `identity` names which field supplied the `userId` that
+/// `serviceLogin` received (C16e repair R1: a numeric `userId` used to fall through to
+/// `cUserId`, a different identifier), and `sso_code` is the number the exchange returned.
+///
+/// Carries no token, `ssecurity`, cookie or account id — only names and numbers.
 pub fn format_install_refresh_line(
     now_ms: i64,
+    identity_source: Option<&'static str>,
     token_source: &str,
-    refresh_succeeded: bool,
+    refresh: Option<&str>,
+    sso_code: Option<i64>,
 ) -> String {
     let line = format!(
-        "{} stage=install_refresh token_source={} refresh={}",
+        "{} stage=install_refresh identity={} token_source={} refresh={} sso_code={}",
         format_utc_timestamp_ms(now_ms),
+        identity_source.unwrap_or("-"),
         sanitize_token(token_source, 32),
-        if refresh_succeeded {
-            "succeeded"
-        } else {
-            "failed"
-        }
+        refresh.unwrap_or("not-attempted"),
+        sso_code
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "-".to_string())
     );
     bound_text(&line, MAX_DIAGNOSTIC_LINE_CHARS)
 }

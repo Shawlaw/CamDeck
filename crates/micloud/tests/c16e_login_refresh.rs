@@ -218,11 +218,15 @@ async fn a_login_without_a_pass_token_does_not_attempt_a_refresh() {
     )
     .expect("credentials");
 
-    let source = client
-        .install_login_credentials(credentials)
+    let outcome = client
+        .install_login_credentials(credentials, None)
         .await
         .expect("install succeeds without a pass token");
-    assert_eq!(source, TokenSource::ConfirmPayload);
+    assert_eq!(outcome.token_source, TokenSource::ConfirmPayload);
+    assert_eq!(
+        outcome.refresh,
+        camdeck_micloud::RefreshOutcome::NotAttempted
+    );
     assert_eq!(
         mock.count_requests("/sso/pass/serviceLogin"),
         0,
@@ -269,6 +273,144 @@ async fn the_login_log_records_which_token_source_won() {
             "the install line must not carry a value, found {secret:?} in {refresh_line:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_numeric_user_id_from_the_confirm_payload_is_used_for_the_refresh() {
+    // C16e repair R1 — the leading hypothesis for the owner's bounce.
+    //
+    // Upstream reads the confirm payload with Python's `str()` (`micloud.py:262-264`), which
+    // coerces a JSON **number** to decimal text. The port's `as_str()`-only accessor saw
+    // nothing, so C16c's precedence fell back to `cUserId` — a different identifier — and sent
+    // it as `serviceLogin?...&userId=<cUserId>`, which SSO refuses with `70016`.
+    //
+    // This payload carries `userId` as a number above 2^53 (so an `f64` round-trip would also
+    // be caught). The refresh must receive the exact decimal text.
+    let user_id: u64 = 9007199254740993;
+    let script = support::ConfirmScript::body_only()
+        .with_body("userId", user_id)
+        .with_body("passToken", support::SYNTHETIC_PASS_TOKEN)
+        .with_body("ssecurity", support::SYNTHETIC_SSECURITY)
+        .with_lp_cookie("serviceToken", SYNTHETIC_SERVICE_TOKEN);
+    let mock = MockCloud::start(qr_config(vec![LongPollOutcome::Confirm(Box::new(script))])).await;
+    let store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    let (session, mock, diagnostics) = login_capturing(mock, Arc::clone(&store)).await;
+
+    // The login installed an account under the coerced id...
+    assert!(session.status().signed_in);
+    let stored = camdeck_micloud::token::load(store.as_ref(), "9007199254740993")
+        .await
+        .expect("store read")
+        .expect("the session must be stored under the coerced userId");
+    assert_eq!(stored.user_id(), "9007199254740993");
+    assert_ne!(
+        stored.user_id(),
+        support::SYNTHETIC_USER_ID,
+        "the cUserId must never become the account id"
+    );
+
+    // ...and `serviceLogin` received that exact value, in the query and the cookie.
+    assert_eq!(mock.refresh_count(), 1, "the exchange must have run");
+    let refresh = mock
+        .requests()
+        .into_iter()
+        .find(|request| request.path() == "/sso/pass/serviceLogin")
+        .expect("a serviceLogin request");
+    assert!(
+        refresh.query().contains("userId=9007199254740993"),
+        "the refresh must send the coerced userId, query was {:?}",
+        refresh.query()
+    );
+    assert!(
+        refresh
+            .header("cookie")
+            .unwrap_or_default()
+            .contains("userId=9007199254740993"),
+        "the refresh cookie must carry the coerced userId"
+    );
+
+    // The log line names the identity source and the SSO outcome without any value.
+    let line = diagnostics
+        .lines()
+        .into_iter()
+        .find(|line| line.contains("stage=install_refresh"))
+        .expect("an install_refresh line");
+    assert!(line.contains("identity=body-userId"), "{line}");
+    assert!(line.contains("sso_code=-"), "{line}");
+    for secret in ["9007199254740993", support::SYNTHETIC_USER_ID] {
+        assert!(!line.contains(secret), "the line must carry no id: {line}");
+    }
+    mock.assert_no_violations();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_numeric_pass_token_is_coerced_for_the_refresh() {
+    // The same `str()` rule applies to every confirm field, not just `userId`: a numeric
+    // `passToken` must still be usable as the refresh credential.
+    let script = support::ConfirmScript::body_only()
+        .with_body("userId", support::SYNTHETIC_USER_ID)
+        .with_body("passToken", 1234567890123_u64)
+        .with_body("ssecurity", support::SYNTHETIC_SSECURITY)
+        .with_lp_cookie("serviceToken", SYNTHETIC_SERVICE_TOKEN);
+    let mock = MockCloud::start(qr_config(vec![LongPollOutcome::Confirm(Box::new(script))])).await;
+    let store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    let (session, mock) = login(mock, Arc::clone(&store)).await;
+
+    assert_eq!(
+        mock.refresh_count(),
+        1,
+        "a numeric passToken must be usable"
+    );
+    let stored = camdeck_micloud::token::load(store.as_ref(), support::SYNTHETIC_USER_ID)
+        .await
+        .expect("store read")
+        .expect("a persisted session");
+    assert_eq!(
+        stored.expose_pass_token(),
+        Some("1234567890123"),
+        "the numeric passToken must be stored as its decimal text"
+    );
+    session.devices(true).await.expect("device list");
+    mock.assert_no_violations();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_c_user_id_payload_never_reaches_the_refresh() {
+    // The silent-substitution failure: a payload with only `cUserId` used to install that value
+    // as the account id and hand it to `serviceLogin`. It must now fail at confirm time, naming
+    // `userId` as the missing field, and never issue a refresh request.
+    let script = support::ConfirmScript::body_only()
+        .with_body("cUserId", support::SYNTHETIC_USER_ID)
+        .with_body("passToken", support::SYNTHETIC_PASS_TOKEN)
+        .with_body("ssecurity", support::SYNTHETIC_SSECURITY)
+        .with_lp_cookie("serviceToken", SYNTHETIC_SERVICE_TOKEN);
+    let mock = MockCloud::start(qr_config(vec![LongPollOutcome::Confirm(Box::new(script))])).await;
+    let store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    let _diagnostics = CaptureDiagnostics::new();
+    let session = new_session(&mock, store);
+    let start = session.start_qr().await.expect("qr start");
+    let poll = session
+        .poll_qr(&start.session_id)
+        .await
+        .expect("typed poll");
+
+    assert_eq!(poll.state, QrLoginState::Failed);
+    assert_eq!(
+        poll.failure,
+        Some(camdeck_micloud::QrFailureReason::Protocol)
+    );
+    let detail = poll.detail.unwrap_or_default();
+    assert!(detail.contains("missing=userId"), "{detail}");
+    assert!(
+        !session.status().signed_in,
+        "a substituted identity must not sign a session in"
+    );
+    assert_eq!(
+        mock.count_requests("/sso/pass/serviceLogin"),
+        0,
+        "cUserId must never be sent to serviceLogin"
+    );
+    mock.assert_no_violations();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

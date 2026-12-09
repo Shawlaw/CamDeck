@@ -357,6 +357,7 @@ fn build_fixture() -> Value {
                         class: camdeck_micloud::ErrorClass::Rejected,
                         code: Some(70016),
                         refresh: camdeck_micloud::RefreshOutcome::Succeeded,
+                        identity: Some("body-userId"),
                         token_source: camdeck_micloud::TokenSource::ConfirmPayload,
                         replay_attempted: true,
                         replay_changed_outcome: false,

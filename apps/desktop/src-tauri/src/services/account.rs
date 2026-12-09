@@ -647,6 +647,7 @@ mod tests {
             class: ErrorClass::Rejected,
             code: Some(70016),
             refresh: RefreshOutcome::Succeeded,
+            identity: Some("body-userId"),
             token_source: TokenSource::ConfirmPayload,
             replay_attempted: true,
             replay_changed_outcome: false,
@@ -678,6 +679,62 @@ mod tests {
         ] {
             assert!(!summary.contains(secret), "{summary}");
         }
+    }
+
+    /// C16e repair R1: the **live** shape must carry its evidence.
+    ///
+    /// The owner's log line was `stage=device_list class=invalid_credentials cloud_code=70016`,
+    /// and that class can only come from the SSO refresh being refused inside the 401 branch.
+    /// Before this repair the failure carried no evidence at all, so the line could not say
+    /// which field supplied the identity, whether a refresh was attempted, or what SSO
+    /// answered beyond the number. This pins the wire shape for exactly that failure.
+    #[test]
+    fn a_refused_refresh_carries_its_evidence_in_the_ipc_detail() {
+        use camdeck_micloud::{AuthRecovery, ErrorClass, RefreshOutcome, TokenSource};
+
+        let error = CloudError::InvalidCredentials { code: Some(70016) }.with_auth_recovery(
+            AuthRecovery {
+                class: ErrorClass::InvalidCredentials,
+                code: Some(70016),
+                refresh: RefreshOutcome::Failed(ErrorClass::InvalidCredentials),
+                identity: Some("body-userId"),
+                token_source: TokenSource::ConfirmPayload,
+                replay_attempted: false,
+                replay_changed_outcome: false,
+            },
+        );
+        let value = serde_json::to_value(ipc_from_cloud(error)).expect("json");
+        // The verdict shape is unchanged: re-auth, the class and the SSO number.
+        assert_eq!(value["detail"]["reason"], "rejected", "{value}");
+        assert_eq!(value["detail"]["cloudClass"], "invalid_credentials", "{value}");
+        assert_eq!(value["detail"]["cloudCode"], 70016, "{value}");
+        let summary = value["detail"]["authRecovery"]
+            .as_str()
+            .expect("a refused refresh must carry its evidence");
+        assert!(summary.contains("refresh=failed"), "{summary}");
+        assert!(summary.contains("refresh_class=invalid_credentials"), "{summary}");
+        assert!(summary.contains("identity=body-userId"), "{summary}");
+        assert!(summary.contains("token_source=confirm-payload"), "{summary}");
+        assert!(summary.contains("replay=not-run"), "{summary}");
+
+        // The diagnostics line carries it too — one line answers the whole question.
+        let line = format_device_failure_line(
+            &CloudError::InvalidCredentials { code: Some(70016) }.with_auth_recovery(
+                AuthRecovery {
+                    class: ErrorClass::InvalidCredentials,
+                    code: Some(70016),
+                    refresh: RefreshOutcome::Failed(ErrorClass::InvalidCredentials),
+                    identity: Some("body-userId"),
+                    token_source: TokenSource::ConfirmPayload,
+                    replay_attempted: false,
+                    replay_changed_outcome: false,
+                },
+            ),
+        );
+        assert!(line.contains("class=invalid_credentials"), "{line}");
+        assert!(line.contains("cloud_code=70016"), "{line}");
+        assert!(line.contains("refresh=failed"), "{line}");
+        assert!(line.contains("identity=body-userId"), "{line}");
     }
 
     /// C16e: a failure that did **not** go through the recovery keeps exactly the old shape.
@@ -713,6 +770,7 @@ mod tests {
             class: ErrorClass::Rejected,
             code: Some(70016),
             refresh: RefreshOutcome::Failed(ErrorClass::InvalidCredentials),
+            identity: Some("body-userId"),
             token_source: TokenSource::ConfirmPayload,
             replay_attempted: true,
             replay_changed_outcome: false,

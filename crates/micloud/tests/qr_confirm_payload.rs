@@ -103,8 +103,12 @@ fn legacy_body_only_payload() -> ConfirmScript {
 /// the confirm response, `serviceToken` as a cookie on the followed `location` hop, and the
 /// account id as `cUserId`.
 fn live_shaped_payload() -> ConfirmScript {
+    // C16e repair R1: the identity is `userId`. This fixture used `cUserId` until the repair,
+    // which was wrong twice over: upstream reads only `str(data.get("userId", ""))`, and a
+    // `cUserId` sent as `userId` makes `serviceLogin` answer `70016`. The shape is synthetic
+    // (no real payload was ever captured), so it now models a payload that upstream can use.
     ConfirmScript::body_only()
-        .with_body("cUserId", SYNTHETIC_USER_ID)
+        .with_body("userId", SYNTHETIC_USER_ID)
         .with_location_query("ssecurity", SYNTHETIC_SSECURITY)
         .with_lp_cookie("passToken", SYNTHETIC_PASS_TOKEN)
         .with_location_cookie("serviceToken", SYNTHETIC_SERVICE_TOKEN)
@@ -212,7 +216,8 @@ async fn pass_token_is_extracted_from_body_or_cookie() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn user_id_is_extracted_from_user_id_c_user_id_or_cookies() {
+async fn user_id_is_extracted_from_the_user_id_field_only() {
+    // C16e repair R1: `userId` (body or cookie) is the identity. Nothing else is.
     let base = || {
         ConfirmScript::body_only()
             .with_body("passToken", SYNTHETIC_PASS_TOKEN)
@@ -222,16 +227,8 @@ async fn user_id_is_extracted_from_user_id_c_user_id_or_cookies() {
     let variants = [
         ("body userId", base().with_body("userId", SYNTHETIC_USER_ID)),
         (
-            "body cUserId",
-            base().with_body("cUserId", SYNTHETIC_USER_ID),
-        ),
-        (
             "cookie userId",
             base().with_lp_cookie("userId", SYNTHETIC_USER_ID),
-        ),
-        (
-            "cookie cUserId",
-            base().with_location_cookie("cUserId", SYNTHETIC_USER_ID),
         ),
     ];
     for (label, script) in variants {
@@ -244,6 +241,66 @@ async fn user_id_is_extracted_from_user_id_c_user_id_or_cookies() {
             "{label}"
         );
         assert!(session.status().signed_in, "{label}");
+        mock.assert_no_violations();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_c_user_id_is_never_substituted_for_the_user_id() {
+    // C16e repair R1 (the leading hypothesis for the owner's fresh-scan bounce): the confirm
+    // payload carries `userId` as a JSON number, the strict accessor misses it, and the C16c
+    // precedence fell back to `cUserId` — a **different identifier**. That value became the
+    // account id and was sent as `serviceLogin?...&userId=<cUserId>`, which SSO refuses with
+    // `70016`; the failure then looked exactly like "the token is stale".
+    //
+    // A payload with only `cUserId` must therefore fail *legibly*: `missing=userId`, with the
+    // present key names in the redacted detail, and no attempt to sign in with a wrong id.
+    let base = || {
+        ConfirmScript::body_only()
+            .with_body("passToken", SYNTHETIC_PASS_TOKEN)
+            .with_body("ssecurity", SYNTHETIC_SSECURITY)
+            .with_body("serviceToken", SYNTHETIC_SERVICE_TOKEN)
+    };
+    let variants = [
+        (
+            "body cUserId",
+            base().with_body("cUserId", SYNTHETIC_USER_ID),
+        ),
+        (
+            "cookie cUserId",
+            base().with_location_cookie("cUserId", SYNTHETIC_USER_ID),
+        ),
+    ];
+    for (label, script) in variants {
+        let diagnostics = CaptureDiagnostics::new();
+        let (poll, session, mock) = confirm_poll(Arc::clone(&diagnostics), script).await;
+        assert_eq!(poll.state, QrLoginState::Failed, "{label}");
+        assert_eq!(poll.failure, Some(QrFailureReason::Protocol), "{label}");
+        let detail = poll.detail.clone().unwrap_or_default();
+        assert!(
+            detail.contains("missing=userId"),
+            "{label}: the detail must name userId, got {detail:?}"
+        );
+        assert!(
+            detail.contains("cUserId"),
+            "{label}: the detail must show that cUserId was what was present, got {detail:?}"
+        );
+        assert!(
+            !session.status().signed_in,
+            "{label}: no session may be installed"
+        );
+        // The login log carries the same names-only diagnosis.
+        let lines = diagnostics.lines();
+        assert!(
+            lines.iter().any(|line| line.contains("missing=userId")),
+            "{label}: expected a missing=userId line, got {lines:?}"
+        );
+        // And no refresh was ever attempted with the substituted id.
+        assert_eq!(
+            mock.count_requests("/sso/pass/serviceLogin"),
+            0,
+            "{label}: a wrong identity must never reach serviceLogin"
+        );
         mock.assert_no_violations();
     }
 }

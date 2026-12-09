@@ -410,6 +410,12 @@ pub struct MiCloudClient {
     /// knowledge of the installed pair, so the diagnostics can say whether a failed call was
     /// signed with the QR confirm payload's intermediate token or with a refreshed one.
     token_source: RwLock<TokenSource>,
+    /// Which field supplied the authentication identity (C16e repair R1, diagnostics only).
+    ///
+    /// A stable name (`body-userId`, `cookie-userId`), never the id. It answers "did
+    /// `serviceLogin` receive the identity the payload meant to give it?" — the question a
+    /// silent `cUserId` substitution made unanswerable.
+    identity_source: RwLock<Option<&'static str>>,
     store: Option<Arc<dyn SecretStore>>,
     refresh_lock: tokio::sync::Mutex<()>,
     generation: AtomicU64,
@@ -553,6 +559,7 @@ impl MiCloudClientBuilder {
             clock: self.clock,
             credentials: RwLock::new(credentials),
             token_source: RwLock::new(TokenSource::Persisted),
+            identity_source: RwLock::new(None),
             store: self.store,
             refresh_lock: tokio::sync::Mutex::new(()),
             generation: AtomicU64::new(0),
@@ -653,6 +660,23 @@ impl MiCloudClient {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = source;
     }
 
+    /// Which field supplied the authentication identity (C16e repair R1).
+    ///
+    /// Diagnostics only: a stable name such as `body-userId`, never the identifier.
+    pub fn identity_source(&self) -> Option<&'static str> {
+        *self
+            .identity_source
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_identity_source(&self, source: Option<&'static str>) {
+        *self
+            .identity_source
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = source;
+    }
+
     /// Loads (or reloads) the credential for `user_id` from the secret store.
     ///
     /// The builder's [`RefreshSchedule`] is applied to the loaded credential, and a
@@ -741,15 +765,22 @@ impl MiCloudClient {
     pub async fn install_login_credentials(
         &self,
         credentials: Credentials,
-    ) -> Result<TokenSource, CloudError> {
+        identity_source: Option<&'static str>,
+    ) -> Result<InstallOutcome, CloudError> {
         let credentials = credentials.with_schedule(self.config.refresh);
+        self.set_identity_source(identity_source);
         // The refresh needs the pass token; without one there is nothing to exchange, so the
         // confirm payload's pair is the honest fallback (not an error: it is usable, and
         // upstream's `if not service_token` guard is about the pair being absent entirely).
         if !credentials.has_pass_token() || credentials.user_id().is_empty() {
             self.install_credentials_from(credentials, TokenSource::ConfirmPayload)
                 .await?;
-            return Ok(TokenSource::ConfirmPayload);
+            return Ok(InstallOutcome {
+                token_source: TokenSource::ConfirmPayload,
+                refresh: RefreshOutcome::NotAttempted,
+                sso_code: None,
+                identity_source,
+            });
         }
         // Serialize with any other refresh/login through the same lock the request path uses,
         // so a concurrent `device_list` cannot install a different pair underneath us.
@@ -772,14 +803,26 @@ impl MiCloudClient {
                 self.set_token_source(TokenSource::Refreshed);
                 self.generation.fetch_add(1, Ordering::SeqCst);
                 self.stats.refreshes.fetch_add(1, Ordering::Relaxed);
-                Ok(TokenSource::Refreshed)
+                Ok(InstallOutcome {
+                    token_source: TokenSource::Refreshed,
+                    refresh: RefreshOutcome::Succeeded,
+                    sso_code: None,
+                    identity_source,
+                })
             }
-            Err(_) => {
+            Err(error) => {
                 // Fallback, not failure: keep the confirm payload's pair (upstream behaviour).
+                // The SSO verdict is recorded so the diagnostics can say *why* the exchange
+                // failed without ever showing a value.
                 self.stats.refresh_failures.fetch_add(1, Ordering::Relaxed);
                 self.install_credentials_from_locked(credentials, TokenSource::ConfirmPayload)
                     .await?;
-                Ok(TokenSource::ConfirmPayload)
+                Ok(InstallOutcome {
+                    token_source: TokenSource::ConfirmPayload,
+                    refresh: RefreshOutcome::Failed(error.class()),
+                    sso_code: error.business_code(),
+                    identity_source,
+                })
             }
         }
     }
@@ -1030,6 +1073,7 @@ impl MiCloudClient {
                     class: replay_error.class(),
                     code: replay_error.business_code(),
                     refresh,
+                    identity: self.identity_source(),
                     token_source,
                     replay_attempted: true,
                     replay_changed_outcome: replay_error.class() != error.class()
@@ -1188,7 +1232,23 @@ impl MiCloudClient {
                             }
                             Err(refresh_error) => {
                                 self.stats.auth_expired.fetch_add(1, Ordering::Relaxed);
-                                return Err(refresh_error);
+                                // C16e repair R1: this is the live shape. The owner's log shows
+                                // `stage=device_list class=invalid_credentials cloud_code=70016`,
+                                // and that class can only come from the SSO refresh being
+                                // refused — i.e. exactly this branch. Annotate it with the
+                                // names/codes evidence so one log line says whether the identity
+                                // was the problem and what SSO answered. This is *diagnostic*
+                                // only: no replay, so no bound is at risk.
+                                let evidence = AuthRecovery {
+                                    class: refresh_error.class(),
+                                    code: refresh_error.business_code(),
+                                    refresh: RefreshOutcome::Failed(refresh_error.class()),
+                                    identity: self.identity_source(),
+                                    token_source: self.token_source(),
+                                    replay_attempted: false,
+                                    replay_changed_outcome: false,
+                                };
+                                return Err(refresh_error.with_auth_recovery(evidence));
                             }
                         }
                     }
@@ -1396,9 +1456,9 @@ impl MiCloudClient {
             });
         }
         let location = json
-            .str_field("location")
-            .ok_or_else(|| CloudError::Protocol("refresh response has no location".into()))?
-            .to_string();
+            .scalar_field("location")
+            .ok_or_else(|| CloudError::Protocol("refresh response has no location".into()))?;
+        // Follow the location hop for the `serviceToken` cookie (`micloud.py:280-290`).
         let mut jar = crate::http::CookieJar::new();
         self.sso
             .get_following(&location, QR_USER_AGENT, &mut jar)
@@ -1408,8 +1468,7 @@ impl MiCloudClient {
             .map(str::to_string)
             .ok_or(CloudError::AuthExpired)?;
         let ssecurity = json
-            .str_field("ssecurity")
-            .map(str::to_string)
+            .scalar_field("ssecurity")
             .or_else(|| credentials.expose_ssecurity_b64().map(str::to_string))
             .ok_or_else(|| CloudError::Protocol("refresh response has no ssecurity".into()))?;
         Credentials::from_login(
@@ -1608,6 +1667,22 @@ impl CloudClient for MiCloudClient {
             .await?;
         Ok(response)
     }
+}
+
+/// What installing a QR login's credential set accomplished (C16e).
+///
+/// Everything here is diagnostics metadata: a token *source name*, a refresh outcome, the SSO
+/// number and an identity *source name*. No token, `ssecurity`, cookie or account id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallOutcome {
+    /// Which pair won: the refreshed one or the confirm payload's own.
+    pub token_source: TokenSource,
+    /// What the `passToken` → `pass/serviceLogin` exchange did.
+    pub refresh: RefreshOutcome,
+    /// The number SSO returned when the exchange was refused, if any.
+    pub sso_code: Option<i64>,
+    /// Which field supplied the `userId` the exchange sent (`body-userId`, …).
+    pub identity_source: Option<&'static str>,
 }
 
 /// Host a signed `GET` is addressed to.

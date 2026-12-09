@@ -379,6 +379,12 @@ pub struct AuthRecovery {
     pub refresh: RefreshOutcome,
     /// Which source the token pair came from when the replayed request was signed.
     pub token_source: TokenSource,
+    /// Which field supplied the authentication identity of the session (C16e repair R1).
+    ///
+    /// A stable name (`body-userId`, `cookie-userId`), never the id itself. A numeric `userId`
+    /// used to be dropped by the strict accessor and silently replaced with `cUserId`, so the
+    /// refresh sent the wrong identifier to `serviceLogin` and SSO answered `70016`.
+    pub identity: Option<&'static str>,
     /// The same request was replayed once.
     pub replay_attempted: bool,
     /// ...and the replay produced a different verdict than the first attempt.
@@ -391,11 +397,12 @@ impl AuthRecovery {
     /// Shape (stable for the runbook and for tests):
     ///
     /// ```text
-    /// class=rejected code=70016 refresh=succeeded refresh_class=- token_source=refreshed replay=unchanged
+    /// class=rejected code=70016 refresh=succeeded refresh_class=- identity=body-userId token_source=refreshed replay=unchanged
     /// ```
     ///
     /// `refresh` is `not-attempted`/`succeeded`/`failed`; `refresh_class` is the failing
-    /// refresh's class or `-`; `replay` is `changed`/`unchanged`/`not-run`.
+    /// refresh's class or `-`; `identity` names the field the refresh identity came from (or
+    /// `-`); `replay` is `changed`/`unchanged`/`not-run`.
     pub fn summary(&self) -> String {
         let refresh_class = match self.refresh {
             RefreshOutcome::Failed(class) => class.as_str(),
@@ -409,12 +416,13 @@ impl AuthRecovery {
             "unchanged"
         };
         format!(
-            "class={} code={} refresh={} refresh_class={refresh_class} token_source={} replay={replay}",
+            "class={} code={} refresh={} refresh_class={refresh_class} identity={} token_source={} replay={replay}",
             self.class.as_str(),
             self.code
                 .map(|code| code.to_string())
                 .unwrap_or_else(|| "-".to_string()),
             self.refresh.as_str(),
+            self.identity.unwrap_or("-"),
             self.token_source.as_str()
         )
     }
@@ -666,6 +674,7 @@ mod tests {
             class: ErrorClass::Rejected,
             code: Some(70016),
             refresh: RefreshOutcome::Succeeded,
+            identity: Some("body-userId"),
             token_source: TokenSource::ConfirmPayload,
             replay_attempted: true,
             replay_changed_outcome: false,
@@ -750,7 +759,7 @@ mod tests {
         assert_eq!(
             summary,
             "class=rejected code=70016 refresh=succeeded refresh_class=- \
-             token_source=confirm-payload replay=unchanged"
+             identity=body-userId token_source=confirm-payload replay=unchanged"
         );
 
         let no_code = AuthRecovery {

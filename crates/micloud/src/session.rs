@@ -67,7 +67,6 @@ use crate::http::{EndpointSet, HttpRequest, HttpTransport, Timeouts};
 use crate::qr::{QR_SESSION_LIFETIME, QrLoginSession, QrPollOutcome};
 use crate::region::{Region, is_allowed_qr_image_url};
 use crate::signing::HttpMethod;
-use crate::token::TokenSource;
 use crate::token::{Clock, Credentials};
 
 /// Secret-store key that records which account is currently signed in.
@@ -645,7 +644,9 @@ impl AccountSession {
                 let credentials = session
                     .take_credentials()
                     .ok_or_else(|| CloudError::Protocol("QR success without credentials".into()))?;
-                match self.install_login(credentials).await {
+                // C16e R1: which field supplied the identity the refresh will send to SSO.
+                let identity_source = session.identity_source();
+                match self.install_login(credentials, identity_source).await {
                     Ok(account) => {
                         self.finish_qr();
                         Ok(QrLoginPoll {
@@ -774,7 +775,11 @@ impl AccountSession {
     ///
     /// A secret-store failure still fails the whole login (fail closed): no in-memory token
     /// survives a persistence error.
-    async fn install_login(&self, credentials: Credentials) -> Result<SessionAccount, CloudError> {
+    async fn install_login(
+        &self,
+        credentials: Credentials,
+        identity_source: Option<&'static str>,
+    ) -> Result<SessionAccount, CloudError> {
         let account_id = credentials.user_id().to_string();
         let pass_token = credentials
             .expose_pass_token()
@@ -787,14 +792,19 @@ impl AccountSession {
         };
         let client = self.builder().build()?;
         // Persists the winning pair first; a store failure returns before the client keeps it.
-        let token_source = client.install_login_credentials(credentials).await?;
-        // C16e: record which source won. The next live `device_list` refusal can then be read
-        // against this line, which is the one thing `cloud_code=70016` cannot say.
+        let outcome = client
+            .install_login_credentials(credentials, identity_source)
+            .await?;
+        // C16e: record which source won, and (repair R1) which field supplied the identity the
+        // exchange sent plus the number SSO answered. The next live `device_list` refusal can
+        // then be read against this line, which is what `cloud_code=70016` cannot say.
         self.login_diagnostics
             .record(&crate::diagnostics::format_install_refresh_line(
                 self.clock.now_ms(),
-                token_source.as_str(),
-                token_source == TokenSource::Refreshed,
+                outcome.identity_source,
+                outcome.token_source.as_str(),
+                Some(outcome.refresh.as_str()),
+                outcome.sso_code,
             ));
         self.write_marker(&account_id).await?;
         self.install_active(client, account.clone(), pass_token);
@@ -1229,7 +1239,7 @@ mod tests {
             1_700_000_000_000,
         )
         .expect("credentials");
-        assert!(session.install_login(credentials).await.is_err());
+        assert!(session.install_login(credentials, None).await.is_err());
         assert!(!session.signed_in());
         assert!(session.stream_plan().expect("no plan").is_none());
     }

@@ -600,6 +600,94 @@ next live run:
 | `confirm-payload` / `failed` | the exchange itself failed, so the session is signing with the intermediate token |
 | `any` / `not-attempted` | no `passToken` was available, so no recovery was possible from this session |
 
+### 8.5 Confirm-payload scalars are coerced with `str()` (C16e repair R1)
+
+#### 8.5.1 The porting gap
+
+Upstream reads the QR confirm payload with Python's `str()`:
+
+```python
+user_id    = str(data.get("userId", ""))
+pass_token = str(data.get("passToken", ""))
+ssecurity  = str(data.get("ssecurity", ""))
+```
+
+`str()` coerces a **JSON number** to its decimal text. The port's equivalent,
+`SsoJson::str_field`, was `Value::as_str()` only, so a numeric `userId` was invisible. C16c
+then relaxed the extraction precedence to include `cUserId` as a fallback — and a silently
+dropped `userId` therefore became a **different identifier**: that value was stored as the
+account id and sent as `serviceLogin?...&userId=<cUserId>`, which SSO refuses with `70016`.
+
+That chain is the leading explanation for the owner's *fresh*-scan bounce, and it explains why
+the previous diagnosis ("stale token") was wrong: the refresh **was** running and was being
+**refused**.
+
+**Status: hypothesis, not proven.** The confirm payload was never captured, so whether the live
+payload carries `userId` as a JSON number is unknown. What is now proven is that the code
+handles it either way and reports which branch it took.
+
+#### 8.5.2 Coercion rule
+
+`SsoJson::scalar_field` is the accessor used for every confirm-payload field:
+
+| JSON value | Result | Note |
+|---|---|---|
+| string | itself | unchanged |
+| integer | decimal text | **never** routed through `f64`, so values above 2^53 survive exactly |
+| float | `1.5`, `1.0` | matches Python's `str()` |
+| bool | `True` / `False` | matches `str(True)` |
+| `null`, array, object | absent | Python would render a repr, which is never a usable id or token |
+
+Empty text is absent, as before. The refresh **response** (`location`, `ssecurity`) uses the
+same accessor, because upstream applies `str()` there too (`micloud.py:277-290`).
+Location-query values need no coercion: a URL query parameter is always text.
+
+#### 8.5.3 `cUserId` is not an authentication identity
+
+Upstream never reads `cUserId` for the identity; it is a different identifier. C16c's fallback
+chain had it, which turned a missing `userId` into a wrong-identity refresh.
+
+Decision: **`cUserId` is never sent to SSO.** A payload carrying only `cUserId` now fails at
+confirm time with `protocol` and a redacted detail that names the missing field and the keys
+that *were* present:
+
+```text
+stage=confirm_payload class=protocol missing=userId body_keys=[code,cUserId,location] … cookies=[serviceToken,passToken]
+```
+
+Why fail rather than fall back: a login that installs a wrong identity costs the user a scan and
+produces the un-diagnosable `70016` bounce; a login that fails with `missing=userId` tells the
+owner (and us) exactly what the payload lacked. Upstream behaves the same way — an empty
+`userId` makes `serviceLogin?...&userId=` fail too — so this is fidelity, not a new restriction.
+
+#### 8.5.4 The self-diagnosing line
+
+`login-diagnostics.log`, one line per login:
+
+```text
+2026-01-01T00:00:00.000Z stage=install_refresh identity=body-userId token_source=refreshed refresh=succeeded sso_code=-
+```
+
+* `identity` — which field supplied the `userId` the exchange sent (`body-userId`,
+  `cookie-userId`; `-` when none).
+* `token_source` — `refreshed` or `confirm-payload`.
+* `refresh` — `succeeded` / `failed` / `not-attempted`.
+* `sso_code` — the number SSO answered when the exchange was refused (`-` otherwise).
+
+And the failure side gained the same identity name. The live shape — `device_list` gets a 401,
+the refresh is refused with `70016` — previously carried **no** evidence at all; it now carries
+`class=invalid_credentials code=70016 refresh=failed refresh_class=invalid_credentials
+identity=… token_source=… replay=not-run`, because the 401 branch annotates its refresh failure
+(diagnostic only: no replay, so no bound is introduced).
+
+Read the next scan like this:
+
+| `identity` | `refresh` / `sso_code` | Reading |
+|---|---|---|
+| `body-userId` / `cookie-userId` | `failed` + `70016` | the identity was found and SSO still refused the pass token → the account/session is genuinely rejected |
+| `-` | `not-attempted` | the payload had no `userId`; the confirm-time line names what it had instead |
+| `body-userId` | `succeeded` | the refresh worked; a later `70016` is about the business token, not the identity |
+
 ### 8.3 The device-list request is byte-identical to upstream v0.4.4
 
 The refusal was investigated for a wire difference first. Two independent checks say there is
