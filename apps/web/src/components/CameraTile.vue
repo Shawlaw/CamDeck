@@ -323,15 +323,6 @@ function remove(): void {
     :aria-label="ariaLabel"
     :aria-busy="busy ? 'true' : 'false'"
   >
-    <video
-      ref="videoEl"
-      class="tile__video"
-      :class="{ 'tile__video--on': tile.playing }"
-      :data-testid="`tile-video-${index}`"
-      autoplay
-      muted
-      playsinline
-    />
     <audio ref="audioEl" />
     <div class="tile__media" aria-hidden="true">
       <span class="tile__scanline" />
@@ -360,6 +351,25 @@ function remove(): void {
         <span class="rec-dot" aria-hidden="true" />{{ store.t('grid.tile.recordingBadge') }}
       </span>
     </header>
+
+    <!--
+      C18: the live picture owns a dedicated stage instead of the whole tile.
+      In 1-up (and single-tile focus) the stage is a real flex row between the header and the
+      toolbar, so the chrome reserves its own height and the picture is never painted under
+      it; in the multi-camera grids the stage stays an overlay so those layouts look
+      unchanged. The `<video>` element itself is unchanged (same ref, same player binding).
+    -->
+    <div class="tile__stage" :data-testid="`tile-stage-${index}`">
+      <video
+        ref="videoEl"
+        class="tile__video"
+        :class="{ 'tile__video--on': tile.playing }"
+        :data-testid="`tile-video-${index}`"
+        autoplay
+        muted
+        playsinline
+      />
+    </div>
 
     <div class="tile__body">
       <template v-if="!device">

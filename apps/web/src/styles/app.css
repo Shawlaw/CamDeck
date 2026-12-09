@@ -1724,6 +1724,38 @@ kbd {
 }
 
 /* ---------------------------------------------------------------- C08 live video */
+/*
+ * C18 tile geometry: the picture lives in a stage of its own.
+ *
+ * The old rule put `.tile__video` at `inset: 0` of the whole `.tile`, so the picture was
+ * painted underneath the header and the toolbar and the letterbox bands came from the
+ * tile's unused height rather than from the picture's own box. The stage is now the
+ * video's containing block: as a flex row between the chrome in 1-up, and as an overlay
+ * (the unchanged multi-camera look) in the 4/9/16 grids.
+ */
+.tile__stage {
+  position: absolute;
+  inset: 0;
+  display: none;
+  overflow: hidden;
+  background: #000;
+}
+
+.tile--playing .tile__stage {
+  display: block;
+}
+
+/* 1-up and single-tile focus: the stage is a real layout row, so the chrome reserves its
+ * own space and the picture can never be drawn underneath it. */
+.grid--one > .tile > .tile__stage,
+.grid--focused > .tile--focused .tile__stage {
+  position: relative;
+  inset: auto;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+}
+
 .tile__video {
   position: absolute;
   inset: 0;
@@ -1752,6 +1784,25 @@ kbd {
 .tile--playing .tile__foot {
   position: relative;
   z-index: 2;
+}
+
+/*
+ * C18: in 1-up the header and toolbar are bars of their own, not gradients over the
+ * picture. The solid surface + divider is what makes the header read as chrome (the
+ * owner's "bare dark band" defect) and keeps the burned-in camera OSD — which lives
+ * inside the picture — below the header text at every window size.
+ */
+.grid--one > .tile > .tile__head,
+.grid--focused > .tile--focused .tile__head {
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.grid--one > .tile > .tile__foot,
+.grid--focused > .tile--focused .tile__foot {
+  background: var(--surface-2);
+  border-top: 1px solid var(--border);
+  backdrop-filter: none;
 }
 
 
