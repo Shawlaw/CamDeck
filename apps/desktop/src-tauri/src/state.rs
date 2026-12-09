@@ -1183,7 +1183,7 @@ mod tests {
                     cameras: 7,
                     built: 1,
                     skipped: 0,
-                    cloud_only: 0,
+                    cloud_only_cameras: 0,
                     ..camdeck_micloud::StreamPlanDiagnostics::default()
                 }),
             }))

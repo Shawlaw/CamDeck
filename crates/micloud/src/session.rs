@@ -329,7 +329,9 @@ impl StreamSkipReason {
 /// * `cameras` — records that passed the filter;
 /// * `built` — engine streams produced (a dual-lens camera yields two);
 /// * `skipped` — cameras that could not be streamed, split by `reasons=…`;
-/// * `cloud_only` — streams built without a LAN host (engine WAN/cloud-relay path).
+/// * `cloud_only_cameras` — cameras whose streams were built without a LAN host (engine
+///   WAN/cloud-relay path). This counts **cameras**, not streams: a cloud-only dual-lens
+///   camera contributes two streams to `built` but one to this counter.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamPlanDiagnostics {
     /// Cloud records in the cached device list.
@@ -343,7 +345,11 @@ pub struct StreamPlanDiagnostics {
     /// Cameras skipped (sum of the per-reason counters).
     pub skipped: usize,
     /// Cameras whose streams were built without a LAN host (cloud-only cameras).
-    pub cloud_only: usize,
+    ///
+    /// Unit: **cameras**, not streams. A cloud-only dual-lens camera is one camera here and
+    /// two entries in [`Self::built`]. The diagnostic label is `cloud_only_cameras` so the two
+    /// units cannot be confused when reading the line.
+    pub cloud_only_cameras: usize,
     /// Skipped because `did` is outside the safe alphabet.
     pub skipped_unsafe_id: usize,
     /// Skipped because `model` is outside the safe alphabet.
@@ -370,13 +376,13 @@ impl StreamPlanDiagnostics {
     /// One-line, names/codes-only diagnostic for the shell log.
     pub fn diagnostic_line(&self) -> String {
         format!(
-            "stage=stream_plan total={} filtered={} cameras={} built={} skipped={} cloud_only={} reasons=unsafe_id:{},unsafe_model:{},non_numeric_uid:{},unsafe_lan_host:{}",
+            "stage=stream_plan total={} filtered={} cameras={} built={} skipped={} cloud_only_cameras={} reasons=unsafe_id:{},unsafe_model:{},non_numeric_uid:{},unsafe_lan_host:{}",
             self.total_devices,
             self.filtered,
             self.cameras,
             self.built,
             self.skipped,
-            self.cloud_only,
+            self.cloud_only_cameras,
             self.skipped_unsafe_id,
             self.skipped_unsafe_model,
             self.skipped_non_numeric_uid,
@@ -1085,7 +1091,8 @@ impl AccountSession {
                 Ok(built) => {
                     diagnostics.built = diagnostics.built.saturating_add(built.streams.len());
                     if built.cloud_only {
-                        diagnostics.cloud_only = diagnostics.cloud_only.saturating_add(1);
+                        diagnostics.cloud_only_cameras =
+                            diagnostics.cloud_only_cameras.saturating_add(1);
                     }
                     streams.extend(built.streams);
                 }
@@ -1189,7 +1196,8 @@ struct BuiltDeviceStreams {
 /// Returns a typed [`StreamSkipReason`] instead of a bare error so
 /// [`AccountSession::stream_plan`] can report a per-reason breakdown. An empty `localip` is a
 /// **cloud-only** camera, not a skip: the source is rendered hostless and the engine's CS2
-/// producer uses its WAN direct / Xiaomi relay path (see [`StreamPlanDiagnostics::cloud_only`]).
+/// producer uses its WAN direct / Xiaomi relay path (see
+/// [`StreamPlanDiagnostics::cloud_only_cameras`]).
 fn streams_for_device(
     device: &CloudDevice,
     uid: &str,
@@ -1451,6 +1459,34 @@ mod tests {
         assert!(dual.streams[1].source.starts_with("xiaomi://12345:cn@?"));
     }
 
+    /// C16F-R03: `built` counts streams, `cloud_only_cameras` counts cameras. A cloud-only
+    /// dual-lens camera must therefore show `built=2` next to `cloud_only_cameras=1`, and the
+    /// diagnostic label names the unit so the line cannot be misread.
+    #[test]
+    fn cloud_only_cameras_are_counted_as_cameras_while_built_counts_streams() {
+        let session = signed_in_session(vec![
+            device("did-dual-cloud", "chuangmi.camera.dual", ""),
+            device("did-single-cloud", "chuangmi.camera.ipc019", ""),
+        ]);
+        let plan = session.stream_plan().expect("plan").expect("signed in");
+        assert_eq!(plan.diagnostics.cameras, 2);
+        assert_eq!(
+            plan.diagnostics.built, 3,
+            "the dual-lens camera yields 2 streams"
+        );
+        assert_eq!(
+            plan.diagnostics.cloud_only_cameras, 2,
+            "two cloud-only cameras, not three streams"
+        );
+        let line = plan.diagnostics.diagnostic_line();
+        assert!(line.contains("built=3"), "{line}");
+        assert!(line.contains("cloud_only_cameras=2"), "{line}");
+        assert!(
+            !line.contains("cloud_only="),
+            "the old ambiguous label is gone: {line}"
+        );
+    }
+
     /// The owner's 21-device account, reduced to the cases that matter: camera records,
     /// non-camera records, and each skip reason. The diagnostic line must explain all of it
     /// without naming a device, id or account.
@@ -1475,7 +1511,10 @@ mod tests {
         assert_eq!(diagnostics.filtered, 6, "six non-camera records");
         assert_eq!(diagnostics.cameras, 4);
         assert_eq!(diagnostics.built, 2, "LAN + cloud-only streams");
-        assert_eq!(diagnostics.cloud_only, 1);
+        assert_eq!(
+            diagnostics.cloud_only_cameras, 1,
+            "cloud-only cameras (unit: cameras, not streams)"
+        );
         assert_eq!(diagnostics.skipped, 2);
         assert_eq!(diagnostics.skipped_unsafe_id, 1);
         assert_eq!(diagnostics.skipped_unsafe_lan_host, 1);
@@ -1492,7 +1531,7 @@ mod tests {
         let line = diagnostics.diagnostic_line();
         assert!(line.contains("stage=stream_plan"), "{line}");
         assert!(
-            line.contains("total=10 filtered=6 cameras=4 built=2 skipped=2 cloud_only=1"),
+            line.contains("total=10 filtered=6 cameras=4 built=2 skipped=2 cloud_only_cameras=1"),
             "{line}"
         );
         assert!(

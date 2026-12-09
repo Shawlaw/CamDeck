@@ -103,13 +103,15 @@ What this build does:
   the engine has no video, never a fabricated "device error". A `localip` that is present but
   is not an IP literal is still skipped (`unsafe_lan_host`).
 * **Plan diagnostics (C16f)**: every account reconcile logs one names/codes-only line
-  `stage=stream_plan total=… filtered=… cameras=… built=… skipped=… cloud_only=…
-  reasons=unsafe_id:…,unsafe_model:…,non_numeric_uid:…,unsafe_lan_host:…`. The non-numeric
-  account-id case is checked in the plan (the engine's `xiaomi:` section requires a numeric
-  uid), so a bad account id is reported as a reason instead of silently registering nothing.
-  The startup log also prints `player=<implementation> registered_streams=<n>`, which makes
-  the C16f release regression ("real player installed, streams actually registered") visible
-  in the owner's own stderr.
+  `stage=stream_plan total=… filtered=… cameras=… built=… skipped=… cloud_only_cameras=…
+  reasons=unsafe_id:…,unsafe_model:…,non_numeric_uid:…,unsafe_lan_host:…`. `built` counts
+  engine streams (a dual-lens camera contributes two) while `cloud_only_cameras` counts
+  cameras built without a LAN host (the same camera contributes one), which is why the label
+  names the unit explicitly. The non-numeric account-id case is checked in the plan (the
+  engine's `xiaomi:` section requires a numeric uid), so a bad account id is reported as a
+  reason instead of silently registering nothing. The startup log also prints
+  `player=<implementation> registered_streams=<n>`, which makes the C16f release regression
+  ("real player installed, streams actually registered") visible in the owner's own stderr.
 * **Release player resolution (C16f)**: `main` builds the player before the engine starts (the
   account plan must be in the engine's first spawn). The player is therefore selected
   **structurally** from the engine implementation (`EngineControl::supports_playback`: real

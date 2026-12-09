@@ -19,7 +19,7 @@
 //!   into the primary (PTZ) entry plus a synthesised `cam_<did>_ch2` fixed entry with
 //!   `channel=2` and `ptz=false` (`server.py:225-270`).
 //! - Cloud-only devices are filtered to models containing `"camera"` or `"ipc"`
-//!   (`server.py:1375`).
+//!   (`server.py:1371`).
 //!
 //! # Shared accounts
 //!
@@ -151,7 +151,7 @@ impl CloudDevice {
         }
     }
 
-    /// Whether upstream would treat this cloud record as a camera (`server.py:1375`).
+    /// Whether upstream would treat this cloud record as a camera (`server.py:1371`).
     pub fn looks_like_camera(&self) -> bool {
         let model = self.model.to_ascii_lowercase();
         model.contains("camera") || model.contains("ipc")

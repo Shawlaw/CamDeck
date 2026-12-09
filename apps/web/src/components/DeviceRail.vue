@@ -14,7 +14,9 @@ const menuOpen = ref(false);
 /**
  * C16f: the real account has no display name (the QR login returns only the user id), so the
  * chip must derive its signed-in state from `authState` instead of rendering an empty name as
- * "未登录" while 21 devices are loaded. The account id itself is never shown.
+ * "未登录" while devices are loaded. The account id itself is never shown. The count is the
+ * addressable camera-view count (a dual-lens camera contributes two slots), not a physical
+ * camera count.
  */
 const signedIn = computed(() => store.state.account?.authState === "valid");
 const initial = computed(() => {

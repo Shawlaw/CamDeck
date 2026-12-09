@@ -118,7 +118,7 @@ describe("settings", () => {
     await wrapper.find('[data-testid="nav-settings"]').trigger("click");
     await settle();
     const text = wrapper.find('[data-testid="settings-view"]').text();
-    expect(text).toContain("登录小米账户后");
+    expect(text).toContain("只用于小米账户服务");
     expect(text).not.toContain("演示构建使用合成数据");
     wrapper.unmount();
   });
