@@ -43,7 +43,7 @@ import { ReconnectBudget, TimerBag, MAX_RECONNECT_CYCLES } from "./retry";
 import { WebRtcSession } from "./webrtc";
 
 export type TilePlaybackPatch = {
-  phase?: "connecting" | "ready" | "reconnecting" | "error" | "stopped" | "unsupported";
+  phase?: "connecting" | "ready" | "reconnecting" | "stalled" | "error" | "stopped" | "unsupported";
   transport?: PlaybackTransport | null;
   playing?: boolean;
   frames?: number;
@@ -58,6 +58,8 @@ export type TilePlaybackPatch = {
    * instead of a frozen "reconnecting" that looks identical to an endless loop.
    */
   attempt?: number;
+  /** C17: seconds since the last presented frame while the picture is stalled. */
+  stallSeconds?: number | null;
 };
 
 export type TileDiagnostics = {
@@ -101,6 +103,12 @@ export type TileDiagnostics = {
   codecProbed: boolean;
   /** C16g: reconnect attempts spent without a decoded frame (bounded by the budget). */
   reconnectAttempts: number;
+  /** C17: the tile currently reports a stalled picture (frames stopped advancing). */
+  stalled: boolean;
+  /** C17: seconds since the last presented frame while stalled (0 when healthy). */
+  stallSeconds: number;
+  /** C17: the renderer phase this controller last published. */
+  phase: string;
 };
 
 export type ControllerOptions = {
@@ -149,6 +157,17 @@ function trace(message: string): void {
 }
 
 /**
+ * C17: coerces a player error/reason code into the closed, bounded vocabulary the core
+ * accepts (`[A-Za-z0-9_.:-]{0,64}`), so a free-form message can never reach the persisted
+ * diagnostics record through the statistics channel.
+ */
+function safeCode(code: string | null): string | null {
+  if (code === null) return null;
+  const cleaned = code.replace(/[^A-Za-z0-9_.:-]/g, "_").slice(0, 64);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/**
  * Renderer-side safety ceiling on reconnect cycles without a decoded frame.
  *
  * The budget (`ReconnectBudget`) is the authority; this alias exists so diagnostics/log lines
@@ -158,6 +177,20 @@ const MAX_LOCAL_RECONNECT_CYCLES = MAX_RECONNECT_CYCLES;
 
 /** How often the reconnecting UI is refreshed while a tile waits out its backoff. */
 const RECONNECT_ATTEMPT_TICK_MS = 750;
+
+/**
+ * C17: stall threshold — 12 s without a new presented frame while the tile claims `ready`.
+ *
+ * Why 12 s: the engine's measured worst first-keyframe delivery on a loaded 9-up grid is
+ * about 7–8 s (C08b evidence), and a live camera presents at least one frame per second, so
+ * a much tighter window would turn normal recovery into a false stall. Why a threshold at
+ * all: "no frames yet" and "frames stopped" are different faults — the first-frame watchdog
+ * (20 s) covers the former and this covers the latter, and they must never share a state.
+ */
+export const STALL_AFTER_MS = 12_000;
+
+/** How often the diagnostics counters are sampled (matches `startStats`). */
+const STATS_SAMPLE_MS = 500;
 
 export class TileController {
   private mse: MseSession | null = null;
@@ -204,6 +237,16 @@ export class TileController {
    * controller for the same tile has published.
    */
   private publishedDiagnostics: TileDiagnostics | null = null;
+  /** C17: the phase this controller last published (used to gate stall detection). */
+  private phase: "idle" | NonNullable<TilePlaybackPatch["phase"]> = "idle";
+  /** C17: whether the current session has presented at least one frame. */
+  private sessionSawFrame = false;
+  /** C17: last observed session-local frame count and when it last advanced. */
+  private lastSessionFrame = 0;
+  private lastFrameAt: number | null = null;
+  /** C17: the stall state and how long frames have not advanced. */
+  private stalled = false;
+  private stallSeconds = 0;
 
   constructor(private readonly options: ControllerOptions) {
     this.video = options.video;
@@ -213,8 +256,14 @@ export class TileController {
 
   /** Renders the patch and republishes the E2E diagnostic snapshot (no secrets). */
   private update(patch: TilePlaybackPatch): void {
+    const phaseChanged = patch.phase !== undefined && patch.phase !== this.phase;
+    if (patch.phase !== undefined) this.phase = patch.phase;
     this.options.onUpdate(patch);
     this.syncDiagnostics();
+    // C17: publish a phase transition immediately instead of waiting for the next 2 s
+    // statistics report, so the persisted lifecycle record never loses a short phase
+    // (`connecting` → `ready`, `ready` → `stalled`) that happened between samples.
+    if (phaseChanged) void this.reportStats();
   }
 
   private syncDiagnostics(): void {
@@ -280,6 +329,9 @@ export class TileController {
       mseMime: this.decision?.mime ?? H264_BASELINE_MIME,
       codecProbed: this.codec?.probed ?? false,
       reconnectAttempts: this.retry.used,
+      stalled: this.stalled,
+      stallSeconds: this.stallSeconds,
+      phase: this.phase,
     };
   }
 
@@ -355,6 +407,9 @@ export class TileController {
     // to the store and discard it, and a resurrected open() would leak an MSE connection slot
     // and an engine consumer that nothing owns.
     if (this.closed) return;
+    // C17: every open starts a fresh stall watch; a previous session's frame count must not
+    // make a brand-new session look frozen (or look alive).
+    this.resetSessionWatch();
     const origin = this.options.engineOrigin();
     if (origin && this.lastOrigin && origin !== this.lastOrigin) {
       // Engine restart: the old consumer/budget does not apply to the new port.
@@ -640,6 +695,7 @@ export class TileController {
   }
 
   private async startMse(token: string): Promise<void> {
+    this.resetSessionWatch();
     this.mseAttempts += 1;
     this.armFirstFrameWatchdog();
     const origin = this.originOrFail();
@@ -687,6 +743,7 @@ export class TileController {
   }
 
   private async startWebRtc(token: string): Promise<void> {
+    this.resetSessionWatch();
     trace(`webrtc_start tile=${this.options.tileIndex}`);
     // Each transport attempt gets its own first-frame budget: the watchdog armed for the MSE
     // attempt that triggered the fallback must not fire against the fresh WebRTC session.
@@ -900,6 +957,83 @@ export class TileController {
     this.diagnostics();
   }
 
+  /**
+   * C17: starts a fresh frame-progress watch for the session about to start.
+   *
+   * `frames`/`firstFrameMs` keep their historical "ever observed" meaning for the tile
+   * statistics; stall detection uses session-local counters, so a reconnect never inherits
+   * the previous session's frame count.
+   */
+  private resetSessionWatch(): void {
+    this.sessionSawFrame = false;
+    this.lastSessionFrame = 0;
+    this.lastFrameAt = null;
+    this.stalled = false;
+    this.stallSeconds = 0;
+  }
+
+  /**
+   * Frames the **current** session has presented.
+   *
+   * MSE exposes a session-local counter; WebRTC's per-peer `framesDecoded` is only available
+   * through an async stats round-trip every 2 s, so the element's playback-quality counter is
+   * used in the 500 ms sample. Both are reset by `resetSessionWatch()`.
+   */
+  private sessionFrameCount(): number {
+    const mseFrames = this.mse?.stats.presentedFrames;
+    if (typeof mseFrames === "number") return mseFrames;
+    const quality = this.video.getVideoPlaybackQuality?.();
+    if (quality && Number.isFinite(quality.totalVideoFrames)) return quality.totalVideoFrames;
+    return 0;
+  }
+
+  /**
+   * C17: the explicit stall state.
+   *
+   * A live stream presents frames continuously; when the session claims `ready` and the
+   * session-local frame counter stops advancing for [`STALL_AFTER_MS`], the picture is
+   * frozen even though every API still says the session is healthy. The tile then publishes
+   * the distinct `stalled` phase (never `connecting`, never `error`) with the seconds since
+   * the last frame and the last counters, and the shell logs it once.
+   *
+   * If frames resume the tile returns to `ready` and the shell logs the recovery, so a
+   * transient freeze is visible in the record without needing a manual reconnect.
+   */
+  private checkStall(): void {
+    if (this.closed || this.terminated) return;
+    const now = performance.now();
+    const frames = this.sessionFrameCount();
+    if (frames > this.lastSessionFrame) {
+      this.lastSessionFrame = frames;
+      this.sessionSawFrame = true;
+      this.lastFrameAt = now;
+      if (this.stalled) {
+        this.stalled = false;
+        this.stallSeconds = 0;
+        this.update({ phase: "ready", playing: true, stallSeconds: 0 });
+      }
+      return;
+    }
+    // "No frames yet" is the connecting/watchdog fault, not a stall.
+    if (!this.sessionSawFrame || this.lastFrameAt === null) return;
+    if (this.phase !== "ready" && this.phase !== "stalled") return;
+    const idleMs = now - this.lastFrameAt;
+    this.stallSeconds = Math.floor(idleMs / 1000);
+    if (!this.stalled && idleMs >= STALL_AFTER_MS) {
+      this.stalled = true;
+      // C18 constraint (tile layout): a stalled tile must keep the **frozen frame** visible —
+      // `.tile--playing` is what shows the stage — so `playing` stays true. The dishonest
+      // part is the phase: the tile no longer claims to be healthy, the header says it is
+      // stalled (with the seconds), and reconnect is always reachable in the toolbar.
+      this.update({
+        phase: "stalled",
+        playing: true,
+        frames: this.frames,
+        stallSeconds: this.stallSeconds,
+      });
+    }
+  }
+
   private startStats(): void {
     this.stopStats();
     this.statsTimer = setInterval(() => {
@@ -910,15 +1044,24 @@ export class TileController {
         this.maxVideoHeight = Math.max(this.maxVideoHeight, mseStats.height);
         this.readerReopens = Math.max(this.readerReopens, this.mse?.readerReopens ?? 0);
       }
+      // C17: a transport-independent frame source. For WebRTC the session-local counter is
+      // only refreshed by the 2 s stats round-trip; the element's playback-quality counter
+      // advances per displayed frame, so stall detection does not have to wait for it.
+      const qualityFrames = this.video.getVideoPlaybackQuality?.().totalVideoFrames;
+      if (typeof qualityFrames === "number" && Number.isFinite(qualityFrames)) {
+        this.frames = Math.max(this.frames, qualityFrames);
+      }
       this.maxVideoWidth = Math.max(this.maxVideoWidth, this.video.videoWidth);
       this.maxVideoHeight = Math.max(this.maxVideoHeight, this.video.videoHeight);
+      this.checkStall();
       this.update({
         frames: this.frames,
         transport: this.transport,
         audioState: this.muted ? "muted" : this.audioState,
+        stallSeconds: this.stalled ? this.stallSeconds : 0,
       });
       this.diagnostics();
-    }, 500);
+    }, STATS_SAMPLE_MS);
     this.reportTimer = setInterval(() => {
       void this.reportStats();
     }, 2000);
@@ -949,6 +1092,15 @@ export class TileController {
       this.video.videoHeight,
     );
     const stats: PlayerStats = {
+      // C17: attribute the sample to its tile and carry the renderer's own lifecycle facts.
+      // The core persists the transitions and serves the latest sample per tile back through
+      // `player_diagnostics`; without them a frozen picture had no record and no read path.
+      tile: this.options.tileIndex,
+      phase: this.phase,
+      errorCode: safeCode(this.lastError),
+      readerReopens: this.readerReopens,
+      stalled: this.stalled,
+      stallSeconds: this.stalled ? this.stallSeconds : null,
       transport: this.transport,
       firstFrameMs: this.firstFrameMs,
       presentedFrames: this.frames,

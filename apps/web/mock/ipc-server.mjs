@@ -371,6 +371,7 @@ export function createMockBackend(options = {}) {
     "layout_get",
     "settings_get",
     "recording_status",
+    "player_diagnostics",
     "shutdown",
   ]);
 
@@ -756,6 +757,11 @@ export function createMockBackend(options = {}) {
           ok: true,
           data: { events: [], nextSeq: payload.afterSeq, resyncRequired: false, oldestSeq: null },
         };
+      case "player_diagnostics": {
+        // C17: the mock backend keeps the read-side contract intact (empty tail, no
+        // samples) instead of inventing diagnostics evidence.
+        return { ok: true, data: { logFile: "player-diagnostics.log", lines: [], stats: [] } };
+      }
       case "report_player_stats": {
         const stats = payload?.stats;
         if (!stats || typeof stats !== "object" || Array.isArray(stats)) {

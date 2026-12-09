@@ -1,0 +1,181 @@
+# Playback diagnostics — recognising and recovering a frozen camera stream
+
+Status: implemented by C17 (branch `task/c17-observability`). Applies to the desktop shell
+(`apps/desktop/src-tauri`) and the renderer player controller (`apps/web/src/player`).
+
+The owner's question: **"如果我某个摄像头视频流卡住了，能从日志判定吗？用户能手动恢复吗？"**
+Before C17 the answer was no to both: no playback log existed, the engine child's
+stdout/stderr were discarded, the renderer statistics were write-only, and a frozen picture
+produced no event, no state change and no log line.
+
+## 1. Where the record is
+
+| Item | Value |
+|---|---|
+| Live file | `%APPDATA%\io.camdeckfork.desktop\player-diagnostics.log` |
+| One rotation slot | `player-diagnostics.log.1` |
+| Live-file cap | 256 KiB (`MAX_SESSION_DIAGNOSTICS_BYTES`) |
+| On-disk bound | ~512 KiB (live + rotation, plus at most one line that crossed the cap) |
+| Rotation | at the cap the live file is renamed to `.log.1` (previous `.1` replaced); only one slot exists |
+| Encoding | UTF-8, one line per record, no control characters, ≤ 512 characters per line |
+
+The same directory already holds `login-diagnostics.log` (C16c) and
+`device-diagnostics.log` (C16d); all three use the same bounded/rotated/redacted policy.
+
+In-app: **Settings → 播放诊断 (Playback diagnostics)** reads the tail through the typed
+control API and offers **复制诊断** (copy). The clipboard payload is exactly the redacted
+lines — no full path, no token, no URL — so it can be pasted into an issue or a chat.
+
+## 2. Line format
+
+```text
+{RFC3339 UTC} source=<player|engine|shell> event=<name> k=v k=v ...
+```
+
+Engine output lines carry the child's text in a quoted field:
+
+```text
+2026-12-09T14:10:38.903Z source=engine event=engine_output stream=stderr line="warn src=<url>"
+```
+
+Event catalog (values are names/numbers only):
+
+| `source` | `event` | Fields | Meaning |
+|---|---|---|---|
+| shell | `app_start` | `channel`, `diagnostics_file` | process start; names the build channel |
+| shell | `engine_selected` | `implementation` = `supervisor`/`placeholder`/`none` | which engine seam this build installed |
+| shell | `player_resolved` | `player`, `registered_streams` | which player is active and how many streams reached it |
+| engine | `engine_start` | `attempt` | supervisor is starting the child |
+| engine | `engine_running` | `attempt`, `pid`, `port` | health check passed (loopback port) |
+| engine | `engine_exit` | `attempt`, `exit_code`, `stop_requested` | the child exited (code `-1` = unavailable) |
+| engine | `engine_restart` | `attempt`, `delay_ms`, `reason` | bounded restart scheduled |
+| engine | `engine_failed` | `attempts`, `class`, `exit_code` | restart budget exhausted, no more spawns |
+| engine | `engine_start_failed` | `attempt`, `class` | a spawn/health step failed before running |
+| engine | `engine_start_rejected` | `class` = `binary_missing`/`working_dir` | nothing was spawned |
+| engine | `engine_stop_requested` / `engine_stopped` | — | explicit stop / watchdog ended |
+| engine | `engine_output` | `stream` = `stdout`/`stderr`, `line` | captured child output (redacted) |
+| engine | `engine_output_truncated` | `forwarded_lines` | the per-child 2000-line budget was reached |
+| player | `stream_open` | `tile`, `stream` (8-hex fingerprint), `transport`, `codec` (`h264`/`h265`/`unknown`), `probed`, `codec_string` | one session opened |
+| player | `first_frame` | `tile`, `first_frame_ms`, `transport`, `presented_frames` | the stream really decoded |
+| player | `phase` | `tile`, `from`, `to`, `code`, `transport`, `presented_frames` | every renderer phase transition |
+| player | `reader_reopen` | `tile`, `count`, `presented_frames` | HTTP reader re-opened inside the same MediaSource |
+| player | `stall` | `tile`, `phase`, `transport`, `stall_seconds`, `presented_frames`, `decoded_frames`, `dropped_frames`, `width`, `height`, `code` | frames stopped advancing while the tile claimed ready |
+| player | `stall_recovered` | `tile`, `presented_frames`, `transport` | frames started advancing again on their own |
+| player | `stream_reconnect` | `tile`, `attempt`, `delay_ms`, `terminal` | one reconnect plan (each attempt) |
+| player | `stream_close` | `tile`, `phase`, `code`, `transport`, `presented_frames`, `stalled` | teardown, with the last phase/error code as the reason |
+| player | `engine_observed` | `state`, `port`, `reason` | the shell's engine observation changed |
+| player | `session_revoked` | `reason` = `logout`/`account_switched` | session revoked |
+| player | `player_shutdown` | — | app shutdown closed every player session |
+
+The stream id is **never** written: `stream=deadbeef` is an 8-character SHA-256 prefix, enough
+to tell two streams apart within a run and not reversible into a device id or source URL.
+
+## 3. What a stalled stream looks like
+
+- **In the log:** first a normal lifecycle (`stream_open` with the measured codec, then
+  `first_frame`, then `phase to=ready`). If frames stop advancing for **12 s**
+  (`STALL_AFTER_MS`) while the session still claims `ready`, one line appears:
+  `source=player event=stall tile=2 phase=stalled transport=mse stall_seconds=13
+  presented_frames=900 decoded_frames=905 …`. If the stream recovers, one
+  `stall_recovered` line follows and the tile returns to `ready`; if the user reconnects,
+  the next lines are `stream_close` then a fresh `stream_open`.
+- **In the UI:** the tile stays visible (the last decoded frame is *not* replaced by a
+  placeholder) and its header chip changes from the normal state to **画面卡住 · N 秒**
+  ("Frozen · N s") with the full explanation as its tooltip. It is a distinct phase from
+  `connecting` (spinner, "连接中") and from `error` (warning icon, "视频暂不可用").
+- **Why a threshold:** "no frames yet" and "frames stopped" are different faults. A missing
+  first frame is still the first-frame watchdog's job (20 s → transient media failure →
+  bounded reconnect). The stall state is only entered after at least one frame *and* 12 s
+  without a new one, which is above the slowest measured first-keyframe delivery on a loaded
+  9-up grid (~7–8 s, C08b).
+
+## 4. How the user recovers
+
+1. **Toolbar reconnect, always present.** Every tile's action bar has a reconnect button
+   (`tile-reconnect-<index>`) even when the tile looks healthy — a frozen picture with no
+   affordance was the defect this task removed.
+2. **Stalled chip.** The stalled tile's chip names the fault and its reconnect path is the
+   same always-present button; the same action is also reachable from the phase message when
+   the tile body is visible.
+3. **What reconnect does:** `store.retryTile(slot)` tears the old controller down
+   (`stream_close`, releasing the engine consumer and the MSE connection slot), bumps the
+   playback epoch, re-runs the device reconnect for devices that are not plainly online, and
+   opens a **fresh** session with a fresh capability. A merely frozen controller is never
+   reused, so the picture must come from a new stream rather than the same stalled session.
+4. **Automatic recovery** also works without the user: the bounded reconnect budget plus the
+   stall→`ready` transition handle a transient freeze, and every attempt is visible in the
+   log.
+
+## 5. Reading the statistics (the former write-only telemetry)
+
+`report_player_stats` was write-only: samples went into an in-memory ring buffer
+(`MAX_STORED_STATS`) with no read command. C17 adds **one** additive command through the
+recorded inventory mechanism:
+
+```jsonc
+// command: "player_diagnostics", payload: {} (no arguments)
+{
+  "logFile": "player-diagnostics.log",
+  "lines": ["<redacted tail, oldest first, at most 200>"],
+  "stats": [
+    {
+      "tile": 2, "phase": "stalled", "errorCode": null,
+      "readerReopens": 0, "stalled": true, "stallSeconds": 13,
+      "transport": "mse", "firstFrameMs": 640,
+      "presentedFrames": 900, "decodedFrames": 905, "droppedFrames": 0,
+      "width": 640, "height": 360, "audioState": "muted",
+      "audioEnergy": 0, "capabilityExpiresAtMs": 1765000060000,
+      "fallbackCount": 0
+    }
+  ]
+}
+```
+
+Why a **new command** rather than an additive field on an existing one:
+
+- `report_player_stats` is a *write* path called every 2 s per tile; returning the whole
+  table from it would turn telemetry into a chatty round-trip and overload one command with
+  two directions.
+- Reusing `stream_open` would only expose statistics at open time (useless for a frozen
+  picture) and would couple two lifecycles.
+- The repository has a documented inventory-extension mechanism for exactly this: add the
+  command name to `COMMANDS`, dispatch it on the same loopback control API with the same
+  envelope/typed errors, regenerate the Rust↔TS contract fixture, extend the TS schema, and
+  assert the new count in both contract tests. `player_diagnostics` is that extension (#35);
+  the frozen 34-command set is otherwise untouched, and no frozen contract
+  (`issue_capability`, `events_poll`, CORS, CSP, capability set) changed.
+
+The command is read-only, takes no arguments (`expect_no_args`), returns only redacted
+material, and is validated in TypeScript (`playerDiagnosticsSchema`, closed shape, ≤ 200
+lines × 512 chars, ≤ 16 samples).
+
+## 6. Redaction guarantees
+
+- Player records are built from closed vocabularies and numbers: phase names, transport
+  names, codec family, booleans, counters, seconds, tile index, and a hashed stream id.
+  The renderer's `errorCode` is coerced to `[A-Za-z0-9_.:-]{0,64}` before it is accepted,
+  and the Rust side rejects anything else (`validate_player_stats`).
+- Every text field additionally passes `camdeck_engine::log::sanitize_field_value`
+  (control characters → space, URL → `<url>`, token-shaped run → `<redacted>`), and the whole
+  line is bounded again by the sink.
+- Engine output is third-party text and is redacted by `camdeck-engine` **before** any sink
+  sees it: URLs, `key=value` pairs whose key names a secret, 32+ character token-shaped runs,
+  control characters, and a 512-character line bound.
+- The sinks never fail a caller: a missing sink or an I/O error is ignored.
+- Tests: `services::session_diagnostics::tests::token_shaped_values_in_every_player_field_never_reach_the_file`
+  throws token/URL-shaped values at every field of every player event and asserts none
+  reaches the file; `crates/engine/src/log.rs` tests the redactor directly;
+  `crates/engine/tests/engine_log.rs` proves the real child's stdout/stderr are captured
+  redacted; `player::diagnostics_tests` proves the stream id is only ever a fingerprint.
+
+## 7. Limits and non-goals
+
+- No telemetry: everything stays in the local app-data directory.
+- The in-app tail reads the **live** file only (the rotation slot still exists on disk for a
+  manual hand-over; it is not appended to the copied payload).
+- Samples are per-process: restarting the app clears the latest-per-tile table, not the log.
+- The real pinned Go engine's own log format was not exercised in the C17 environment (mock
+  sidecar only); see `docs/security/credentials.md` §9 item 5.
+- Threshold 12 s is a documented product choice, not an adaptive measurement; a camera that
+  legitimately delivers fewer than one frame per 12 s would be reported as stalled (none of
+  the supported live profiles do).

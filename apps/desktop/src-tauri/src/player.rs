@@ -268,6 +268,14 @@ pub trait PlayerBridge: Send + Sync {
     ) -> IpcResult<CapabilityGrant>;
     /// Accepts one bounded playback statistics sample (C14 evidence input, local only).
     fn report_stats(&self, stats: &PlayerStatsDto) -> IpcResult<StatsAccepted>;
+
+    /// Returns the latest accepted statistics sample per tile (C17 read side).
+    ///
+    /// The default is an empty list so an implementation without telemetry (the honest
+    /// placeholder, a future player) stays correct without pretending to have samples.
+    fn latest_stats(&self) -> Vec<PlayerStatsDto> {
+        Vec::new()
+    }
 }
 
 /// Release-build placeholder: player integration lands with C08.
@@ -470,9 +478,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use camdeck_engine::{
-    HttpClient, HttpTimeouts, LoopbackEndpoint, StreamCodec, probe_stream_codec,
-};
+use camdeck_engine::{probe_stream_codec, HttpClient, HttpTimeouts, LoopbackEndpoint, StreamCodec};
 use camdeck_player::events::{
     EngineStatusKind, EngineStatusPayload, EventQueue, PlayerDirectivePayload, PollResponse,
 };
@@ -481,8 +487,8 @@ use camdeck_player::{
     MediaSession as FacadeMediaSession, MediaSessionRegistry, PlaybackStats as FacadeStats,
     PlayerError as FacadeError, TransportPolicy as FacadeTransport,
 };
-use camdeck_security::SessionKey;
 use camdeck_security::token::{self, CapabilityOps};
+use camdeck_security::SessionKey;
 
 use crate::engine::EngineControl;
 use crate::ipc::types::{
@@ -601,6 +607,8 @@ pub struct DesktopPlayer {
     tiles: Mutex<BTreeMap<u32, u64>>,
     streams: Mutex<BTreeSet<String>>,
     stats: Mutex<Vec<crate::ipc::types::PlayerStatsDto>>,
+    /// C17: latest accepted sample per tile (the read side of `report_stats`).
+    latest: Mutex<BTreeMap<u32, crate::ipc::types::PlayerStatsDto>>,
     dual_lens: Mutex<BTreeMap<String, u8>>,
     ptz: Arc<dyn PtzBridge>,
     runtime: tokio::runtime::Runtime,
@@ -633,6 +641,7 @@ impl DesktopPlayer {
             tiles: Mutex::new(BTreeMap::new()),
             streams: Mutex::new(BTreeSet::new()),
             stats: Mutex::new(Vec::new()),
+            latest: Mutex::new(BTreeMap::new()),
             dual_lens: Mutex::new(BTreeMap::new()),
             ptz: Arc::new(UnavailablePtz),
             runtime,
@@ -781,8 +790,10 @@ impl DesktopPlayer {
                 total: camdeck_engine::PROBE_TIMEOUT,
             },
         );
-        let probed: Option<StreamCodec> =
-            self.runtime.block_on(probe_stream_codec(&client, stream_id)).ok();
+        let probed: Option<StreamCodec> = self
+            .runtime
+            .block_on(probe_stream_codec(&client, stream_id))
+            .ok();
         let dto = match probed.as_ref() {
             Some(codec) => crate::ipc::types::StreamCodecDto::from_probe(codec),
             None => crate::ipc::types::StreamCodecDto::default_mse(),
@@ -797,6 +808,126 @@ impl DesktopPlayer {
                 .insert((origin, stream_id.to_string()), dto.clone());
         }
         dto
+    }
+
+    /// C17: short, non-reversible fingerprint of an engine stream id for the log.
+    ///
+    /// The diagnostics record must never contain a device id (or the source URL that carries
+    /// it). An 8-character SHA-256 prefix is enough to tell two streams apart within a run
+    /// and cannot be turned back into the id.
+    fn stream_fingerprint(stream_id: &str) -> String {
+        camdeck_security::hashing::sha256_hex(stream_id.as_bytes())
+            .chars()
+            .take(8)
+            .collect()
+    }
+
+    /// C17: logs the statistics transitions that make a frozen picture diagnosable.
+    ///
+    /// The renderer samples every 500 ms and reports every 2 s (and immediately on a phase
+    /// change); this compares consecutive samples for one tile and writes one bounded,
+    /// names/numbers-only record per transition:
+    ///
+    /// * `first_frame` — the stream really decoded;
+    /// * `phase` — `connecting`/`ready`/`reconnecting`/`stalled`/`error`/`unsupported`/
+    ///   `stopped` with the error code, so "connecting" and "stalled" never share a record;
+    /// * `reader_reopen` — the HTTP reader was re-opened inside the same MediaSource;
+    /// * `stall` / `stall_recovered` — the explicit stall state, with the seconds since the
+    ///   last frame and the last known counters.
+    fn log_stats_transitions(
+        previous: Option<&crate::ipc::types::PlayerStatsDto>,
+        stats: &crate::ipc::types::PlayerStatsDto,
+    ) {
+        use crate::ipc::types::PlaybackTransport;
+        use crate::services::session_diagnostics::{record_event, LogField};
+
+        let transport = match stats.transport {
+            Some(PlaybackTransport::Mse) => "mse",
+            Some(PlaybackTransport::WebRtc) => "webrtc",
+            None => "-",
+        };
+        let tile = LogField::Num(u64::from(stats.tile));
+        let Some(previous) = previous else {
+            return;
+        };
+        if previous.first_frame_ms.is_none() && stats.first_frame_ms.is_some() {
+            record_event(
+                "player",
+                "first_frame",
+                &[
+                    ("tile", tile),
+                    (
+                        "first_frame_ms",
+                        LogField::Num(stats.first_frame_ms.unwrap_or(0)),
+                    ),
+                    ("transport", LogField::Text(transport)),
+                    ("presented_frames", LogField::Num(stats.presented_frames)),
+                ],
+            );
+        }
+        if previous.phase != stats.phase {
+            record_event(
+                "player",
+                "phase",
+                &[
+                    ("tile", tile),
+                    ("from", LogField::Text(&previous.phase)),
+                    ("to", LogField::Text(&stats.phase)),
+                    (
+                        "code",
+                        LogField::Text(stats.error_code.as_deref().unwrap_or("-")),
+                    ),
+                    ("transport", LogField::Text(transport)),
+                    ("presented_frames", LogField::Num(stats.presented_frames)),
+                ],
+            );
+        }
+        if stats.reader_reopens > previous.reader_reopens {
+            record_event(
+                "player",
+                "reader_reopen",
+                &[
+                    ("tile", tile),
+                    ("count", LogField::Num(stats.reader_reopens)),
+                    ("presented_frames", LogField::Num(stats.presented_frames)),
+                ],
+            );
+        }
+        if stats.stalled && !previous.stalled {
+            record_event(
+                "player",
+                "stall",
+                &[
+                    ("tile", tile),
+                    ("phase", LogField::Text(&stats.phase)),
+                    ("transport", LogField::Text(transport)),
+                    (
+                        "stall_seconds",
+                        LogField::Num(stats.stall_seconds.unwrap_or(0)),
+                    ),
+                    ("presented_frames", LogField::Num(stats.presented_frames)),
+                    ("decoded_frames", LogField::Num(stats.decoded_frames)),
+                    ("dropped_frames", LogField::Num(stats.dropped_frames)),
+                    ("width", LogField::Num(u64::from(stats.width))),
+                    ("height", LogField::Num(u64::from(stats.height))),
+                    (
+                        "code",
+                        LogField::Text(stats.error_code.as_deref().unwrap_or("-")),
+                    ),
+                ],
+            );
+        }
+        if !stats.stalled && previous.stalled {
+            record_event(
+                "player",
+                "stall_recovered",
+                &[
+                    ("tile", tile),
+                    ("presented_frames", LogField::Num(stats.presented_frames)),
+                    ("transport", LogField::Text(transport)),
+                ],
+            );
+        }
     }
 }
 
@@ -845,12 +976,32 @@ impl PlayerBridge for DesktopPlayer {
     }
 
     fn report_stats(&self, stats: &PlayerStatsDto) -> IpcResult<StatsAccepted> {
-        let mut stored = self.stats.lock().expect("stats lock");
-        stored.push(stats.clone());
-        if stored.len() > MAX_STORED_STATS {
-            stored.remove(0);
+        {
+            let mut stored = self.stats.lock().expect("stats lock");
+            stored.push(stats.clone());
+            if stored.len() > MAX_STORED_STATS {
+                stored.remove(0);
+            }
         }
+        // C17: keep the latest sample per tile (readable through `player_diagnostics`) and
+        // persist the transitions to the bounded diagnostics log. A frozen picture used to
+        // be invisible because these samples only accumulated maxima in memory.
+        let previous = self
+            .latest
+            .lock()
+            .expect("latest stats lock")
+            .insert(stats.tile, stats.clone());
+        Self::log_stats_transitions(previous.as_ref(), stats);
         Ok(StatsAccepted { accepted: true })
+    }
+
+    fn latest_stats(&self) -> Vec<PlayerStatsDto> {
+        self.latest
+            .lock()
+            .expect("latest stats lock")
+            .values()
+            .cloned()
+            .collect()
     }
 }
 
@@ -911,6 +1062,45 @@ impl PlayerLifecycle for DesktopPlayer {
             .lock()
             .expect("tiles lock")
             .insert(tile, handle.0);
+        // C17: one record per opened session, names/numbers only. The stream id is replaced
+        // by a short fingerprint: the log must never carry a device id or a source URL.
+        crate::services::session_diagnostics::record_event(
+            "player",
+            "stream_open",
+            &[
+                (
+                    "tile",
+                    crate::services::session_diagnostics::LogField::Num(u64::from(tile)),
+                ),
+                (
+                    "stream",
+                    crate::services::session_diagnostics::LogField::Text(
+                        &Self::stream_fingerprint(stream_id),
+                    ),
+                ),
+                (
+                    "transport",
+                    crate::services::session_diagnostics::LogField::Text(match transport {
+                        PlaybackTransport::Mse => "mse",
+                        PlaybackTransport::WebRtc => "webrtc",
+                    }),
+                ),
+                (
+                    "codec",
+                    crate::services::session_diagnostics::LogField::Text(&codec.family),
+                ),
+                (
+                    "probed",
+                    crate::services::session_diagnostics::LogField::Bool(codec.probed),
+                ),
+                (
+                    "codec_string",
+                    crate::services::session_diagnostics::LogField::Text(
+                        codec.codec_string.as_deref().unwrap_or("-"),
+                    ),
+                ),
+            ],
+        );
         // Emit the core's authoritative mute state through the frozen directive channel.
         self.note_tile_mute(tile, muted);
         Ok(StreamOpened {
@@ -931,6 +1121,62 @@ impl PlayerLifecycle for DesktopPlayer {
                 .expect("registry lock")
                 .close(camdeck_player::SessionHandle(handle));
         }
+        // C17: teardown reason = the last phase/error code this tile reported. A tile that
+        // froze and was then closed says `stall` in its last record before this line.
+        let last = self
+            .latest
+            .lock()
+            .expect("latest stats lock")
+            .get(&tile)
+            .cloned();
+        let phase = last
+            .as_ref()
+            .map(|stats| stats.phase.as_str())
+            .unwrap_or("-");
+        let code = last
+            .as_ref()
+            .and_then(|stats| stats.error_code.as_deref())
+            .unwrap_or("-");
+        let presented = last
+            .as_ref()
+            .map(|stats| stats.presented_frames)
+            .unwrap_or(0);
+        let stalled = last.as_ref().map(|stats| stats.stalled).unwrap_or(false);
+        let transport = last.as_ref().and_then(|stats| stats.transport);
+        crate::services::session_diagnostics::record_event(
+            "player",
+            "stream_close",
+            &[
+                (
+                    "tile",
+                    crate::services::session_diagnostics::LogField::Num(u64::from(tile)),
+                ),
+                (
+                    "phase",
+                    crate::services::session_diagnostics::LogField::Text(phase),
+                ),
+                (
+                    "code",
+                    crate::services::session_diagnostics::LogField::Text(code),
+                ),
+                (
+                    "transport",
+                    crate::services::session_diagnostics::LogField::Text(match transport {
+                        Some(PlaybackTransport::Mse) => "mse",
+                        Some(PlaybackTransport::WebRtc) => "webrtc",
+                        None => "-",
+                    }),
+                ),
+                (
+                    "presented_frames",
+                    crate::services::session_diagnostics::LogField::Num(presented),
+                ),
+                (
+                    "stalled",
+                    crate::services::session_diagnostics::LogField::Bool(stalled),
+                ),
+            ],
+        );
         Ok(StreamClosed {
             tile,
             accepted: true,
@@ -948,29 +1194,54 @@ impl PlayerLifecycle for DesktopPlayer {
             .expect("registry lock")
             .reconnect_plan(handle, now)
             .map_err(map_player_error)?;
-        match recovery {
-            camdeck_player::Recovery::Reconnect { delay } => Ok(StreamReconnect {
+        let plan = match recovery {
+            camdeck_player::Recovery::Reconnect { delay } => StreamReconnect {
                 tile,
                 attempt: 1,
                 delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
                 terminal: false,
                 accepted: true,
-            }),
-            camdeck_player::Recovery::Terminal(_) => Ok(StreamReconnect {
+            },
+            camdeck_player::Recovery::Terminal(_) => StreamReconnect {
                 tile,
                 attempt: camdeck_player::MAX_RECONNECT_ATTEMPTS,
                 delay_ms: 0,
                 terminal: true,
                 accepted: true,
-            }),
-            _ => Ok(StreamReconnect {
+            },
+            _ => StreamReconnect {
                 tile,
                 attempt: 0,
                 delay_ms: 0,
                 terminal: false,
                 accepted: true,
-            }),
-        }
+            },
+        };
+        // C17: one record per reconnect plan, so a reconnect storm is visible in the log
+        // even when the renderer's own diagnostics are gone.
+        crate::services::session_diagnostics::record_event(
+            "player",
+            "stream_reconnect",
+            &[
+                (
+                    "tile",
+                    crate::services::session_diagnostics::LogField::Num(u64::from(tile)),
+                ),
+                (
+                    "attempt",
+                    crate::services::session_diagnostics::LogField::Num(u64::from(plan.attempt)),
+                ),
+                (
+                    "delay_ms",
+                    crate::services::session_diagnostics::LogField::Num(plan.delay_ms),
+                ),
+                (
+                    "terminal",
+                    crate::services::session_diagnostics::LogField::Bool(plan.terminal),
+                ),
+            ],
+        );
+        Ok(plan)
     }
 
     fn snapshot_take(&self, stream_id: &str, dir: &Path) -> IpcResult<SnapshotTaken> {
@@ -1047,7 +1318,9 @@ impl PlayerLifecycle for DesktopPlayer {
     ) -> IpcResult<crate::ipc::types::PtzMoved> {
         self.require_stream(stream_id)?;
         for (field, value) in [("pan", pan), ("tilt", tilt), ("zoom", zoom)] {
-            if !value.is_finite() || value < -1.0 || value > 1.0 {
+            // C17 gate: `!RangeInclusive::contains` (the pre-existing manual comparison was a
+            // Clippy finding on the base commit; same behaviour, no contract change).
+            if !value.is_finite() || !(-1.0..=1.0).contains(&value) {
                 return Err(IpcError::invalid(field, "out_of_range"));
             }
         }
@@ -1103,6 +1376,41 @@ impl PlayerLifecycle for DesktopPlayer {
 
     fn note_engine_status(&self, status: &EngineStatus) {
         let previous = self.last_engine.lock().expect("engine status lock").clone();
+        // C17: record engine observation changes (state/port/reason). Before this the only
+        // trace of an engine restart was a changed tile behaviour; the diagnostics log now
+        // says when the shell observed `ready` on a port and why it stopped being ready.
+        if previous
+            .as_ref()
+            .map(|previous| (previous.state, previous.port))
+            != Some((status.state, status.port))
+        {
+            use crate::services::session_diagnostics::{record_event, LogField};
+            let state = match status.state {
+                EngineState::Ready => "ready",
+                EngineState::Starting => "starting",
+                EngineState::Error => "error",
+                EngineState::Stopped => "stopped",
+                EngineState::Unavailable => "unavailable",
+            };
+            let reason = match status.reason {
+                Some(crate::ipc::types::EngineReason::NotStarted) => "not_started",
+                Some(crate::ipc::types::EngineReason::SupervisorNotIntegrated) => {
+                    "supervisor_not_integrated"
+                }
+                Some(crate::ipc::types::EngineReason::Unreachable) => "unreachable",
+                Some(crate::ipc::types::EngineReason::Crashed) => "crashed",
+                None => "-",
+            };
+            record_event(
+                "player",
+                "engine_observed",
+                &[
+                    ("state", LogField::Text(state)),
+                    ("port", LogField::Num(u64::from(status.port.unwrap_or(0)))),
+                    ("reason", LogField::Text(reason)),
+                ],
+            );
+        }
         let kind = match status.state {
             EngineState::Ready => EngineStatusKind::Ready,
             EngineState::Starting => EngineStatusKind::Starting,
@@ -1163,6 +1471,18 @@ impl PlayerLifecycle for DesktopPlayer {
     }
 
     fn session_revoked(&self, reason: camdeck_player::events::RevokeReason) {
+        // C17: the session ending is a playback lifecycle event (every tile is closed).
+        crate::services::session_diagnostics::record_event(
+            "player",
+            "session_revoked",
+            &[(
+                "reason",
+                crate::services::session_diagnostics::LogField::Text(match reason {
+                    camdeck_player::events::RevokeReason::Logout => "logout",
+                    camdeck_player::events::RevokeReason::AccountSwitched => "account_switched",
+                }),
+            )],
+        );
         // Drop every in-memory capability and close the consumers, then publish the sticky
         // terminal event (retained until the renderer acknowledges its seq).
         self.registry.lock().expect("registry lock").close_all();
@@ -1183,6 +1503,7 @@ impl PlayerLifecycle for DesktopPlayer {
     }
 
     fn on_shutdown(&self) {
+        crate::services::session_diagnostics::record_event("player", "player_shutdown", &[]);
         let handles = self.registry.lock().expect("registry lock").close_all();
         self.tiles.lock().expect("tiles lock").clear();
         self.grants.lock().expect("grants lock").clear();
@@ -1215,8 +1536,17 @@ pub fn map_player_error(error: FacadeError) -> IpcError {
 }
 
 /// Stats conversion for the dev-only local export (no token/URL/DID fields exist here).
+///
+/// C17 added the tile/phase/stall fields to the wire type; this facade conversion has no
+/// tile context (it is not called by a live tile path), so it reports the neutral values.
 pub fn facade_stats_to_dto(stats: &FacadeStats) -> PlayerStatsDto {
     PlayerStatsDto {
+        tile: 0,
+        phase: "ready".to_string(),
+        error_code: None,
+        reader_reopens: 0,
+        stalled: false,
+        stall_seconds: None,
         transport: Some(DesktopPlayer::map_facade_transport(stats.transport)),
         first_frame_ms: stats.first_frame_ms,
         presented_frames: stats.presented_frames,
@@ -1750,9 +2080,7 @@ mod codec_tests {
         fn new(port: u16) -> Self {
             Self {
                 origin: Mutex::new(format!("http://127.0.0.1:{port}")),
-                key: Mutex::new(Some(Arc::new(
-                    SessionKey::generate().expect("session key"),
-                ))),
+                key: Mutex::new(Some(Arc::new(SessionKey::generate().expect("session key")))),
             }
         }
     }
@@ -1842,15 +2170,17 @@ mod codec_tests {
 
     #[test]
     fn h265_is_discovered_from_the_engines_content_type_and_reported_additively() {
-        let (port, hits, _server) =
-            serve_content_type("video/mp4; codecs=\"hvc1.1.6.L153.B0\"");
+        let (port, hits, _server) = serve_content_type("video/mp4; codecs=\"hvc1.1.6.L153.B0\"");
         let engine = Arc::new(CodecEngine::new(port));
         let (players, lifecycle, choice) = build_player_seam(engine as Arc<dyn EngineControl>);
         assert_eq!(choice, PlayerChoice::Desktop);
         let lifecycle = lifecycle.expect("lifecycle");
 
         let codec = open_and_report(&players, lifecycle.as_ref(), "cam_synthetic-0001", 0);
-        assert_eq!(codec.family, "h265", "the owner's camera is H.265: {codec:?}");
+        assert_eq!(
+            codec.family, "h265",
+            "the owner's camera is H.265: {codec:?}"
+        );
         assert_eq!(codec.codec_string.as_deref(), Some("hvc1.1.6.L153.B0"));
         assert_eq!(codec.mse_mime, "video/mp4; codecs=\"hvc1.1.6.L153.B0\"");
         assert!(codec.probed, "the value came from a real response head");
@@ -1887,7 +2217,8 @@ mod codec_tests {
     fn an_engine_restart_invalidates_the_cached_codec() {
         // Two servers with *different* codecs: the second stands in for a restarted engine
         // whose encoder (or camera) now announces something else.
-        let (first_port, first_hits, _first) = serve_content_type("video/mp4; codecs=\"avc1.42E01E\"");
+        let (first_port, first_hits, _first) =
+            serve_content_type("video/mp4; codecs=\"avc1.42E01E\"");
         let (second_port, second_hits, _second) =
             serve_content_type("video/mp4; codecs=\"hvc1.1.6.L93.B0\"");
         let engine = Arc::new(CodecEngine::new(first_port));
@@ -1902,7 +2233,8 @@ mod codec_tests {
         *engine
             .origin
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = format!("http://127.0.0.1:{second_port}");
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            format!("http://127.0.0.1:{second_port}");
 
         let after = open_and_report(&players, lifecycle.as_ref(), "cam_synthetic-0001", 0);
         assert_eq!(
@@ -1926,7 +2258,8 @@ mod codec_tests {
         assert_eq!(codec.codec_string, None);
         assert!(!codec.probed, "no probe answered, and the value says so");
         assert_eq!(
-            codec.mse_mime, camdeck_engine::DEFAULT_MSE_MIME,
+            codec.mse_mime,
+            camdeck_engine::DEFAULT_MSE_MIME,
             "the historical default is the honest fallback"
         );
     }
@@ -1942,7 +2275,8 @@ mod codec_tests {
                 let Ok(mut socket) = incoming else { break };
                 let mut scratch = [0u8; 1024];
                 let _ = socket.read(&mut scratch);
-                let _ = socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+                let _ = socket
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
                 let _ = socket.flush();
                 let _ = socket.shutdown(std::net::Shutdown::Both);
             }
@@ -2005,18 +2339,16 @@ mod codec_tests {
 
         let started = std::time::Instant::now();
         let opened = lifecycle
-            .stream_open(
-                "cam_synthetic-0001",
-                0,
-                PlaybackTransport::Mse,
-                true,
-            )
+            .stream_open("cam_synthetic-0001", 0, PlaybackTransport::Mse, true)
             .expect("stream_open must still succeed");
         let elapsed = started.elapsed();
 
         // The open is not failed by the slow probe: the tile keeps the pre-C16g behaviour.
         assert!(opened.accepted, "a slow probe must not reject the open");
-        assert!(!opened.codec.probed, "nothing was measured, and the value says so");
+        assert!(
+            !opened.codec.probed,
+            "nothing was measured, and the value says so"
+        );
         assert_eq!(opened.codec.family, "unknown");
         assert_eq!(opened.codec.mse_mime, camdeck_engine::DEFAULT_MSE_MIME);
         // The ceiling is 2 s; the peer stays silent for 6 s.
@@ -2034,12 +2366,14 @@ mod codec_tests {
 
     #[test]
     fn the_probe_uses_a_real_supervisor_origin_shape_and_no_new_route() {
-
         // The probe path is the frozen media route on the loopback origin: prove the shape
         // rather than trusting the constant. A dedicated route would change this path.
         let path = format!("/api/stream.mp4?src={}", "cam_synthetic-0001");
         assert!(path.starts_with("/api/stream.mp4?src="));
-        assert!(!path.contains("duration="), "a probe must not ask for a segment");
+        assert!(
+            !path.contains("duration="),
+            "a probe must not ask for a segment"
+        );
         // And the supervisor's own launch config still accepts the origin shape used above.
         let supervisor = SupervisorEngine::new(EngineLaunchConfig {
             binary_path: std::path::PathBuf::from(if cfg!(windows) {
@@ -2091,10 +2425,7 @@ mod codec_tests {
             ffmpeg_bin.display()
         );
 
-        let work = std::env::temp_dir().join(format!(
-            "camdeck-c16g-engine-{}",
-            std::process::id()
-        ));
+        let work = std::env::temp_dir().join(format!("camdeck-c16g-engine-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).expect("work dir");
         let media = work.join("synthetic-h265.mp4");
@@ -2141,7 +2472,15 @@ mod codec_tests {
 
         // 3. Publish the HEVC source over loopback RTSP; keep the process alive for the test.
         let mut publisher = Command::new(&ffmpeg_bin)
-            .args(["-hide_banner", "-loglevel", "error", "-re", "-stream_loop", "-1", "-i"])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-re",
+                "-stream_loop",
+                "-1",
+                "-i",
+            ])
             .arg(&media)
             .args([
                 "-c",
@@ -2162,21 +2501,29 @@ mod codec_tests {
         let supervisor = SupervisorEngine::new(EngineLaunchConfig {
             binary_path: engine_bin.clone(),
             app_origin: origin.clone(),
-            streams: vec![
-                StreamRegistration::new("cam_c16g-h265", format!("rtsp://127.0.0.1:{cam_port}/s1"))
-                    .expect("stream registration"),
-            ],
+            streams: vec![StreamRegistration::new(
+                "cam_c16g-h265",
+                format!("rtsp://127.0.0.1:{cam_port}/s1"),
+            )
+            .expect("stream registration")],
             ffmpeg_bin: Some(ffmpeg_bin.clone()),
             work_dir: Some(work.join("engine")),
         })
         .expect("supervisor");
         let started = supervisor.start().expect("the pinned engine must start");
         assert_eq!(started.state, EngineState::Ready, "{started:?}");
-        println!("camdeck-desktop: engine origin={}", started.port.unwrap_or(0));
+        println!(
+            "camdeck-desktop: engine origin={}",
+            started.port.unwrap_or(0)
+        );
 
         let engine_control: Arc<dyn EngineControl> = Arc::new(supervisor);
         let (players, lifecycle, choice) = build_player_seam(engine_control);
-        assert_eq!(choice, PlayerChoice::Desktop, "a release build installs the real player");
+        assert_eq!(
+            choice,
+            PlayerChoice::Desktop,
+            "a release build installs the real player"
+        );
         let lifecycle = lifecycle.expect("real lifecycle");
         lifecycle
             .set_streams(vec!["cam_c16g-h265".to_string()])
@@ -2212,7 +2559,10 @@ mod codec_tests {
         }
         println!(
             "camdeck-desktop: codec family={} string={:?} mime={} probed={} attempts={}",
-            opened.codec.family, opened.codec.codec_string, opened.codec.mse_mime, opened.codec.probed,
+            opened.codec.family,
+            opened.codec.codec_string,
+            opened.codec.mse_mime,
+            opened.codec.probed,
             attempts
         );
 
@@ -2279,8 +2629,8 @@ mod codec_tests {
             use std::io::Write;
             use std::process::{Command, Stdio};
             let key = SessionKey::generate().expect("session key");
-            let frame = camdeck_security::pipe::encode_handshake(&key, yaml.as_bytes())
-                .expect("handshake");
+            let frame =
+                camdeck_security::pipe::encode_handshake(&key, yaml.as_bytes()).expect("handshake");
             let mut child = Command::new(binary)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -2294,3 +2644,222 @@ mod codec_tests {
     }
 }
 
+#[cfg(test)]
+mod diagnostics_tests {
+    //! C17: the player lifecycle and the stall transitions reach the diagnostics record.
+    //!
+    //! These run the real `DesktopPlayer` and the real `session_diagnostics` file sink. They
+    //! are sensitive to: not persisting a `stream_open` line, losing the first-frame / phase
+    //! / reader-reopen transitions, logging the raw stream id instead of its fingerprint,
+    //! and dropping the stall record that carries the seconds-since-last-frame.
+
+    use super::*;
+    use crate::engine::{EngineControl, EngineLifecycle};
+    use crate::ipc::types::{
+        CapabilityScope, EngineState, PlaybackTransport, PlayerAudioState, PlayerStatsDto,
+    };
+    use crate::services::session_diagnostics;
+
+    #[derive(Default)]
+    struct DiagEngine {
+        origin: Mutex<Option<String>>,
+        key: Mutex<Option<Arc<SessionKey>>>,
+    }
+
+    impl DiagEngine {
+        fn lock_origin(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+            self.origin
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        fn lock_key(&self) -> std::sync::MutexGuard<'_, Option<Arc<SessionKey>>> {
+            self.key
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+    }
+
+    impl EngineLifecycle for DiagEngine {
+        fn status(&self) -> EngineStatus {
+            match self.lock_origin().clone() {
+                Some(origin) => EngineStatus {
+                    state: EngineState::Ready,
+                    reason: None,
+                    port: origin.rsplit(':').next().and_then(|port| port.parse().ok()),
+                },
+                None => EngineStatus {
+                    state: EngineState::Stopped,
+                    reason: Some(crate::ipc::types::EngineReason::NotStarted),
+                    port: None,
+                },
+            }
+        }
+
+        fn shutdown(&self) -> IpcResult<()> {
+            *self.lock_origin() = None;
+            Ok(())
+        }
+    }
+
+    impl EngineControl for DiagEngine {
+        fn start(&self) -> IpcResult<EngineStatus> {
+            *self.lock_key() = Some(Arc::new(SessionKey::generate().expect("session key")));
+            *self.lock_origin() = Some("http://127.0.0.1:53991".to_string());
+            Ok(self.status())
+        }
+
+        fn stop(&self) -> IpcResult<EngineStatus> {
+            *self.lock_origin() = None;
+            Ok(self.status())
+        }
+
+        fn origin(&self) -> Option<String> {
+            self.lock_origin().clone()
+        }
+
+        fn session_key(&self) -> Option<Arc<SessionKey>> {
+            self.lock_key().clone()
+        }
+
+        fn set_streams(&self, _streams: Vec<camdeck_engine::StreamRegistration>) -> IpcResult<()> {
+            Ok(())
+        }
+
+        fn configure_account(
+            &self,
+            _account: Option<crate::engine::EngineAccountConfig>,
+            _streams: Vec<camdeck_engine::StreamRegistration>,
+        ) -> IpcResult<()> {
+            Ok(())
+        }
+
+        fn supports_playback(&self) -> bool {
+            true
+        }
+    }
+
+    fn sample(
+        phase: &str,
+        first_frame_ms: Option<u64>,
+        presented_frames: u64,
+        reader_reopens: u64,
+        stalled: bool,
+        stall_seconds: Option<u64>,
+    ) -> PlayerStatsDto {
+        PlayerStatsDto {
+            tile: 2,
+            phase: phase.to_string(),
+            error_code: None,
+            reader_reopens,
+            stalled,
+            stall_seconds,
+            transport: Some(PlaybackTransport::Mse),
+            first_frame_ms,
+            presented_frames,
+            decoded_frames: presented_frames + 5,
+            dropped_frames: 0,
+            width: 640,
+            height: 360,
+            audio_state: PlayerAudioState::Muted,
+            audio_energy: 0.0,
+            capability_expires_at_ms: None,
+            fallback_count: 0,
+        }
+    }
+
+    #[test]
+    fn statistics_transitions_and_the_latest_sample_are_persisted_redacted() {
+        // One process-wide sink; leaked so the path outlives the directory handle. Other
+        // tests that record diagnostics then write here too, which cannot invalidate the
+        // `contains` assertions below.
+        let dir = tempfile::tempdir().expect("tempdir");
+        session_diagnostics::install(dir.path());
+        std::mem::forget(dir);
+
+        let engine = Arc::new(DiagEngine::default());
+        engine.start().expect("engine start");
+        let engine_control: Arc<dyn EngineControl> = engine;
+        let (players, lifecycle, choice) = build_player_seam(engine_control);
+        assert_eq!(choice, PlayerChoice::Desktop);
+        let lifecycle = lifecycle.expect("lifecycle");
+        lifecycle
+            .set_streams(vec!["cam_synthetic-c17".to_string()])
+            .expect("streams");
+        players
+            .issue_capability("cam_synthetic-c17", CapabilityScope::Playback)
+            .expect("capability");
+        let opened = lifecycle
+            .stream_open("cam_synthetic-c17", 2, PlaybackTransport::Mse, true)
+            .expect("stream_open");
+        assert!(opened.accepted);
+
+        for stats in [
+            sample("connecting", None, 0, 0, false, None),
+            sample("ready", Some(640), 30, 0, false, None),
+            sample("stalled", Some(640), 900, 0, true, Some(13)),
+            sample("ready", Some(640), 960, 1, false, None),
+        ] {
+            assert!(players.report_stats(&stats).expect("accepted").accepted);
+        }
+
+        // Read side: the latest sample per tile, not the whole ring.
+        let latest = players.latest_stats();
+        assert_eq!(latest.len(), 1, "{latest:?}");
+        assert_eq!(latest[0].tile, 2);
+        assert_eq!(latest[0].phase, "ready");
+        assert_eq!(latest[0].reader_reopens, 1);
+        assert!(!latest[0].stalled);
+        assert_eq!(latest[0].presented_frames, 960);
+
+        // Persisted side: the lifecycle transitions the owner needs after a frozen picture.
+        let lines = session_diagnostics::tail(session_diagnostics::MAX_DIAGNOSTICS_TAIL_LINES);
+        let text = lines.join("\n");
+        for event in [
+            "event=stream_open",
+            "event=first_frame",
+            "event=phase",
+            "event=reader_reopen",
+            "event=stall ",
+            "event=stall_recovered",
+        ] {
+            assert!(text.contains(event), "{event} missing from:\n{text}");
+        }
+        let open_line = lines
+            .iter()
+            .find(|line| line.contains("event=stream_open") && line.contains("tile=2"))
+            .expect("stream_open line");
+        assert!(open_line.contains("stream="), "{open_line}");
+        assert!(open_line.contains("transport=mse"), "{open_line}");
+        assert!(open_line.contains("probed="), "{open_line}");
+        // The stream id itself must never be written: the log carries a fingerprint.
+        assert!(
+            !text.contains("cam_synthetic-c17"),
+            "stream id leaked:\n{text}"
+        );
+        let stall_line = lines
+            .iter()
+            .find(|line| line.contains("event=stall ") && line.contains("tile=2"))
+            .expect("stall line");
+        assert!(stall_line.contains("stall_seconds=13"), "{stall_line}");
+        assert!(stall_line.contains("presented_frames=900"), "{stall_line}");
+        assert!(stall_line.contains("phase=stalled"), "{stall_line}");
+        let phase_line = lines
+            .iter()
+            .find(|line| {
+                line.contains("event=phase")
+                    && line.contains("to=stalled")
+                    && line.contains("tile=2")
+            })
+            .expect("phase->stalled line");
+        assert!(phase_line.contains("from=ready"), "{phase_line}");
+
+        // Evidence helper: the exact record the shell writes for one frozen tile (redacted).
+        println!("EVIDENCE c17 player-diagnostics lines:");
+        for line in lines.iter().filter(|line| line.contains("tile=2")) {
+            println!("  {line}");
+        }
+
+        lifecycle.on_shutdown();
+    }
+}

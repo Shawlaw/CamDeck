@@ -358,6 +358,8 @@ pub struct SupervisorEngine {
     supervisor: Mutex<Option<LocalEngineSupervisor>>,
     session_key: Mutex<Option<Arc<SessionKey>>>,
     origin: Mutex<Option<String>>,
+    /// C17: redacted sink for this engine's lifecycle lines and captured stdout/stderr.
+    log_sink: Mutex<Option<Arc<dyn camdeck_engine::EngineLogSink>>>,
 }
 
 impl SupervisorEngine {
@@ -377,7 +379,18 @@ impl SupervisorEngine {
             supervisor: Mutex::new(None),
             session_key: Mutex::new(None),
             origin: Mutex::new(None),
+            log_sink: Mutex::new(None),
         })
+    }
+
+    /// Installs the redacted engine log sink (C17).
+    ///
+    /// Without it the supervisor discards the engine's lifecycle lines and the child's
+    /// stdout/stderr (a release build has no console, so those were lost entirely). The
+    /// shell installs the rotated `player-diagnostics.log` sink here.
+    pub fn with_log_sink(self, sink: Arc<dyn camdeck_engine::EngineLogSink>) -> Self {
+        *self.log_sink.lock().expect("engine log sink lock") = Some(sink);
+        self
     }
 
     /// The current engine origin, updated on every status observation.
@@ -439,6 +452,11 @@ impl SupervisorEngine {
                 .map_err(|_| IpcError::Internal {
                     reason: "engine_workdir".to_string(),
                 })?;
+        }
+        // C17: engine lifecycle lines and the child's captured stdout/stderr go through the
+        // redacted file sink (a release build has no console to show them on).
+        if let Some(sink) = self.log_sink.lock().expect("engine log sink lock").clone() {
+            supervisor_config = supervisor_config.with_log_sink(sink);
         }
         *self.session_key.lock().expect("engine key lock") = Some(Arc::clone(&key));
         Ok(LocalEngineSupervisor::new(supervisor_config))

@@ -12,13 +12,13 @@ use std::sync::{Arc, Mutex};
 use crate::buildinfo;
 use crate::engine::{EngineAccountConfig, EngineControl};
 use crate::ipc::types::{
-    AboutInfo, Account, AccountQrPoll, AccountQrStart, AccountSessionStatus, AppOrigin,
-    CapabilityGrant, CapabilityScope, DataSource, Device, DeviceList, DualLensSwitched,
-    EngineStatus, EventsPoll, IpcError, IpcResult, Layout, PersistOperation, PickKind, PickedDir,
-    PlaybackTransport, PlayerStatsDto, PtzMoved, QrLoginState, RecordingResult, RecordingStarted,
+    validate_layout, validate_player_stats, validate_settings_shape, AboutInfo, Account,
+    AccountQrPoll, AccountQrStart, AccountSessionStatus, AppOrigin, CapabilityGrant,
+    CapabilityScope, DataSource, Device, DeviceList, DualLensSwitched, EngineStatus, EventsPoll,
+    IpcError, IpcResult, Layout, PersistOperation, PickKind, PickedDir, PlaybackTransport,
+    PlayerDiagnostics, PlayerStatsDto, PtzMoved, QrLoginState, RecordingResult, RecordingStarted,
     RecordingStatus, SdLive, SdPlayback, SdTimeline, Settings, ShutdownState, SnapshotTaken,
-    StatsAccepted, StreamClosed, StreamOpened, StreamReconnect, validate_layout,
-    validate_player_stats, validate_settings_shape,
+    StatsAccepted, StreamClosed, StreamOpened, StreamReconnect,
 };
 use crate::player::{PlayerBridge, PlayerLifecycle, UnintegratedPlayer};
 use crate::recording::{RecordingControl, UnavailableRecording};
@@ -481,6 +481,22 @@ impl AppState {
         self.inner.players.report_stats(stats)
     }
 
+    /// Reads the latest player statistics plus the redacted diagnostics tail (C17).
+    ///
+    /// This is the read side of [`AppState::report_player_stats`]: the shell keeps the last
+    /// accepted sample per tile and the diagnostics log keeps the transitions, so a frozen
+    /// picture is diagnosable after the fact (and copyable in-app) instead of living only in
+    /// an in-memory ring buffer nothing could read.
+    pub fn player_diagnostics(&self) -> IpcResult<PlayerDiagnostics> {
+        Ok(PlayerDiagnostics {
+            log_file: crate::services::session_diagnostics::file_name().to_string(),
+            lines: crate::services::session_diagnostics::tail(
+                crate::services::session_diagnostics::MAX_DIAGNOSTICS_TAIL_LINES,
+            ),
+            stats: self.inner.players.latest_stats(),
+        })
+    }
+
     /// Starts the engine supervisor (C08). Idempotent.
     pub fn engine_start(&self) -> IpcResult<EngineStatus> {
         let status = self.inner.engine.start()?;
@@ -530,10 +546,10 @@ impl AppState {
         if tile >= 16 {
             return Err(IpcError::invalid("tile", "out_of_range"));
         }
-        if let Some(result) =
-            self.inner
-                .recording
-                .stop_for_tile(tile, camdeck_storage::StopReason::TileClosed)
+        if let Some(result) = self
+            .inner
+            .recording
+            .stop_for_tile(tile, camdeck_storage::StopReason::TileClosed)
         {
             eprintln!(
                 "camdeck-desktop: recording for tile {tile} finalized ({:?}, complete={})",
@@ -853,12 +869,7 @@ mod tests {
     }
 
     impl RecordingControl for StubRecording {
-        fn start(
-            &self,
-            stream_id: &str,
-            tile: u32,
-            _dir: &Path,
-        ) -> IpcResult<RecordingStarted> {
+        fn start(&self, stream_id: &str, tile: u32, _dir: &Path) -> IpcResult<RecordingStarted> {
             Ok(RecordingStarted {
                 stream_id: stream_id.to_string(),
                 tile,
@@ -1046,10 +1057,8 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
 
-        let restarted = state_with_persisted_settings(
-            Arc::new(StubDevices::default()),
-            Some(settings_path),
-        );
+        let restarted =
+            state_with_persisted_settings(Arc::new(StubDevices::default()), Some(settings_path));
         // C09B-R02: the stored path now resolves elsewhere, so it is not re-trusted.
         assert_eq!(restarted.picked_dir_count(), 0);
         assert_eq!(
@@ -1074,7 +1083,8 @@ mod tests {
     }
 
     #[test]
-    fn settings_reject_missing_directories() {        let state = state(Arc::new(StubDevices::default()));
+    fn settings_reject_missing_directories() {
+        let state = state(Arc::new(StubDevices::default()));
         let mut settings = state.settings_get().expect("settings");
         settings.snapshot_dir = Some("C:\\definitely-not-here-c07\\snaps".into());
         assert!(matches!(

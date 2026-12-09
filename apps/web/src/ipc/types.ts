@@ -121,8 +121,36 @@ export interface CapabilityGrant {
 export type PlaybackTransport = "mse" | "webrtc";
 export type PlayerAudioState = "muted" | "playing" | "unavailable";
 
-/** Bounded playback statistics sample reported to the local core (C14 input). */
+/**
+ * Bounded playback statistics sample reported to the local core (C14 input).
+ *
+ * C17 adds the tile/phase/stall fields: the sample is now attributable to a tile, says which
+ * renderer phase it was taken in, whether the controller detected a stalled picture and for
+ * how many seconds frames have not advanced, and how many reader reopens the session did.
+ * The shell persists those transitions to `player-diagnostics.log` and exposes the latest
+ * sample per tile through `player_diagnostics`.
+ */
 export interface PlayerStats {
+  /** Grid tile this sample belongs to (C17). */
+  tile: number;
+  /** Renderer phase at sample time (closed vocabulary, C17). */
+  phase:
+    | "idle"
+    | "connecting"
+    | "ready"
+    | "reconnecting"
+    | "stalled"
+    | "error"
+    | "stopped"
+    | "unsupported";
+  /** Last typed player error/reason code (C17). */
+  errorCode: string | null;
+  /** HTTP reader reopens inside one MSE session (C17). */
+  readerReopens: number;
+  /** The controller currently reports a stalled picture (C17). */
+  stalled: boolean;
+  /** Seconds since the last presented frame while stalled (C17). */
+  stallSeconds: number | null;
   transport: PlaybackTransport | null;
   firstFrameMs: number | null;
   presentedFrames: number;
@@ -138,6 +166,22 @@ export interface PlayerStats {
 
 export interface StatsAccepted {
   accepted: boolean;
+}
+
+/**
+ * C17: read side of the player telemetry.
+ *
+ * The latest accepted statistics sample per tile plus the redacted tail of the
+ * player/engine diagnostics log. Carries no token, URL, device id or account id by
+ * construction (the log holds names, numbers and a hashed stream id).
+ */
+export interface PlayerDiagnostics {
+  /** Diagnostics file name (never a full path). */
+  logFile: string;
+  /** Redacted, bounded tail lines (oldest first, at most 200). */
+  lines: string[];
+  /** Latest sample per tile, ordered by tile index. */
+  stats: PlayerStats[];
 }
 
 // -------------------------------------------------- C08 player lifecycle extension
@@ -521,6 +565,8 @@ export interface IpcCommands {
     result: CapabilityGrant;
   };
   report_player_stats: { args: { stats: PlayerStats }; result: StatsAccepted };
+  // C17 recorded inventory extension reading the telemetry back (same control API/envelope).
+  player_diagnostics: { args: Record<string, never>; result: PlayerDiagnostics };
   // C08 recorded inventory extension (same control API, same envelope).
   engine_start: { args: Record<string, never>; result: EngineStatus };
   engine_stop: { args: Record<string, never>; result: EngineStatus };
@@ -566,6 +612,7 @@ export const COMMAND_NAMES: readonly CommandName[] = [
   "issue_capability",
   "layout_get",
   "layout_set",
+  "player_diagnostics",
   "ptz_move",
   "recording_start",
   "recording_status",

@@ -36,18 +36,18 @@ use camdeck_desktop::control::IpcControl;
 use camdeck_desktop::engine::{
     EngineControl, EngineLaunchConfig, SupervisorEngine, UnintegratedEngine,
 };
-use camdeck_desktop::ipc::WindowControl;
 use camdeck_desktop::ipc::types::{
     AppOrigin, IpcError, IpcResult, Layout, PickKind, Settings, WindowState,
 };
+use camdeck_desktop::ipc::WindowControl;
 use camdeck_desktop::player::build_player_seam;
 use camdeck_desktop::recording::{DesktopRecording, RecordingControl};
 use camdeck_desktop::sd::{DesktopSd, SdControl};
 use camdeck_desktop::server::{BoundUiServer, QrImageProvider, SharedEngineOrigin, UiServer};
 use camdeck_desktop::services::account::CloudAccountService;
 use camdeck_desktop::services::device::DeviceService;
-use camdeck_desktop::services::store::{JsonStore, state_file};
-use camdeck_desktop::state::{AppState, default_layout};
+use camdeck_desktop::services::store::{state_file, JsonStore};
+use camdeck_desktop::state::{default_layout, AppState};
 
 /// Holds the UI server so it can be stopped on window close / app exit.
 struct ServerHandle(Mutex<Option<UiServer>>);
@@ -105,10 +105,34 @@ fn main() {
                 // C16d: install the redacted device/cloud-failure log next to the other
                 // shell-owned files so a refused device list leaves evidence behind.
                 camdeck_desktop::services::device_diagnostics::install(dir);
+                // C17: install the bounded/rotated player + engine lifecycle log. This is
+                // the record that answers "did my camera stream freeze": the engine's own
+                // stdout/stderr and every playback phase transition go into it.
+                camdeck_desktop::services::session_diagnostics::install(dir);
                 if let Err(error) = std::fs::write(dir.join("ui-origin.txt"), &origin.origin) {
                     eprintln!("camdeck-desktop: could not record ui origin: {error}");
                 }
             }
+            // C17: one startup record so the log always explains which build/player ran, even
+            // when the window never shows a frame.
+            camdeck_desktop::services::session_diagnostics::record_event(
+                "shell",
+                "app_start",
+                &[
+                    (
+                        "channel",
+                        camdeck_desktop::services::session_diagnostics::LogField::Text(
+                            camdeck_desktop::buildinfo::app_channel(),
+                        ),
+                    ),
+                    (
+                        "diagnostics_file",
+                        camdeck_desktop::services::session_diagnostics::LogField::Text(
+                            camdeck_desktop::services::session_diagnostics::file_name(),
+                        ),
+                    ),
+                ],
+            );
             let settings = JsonStore::<Settings>::load(
                 state_file(config_dir.as_deref(), "settings.json"),
                 "settings",
@@ -207,6 +231,26 @@ fn main() {
                     player_choice,
                     state.registered_stream_count()
                 )
+            );
+            // C17: persist the same fact in the diagnostics log (a release build has no
+            // console), so "the tile never played" always has a starting point.
+            camdeck_desktop::services::session_diagnostics::record_event(
+                "shell",
+                "player_resolved",
+                &[
+                    (
+                        "player",
+                        camdeck_desktop::services::session_diagnostics::LogField::Text(
+                            player_choice.name(),
+                        ),
+                    ),
+                    (
+                        "registered_streams",
+                        camdeck_desktop::services::session_diagnostics::LogField::Num(
+                            state.registered_stream_count() as u64,
+                        ),
+                    ),
+                ],
             );
             eprintln!(
                 "camdeck-desktop: data_source={:?} channel={} streams={}",
@@ -329,15 +373,16 @@ fn spawn_engine_monitor(
                 // origin=None while status already reports the restarted port), which serves
                 // a document whose CSP cannot reach the engine at all.
                 if let Some(state) = app.try_state::<AppState>() {
-                    let status = state.engine_status().unwrap_or_else(|_| {
-                        camdeck_desktop::ipc::types::EngineStatus {
+                    let status =
+                        state
+                            .engine_status()
+                            .unwrap_or(camdeck_desktop::ipc::types::EngineStatus {
                             state: camdeck_desktop::ipc::types::EngineState::Unavailable,
                             reason: Some(
                                 camdeck_desktop::ipc::types::EngineReason::SupervisorNotIntegrated,
                             ),
                             port: None,
-                        }
-                    });
+                        });
                     let csp_origin = if matches!(
                         status.state,
                         camdeck_desktop::ipc::types::EngineState::Ready
@@ -408,14 +453,14 @@ impl WindowControl for TauriWindowControl {
 /// * otherwise (the shipped path): the real Xiaomi cloud account service on top of
 ///   `crates/micloud` + the engine supervisor located next to the executable (release) or
 ///   from the developer environment (debug).
-fn build_services(
-    ui_origin: &str,
-    config_dir: Option<&std::path::Path>,
-) -> (
+// The three service seams the shell needs (device list, engine, optional cloud account).
+type BuiltServices = (
     Arc<dyn DeviceService>,
     Arc<dyn EngineControl>,
     Option<Arc<CloudAccountService>>,
-) {
+);
+
+fn build_services(ui_origin: &str, config_dir: Option<&std::path::Path>) -> BuiltServices {
     #[cfg(feature = "mock-backend")]
     {
         use camdeck_desktop::engine::{MockEngine, MockEngineScenario};
@@ -508,16 +553,39 @@ fn build_cloud_account(config_dir: Option<&std::path::Path>) -> Option<Arc<Cloud
 
 /// Builds the real engine supervisor, or the honest placeholder when no binary is found.
 fn build_engine(ui_origin: &str) -> Arc<dyn EngineControl> {
+    use camdeck_desktop::services::session_diagnostics::{record_event, LogField};
     match engine_launch_config(ui_origin) {
-        Some(config) => match SupervisorEngine::new(config) {
-            Ok(engine) => Arc::new(engine),
-            Err(error) => {
-                eprintln!("camdeck-desktop: supervisor init failed: {error:?}");
-                Arc::new(UnintegratedEngine::new())
+        Some(config) => {
+            match SupervisorEngine::new(config) {
+                Ok(engine) => {
+                    record_event(
+                        "shell",
+                        "engine_selected",
+                        &[("implementation", LogField::Text("supervisor"))],
+                    );
+                    // C17: engine lifecycle + captured stdout/stderr go into the same log.
+                    Arc::new(engine.with_log_sink(
+                        camdeck_desktop::services::session_diagnostics::engine_sink(),
+                    ))
+                }
+                Err(error) => {
+                    eprintln!("camdeck-desktop: supervisor init failed: {error:?}");
+                    record_event(
+                        "shell",
+                        "engine_selected",
+                        &[("implementation", LogField::Text("placeholder"))],
+                    );
+                    Arc::new(UnintegratedEngine::new())
+                }
             }
-        },
+        }
         None => {
             eprintln!("camdeck-desktop: no engine binary found next to the executable");
+            record_event(
+                "shell",
+                "engine_selected",
+                &[("implementation", LogField::Text("none"))],
+            );
             Arc::new(UnintegratedEngine::new())
         }
     }

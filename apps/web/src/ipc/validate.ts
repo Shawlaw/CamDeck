@@ -35,6 +35,7 @@ import {
   type Layout,
   type PickedDir,
   type PtzMoved,
+  type PlayerDiagnostics,
   type PlayerPolicy,
   type PlayerStats,
   type RecordingActive,
@@ -336,8 +337,35 @@ export const playerAudioState = oneOf(["muted", "playing", "unavailable"] as con
 const MAX_FRAME_COUNT = 10_000_000_000;
 const MAX_VIDEO_DIMENSION = 16_384;
 
+/** Renderer phases a statistics sample may name (C17 closed vocabulary). */
+export const playerPhase = oneOf([
+  "idle",
+  "connecting",
+  "ready",
+  "reconnecting",
+  "stalled",
+  "error",
+  "stopped",
+  "unsupported",
+] as const);
+
+/** A bounded player error/reason code (`mse_fetch_503`, `reconnect_exhausted`, …). */
+export const playerErrorCode: Schema<string | null> = (value, path) => {
+  const parsed = nullable(boundedText(64))(value, path);
+  if (parsed !== null && !/^[A-Za-z0-9_.:-]+$/.test(parsed)) {
+    fail(path, "expected a code, not text");
+  }
+  return parsed;
+};
+
 export const playerStatsSchema: Schema<PlayerStats> = (value, path) => {
   const parsed = object({
+    tile: nonNegativeInteger,
+    phase: playerPhase,
+    errorCode: playerErrorCode,
+    readerReopens: nonNegativeInteger,
+    stalled: boolean,
+    stallSeconds: nullable(nonNegativeInteger),
     transport: nullable(playbackTransport),
     firstFrameMs: nullable(nonNegativeInteger),
     presentedFrames: nonNegativeInteger,
@@ -350,8 +378,13 @@ export const playerStatsSchema: Schema<PlayerStats> = (value, path) => {
     capabilityExpiresAtMs: nullable(nonNegativeInteger),
     fallbackCount: nonNegativeInteger,
   })(value, path);
+  if (parsed.tile > 15) fail(`${path}.tile`, "out of range");
   for (const key of ["presentedFrames", "decodedFrames", "droppedFrames"] as const) {
     if (parsed[key] > MAX_FRAME_COUNT) fail(`${path}.${key}`, "out of range");
+  }
+  if (parsed.readerReopens > MAX_FRAME_COUNT) fail(`${path}.readerReopens`, "out of range");
+  if (parsed.stallSeconds !== null && parsed.stallSeconds > 86_400) {
+    fail(`${path}.stallSeconds`, "out of range");
   }
   if (parsed.width > MAX_VIDEO_DIMENSION || parsed.height > MAX_VIDEO_DIMENSION) {
     fail(`${path}.width`, "out of range");
@@ -364,6 +397,22 @@ export const playerStatsSchema: Schema<PlayerStats> = (value, path) => {
 };
 
 export const statsAcceptedSchema: Schema<StatsAccepted> = object({ accepted: boolean });
+
+/**
+ * C17: read side of the player telemetry. The tail is bounded (200 lines × 512 chars) and
+ * the stats list holds at most one sample per tile.
+ */
+export const playerDiagnosticsSchema: Schema<PlayerDiagnostics> = (value, path) => {
+  const parsed = object({
+    logFile: boundedText(64),
+    lines: arrayOf(boundedText(512), 200),
+    stats: arrayOf(playerStatsSchema, 16),
+  })(value, path);
+  if (!/^[A-Za-z0-9._-]+\.log$/.test(parsed.logFile)) {
+    fail(`${path}.logFile`, "expected a log file name");
+  }
+  return parsed;
+};
 
 // ---------------------------------------------- C08 player lifecycle extension schemas
 
@@ -795,6 +844,7 @@ export const commandResultSchemas: Record<CommandName, Schema<unknown>> = {
   shutdown: shutdownStateSchema,
   issue_capability: capabilityGrantSchema,
   report_player_stats: statsAcceptedSchema,
+  player_diagnostics: playerDiagnosticsSchema,
 };
 
 export const emptyArgs = object({});
@@ -848,6 +898,7 @@ export const commandArgSchemas: Record<CommandName, Schema<unknown>> = {
   shutdown: emptyArgs,
   issue_capability: object({ streamId: opaqueId, scope: capabilityScope }),
   report_player_stats: object({ stats: playerStatsSchema }),
+  player_diagnostics: emptyArgs,
 };
 
 function isCommandName(value: string): value is CommandName {

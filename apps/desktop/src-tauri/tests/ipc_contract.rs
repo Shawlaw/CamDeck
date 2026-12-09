@@ -15,18 +15,18 @@
 use std::fs;
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use camdeck_desktop::buildinfo;
 use camdeck_desktop::ipc::types::{
-    Account, AccountQrPoll, AccountQrStart, AccountSessionStatus, AppOrigin, AuthState, COMMANDS,
+    Account, AccountQrPoll, AccountQrStart, AccountSessionStatus, AppOrigin, AuthState,
     CameraState, Capabilities, CapabilityGrant, CapabilityScope, DataSource, Device, DeviceList,
     DualLensSwitched, EngineReason, EngineState, EngineStatus, GridSize, IpcError, Layout, Locale,
-    OriginAllocation, PickKind, PickedDir, PlaybackTransport, PlayerAudioState, PlayerStatsDto,
-    PtzMoved, QrFailureReason, QrLoginState, RecordingActive, RecordingResult, RecordingStarted,
-    RecordingStatus, RecordingStopReason, Region, SdLive, SdPlayback, SdSegment, SdTimeline,
-    Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed, StreamCodecDto,
-    StreamOpened, StreamReconnect, Theme, WindowState,
+    OriginAllocation, PickKind, PickedDir, PlaybackTransport, PlayerAudioState, PlayerDiagnostics,
+    PlayerStatsDto, PtzMoved, QrFailureReason, QrLoginState, RecordingActive, RecordingResult,
+    RecordingStarted, RecordingStatus, RecordingStopReason, Region, SdLive, SdPlayback, SdSegment,
+    SdTimeline, Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed,
+    StreamCodecDto, StreamOpened, StreamReconnect, Theme, WindowState, COMMANDS,
 };
 
 fn fixture_path() -> PathBuf {
@@ -155,6 +155,12 @@ fn build_fixture() -> Value {
             },
             "statsAccepted": StatsAccepted { accepted: true },
             "playerStatsWebRtc": PlayerStatsDto {
+                tile: 0,
+                phase: "ready".to_string(),
+                error_code: None,
+                reader_reopens: 0,
+                stalled: false,
+                stall_seconds: None,
                 transport: Some(PlaybackTransport::WebRtc),
                 first_frame_ms: Some(1_200),
                 presented_frames: 58,
@@ -300,6 +306,12 @@ fn build_fixture() -> Value {
                 "oldestSeq": 1
             }),
             "playerStats": PlayerStatsDto {
+                tile: 0,
+                phase: "ready".to_string(),
+                error_code: None,
+                reader_reopens: 2,
+                stalled: false,
+                stall_seconds: None,
                 transport: Some(PlaybackTransport::Mse),
                 first_frame_ms: Some(420),
                 presented_frames: 300,
@@ -311,6 +323,54 @@ fn build_fixture() -> Value {
                 audio_energy: 0.0,
                 capability_expires_at_ms: Some(1_765_000_060_000),
                 fallback_count: 0,
+            },
+            // C17: the read side of the player telemetry. The latest sample per tile says
+            // the tile is stalled (not "connecting" and not "error"), and the tail shows the
+            // redacted diagnostics lines the owner can copy in-app.
+            "playerStatsStalled": PlayerStatsDto {
+                tile: 3,
+                phase: "stalled".to_string(),
+                error_code: None,
+                reader_reopens: 0,
+                stalled: true,
+                stall_seconds: Some(13),
+                transport: Some(PlaybackTransport::Mse),
+                first_frame_ms: Some(900),
+                presented_frames: 900,
+                decoded_frames: 905,
+                dropped_frames: 12,
+                width: 640,
+                height: 360,
+                audio_state: PlayerAudioState::Muted,
+                audio_energy: 0.0,
+                capability_expires_at_ms: Some(1_765_000_060_000),
+                fallback_count: 0,
+            },
+            "playerDiagnostics": PlayerDiagnostics {
+                log_file: "player-diagnostics.log".to_string(),
+                lines: vec![
+                    "2025-12-06T05:46:40.123Z source=player event=stream_open tile=3 stream=deadbeef transport=mse codec=h265 probed=true codec_string=hvc1.1.6.L93.B0".to_string(),
+                    "2025-12-06T05:46:55.123Z source=player event=stall tile=3 phase=stalled transport=mse stall_seconds=13 presented_frames=900 decoded_frames=905 dropped_frames=12 width=640 height=360 code=-".to_string(),
+                ],
+                stats: vec![PlayerStatsDto {
+                    tile: 3,
+                    phase: "stalled".to_string(),
+                    error_code: None,
+                    reader_reopens: 0,
+                    stalled: true,
+                    stall_seconds: Some(13),
+                    transport: Some(PlaybackTransport::Mse),
+                    first_frame_ms: Some(900),
+                    presented_frames: 900,
+                    decoded_frames: 905,
+                    dropped_frames: 12,
+                    width: 640,
+                    height: 360,
+                    audio_state: PlayerAudioState::Muted,
+                    audio_energy: 0.0,
+                    capability_expires_at_ms: Some(1_765_000_060_000),
+                    fallback_count: 0,
+                }],
             },
             "accountQrStart": AccountQrStart {
                 session_id: "mock-qr-session-0001".to_string(),
@@ -442,9 +502,13 @@ fn ipc_fixture_matches_the_committed_contract() {
 
 #[test]
 fn command_surface_is_explicit() {
-    assert_eq!(COMMANDS.len(), 34);
+    // 34 frozen C07/C08/C09b/C16 commands + the C17 read-only `player_diagnostics`
+    // extension (#35). See `docs/operations/player-diagnostics.md` for why the stats had
+    // to become readable rather than staying write-only.
+    assert_eq!(COMMANDS.len(), 35);
     assert!(COMMANDS.contains(&"app_origin"));
     assert!(COMMANDS.contains(&"about_info"));
+    assert!(COMMANDS.contains(&"player_diagnostics"));
     // C16 recorded inventory extension: QR login lives on the same control API.
     for command in [
         "account_qr_start",

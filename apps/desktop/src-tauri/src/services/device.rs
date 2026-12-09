@@ -405,6 +405,10 @@ pub fn demo_devices_nine() -> Vec<Device> {
 /// * `demo-cam-05` online, H.265 (must render the explicit unsupported state, ADR-0004)
 /// * `demo-cam-06` online, shared from another account (badge, no PTZ)
 /// * `demo-cam-07` online, snapshot/recording
+// C17 gate: the fixture is built by pushing seven `Device`s in sequence; Clippy 1.95 flags
+// "push immediately after creation". Rewriting the whole literal would be a large unrelated
+// diff, so the lint is allowed here with the reason recorded.
+#[allow(clippy::vec_init_then_push)]
 pub fn demo_devices() -> Vec<Device> {
     let mut devices = Vec::new();
     devices.push(Device {

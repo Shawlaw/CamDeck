@@ -14,6 +14,7 @@ import {
   ipcErrorSchema,
   layoutSchema,
   pickedDirSchema,
+  playerDiagnosticsSchema,
   playerStatsSchema,
   settingsSchema,
   shutdownStateSchema,
@@ -27,6 +28,12 @@ import { readPins } from "../mock/pins.mjs";
 import { fixtureLayout, fixtureSettings } from "./fixtures";
 
 const sampleStats = {
+  tile: 0,
+  phase: "ready",
+  errorCode: null,
+  readerReopens: 0,
+  stalled: false,
+  stallSeconds: null,
   transport: "mse",
   firstFrameMs: 420,
   presentedFrames: 300,
@@ -52,18 +59,19 @@ const fixture = JSON.parse(
 };
 
 describe("Rust ↔ TypeScript IPC contract", () => {
-  it("exposes exactly the same 34 command names on both sides", () => {
+  it("exposes exactly the same 35 command names on both sides", () => {
     expect(fixture.schemaVersion).toBe(1);
     expect(fixture.commands).toEqual([...COMMAND_NAMES]);
     // 25 frozen C07/C08 commands + 3 C16 account/login commands + 6 C09b recording/SD
-    // commands. The length and the name set are both asserted so a deletion or an
-    // accidental addition fails here.
-    expect(fixture.commands).toHaveLength(34);
+    // commands + 1 C17 read-only diagnostics command (`player_diagnostics`). The length and
+    // the name set are both asserted so a deletion or an accidental addition fails here.
+    expect(fixture.commands).toHaveLength(35);
     expect(new Set(fixture.commands)).toEqual(new Set([...COMMAND_NAMES]));
     for (const command of [
       "account_qr_start",
       "account_qr_poll",
       "account_session_status",
+      "player_diagnostics",
     ] as const) {
       expect(fixture.commands).toContain(command);
     }
@@ -82,6 +90,22 @@ describe("Rust ↔ TypeScript IPC contract", () => {
     expect(capabilityGrantSchema(fixture.types.capabilityGrant, "$.capabilityGrant")).toBeTruthy();
     expect(statsAcceptedSchema(fixture.types.statsAccepted, "$.statsAccepted")).toBeTruthy();
     expect(playerStatsSchema(fixture.types.playerStats, "$.playerStats")).toBeTruthy();
+    // C17: the read side. A stalled sample names the phase and the elapsed seconds; the
+    // diagnostics payload carries the redacted tail and the latest sample per tile.
+    const stalled = playerStatsSchema(fixture.types.playerStatsStalled, "$.playerStatsStalled");
+    expect(stalled).toMatchObject({ tile: 3, phase: "stalled", stalled: true, stallSeconds: 13 });
+    const diagnostics = playerDiagnosticsSchema(
+      fixture.types.playerDiagnostics,
+      "$.playerDiagnostics",
+    );
+    expect(diagnostics.logFile).toBe("player-diagnostics.log");
+    expect(diagnostics.stats).toHaveLength(1);
+    expect(diagnostics.stats[0].phase).toBe("stalled");
+    // The fixture line proves a frozen picture is distinguishable from connecting in the
+    // record itself, and carries no token/URL/device id.
+    expect(diagnostics.lines[1]).toContain("event=stall");
+    expect(diagnostics.lines[1]).toContain("stall_seconds=13");
+    expect(JSON.stringify(diagnostics.lines)).not.toMatch(/https?:|rtsp:|token|ssecurity/);
     expect(eventsPollSchema(fixture.types.eventsPoll, "$.eventsPoll")).toBeTruthy();
     expect(streamOpenedSchema(fixture.types.streamOpened, "$.streamOpened")).toBeTruthy();
     // C08-R07: the WebRTC transport value is part of the drift test in both directions.
@@ -278,6 +302,7 @@ describe("Rust ↔ TypeScript IPC contract", () => {
       ptz_move: { streamId: "demo-cam-01", pan: 0, tilt: 0, zoom: 0.2 },
       dual_lens_switch: { streamId: "demo-cam-01", lens: 0 },
       events_poll: { afterSeq: 0 },
+      player_diagnostics: {},
     };
     for (const command of COMMAND_NAMES) {
       const envelope = (await backend.handle(command, args[command])) as {

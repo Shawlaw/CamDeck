@@ -46,6 +46,7 @@ pub mod client;
 pub mod codec;
 pub mod config;
 pub mod job;
+pub mod log;
 pub mod stream;
 pub mod supervisor;
 
@@ -65,6 +66,11 @@ pub use config::{
 #[cfg(windows)]
 pub use job::process_alive;
 pub use job::{CHILD_CREATION_FLAGS, JobError};
+pub use log::{
+    ENGINE_OUTPUT_LINE_BUDGET, EngineLogSink, MAX_ENGINE_LOG_LINE_CHARS, NoEngineLog,
+    format_engine_lifecycle_line, format_engine_output_line, redact_and_bound,
+    supervisor_error_class,
+};
 pub use stream::{MAX_STREAM_CHUNK_BYTES, MediaStream, STREAM_READ_BUFFER_BYTES, StreamError};
 pub use supervisor::{
     DEFAULT_STARTUP_TIMEOUT, DEFAULT_STOP_GRACE, EngineStatus, EngineSupervisor, HEALTH_PATH,

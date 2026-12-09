@@ -17,7 +17,7 @@
 //!   picker in this session (see [`crate::state::AppState`]);
 //! * no command accepts a URL, an arbitrary path, a shell string or a file name.
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// Maximum length of an opaque identifier accepted over IPC.
@@ -53,6 +53,7 @@ pub const COMMANDS: &[&str] = &[
     "issue_capability",
     "layout_get",
     "layout_set",
+    "player_diagnostics",
     "ptz_move",
     "recording_start",
     "recording_status",
@@ -506,9 +507,28 @@ pub enum PlayerAudioState {
 /// Renderer playback statistics reported to the local core (C14 evidence input).
 ///
 /// Bounded and closed-shape: no strings, no token, no URLs. Stats stay local.
+///
+/// C17 adds the fields that make a **frozen picture distinguishable from a failure**: the
+/// sample now says which tile it belongs to, which renderer phase it was taken in, whether
+/// the controller detected a stall and for how long frames have not advanced, and how many
+/// reader reopens the session performed. The shell persists the transitions to the
+/// player-diagnostics log and serves the latest sample per tile over
+/// `player_diagnostics`, so the telemetry is no longer write-only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlayerStatsDto {
+    /// Grid tile this sample belongs to (C17; the sample is otherwise unattributable).
+    pub tile: u32,
+    /// Renderer phase at sample time (closed vocabulary, see [`PLAYER_PHASES`]).
+    pub phase: String,
+    /// Last typed player error/reason code (bounded, closed-ish vocabulary; C17).
+    pub error_code: Option<String>,
+    /// HTTP reader reopens inside one MSE session (C17).
+    pub reader_reopens: u64,
+    /// The controller currently reports a stalled picture (C17).
+    pub stalled: bool,
+    /// Seconds since the last presented frame while stalled (C17).
+    pub stall_seconds: Option<u64>,
     /// Transport used, if a session existed.
     pub transport: Option<PlaybackTransport>,
     /// First frame latency, milliseconds.
@@ -533,12 +553,46 @@ pub struct PlayerStatsDto {
     pub fallback_count: u8,
 }
 
+/// Renderer phases a statistics sample may name (C17).
+///
+/// A closed vocabulary: the renderer's tile phase is the only thing this field can carry, so
+/// it can never be used to smuggle text into the persisted record or the diagnostics view.
+pub const PLAYER_PHASES: [&str; 8] = [
+    "idle",
+    "connecting",
+    "ready",
+    "reconnecting",
+    "stalled",
+    "error",
+    "stopped",
+    "unsupported",
+];
+
 /// Acknowledgement for a stats report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatsAccepted {
     /// Always true when the sample was accepted locally.
     pub accepted: bool,
+}
+
+/// Read-side of the player telemetry (C17): the latest sample per tile plus the redacted
+/// tail of the player/engine diagnostics log.
+///
+/// Before C17 the statistics the renderer reported every 2 s were appended to an in-memory
+/// ring buffer that nothing could read: the telemetry was write-only. `player_diagnostics`
+/// is the additive read command (recorded inventory extension #35) that makes those samples
+/// and the persisted log lines available to the in-app diagnostics view, so the owner can
+/// hand over evidence without hunting through the app data directory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerDiagnostics {
+    /// Diagnostics file name (never a full path: the copied evidence stays path-free).
+    pub log_file: String,
+    /// Redacted, bounded tail lines (oldest first, at most 200).
+    pub lines: Vec<String>,
+    /// Latest accepted statistics sample per tile, ordered by tile index.
+    pub stats: Vec<PlayerStatsDto>,
 }
 
 // -------------------------------------------------- C08 player lifecycle extension
@@ -601,7 +655,6 @@ impl StreamCodecDto {
         }
     }
 }
-
 
 /// Result of `stream_close`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1166,11 +1219,7 @@ pub enum IpcError {
         /// Absent for transport/status/timeout failures, which have no business code. This is
         /// the number that used to be discarded: it is what lets the owner and the support
         /// path see *why* Xiaomi refused the request (see `crates/micloud` `CloudRejection`).
-        #[serde(
-            rename = "cloudCode",
-            default,
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(rename = "cloudCode", default, skip_serializing_if = "Option::is_none")]
         cloud_code: Option<i64>,
         /// Bounded, control-free server message for that rejection (C16d).
         ///
@@ -1426,6 +1475,33 @@ const MAX_FRAME_COUNT: u64 = 10_000_000_000;
 /// Validates a renderer playback statistics sample (C08 reports these locally; C14 reads
 /// them from the shell, never from the WebView memory).
 pub fn validate_player_stats(stats: &PlayerStatsDto) -> IpcResult<()> {
+    // C17: the sample is attributed to a tile and the phase/error code are closed
+    // vocabularies, so the persisted record and the diagnostics view can never receive
+    // arbitrary renderer text through this path.
+    if stats.tile > 15 {
+        return Err(IpcError::invalid("stats.tile", "out_of_range"));
+    }
+    if !PLAYER_PHASES.contains(&stats.phase.as_str()) {
+        return Err(IpcError::invalid("stats.phase", "unknown_variant"));
+    }
+    if let Some(code) = &stats.error_code {
+        let valid = !code.is_empty()
+            && code.len() <= 64
+            && code.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | ':' | '-')
+            });
+        if !valid {
+            return Err(IpcError::invalid("stats.errorCode", "invalid_characters"));
+        }
+    }
+    if stats.reader_reopens > MAX_FRAME_COUNT {
+        return Err(IpcError::invalid("stats.readerReopens", "out_of_range"));
+    }
+    if let Some(seconds) = stats.stall_seconds {
+        if seconds > 86_400 {
+            return Err(IpcError::invalid("stats.stallSeconds", "out_of_range"));
+        }
+    }
     if let Some(first_frame) = stats.first_frame_ms {
         if first_frame > 3_600_000 {
             return Err(IpcError::invalid("stats.firstFrameMs", "out_of_range"));
@@ -1477,11 +1553,14 @@ mod tests {
                 "command {command} is not snake_case"
             );
         }
-        assert_eq!(COMMANDS.len(), 34);
+        // 25 frozen C07/C08 + 3 C16 account/login + 6 C09b recording/SD + 1 C17 read-only
+        // diagnostics command (`player_diagnostics`, recorded inventory extension #35).
+        assert_eq!(COMMANDS.len(), 35);
         for command in [
             "account_qr_start",
             "account_qr_poll",
             "account_session_status",
+            "player_diagnostics",
         ] {
             assert!(COMMANDS.contains(&command), "{command} missing");
         }
@@ -1559,6 +1638,12 @@ mod tests {
     #[test]
     fn player_stats_are_bounded() {
         let mut stats = PlayerStatsDto {
+            tile: 0,
+            phase: "ready".to_string(),
+            error_code: None,
+            reader_reopens: 1,
+            stalled: false,
+            stall_seconds: None,
             transport: None,
             first_frame_ms: Some(450),
             presented_frames: 300,
@@ -1571,6 +1656,42 @@ mod tests {
             capability_expires_at_ms: None,
             fallback_count: 0,
         };
+        assert!(validate_player_stats(&stats).is_ok());
+        // C17: the closed field vocabulary is enforced at the IPC boundary, not only in the
+        // renderer, so nothing arbitrary can reach the diagnostics record.
+        stats.tile = 16;
+        assert_eq!(
+            validate_player_stats(&stats),
+            Err(IpcError::invalid("stats.tile", "out_of_range"))
+        );
+        stats.tile = 3;
+        stats.phase = "connecting".to_string();
+        stats.stalled = true;
+        stats.stall_seconds = Some(13);
+        assert!(validate_player_stats(&stats).is_ok());
+        stats.phase = "ready\ninjected".to_string();
+        assert_eq!(
+            validate_player_stats(&stats),
+            Err(IpcError::invalid("stats.phase", "unknown_variant"))
+        );
+        stats.phase = "stalled".to_string();
+        stats.error_code = Some("mse_fetch_503".to_string());
+        assert!(validate_player_stats(&stats).is_ok());
+        stats.error_code = Some("token=abcdefghijklmnopqrstuvwxyz".to_string());
+        assert_eq!(
+            validate_player_stats(&stats),
+            Err(IpcError::invalid("stats.errorCode", "invalid_characters"))
+        );
+        stats.error_code = None;
+        stats.stall_seconds = Some(90_000);
+        assert_eq!(
+            validate_player_stats(&stats),
+            Err(IpcError::invalid("stats.stallSeconds", "out_of_range"))
+        );
+        stats.stall_seconds = Some(13);
+        stats.reader_reopens = MAX_FRAME_COUNT + 1;
+        assert!(validate_player_stats(&stats).is_err());
+        stats.reader_reopens = 0;
         assert!(validate_player_stats(&stats).is_ok());
         stats.fallback_count = 2;
         assert_eq!(
@@ -1658,16 +1779,18 @@ mod tests {
 
     #[test]
     fn settings_paths_must_be_absolute_and_plain() {
-        let mut settings = Settings::default();
-        settings.snapshot_dir = Some("relative/dir".into());
+        // C17 gate: build each case from `..Default::default()` (the base commit's
+        // field-reassignment form is a Clippy finding; same assertions, no behaviour change).
+        let with_dir = |dir: &str| Settings {
+            snapshot_dir: Some(dir.to_string()),
+            ..Settings::default()
+        };
         assert_eq!(
-            validate_settings_shape(&settings),
+            validate_settings_shape(&with_dir("relative/dir")),
             Err(IpcError::invalid("settings.snapshotDir", "not_absolute"))
         );
-        settings.snapshot_dir = Some("C:\\snap\u{0000}shots".into());
-        assert!(validate_settings_shape(&settings).is_err());
-        settings.snapshot_dir = Some("C:\\snapshots".into());
-        assert!(validate_settings_shape(&settings).is_ok());
+        assert!(validate_settings_shape(&with_dir("C:\\snap\u{0000}shots")).is_err());
+        assert!(validate_settings_shape(&with_dir("C:\\snapshots")).is_ok());
     }
 
     #[test]

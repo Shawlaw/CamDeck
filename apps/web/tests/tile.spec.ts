@@ -89,6 +89,39 @@ describe("camera tiles", () => {
     wrapper.unmount();
   });
 
+  it("shows a frozen picture as its own stalled state, distinct from connecting and failed", async () => {
+    // C17: a stream that stops advancing while it claims `ready` must not keep looking
+    // healthy. `stalled` is its own phase: the frozen frame stays visible (C18's layout keeps
+    // `playing`), the header chip names the elapsed seconds, and reconnect is offered.
+    const { wrapper, store } = await mountApp();
+    store.setTilePlayback(0, { phase: "stalled", playing: true, frames: 900, stallSeconds: 13 });
+    await settle();
+
+    const phase = wrapper.find('[data-testid="tile-phase-0"]').text();
+    expect(phase).toContain("画面卡住");
+    expect(phase).toContain("13");
+    expect(phase).not.toBe("连接中");
+    expect(phase).not.toBe("视频暂不可用");
+    // The frozen frame is not replaced by an empty placeholder.
+    expect(wrapper.find('[data-testid="tile-0"]').classes()).toContain("tile--playing");
+    // Reconnect for this tile, in the always-present toolbar.
+    expect(wrapper.find('[data-testid="tile-reconnect-0"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="tile-phase-0"]').attributes("title")).toContain("重新连接");
+    wrapper.unmount();
+  });
+
+  it("always offers reconnect from the toolbar, even on a healthy-looking tile", async () => {
+    const { wrapper } = await mountApp();
+    expect(wrapper.find('[data-testid="tile-phase-0"]').text()).toBe("播放器接口就绪");
+    const reconnect = wrapper.find('[data-testid="tile-reconnect-0"]');
+    expect(reconnect.exists()).toBe(true);
+    await reconnect.trigger("click");
+    await settle(15);
+    // The click ran the tile's recovery path (a fresh connect transition), not a no-op.
+    expect(wrapper.find('[data-testid="tile-phase-0"]').text()).not.toBe("已停止");
+    wrapper.unmount();
+  });
+
   it("stops and resumes a tile", async () => {
     const { wrapper } = await mountApp();
     await wrapper.find('[data-testid="tile-stop-0"]').trigger("click");
