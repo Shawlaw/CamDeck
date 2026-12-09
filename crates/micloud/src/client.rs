@@ -39,7 +39,10 @@
 use crate::device::{
     CameraSlot, CloudDevice, DeviceListResponse, DeviceProfileCatalog, expand_dual_lens,
 };
-use crate::error::{CloudError, ErrorClass};
+use crate::error::{
+    AuthRecovery, CloudError, ErrorClass, RefreshOutcome, SecretValues,
+    is_business_authentication_rejection,
+};
 use crate::http::{EndpointSet, HttpRequest, HttpResponse, HttpTransport, RetryPolicy, Timeouts};
 use crate::region::Region;
 use crate::signing::{
@@ -48,7 +51,7 @@ use crate::signing::{
 };
 use crate::sso::{SsoContext, bound_message};
 use crate::token::{
-    self as token_ops, Clock, Credentials, RefreshSchedule, SystemClock, TokenState,
+    self as token_ops, Clock, Credentials, RefreshSchedule, SystemClock, TokenSource, TokenState,
 };
 use async_trait::async_trait;
 use camdeck_security::SecretStore;
@@ -115,6 +118,8 @@ pub struct ClientStats {
     refreshes: AtomicU64,
     refresh_failures: AtomicU64,
     auth_expired: AtomicU64,
+    auth_recoveries: AtomicU64,
+    auth_recovery_successes: AtomicU64,
     inflight: AtomicU64,
 }
 
@@ -131,6 +136,13 @@ pub struct ClientStatsSnapshot {
     pub refresh_failures: u64,
     /// Requests that ended as [`CloudError::AuthExpired`].
     pub auth_expired: u64,
+    /// Bounded recoveries started by a business authentication rejection (C16e).
+    pub auth_recoveries: u64,
+    /// Recoveries whose single replay then succeeded (C16e).
+    ///
+    /// The success path returns no error, so this counter is the only observable record that
+    /// the replay changed the outcome for the better.
+    pub auth_recovery_successes: u64,
     /// Requests currently waiting on the transport.
     pub inflight: u64,
 }
@@ -144,6 +156,8 @@ impl ClientStats {
             refreshes: self.refreshes.load(Ordering::Relaxed),
             refresh_failures: self.refresh_failures.load(Ordering::Relaxed),
             auth_expired: self.auth_expired.load(Ordering::Relaxed),
+            auth_recoveries: self.auth_recoveries.load(Ordering::Relaxed),
+            auth_recovery_successes: self.auth_recovery_successes.load(Ordering::Relaxed),
             inflight: self.inflight.load(Ordering::Relaxed),
         }
     }
@@ -390,6 +404,12 @@ pub struct MiCloudClient {
     config: ClientConfig,
     clock: Arc<dyn Clock>,
     credentials: RwLock<Option<Arc<Credentials>>>,
+    /// Where the installed `serviceToken`/`ssecurity` pair came from (C16e, diagnostics only).
+    ///
+    /// This is *not* part of the persisted credential blob: it describes this process's
+    /// knowledge of the installed pair, so the diagnostics can say whether a failed call was
+    /// signed with the QR confirm payload's intermediate token or with a refreshed one.
+    token_source: RwLock<TokenSource>,
     store: Option<Arc<dyn SecretStore>>,
     refresh_lock: tokio::sync::Mutex<()>,
     generation: AtomicU64,
@@ -532,6 +552,7 @@ impl MiCloudClientBuilder {
             config: self.config,
             clock: self.clock,
             credentials: RwLock::new(credentials),
+            token_source: RwLock::new(TokenSource::Persisted),
             store: self.store,
             refresh_lock: tokio::sync::Mutex::new(()),
             generation: AtomicU64::new(0),
@@ -614,6 +635,24 @@ impl MiCloudClient {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = credentials;
     }
 
+    /// Which source the installed token pair came from (C16e).
+    ///
+    /// Diagnostics only: names, never a value. `Persisted` covers a session restored from the
+    /// OS secret store (the process cannot know how it was first obtained).
+    pub fn token_source(&self) -> TokenSource {
+        *self
+            .token_source
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_token_source(&self, source: TokenSource) {
+        *self
+            .token_source
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = source;
+    }
+
     /// Loads (or reloads) the credential for `user_id` from the secret store.
     ///
     /// The builder's [`RefreshSchedule`] is applied to the loaded credential, and a
@@ -636,6 +675,7 @@ impl MiCloudClient {
         let state = credentials.state(self.clock.now_ms());
         self.signed_out.store(false, Ordering::SeqCst);
         self.set_credentials(Some(Arc::new(credentials)));
+        self.set_token_source(TokenSource::Persisted);
         self.generation.fetch_add(1, Ordering::SeqCst);
         Ok(state)
     }
@@ -643,7 +683,21 @@ impl MiCloudClient {
     /// Installs a credential set (for example straight from a QR login) and persists it.
     ///
     /// The builder's [`RefreshSchedule`] is applied, and a previous sign-out is cleared.
+    ///
+    /// This does **not** refresh: it installs exactly what the caller supplies. Use
+    /// [`Self::install_login_credentials`] for a QR login, which is the path that must run the
+    /// `passToken` → `pass/serviceLogin` exchange before the login is reported as successful.
     pub async fn install_credentials(&self, credentials: Credentials) -> Result<(), CloudError> {
+        self.install_credentials_from(credentials, TokenSource::Persisted)
+            .await
+    }
+
+    /// Installs a credential set while recording which source it came from (C16e).
+    async fn install_credentials_from(
+        &self,
+        credentials: Credentials,
+        source: TokenSource,
+    ) -> Result<(), CloudError> {
         let credentials = credentials.with_schedule(self.config.refresh);
         let _guard = self.refresh_lock.lock().await;
         if let Some(store) = &self.store {
@@ -651,6 +705,98 @@ impl MiCloudClient {
         }
         self.signed_out.store(false, Ordering::SeqCst);
         self.set_credentials(Some(Arc::new(credentials)));
+        self.set_token_source(source);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Installs the credential set of a completed QR login, refreshing it first (C16e).
+    ///
+    /// # Why this exists (the live defect)
+    ///
+    /// The QR confirm payload carries a `serviceToken`, but it is an **intermediate SSO**
+    /// artifact. The business API (device list, RPC, MIoT) wants the token the
+    /// `passToken` → `GET pass/serviceLogin` exchange issues (`micloud.py:260-296`). Upstream
+    /// always runs that exchange for a client it builds from stored credentials when the
+    /// pair is missing (`server.py:1475-1479`) and again on a 401 (`micloud.py:343-346`).
+    ///
+    /// The port installed the confirm payload's own pair and never refreshed, so the first
+    /// `device_list` was signed with the intermediate token. Xiaomi answers that with
+    /// `{"code":70016}` and **HTTP 200** — a business rejection, not a 401 — so the client's
+    /// only refresh call site (the 401 branch) never ran, on that request or any later one.
+    /// That is the "flash the home screen, fall back to login" the owner saw after a *fresh*
+    /// scan.
+    ///
+    /// # Contract
+    ///
+    /// * The refresh runs **before** the login is reported successful, so the very first
+    ///   signed call already uses the accepted pair.
+    /// * On success the fresh `serviceToken` (and `ssecurity`, when the response carries one)
+    ///   are persisted and recorded as [`TokenSource::Refreshed`].
+    /// * On failure the confirm payload's pair is installed as the fallback — exactly what
+    ///   upstream does (it falls back to what it has and only raises when the pair is entirely
+    ///   missing) — and recorded as [`TokenSource::ConfirmPayload`]. The login still succeeds,
+    ///   because the confirm pair is *usable*; it is the business API that may refuse it.
+    /// * A credential-store failure is **never** masked: persistence stays fail-closed.
+    pub async fn install_login_credentials(
+        &self,
+        credentials: Credentials,
+    ) -> Result<TokenSource, CloudError> {
+        let credentials = credentials.with_schedule(self.config.refresh);
+        // The refresh needs the pass token; without one there is nothing to exchange, so the
+        // confirm payload's pair is the honest fallback (not an error: it is usable, and
+        // upstream's `if not service_token` guard is about the pair being absent entirely).
+        if !credentials.has_pass_token() || credentials.user_id().is_empty() {
+            self.install_credentials_from(credentials, TokenSource::ConfirmPayload)
+                .await?;
+            return Ok(TokenSource::ConfirmPayload);
+        }
+        // Serialize with any other refresh/login through the same lock the request path uses,
+        // so a concurrent `device_list` cannot install a different pair underneath us.
+        let _guard = self.refresh_lock.lock().await;
+        // A sign-out that raced the QR confirm wins: never resurrect the credential.
+        if self.signed_out.load(Ordering::SeqCst) {
+            return Err(CloudError::NotConfigured(SIGNED_OUT));
+        }
+        match self.perform_refresh(&credentials).await {
+            Ok(refreshed) => {
+                if self.signed_out.load(Ordering::SeqCst) {
+                    return Err(CloudError::NotConfigured(SIGNED_OUT));
+                }
+                if let Some(store) = &self.store {
+                    // Fail closed: a token the next start cannot reload must not be installed.
+                    token_ops::persist(store.as_ref(), &refreshed).await?;
+                }
+                self.signed_out.store(false, Ordering::SeqCst);
+                self.set_credentials(Some(Arc::new(refreshed)));
+                self.set_token_source(TokenSource::Refreshed);
+                self.generation.fetch_add(1, Ordering::SeqCst);
+                self.stats.refreshes.fetch_add(1, Ordering::Relaxed);
+                Ok(TokenSource::Refreshed)
+            }
+            Err(_) => {
+                // Fallback, not failure: keep the confirm payload's pair (upstream behaviour).
+                self.stats.refresh_failures.fetch_add(1, Ordering::Relaxed);
+                self.install_credentials_from_locked(credentials, TokenSource::ConfirmPayload)
+                    .await?;
+                Ok(TokenSource::ConfirmPayload)
+            }
+        }
+    }
+
+    /// Fallback installation used by [`Self::install_login_credentials`] while it holds
+    /// `refresh_lock` (the public path would deadlock on the same lock).
+    async fn install_credentials_from_locked(
+        &self,
+        credentials: Credentials,
+        source: TokenSource,
+    ) -> Result<(), CloudError> {
+        if let Some(store) = &self.store {
+            token_ops::persist(store.as_ref(), &credentials).await?;
+        }
+        self.signed_out.store(false, Ordering::SeqCst);
+        self.set_credentials(Some(Arc::new(credentials)));
+        self.set_token_source(source);
         self.generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -749,13 +895,149 @@ impl MiCloudClient {
     pub async fn rpc_payload(&self, did: &str, payload: &RpcPayload) -> Result<Value, CloudError> {
         let data_json = payload.to_json()?;
         let response = self
-            .signed_post_json(&format!("/home/rpc/{did}"), &data_json)
+            .post_envelope_with_recovery(&format!("/home/rpc/{did}"), &data_json, &payload.method)
             .await?;
-        // This call's own `data` JSON is in scope here, so the rejection can be redacted with
-        // the values this request actually used (C16d repair R2-01).
-        validate_envelope(&response, &payload.method)
-            .map_err(|error| self.redact_cloud_error(error, &data_json))?;
         Ok(response)
+    }
+
+    /// Sends a signed `POST`, parses the JSON and validates the envelope.
+    ///
+    /// The rejection is redacted with **this** request's `data` JSON (C16d repair R2-01): the
+    /// caller still holds it, so no shared mutable slot is involved.
+    async fn post_envelope(
+        &self,
+        path: &str,
+        data_json: &str,
+        action: &str,
+    ) -> Result<Value, CloudError> {
+        self.post_envelope_with_secrets(path, data_json, action, &SecretValues::default())
+            .await
+    }
+
+    /// [`Self::post_envelope`] with extra secret values to scrub from a rejection (C16e).
+    async fn post_envelope_with_secrets(
+        &self,
+        path: &str,
+        data_json: &str,
+        action: &str,
+        extra_secrets: &SecretValues,
+    ) -> Result<Value, CloudError> {
+        let response = self.signed_post_json(path, data_json).await?;
+        validate_envelope(&response, action).map_err(|error| {
+            self.redact_cloud_error_with_secrets(error, data_json, extra_secrets)
+        })?;
+        Ok(response)
+    }
+
+    /// [`Self::post_envelope`] plus the bounded, single-shot authentication recovery (C16e).
+    ///
+    /// # Why a replay exists at all (the deviation from upstream)
+    ///
+    /// Upstream only re-refreshes on **HTTP 401** (`micloud.py:343-346`) and once when the
+    /// token pair is *missing* (`micloud.py:306-308`, `server.py:1475-1479`). Neither guard
+    /// covers the failure the owner actually hit: a token pair that **exists but is not the one
+    /// the business API accepts**. Xiaomi answers that with `{"code":70016}` and **HTTP 200**,
+    /// so a literal port of upstream never refreshes and every later request repeats the same
+    /// rejection (30 consecutive `class=invalid_credentials cloud_code=70016` lines in the
+    /// owner's log).
+    ///
+    /// # Why it cannot loop
+    ///
+    /// The guard is structural, not a counter that can be reset: this function is the **only**
+    /// caller of itself and it calls [`Self::post_envelope`] for the replay, which never
+    /// recovers. So one call can produce at most: attempt → (one refresh) → attempt → result.
+    /// The 401 path inside `signed_call` has its own independent once-per-request flag, so a
+    /// replay that hits a 401 still gets at most its own single refresh + single replay. No
+    /// code path re-enters the recovery for the same call.
+    ///
+    /// # Why it cannot retry a genuine refusal
+    ///
+    /// [`is_business_authentication_rejection`] accepts only [`ErrorClass::Rejected`] with a
+    /// code in [`crate::error::AUTHENTICATION_BUSINESS_CODES`] — the one code this repository
+    /// has evidence for (`70016`). A device-level error, a 403, a plain 4xx and an unknown
+    /// business code are returned unchanged and are **never** replayed with a new token.
+    async fn post_envelope_with_recovery(
+        &self,
+        path: &str,
+        data_json: &str,
+        action: &str,
+    ) -> Result<Value, CloudError> {
+        // Observed **before** the attempt: a concurrent caller that already refreshed moves the
+        // generation, and `refresh_single_flight` then returns without a second HTTP refresh.
+        // Two in-flight calls therefore share one refresh, not two.
+        let observed_generation = self.generation.load(Ordering::SeqCst);
+        match self.post_envelope(path, data_json, action).await {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                self.recover_authentication_rejection(
+                    error,
+                    path,
+                    data_json,
+                    action,
+                    observed_generation,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Runs the bounded recovery for a business authentication rejection (C16e).
+    ///
+    /// Returns the **replay's** result on success. On failure it returns the replay's error
+    /// annotated with [`AuthRecovery`], so the caller (and the IPC detail, and the diagnostics
+    /// log) can see the class, the code, what the refresh did, which token source was used and
+    /// whether the replay changed anything — none of which the number `70016` says on its own.
+    async fn recover_authentication_rejection(
+        &self,
+        error: CloudError,
+        path: &str,
+        data_json: &str,
+        action: &str,
+        observed_generation: u64,
+    ) -> Result<Value, CloudError> {
+        // Anything that is not an authentication verdict, or that cannot be recovered because
+        // there is no pass token / the account was signed out, is returned exactly as before.
+        let has_pass_token = self
+            .credentials_snapshot()
+            .is_some_and(|credentials| credentials.has_pass_token());
+        if !is_business_authentication_rejection(&error) || !has_pass_token {
+            return Err(error);
+        }
+        self.stats.auth_recoveries.fetch_add(1, Ordering::Relaxed);
+        // Capture the credentials the *first* attempt used before refreshing. The replay's
+        // error may echo them (a server is free to repeat the previous request), and by then
+        // the client only knows the refreshed pair — so both sets must be scrubbed.
+        let pre_refresh_secrets = self.secret_values();
+        let refresh = match self.refresh_single_flight(observed_generation).await {
+            Ok(()) => RefreshOutcome::Succeeded,
+            Err(refresh_error) => RefreshOutcome::Failed(refresh_error.class()),
+        };
+        let token_source = self.token_source();
+        // Replay exactly once with whatever pair is now installed. `post_envelope` is the
+        // non-recovering core, so this cannot re-enter the recovery (see the loop proof above).
+        match self
+            .post_envelope_with_secrets(path, data_json, action, &pre_refresh_secrets)
+            .await
+        {
+            Ok(response) => {
+                self.stats
+                    .auth_recovery_successes
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(response)
+            }
+            Err(replay_error) => {
+                let evidence = AuthRecovery {
+                    class: replay_error.class(),
+                    code: replay_error.business_code(),
+                    refresh,
+                    token_source,
+                    replay_attempted: true,
+                    replay_changed_outcome: replay_error.class() != error.class()
+                        || replay_error.business_code() != error.business_code(),
+                };
+                Err(replay_error.with_auth_recovery(evidence))
+            }
+        }
     }
 
     /// The session's four secret values, for redacting server-supplied text (C16d R3).
@@ -794,10 +1076,29 @@ impl MiCloudClient {
     ///
     /// The message is re-bounded and re-stripped after redaction by the `error` module.
     fn redact_cloud_error(&self, error: CloudError, request_data_json: &str) -> CloudError {
+        self.redact_cloud_error_with_secrets(error, request_data_json, &SecretValues::default())
+    }
+
+    /// [`Self::redact_cloud_error`] with additional secret values to scrub (C16e).
+    ///
+    /// The bounded recovery refreshes the token pair **between** two attempts of the same
+    /// request. A server (or middlebox) may echo the credentials of the *first* attempt in the
+    /// *second* attempt's error text, and by then the client only knows the refreshed values.
+    /// The recovery therefore passes the pre-refresh set here, so both pairs are scrubbed.
+    ///
+    /// Re-running redaction is idempotent: already-scrubbed occurrences are gone, so this only
+    /// ever adds coverage.
+    fn redact_cloud_error_with_secrets(
+        &self,
+        error: CloudError,
+        request_data_json: &str,
+        extra: &SecretValues,
+    ) -> CloudError {
         use crate::error::{SecretValues, sanitize_cloud_message_with_secrets};
         let mut secrets = self.secret_values();
         // The request's own `data` JSON is a form field too, so the server can echo it back.
         secrets.extend(SecretValues::new([Some(request_data_json)]));
+        secrets.extend(extra.clone());
         if secrets.is_empty() {
             return error;
         }
@@ -812,6 +1113,18 @@ impl MiCloudClient {
                 message: scrub(message),
             },
             CloudError::Protocol(detail) => CloudError::Protocol(scrub(detail)),
+            // C16e: the recovery wrapper keeps the inner verdict redacted in place, so an
+            // echoed secret cannot survive just because the failure carries evidence.
+            CloudError::AuthenticationRejected { source, evidence } => {
+                CloudError::AuthenticationRejected {
+                    source: Box::new(self.redact_cloud_error_with_secrets(
+                        *source,
+                        request_data_json,
+                        extra,
+                    )),
+                    evidence,
+                }
+            }
             other => other,
         }
     }
@@ -1045,6 +1358,7 @@ impl MiCloudClient {
                     return Err(error);
                 }
                 self.set_credentials(Some(Arc::new(refreshed)));
+                self.set_token_source(TokenSource::Refreshed);
                 self.generation.fetch_add(1, Ordering::SeqCst);
                 self.stats.refreshes.fetch_add(1, Ordering::Relaxed);
                 Ok(())
@@ -1242,14 +1556,21 @@ impl CloudClient for MiCloudClient {
         for _ in 0..MAX_DEVICE_LIST_PAGES {
             let page_request = DeviceListPageRequest::new(next_start_did.clone());
             let data_json = page_request.to_json()?;
-            let response = self
-                .signed_post_json("/v2/home/device_list_page", &data_json)
-                .await?;
-            // C16d R3/R2-01: scrub any secret the server echoed back in its error text before
-            // the rejection can reach the IPC detail or the diagnostics log. This request's own
-            // `data` JSON is passed by value, so concurrent calls cannot interfere.
-            validate_envelope(&response, "device_list")
-                .map_err(|error| self.redact_cloud_error(error, &data_json))?;
+            // C16e: the first page goes through the bounded authentication recovery, because
+            // this is the call that failed with a business `70016` after a *fresh* QR login.
+            // Later pages reuse a pair that page 1 already validated; re-running the recovery
+            // per page would multiply refreshes for a single logical read.
+            let response = if devices.is_empty() && next_start_did.is_none() {
+                self.post_envelope_with_recovery(
+                    "/v2/home/device_list_page",
+                    &data_json,
+                    "device_list",
+                )
+                .await?
+            } else {
+                self.post_envelope("/v2/home/device_list_page", &data_json, "device_list")
+                    .await?
+            };
             let page: DeviceListResponse = serde_json::from_value(response)
                 .map_err(|error| CloudError::Protocol(format!("device list response: {error}")))?;
             let result = page.result.unwrap_or_default();
@@ -1280,11 +1601,11 @@ impl CloudClient for MiCloudClient {
 
     async fn miot_action(&self, action: MiotActionRequest) -> Result<Value, CloudError> {
         let data_json = action.to_json()?;
+        // C16e: same bounded recovery as device_list / RPC — a stale pair is refused by the
+        // business API with a 200 + `70016`, which the 401 branch cannot see.
         let response = self
-            .signed_post_json("/miotspec/action", &data_json)
+            .post_envelope_with_recovery("/miotspec/action", &data_json, "miot_action")
             .await?;
-        validate_envelope(&response, "miot_action")
-            .map_err(|error| self.redact_cloud_error(error, &data_json))?;
         Ok(response)
     }
 }

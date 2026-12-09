@@ -727,6 +727,13 @@ const errorDetailSchemas: Record<IpcErrorPayload["code"], Schema<Record<string, 
     ),
     cloudCode: maybe(integer),
     message: maybe(boundedText(200)),
+    // C16e: the names/codes-only summary of the bounded authentication recovery. Present only
+    // when the client ran its single-shot refresh-and-replay for an authentication-class
+    // business rejection, so a failure that never recovered keeps exactly the C16d shape.
+    // Closed, value-free vocabulary: `class=<ErrorClass> code=<n|-> refresh=<not-attempted|
+    // succeeded|failed> refresh_class=<ErrorClass|-> token_source=<confirm-payload|refreshed|
+    // persisted> replay=<changed|unchanged|not-run>`.
+    authRecovery: maybe(boundedText(200)),
   }),
   internal: object({ reason: string }),
 };

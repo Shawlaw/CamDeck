@@ -124,8 +124,14 @@ impl CloudAccountService {
 /// code-less `cloud/rejected`, so neither the owner nor the diagnostics could see why
 /// Xiaomi refused `device_list`. The class mapping itself is unchanged; only the evidence
 /// that was already available is carried through.
+///
+/// C16e: when the bounded authentication recovery ran, its names/codes-only summary rides
+/// along in the IPC `detail`. `70016` with an empty message does not say whether we refreshed,
+/// which token source was in play, or whether the replay changed anything — so those answers
+/// travel with the failure instead of being inferable only from a log file.
 pub fn ipc_from_cloud(error: CloudError) -> IpcError {
     use camdeck_micloud::ErrorClass;
+    let recovery = error.auth_recovery().map(|evidence| evidence.summary());
     let reason = match error.class() {
         ErrorClass::Network => CloudFailure::Network,
         ErrorClass::Timeout => CloudFailure::Timeout,
@@ -147,21 +153,41 @@ pub fn ipc_from_cloud(error: CloudError) -> IpcError {
     };
     match error.rejection() {
         // A business refusal: keep the number and (bounded) server message.
-        Some(rejection) => IpcError::cloud_rejected(reason, rejection.code, rejection.message),
+        Some(rejection) => {
+            let mut failure = IpcError::cloud_rejected(reason, rejection.code, rejection.message);
+            attach_recovery(&mut failure, recovery);
+            failure
+        }
         // A rejected stored token carries an SSO code but no server message: keep the code,
         // because it tells the owner *why* the token was refused (the live finding).
         None => match error.business_code() {
-            Some(code) => IpcError::Cloud {
-                reason,
-                cloud_class: Some(error.class().as_str().to_string()),
-                cloud_code: Some(code),
-                message: None,
-            },
+            Some(code) => {
+                let mut failure = IpcError::Cloud {
+                    reason,
+                    cloud_class: Some(error.class().as_str().to_string()),
+                    cloud_code: Some(code),
+                    message: None,
+                    auth_recovery: None,
+                };
+                attach_recovery(&mut failure, recovery);
+                failure
+            }
             // Everything else keeps its own fine-grained class so `rejected` is not a dead
             // end: a 403 ("check the region") and a plain 4xx are different verdicts that
             // would otherwise render identically.
-            None => IpcError::cloud_classified(reason, error.class().as_str()),
+            None => {
+                let mut failure = IpcError::cloud_classified(reason, error.class().as_str());
+                attach_recovery(&mut failure, recovery);
+                failure
+            }
         },
+    }
+}
+
+/// Attaches the recovery summary to a cloud failure, when one is present (C16e).
+fn attach_recovery(error: &mut IpcError, recovery: Option<String>) {
+    if let (IpcError::Cloud { auth_recovery, .. }, Some(summary)) = (error, recovery) {
+        *auth_recovery = Some(summary);
     }
 }
 
@@ -180,15 +206,24 @@ pub fn record_device_failure(error: &CloudError) {
 }
 
 /// Builds the names/codes-only diagnostics line for a cloud failure.
+///
+/// C16e adds the bounded-recovery evidence when it exists: `70016` with an empty message says
+/// nothing on its own, and "we refreshed, the new token was refused too" is a different verdict
+/// from "we never refreshed". Both are still only a class, a numeric code, a source *name* and
+/// two outcome words — never a token, `ssecurity`, cookie or account id.
 pub fn format_device_failure_line(error: &CloudError) -> String {
     let class = error.class().as_str();
+    let recovery = error
+        .auth_recovery()
+        .map(|evidence| format!(" {}", evidence.summary()))
+        .unwrap_or_default();
     match error.rejection() {
         Some(rejection) => format!(
-            "stage=device_list class={class} cloud_code={} message={:?}",
+            "stage=device_list class={class} cloud_code={} message={:?}{recovery}",
             rejection.code, rejection.message
         ),
         None => format!(
-            "stage=device_list class={class} cloud_code={} message=\"\"",
+            "stage=device_list class={class} cloud_code={} message=\"\"{recovery}",
             error
                 .business_code()
                 .map(|code| code.to_string())
@@ -597,6 +632,99 @@ mod tests {
         assert!(token.contains("class=invalid_credentials"), "{token}");
         assert!(token.contains("cloud_code=70016"), "{token}");
         assert!(token.contains("message=\"\""), "{token}");
+    }
+
+    /// C16e: the bounded-recovery evidence rides in the IPC detail.
+    ///
+    /// `70016` with an empty message cannot say whether the client refreshed, which token
+    /// source it used, or whether the replay changed anything. Those answers must reach the
+    /// renderer, not just a log file — this is the wire assertion for that.
+    #[test]
+    fn the_auth_recovery_summary_reaches_the_ipc_detail() {
+        use camdeck_micloud::{AuthRecovery, ErrorClass, RefreshOutcome, TokenSource};
+
+        let evidence = AuthRecovery {
+            class: ErrorClass::Rejected,
+            code: Some(70016),
+            refresh: RefreshOutcome::Succeeded,
+            token_source: TokenSource::ConfirmPayload,
+            replay_attempted: true,
+            replay_changed_outcome: false,
+        };
+        let error = CloudError::Rejected {
+            code: 70016,
+            message: String::new(),
+        }
+        .with_auth_recovery(evidence);
+        let value = serde_json::to_value(ipc_from_cloud(error)).expect("json");
+
+        assert_eq!(value["code"], "cloud");
+        assert_eq!(value["detail"]["reason"], "rejected");
+        assert_eq!(value["detail"]["cloudCode"], 70016, "{value}");
+        let summary = value["detail"]["authRecovery"]
+            .as_str()
+            .expect("the recovery summary must be on the wire");
+        assert!(summary.contains("class=rejected"), "{summary}");
+        assert!(summary.contains("code=70016"), "{summary}");
+        assert!(summary.contains("refresh=succeeded"), "{summary}");
+        assert!(summary.contains("token_source=confirm-payload"), "{summary}");
+        assert!(summary.contains("replay=unchanged"), "{summary}");
+        // Names and codes only: no token-shaped or account-shaped value.
+        for secret in [
+            "test-service-token-initial",
+            "test-service-token-refreshed",
+            "synthetic-pass-token",
+            "synthetic-uid",
+        ] {
+            assert!(!summary.contains(secret), "{summary}");
+        }
+    }
+
+    /// C16e: a failure that did **not** go through the recovery keeps exactly the old shape.
+    #[test]
+    fn a_failure_without_recovery_adds_no_auth_recovery_field() {
+        for error in [
+            CloudError::Timeout,
+            CloudError::Rejected {
+                code: 1_000_003,
+                message: "not allowed".to_string(),
+            },
+            CloudError::PermissionDenied,
+        ] {
+            let value = serde_json::to_value(ipc_from_cloud(error)).expect("json");
+            assert!(
+                value["detail"].get("authRecovery").is_none(),
+                "an additive field must stay absent when there is nothing to report: {value}"
+            );
+        }
+    }
+
+    /// C16e: the diagnostics line carries the same summary, so the log answers the question
+    /// the code cannot.
+    #[test]
+    fn the_device_failure_line_reports_the_bounded_recovery() {
+        use camdeck_micloud::{AuthRecovery, ErrorClass, RefreshOutcome, TokenSource};
+
+        let error = CloudError::Rejected {
+            code: 70016,
+            message: String::new(),
+        }
+        .with_auth_recovery(AuthRecovery {
+            class: ErrorClass::Rejected,
+            code: Some(70016),
+            refresh: RefreshOutcome::Failed(ErrorClass::InvalidCredentials),
+            token_source: TokenSource::ConfirmPayload,
+            replay_attempted: true,
+            replay_changed_outcome: false,
+        });
+        let line = format_device_failure_line(&error);
+        assert!(line.contains("stage=device_list"), "{line}");
+        assert!(line.contains("cloud_code=70016"), "{line}");
+        assert!(line.contains("refresh=failed"), "{line}");
+        assert!(line.contains("refresh_class=invalid_credentials"), "{line}");
+        assert!(line.contains("token_source=confirm-payload"), "{line}");
+        assert!(line.contains("replay=unchanged"), "{line}");
+        assert!(!line.contains('\n'), "one line, always: {line}");
     }
 
     /// C16d R3: a secret that a server echoed into its refusal never reaches the IPC detail.

@@ -508,6 +508,98 @@ sign-in — which is what the C16d home screen now leads with.
 This is recorded as an *observation*, not a general code-meaning table: a different account
 can return a different code, and the UI must keep showing whatever number arrives.
 
+### 8.4 The login path refreshes the token, and a rejection gets one bounded replay (C16e)
+
+The C16d repair above read the `invalid_credentials` class as "a stale stored token". That was
+incomplete: the owner re-scanned a **fresh** QR code and still flashed the home screen and fell
+back to login.
+
+#### 8.4.1 Root cause
+
+The QR confirm payload carries a `serviceToken`, but it is an **intermediate SSO** artifact.
+Upstream never signs business requests with it when it can avoid doing so: a client built from
+stored credentials runs the exchange `GET pass/serviceLogin?…&passive=true…` + follow
+`location` when the pair is missing (`micloud.py:260-296`, `server.py:1475-1479`), and the
+request path runs it again on a **401** (`micloud.py:343-346`).
+
+The port implemented `perform_refresh` but called it from exactly one place — the HTTP 401
+branch of `signed_call` — and the QR login installed the confirm payload's own pair without
+ever running the exchange. Xiaomi answers the intermediate token with `{"code":70016}` and
+**HTTP 200**: a business rejection, not a 401. The refresh branch therefore never ran, on that
+request or any later one — hence one flash and an immediate bounce back to login, on every
+fresh scan.
+
+#### 8.4.2 Install-time refresh (the fix)
+
+`MiCloudClient::install_login_credentials` runs the `passToken` → `pass/serviceLogin`
+exchange **before** the login is reported successful:
+
+- success → the fresh `serviceToken` (and `ssecurity`, when the response carries one) is
+  persisted and recorded as `TokenSource::Refreshed`; the first signed call already uses it;
+- failure → the confirm payload's pair is installed as the fallback and recorded as
+  `TokenSource::ConfirmPayload`. This mirrors upstream, which falls back to what it has and
+  only raises when the pair is missing entirely. The login still succeeds, because the pair is
+  *usable*; it is the business API that may refuse it;
+- a secret-store failure still fails the whole login (fail closed).
+
+`login-diagnostics.log` gains one line per login, names only:
+
+```text
+2026-01-01T00:00:00.000Z stage=install_refresh token_source=refreshed refresh=succeeded
+```
+
+That line is the direct answer to "which token did this session sign with", which is the fact
+`cloud_code=70016` cannot express.
+
+#### 8.4.3 Bounded replay on a business rejection — and why it deviates from upstream
+
+Handling only the install path would leave a stale-but-present pair stuck forever, because
+upstream's guard is `if not service_token`: it covers a **missing** pair, never a pair that
+exists and is refused. So the port adds a single-shot recovery:
+
+- trigger: `ErrorClass::Rejected` with a code in `error::AUTHENTICATION_BUSINESS_CODES`
+  (currently `70016` only) **and** a `passToken` on the session;
+- action: one `refresh_single_flight`, then replay the same request **once**;
+- bound: structurally impossible to loop. `post_envelope_with_recovery` is the only caller of
+  the recovery, and the replay goes through `post_envelope`, which never recovers. One call can
+  therefore produce at most *attempt → refresh → attempt*. The 401 path keeps its own
+  independent once-per-request flag, so the two mechanisms cannot multiply;
+- a genuine refusal is never replayed: a 403, a device-level rejection, an `AuthExpired` and
+  any business code outside the list are returned unchanged;
+- **single-flight across callers**: the generation is observed *before* the first attempt, so
+  two in-flight calls that both meet the rejection share one `pass/serviceLogin` exchange
+  (proved by `two_inflight_calls_share_one_refresh`);
+- regression risk accepted: one extra signed request on a permanent authentication refusal.
+  The alternative — the live behaviour — was an infinite refusal the user could not diagnose.
+
+Evidence travels with the failure as `CloudError::AuthenticationRejected { source, evidence }`,
+a **transparent** wrapper: `class()`, `rejection()`, `business_code()` and `Display` all
+delegate to the inner error, so IPC reasons and log lines are unchanged. The evidence is
+names-and-codes only:
+
+```text
+class=rejected code=70016 refresh=succeeded refresh_class=- token_source=confirm-payload replay=unchanged
+```
+
+and it reaches both the diagnostics line and the IPC detail (`detail.authRecovery`, additive;
+absent whenever no recovery ran). Redaction covers **both** attempts' secrets: the replay's
+error is scrubbed with the pre-refresh values as well, because a server may echo the previous
+request's credentials.
+
+#### 8.4.4 What the evidence does *not* establish
+
+`70016` is proven only as (a) the SSO invalid-credentials code (`sso.rs`) and (b) a QR-poll
+"still waiting" code (`micloud.py:208-211`). **This work does not establish a device-list
+meaning for it**, and §8.2 still applies: the UI shows the number and asks for it to be
+reported. What the new fields add is the ability to tell the two failure shapes apart on the
+next live run:
+
+| `token_source` / `refresh` | Reading |
+|---|---|
+| `refreshed` / `succeeded` | the freshly issued token was refused too — the account or the client identity is the problem, not staleness |
+| `confirm-payload` / `failed` | the exchange itself failed, so the session is signing with the intermediate token |
+| `any` / `not-attempted` | no `passToken` was available, so no recovery was possible from this session |
+
 ### 8.3 The device-list request is byte-identical to upstream v0.4.4
 
 The refusal was investigated for a wire difference first. Two independent checks say there is

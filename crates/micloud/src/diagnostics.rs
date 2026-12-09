@@ -246,6 +246,36 @@ pub fn format_login_event_line(
     line
 }
 
+/// Formats the install-time refresh outcome of a QR login (C16e).
+///
+/// One line, names and outcome words only:
+///
+/// ```text
+/// 2026-01-01T00:00:00.000Z stage=install_refresh token_source=refreshed refresh=succeeded
+/// ```
+///
+/// This exists because the token *source* is the thing the old code could not tell: a session
+/// signing with the QR confirm payload's **intermediate** token fails on the business API in a
+/// way `70016` alone does not explain. The line carries no token, `ssecurity`, cookie or
+/// account id — only which source won and whether the exchange succeeded.
+pub fn format_install_refresh_line(
+    now_ms: i64,
+    token_source: &str,
+    refresh_succeeded: bool,
+) -> String {
+    let line = format!(
+        "{} stage=install_refresh token_source={} refresh={}",
+        format_utc_timestamp_ms(now_ms),
+        sanitize_token(token_source, 32),
+        if refresh_succeeded {
+            "succeeded"
+        } else {
+            "failed"
+        }
+    );
+    bound_text(&line, MAX_DIAGNOSTIC_LINE_CHARS)
+}
+
 /// Formats Unix milliseconds as an RFC 3339 UTC timestamp with millisecond precision.
 ///
 /// Implemented locally (civil-from-days) so the protocol crate does not take a date/time

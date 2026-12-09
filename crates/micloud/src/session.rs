@@ -67,6 +67,7 @@ use crate::http::{EndpointSet, HttpRequest, HttpTransport, Timeouts};
 use crate::qr::{QR_SESSION_LIFETIME, QrLoginSession, QrPollOutcome};
 use crate::region::{Region, is_allowed_qr_image_url};
 use crate::signing::HttpMethod;
+use crate::token::TokenSource;
 use crate::token::{Clock, Credentials};
 
 /// Secret-store key that records which account is currently signed in.
@@ -756,6 +757,23 @@ impl AccountSession {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
+    /// Installs a completed QR login and reports it as successful.
+    ///
+    /// # C16e: the token pair is refreshed **before** the login is announced
+    ///
+    /// The confirm payload's own `serviceToken`/`ssecurity` are an intermediate SSO artifact;
+    /// the business API wants the pair the `passToken` → `pass/serviceLogin` exchange issues.
+    /// Installing the payload's pair and reporting success is what produced the owner's
+    /// "home screen flashes, falls back to login": the first `device_list` was signed with the
+    /// intermediate token, Xiaomi answered `{"code":70016}` with HTTP 200 (a business
+    /// rejection, not a 401), and the client's only refresh call site never ran.
+    ///
+    /// [`MiCloudClient::install_login_credentials`] runs the exchange and persists the fresh
+    /// pair, falling back to the confirm payload's pair when the exchange fails (upstream
+    /// behaviour). The winning source is kept on the client for diagnostics.
+    ///
+    /// A secret-store failure still fails the whole login (fail closed): no in-memory token
+    /// survives a persistence error.
     async fn install_login(&self, credentials: Credentials) -> Result<SessionAccount, CloudError> {
         let account_id = credentials.user_id().to_string();
         let pass_token = credentials
@@ -768,9 +786,16 @@ impl AccountSession {
             region: self.region,
         };
         let client = self.builder().build()?;
-        // `install_credentials` persists first; a store failure returns before the client
-        // keeps the token (crates/micloud/src/client.rs `install_credentials`).
-        client.install_credentials(credentials).await?;
+        // Persists the winning pair first; a store failure returns before the client keeps it.
+        let token_source = client.install_login_credentials(credentials).await?;
+        // C16e: record which source won. The next live `device_list` refusal can then be read
+        // against this line, which is the one thing `cloud_code=70016` cannot say.
+        self.login_diagnostics
+            .record(&crate::diagnostics::format_install_refresh_line(
+                self.clock.now_ms(),
+                token_source.as_str(),
+                token_source == TokenSource::Refreshed,
+            ));
         self.write_marker(&account_id).await?;
         self.install_active(client, account.clone(), pass_token);
         Ok(account)

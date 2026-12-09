@@ -267,6 +267,16 @@
         }
       },
       {
+        "code": "cloud",
+        "detail": {
+          "authRecovery": "class=rejected code=70016 refresh=succeeded refresh_class=- token_source=confirm-payload replay=unchanged",
+          "cloudClass": "rejected",
+          "cloudCode": 70016,
+          "message": "",
+          "reason": "rejected"
+        }
+      },
+      {
         "code": "internal",
         "detail": {
           "reason": "unexpected"

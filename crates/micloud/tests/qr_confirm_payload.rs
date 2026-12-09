@@ -369,7 +369,14 @@ async fn a_finished_session_maps_to_expired_timeout_with_a_session_diagnostic() 
     assert_eq!(after.failure, Some(QrFailureReason::Timeout));
     assert_eq!(after.detail, None);
 
-    let lines = diagnostics.lines();
+    // C16e adds a second line *type* to this log: `stage=install_refresh` (which token source
+    // the confirmed login installed). The assertion below is about the session-lifecycle lines,
+    // so it counts those explicitly rather than assuming the file holds only one stage.
+    let lines = diagnostics
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("stage=session_lifecycle"))
+        .collect::<Vec<_>>();
     assert_eq!(lines.len(), 2, "one line per ended-session poll: {lines:?}");
     for line in &lines {
         assert!(line.contains("stage=session_lifecycle"), "{line}");

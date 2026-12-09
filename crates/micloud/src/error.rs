@@ -38,6 +38,7 @@
 //! challenge marker (a captcha image URL is not a credential). `Debug` is derived, so
 //! the invariant is reviewable variant by variant.
 
+use crate::token::TokenSource;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::time::Duration;
@@ -208,6 +209,28 @@ pub enum CloudError {
     /// The QR session expired or was cancelled.
     #[error("QR login session expired")]
     QrExpired,
+    /// The cloud rejected the call for authentication **and** the bounded recovery ran (C16e).
+    ///
+    /// This is a transparent wrapper: [`Self::class`], [`Self::rejection`],
+    /// [`Self::business_code`] and [`Display`](fmt::Display) all report the inner failure
+    /// unchanged, so every existing classifier keeps working. What it adds is
+    /// [`Self::auth_recovery`] — the names-and-codes-only record of what the recovery did
+    /// (refresh attempted? which token source won? did the replay change anything?).
+    ///
+    /// It exists because `70016` carries no message: without this record the diagnostics log
+    /// cannot distinguish "the confirm-payload token was refused, we refreshed, the new token
+    /// was refused too" from "we never refreshed at all" — the two verdicts that decide what
+    /// the owner should do next.
+    ///
+    /// The evidence is carried **per call**, never in a slot on the shared client: the same
+    /// reason the C16d redaction payload is passed by value (C16d repair R2-01).
+    #[error("{source}")]
+    AuthenticationRejected {
+        /// The failure the cloud (or the refresh) produced.
+        source: Box<CloudError>,
+        /// Names/codes-only record of the bounded recovery that ran.
+        evidence: AuthRecovery,
+    },
     /// The client is missing configuration it cannot obtain by itself.
     #[error("cloud client is not configured: {0}")]
     NotConfigured(&'static str),
@@ -283,6 +306,119 @@ pub struct CloudRejection {
 
 /// Replacement text for a redacted secret value.
 pub const REDACTED: &str = "[redacted]";
+
+/// Xiaomi business codes a **signed business call** answers when the credentials were refused.
+///
+/// # Why a fixed, evidence-only list
+///
+/// The repository can prove exactly one code for this verdict: `70016`. It is
+/// [`crate::sso::SSO_CODE_INVALID_CREDENTIAL`] (the SSO "wrong credentials" code), it is one of
+/// the QR-poll transient codes (`micloud.py:208-211`), and it is the code the owner's live
+/// `device_list` runs recorded next to `class=invalid_credentials` (C16d/C16e evidence).
+///
+/// Treating any *other* non-zero code as a credential verdict would be a guess, and guessing is
+/// exactly what turns a genuine permission refusal into a pointless re-login. Codes outside this
+/// list are therefore **never** replayed: see [`is_business_authentication_rejection`].
+pub const AUTHENTICATION_BUSINESS_CODES: [i64; 1] = [70016];
+
+/// Whether a business rejection means "these credentials were refused" (C16e).
+///
+/// This is the **only** trigger for the bounded, single-shot token recovery in
+/// [`crate::client::MiCloudClient`]: one refresh plus one replay. Three cases are deliberately
+/// excluded, because a new token cannot change their outcome:
+///
+/// * [`CloudError::DeviceRejected`] — a device (`result.code`) error is the device talking;
+/// * [`CloudError::Rejected`] codes outside [`AUTHENTICATION_BUSINESS_CODES`] — a genuine
+///   permission/business refusal (the fork must not burn a refresh on it);
+/// * [`CloudError::AuthExpired`] — the HTTP 401 path already refreshed and replayed once inside
+///   the signed request; doing it again here would be the second attempt the 401 path forbids.
+///
+/// The list is evidence-only on purpose: a code this repository has not observed is treated as
+/// a business refusal, which is the conservative (non-retrying) verdict.
+pub fn is_business_authentication_rejection(error: &CloudError) -> bool {
+    matches!(error, CloudError::Rejected { code, .. } if AUTHENTICATION_BUSINESS_CODES.contains(code))
+}
+
+/// What the `passToken` → `pass/serviceLogin` refresh did during a bounded recovery (C16e).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    /// No refresh was attempted (no `passToken`, a signed-out client, or the class was not an
+    /// authentication verdict).
+    NotAttempted,
+    /// The refresh succeeded; the replay was signed with the new pair.
+    Succeeded,
+    /// The refresh itself failed, with this class. The caller still sees the **original**
+    /// rejection, so its code is not replaced by the refresh's verdict.
+    Failed(ErrorClass),
+}
+
+impl RefreshOutcome {
+    /// Stable lowercase identifier for the diagnostics summary.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotAttempted => "not-attempted",
+            Self::Succeeded => "succeeded",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+/// Names-and-codes-only evidence that the bounded authentication recovery ran (C16e).
+///
+/// `70016` arrives with an empty message, so the number alone does not say what happened. This
+/// record answers the questions that do, without ever carrying a value: which class and code
+/// came back, whether a refresh was attempted and how it went, which source the token came
+/// from, and whether replaying the request changed the outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthRecovery {
+    /// Class of the failure the caller receives.
+    pub class: ErrorClass,
+    /// Business code of that failure, when it carried one.
+    pub code: Option<i64>,
+    /// What the token refresh did.
+    pub refresh: RefreshOutcome,
+    /// Which source the token pair came from when the replayed request was signed.
+    pub token_source: TokenSource,
+    /// The same request was replayed once.
+    pub replay_attempted: bool,
+    /// ...and the replay produced a different verdict than the first attempt.
+    pub replay_changed_outcome: bool,
+}
+
+impl AuthRecovery {
+    /// One-line, names/codes-only summary for the diagnostics log and the IPC detail.
+    ///
+    /// Shape (stable for the runbook and for tests):
+    ///
+    /// ```text
+    /// class=rejected code=70016 refresh=succeeded refresh_class=- token_source=refreshed replay=unchanged
+    /// ```
+    ///
+    /// `refresh` is `not-attempted`/`succeeded`/`failed`; `refresh_class` is the failing
+    /// refresh's class or `-`; `replay` is `changed`/`unchanged`/`not-run`.
+    pub fn summary(&self) -> String {
+        let refresh_class = match self.refresh {
+            RefreshOutcome::Failed(class) => class.as_str(),
+            _ => "-",
+        };
+        let replay = if !self.replay_attempted {
+            "not-run"
+        } else if self.replay_changed_outcome {
+            "changed"
+        } else {
+            "unchanged"
+        };
+        format!(
+            "class={} code={} refresh={} refresh_class={refresh_class} token_source={} replay={replay}",
+            self.class.as_str(),
+            self.code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            self.refresh.as_str(),
+            self.token_source.as_str()
+        )
+    }
+}
 
 /// Secret values that must never appear in a diagnostic, log line or IPC payload (C16d R3).
 ///
@@ -424,6 +560,9 @@ impl CloudError {
             Self::CaptchaRequired { .. } => ErrorClass::CaptchaRequired,
             Self::TwoFactorRequired { .. } => ErrorClass::TwoFactorRequired,
             Self::QrExpired => ErrorClass::QrExpired,
+            // C16e: the recovery wrapper is transparent — the class is the inner verdict's
+            // class, so retry policy, IPC reason and log lines are unchanged by the annotation.
+            Self::AuthenticationRejected { source, .. } => source.class(),
             Self::NotConfigured(_) | Self::InvalidRegion(_) => ErrorClass::NotConfigured,
             Self::Secret(_) => ErrorClass::NotConfigured,
         }
@@ -435,6 +574,9 @@ impl CloudError {
             // A 401 with a usable refresh token is recovered inside the client, so an
             // `AuthExpired` that reaches the caller is terminal.
             Self::RateLimited { .. } => true,
+            // The recovery already ran once; a retry policy pass on top of it would be the
+            // second attempt the bounded recovery forbids.
+            Self::AuthenticationRejected { .. } => false,
             other => other.class().is_retryable(),
         }
     }
@@ -460,6 +602,8 @@ impl CloudError {
             Self::Rejected { code, message } | Self::DeviceRejected { code, message } => {
                 Some(CloudRejection::new(*code, message))
             }
+            // C16e: the recovery wrapper never changes the verdict, only annotates it.
+            Self::AuthenticationRejected { source, .. } => source.rejection(),
             _ => None,
         }
     }
@@ -474,6 +618,7 @@ impl CloudError {
         match self {
             Self::Rejected { code, .. } | Self::DeviceRejected { code, .. } => Some(*code),
             Self::InvalidCredentials { code } => *code,
+            Self::AuthenticationRejected { source, .. } => source.business_code(),
             _ => None,
         }
     }
@@ -481,6 +626,28 @@ impl CloudError {
     /// The bounded, control-free server message carried by a business rejection.
     pub fn rejection_message(&self) -> Option<String> {
         self.rejection().map(|rejection| rejection.message)
+    }
+
+    /// The bounded-recovery evidence attached to this failure, if the recovery ran (C16e).
+    ///
+    /// `None` for every failure that did not go through the authentication recovery, so the
+    /// IPC detail and the diagnostics log stay exactly as they were for those.
+    pub fn auth_recovery(&self) -> Option<AuthRecovery> {
+        match self {
+            Self::AuthenticationRejected { evidence, .. } => Some(*evidence),
+            _ => None,
+        }
+    }
+
+    /// Wraps this failure in the recovery evidence, keeping the inner verdict intact.
+    ///
+    /// Used only by the single-shot recovery in [`crate::client::MiCloudClient`]; it is public
+    /// so tests can build the wrapped shape without re-implementing the retry logic.
+    pub fn with_auth_recovery(self, evidence: AuthRecovery) -> Self {
+        Self::AuthenticationRejected {
+            source: Box::new(self),
+            evidence,
+        }
     }
 }
 
@@ -493,6 +660,125 @@ impl From<camdeck_core::CoreError> for CloudError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recovery() -> AuthRecovery {
+        AuthRecovery {
+            class: ErrorClass::Rejected,
+            code: Some(70016),
+            refresh: RefreshOutcome::Succeeded,
+            token_source: TokenSource::ConfirmPayload,
+            replay_attempted: true,
+            replay_changed_outcome: false,
+        }
+    }
+
+    /// C16e: the recovery wrapper must be transparent — same class, same rejection, same code,
+    /// same `Display`. Anything else would change IPC reasons and log lines just because a
+    /// retry was annotated.
+    #[test]
+    fn the_auth_recovery_wrapper_delegates_every_verdict() {
+        let inner = CloudError::Rejected {
+            code: 70016,
+            message: "denied".to_string(),
+        };
+        let wrapped = inner.clone().with_auth_recovery(recovery());
+
+        assert_eq!(wrapped.class(), inner.class());
+        assert_eq!(wrapped.class(), ErrorClass::Rejected);
+        assert_eq!(wrapped.rejection(), inner.rejection());
+        assert_eq!(wrapped.rejection_message(), inner.rejection_message());
+        assert_eq!(wrapped.business_code(), Some(70016));
+        assert_eq!(wrapped.to_string(), inner.to_string());
+        // The annotation is reachable only through its own accessor.
+        assert!(inner.auth_recovery().is_none());
+        assert_eq!(wrapped.auth_recovery(), Some(recovery()));
+        // ...and the recovery already ran once, so no retry policy may start a third attempt.
+        assert!(!wrapped.is_retryable());
+    }
+
+    /// C16e: the wrapper must also delegate for a non-rejection inner error, or the IPC reason
+    /// would silently change class when evidence is attached.
+    #[test]
+    fn the_auth_recovery_wrapper_delegates_a_token_refusal() {
+        let inner = CloudError::InvalidCredentials { code: Some(70016) };
+        let wrapped = inner.clone().with_auth_recovery(AuthRecovery {
+            refresh: RefreshOutcome::Failed(ErrorClass::InvalidCredentials),
+            ..recovery()
+        });
+        assert_eq!(wrapped.class(), ErrorClass::InvalidCredentials);
+        assert!(wrapped.rejection().is_none());
+        assert_eq!(wrapped.business_code(), Some(70016));
+        assert!(!wrapped.is_retryable());
+    }
+
+    /// C16e: only the one code this repository has evidence for counts as a recoverable
+    /// authentication rejection. Everything else must be surfaced, never replayed.
+    #[test]
+    fn only_70016_is_an_authentication_business_code() {
+        assert!(is_business_authentication_rejection(
+            &CloudError::Rejected {
+                code: 70016,
+                message: String::new(),
+            }
+        ));
+        for error in [
+            CloudError::Rejected {
+                code: 1_000_003,
+                message: String::new(),
+            },
+            CloudError::DeviceRejected {
+                code: 70016,
+                message: String::new(),
+            },
+            CloudError::AuthExpired,
+            CloudError::InvalidCredentials { code: Some(70016) },
+            CloudError::PermissionDenied,
+            CloudError::Timeout,
+        ] {
+            assert!(
+                !is_business_authentication_rejection(&error),
+                "{error} must not be treated as a recoverable authentication rejection"
+            );
+        }
+    }
+
+    /// C16e: the summary is a fixed shape of names and codes, safe to log and to ship in the
+    /// IPC detail.
+    #[test]
+    fn the_auth_recovery_summary_shape_is_stable() {
+        let summary = recovery().summary();
+        assert_eq!(
+            summary,
+            "class=rejected code=70016 refresh=succeeded refresh_class=- \
+             token_source=confirm-payload replay=unchanged"
+        );
+
+        let no_code = AuthRecovery {
+            class: ErrorClass::Timeout,
+            code: None,
+            refresh: RefreshOutcome::NotAttempted,
+            replay_attempted: false,
+            ..recovery()
+        };
+        let summary = no_code.summary();
+        assert!(summary.contains("code=-"), "{summary}");
+        assert!(summary.contains("refresh=not-attempted"), "{summary}");
+        assert!(summary.contains("refresh_class=-"), "{summary}");
+        assert!(summary.contains("replay=not-run"), "{summary}");
+
+        let failed = AuthRecovery {
+            refresh: RefreshOutcome::Failed(ErrorClass::InvalidCredentials),
+            replay_changed_outcome: true,
+            ..recovery()
+        };
+        let summary = failed.summary();
+        assert!(summary.contains("refresh=failed"), "{summary}");
+        assert!(
+            summary.contains("refresh_class=invalid_credentials"),
+            "{summary}"
+        );
+        assert!(summary.contains("replay=changed"), "{summary}");
+    }
 
     #[test]
     fn retryable_classes_are_exactly_the_transient_ones() {
