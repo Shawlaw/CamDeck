@@ -48,7 +48,7 @@ const grid16Label = computed(() =>
     </p>
     <p class="fork-notice fork-notice--quiet">
       <Icon name="shield" :size="16" />
-      <span>{{ store.t('about.forkNotice2') }}</span>
+      <span data-testid="about-fork-notice-2">{{ store.t(isMock ? 'about.forkNotice2.mock' : 'about.forkNotice2') }}</span>
     </p>
 
     <div v-if="about" class="cards">

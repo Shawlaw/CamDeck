@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use camdeck_micloud::{
     AccountSession, CameraSlot, CloudError, QrLoginState as CloudQrState, Region,
+    StreamPlanDiagnostics,
 };
 use camdeck_security::SecretBytes;
 
@@ -52,6 +53,10 @@ pub struct AccountEnginePlan {
     pub pass_token: Arc<SecretBytes>,
     /// Stream registrations.
     pub streams: Vec<CameraStreamSource>,
+    /// Names/codes-only build summary (total/filtered/built/skipped + reasons) for the
+    /// startup diagnostic. `None` for synthetic (mock) plans, which do not have a cloud
+    /// device list to summarise.
+    pub diagnostics: Option<StreamPlanDiagnostics>,
 }
 
 impl std::fmt::Debug for AccountEnginePlan {
@@ -60,6 +65,7 @@ impl std::fmt::Debug for AccountEnginePlan {
             .field("user_id", &"<redacted>")
             .field("pass_token", &"<redacted>")
             .field("streams", &self.streams.len())
+            .field("diagnostics", &self.diagnostics)
             .finish()
     }
 }
@@ -471,6 +477,7 @@ impl DeviceService for CloudAccountService {
                     source: stream.source,
                 })
                 .collect(),
+            diagnostics: Some(plan.diagnostics),
         }))
     }
 }
@@ -860,6 +867,7 @@ mod tests {
             user_id: "1234567890".to_string(),
             pass_token: Arc::new(SecretBytes::from_utf8("V1:secret-token").expect("secret")),
             streams: Vec::new(),
+            diagnostics: None,
         };
         let debug = format!("{plan:?}");
         assert!(!debug.contains("V1:secret-token"), "{debug}");

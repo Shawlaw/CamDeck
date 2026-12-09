@@ -104,7 +104,11 @@ async fn qr_login_confirms_lists_devices_and_plans_engine_streams() {
 
     let plan = session.stream_plan().expect("plan").expect("signed in");
     assert_eq!(plan.account_id, SYNTHETIC_USER_ID);
-    assert_eq!(plan.skipped, 0);
+    assert_eq!(plan.diagnostics.skipped, 0);
+    assert_eq!(plan.diagnostics.total_devices, 1);
+    assert_eq!(plan.diagnostics.filtered, 0);
+    assert_eq!(plan.diagnostics.cameras, 1);
+    assert_eq!(plan.diagnostics.built, 1);
     assert_eq!(plan.streams.len(), 1);
     assert_eq!(plan.streams[0].stream_id, "cam_synthetic-did-0001");
     assert_eq!(

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import { IpcFailure } from "../src/ipc/client";
+import { fixtureAccount, fixtureAbout } from "./fixtures";
 import { createFakeIpc, mountApp, settle } from "./helpers";
 
 afterEach(() => {
@@ -95,6 +96,37 @@ describe("device rail", () => {
     await settle();
     expect(ipc.callsFor("device_reconnect").at(-1)).toEqual({ deviceId: "fixture-cam-c" });
     expect(wrapper.find(".device--offline").exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  /**
+   * C16f defect 4: the owner's real account has no display name (the QR login returns only a
+   * user id), so the old chip rendered an empty name as "未登录" next to 21 loaded devices.
+   * The signed-in state must come from `authState`, and the count must be the filtered camera
+   * count the rail actually shows.
+   */
+  it("shows the signed-in state and camera count for a real account without a display name", async () => {
+    const ipc = createFakeIpc({
+      about: { ...fixtureAbout, dataSource: "live" },
+      account: { ...fixtureAccount, displayName: "", sharedDeviceCount: 0, authState: "valid" },
+    });
+    const { wrapper } = await mountApp(ipc);
+    expect(wrapper.find('[data-testid="account-name"]').text()).toBe("已登录");
+    const meta = wrapper.find('[data-testid="account-meta"]').text();
+    expect(meta).toContain("中国大陆");
+    expect(meta).toContain("6 台相机");
+    expect(meta).not.toContain("未登录");
+    expect(meta).not.toContain("0 台共享设备");
+    // The footer must describe the live account path, not the demo build's synthetic data.
+    const privacy = wrapper.find('[data-testid="privacy-note"]').text();
+    expect(privacy).toContain("登录小米账户后");
+    expect(privacy).not.toContain("演示构建使用合成数据");
+    wrapper.unmount();
+  });
+
+  it("keeps the synthetic-data disclosure for the mock build only", async () => {
+    const { wrapper } = await mountApp();
+    expect(wrapper.find('[data-testid="privacy-note"]').text()).toContain("演示构建使用合成数据");
     wrapper.unmount();
   });
 });

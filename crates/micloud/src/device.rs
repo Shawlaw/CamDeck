@@ -430,6 +430,15 @@ pub fn is_dual_lens_camera(model: &str, override_flag: Option<bool>) -> bool {
 /// Mirrors `expand_dual_lens_cameras` (`server.py:225-270`): inputs that already are a
 /// second-lens slot (`channel == 2` or a `_ch2` stream id) are skipped, and non-dual
 /// cameras produce exactly one slot.
+///
+/// # Device filter (upstream `server.py:1371`)
+///
+/// A cloud record whose model does not contain `camera` or `ipc` is **not a camera** and is
+/// dropped before any slot exists: it never becomes a tile, a rail row or an engine stream.
+/// The rule is exactly upstream's case-insensitive substring test (see
+/// [`CloudDevice::looks_like_camera`]); there is deliberately no richer allowlist. The
+/// filtered count is reported by `AccountSession::stream_plan` diagnostics so the owner's
+/// device list is self-explaining instead of silently inflated.
 pub fn expand_dual_lens(
     catalog: &DeviceProfileCatalog,
     devices: &[CloudDevice],
@@ -437,7 +446,7 @@ pub fn expand_dual_lens(
     overrides: &BTreeMap<String, Option<bool>>,
 ) -> Result<Vec<CameraSlot>, CloudError> {
     let mut slots = Vec::with_capacity(devices.len() * 2);
-    for device in devices {
+    for device in devices.iter().filter(|device| device.looks_like_camera()) {
         let override_flag = overrides.get(&device.did).copied().flatten();
         let primary_camera = catalog.derive_camera(device, online_default, override_flag)?;
         let dual = primary_camera.capabilities.dual_lens;
@@ -638,6 +647,40 @@ mod tests {
             .find(|slot| slot.stream_id == "cam_did-fixed")
             .expect("single");
         assert_eq!(single.stream_query_params(), Vec::new());
+    }
+
+    /// The owner's real account (21 devices) contains speakers, a vacuum, a TV, lamps, a
+    /// plug and a scale; only cameras may become slots. Models are the owner's, evidence
+    /// from `.agent-local/evidence/C16f` (names/codes only — no ids or tokens).
+    #[test]
+    fn owner_device_models_are_filtered_by_upstreams_rule() {
+        const CAMERA: &str = "chuangmi.camera.81acl";
+        const NOT_CAMERAS: [&str; 6] = [
+            "xiaomi.wifispeaker.l06a",
+            "xiaomi.vacuum.c101",
+            "yeelink.light.lamp15",
+            "mitv.tv.ir01",
+            "cuco.plug.cp1d",
+            "yunmai.scales.m1690",
+        ];
+        let catalog = catalog();
+        let mut devices = vec![device("did-camera", CAMERA)];
+        for (index, model) in NOT_CAMERAS.iter().enumerate() {
+            devices.push(device(&format!("did-other-{index}"), model));
+        }
+        let slots = expand_dual_lens(&catalog, &devices, false, &BTreeMap::new()).expect("slots");
+        // Exactly one camera, and the non-camera models create no tile/slot at all.
+        assert_eq!(slots.len(), 1, "only cameras become slots: {slots:?}");
+        assert_eq!(slots[0].stream_id, "cam_did-camera");
+        assert_eq!(slots[0].camera.model, CAMERA);
+        // The same rule upstream applies (`server.py:1371`): substring on `camera` or `ipc`,
+        // case-insensitive — nothing richer.
+        for model in NOT_CAMERAS {
+            assert!(!device("did-x", model).looks_like_camera(), "{model}");
+        }
+        assert!(device("did-x", CAMERA).looks_like_camera());
+        assert!(device("did-x", "ISA.Camera.HLMAX").looks_like_camera());
+        assert!(device("did-x", "mijia.ipc.1").looks_like_camera());
     }
 
     #[test]

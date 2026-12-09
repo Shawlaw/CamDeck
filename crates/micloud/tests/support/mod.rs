@@ -42,7 +42,12 @@ pub const SYNTHETIC_SERVICE_TOKEN: &str = "test-service-token-initial";
 /// Synthetic rotated `serviceToken` handed out by a refresh.
 pub const SYNTHETIC_REFRESHED_TOKEN: &str = "test-service-token-refreshed";
 /// Synthetic account id.
-pub const SYNTHETIC_USER_ID: &str = "synthetic-uid-42";
+/// Synthetic numeric user id.
+///
+/// The engine's `xiaomi:` config section and the `xiaomi://` sources require the real Xiaomi
+/// account id to be all ASCII digits, so the synthetic account uses a numeric id (it is not a
+/// real account; values used here are clearly synthetic).
+pub const SYNTHETIC_USER_ID: &str = "900000001";
 
 /// Synthetic 1x1 PNG served as the QR image by the mock (`qr_image_url = "loopback"`).
 ///

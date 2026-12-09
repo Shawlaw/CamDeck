@@ -74,6 +74,22 @@ describe("about page", () => {
     wrapper.unmount();
   });
 
+  it("states the privacy posture truthfully for the live account path", async () => {
+    // C16f defect 4: the demo-only synthetic-data claim must not ship on the live path.
+    const live = createFakeIpc({ about: { ...fixtureAbout, dataSource: "live" } });
+    const { wrapper } = await openAbout(live);
+    const notice = wrapper.find('[data-testid="about-fork-notice-2"]').text();
+    expect(notice).toContain("小米账户");
+    expect(notice).not.toContain("合成设备数据");
+    wrapper.unmount();
+  });
+
+  it("keeps the synthetic-data disclosure for the mock build", async () => {
+    const { wrapper } = await openAbout();
+    expect(wrapper.find('[data-testid="about-fork-notice-2"]').text()).toContain("合成设备数据");
+    wrapper.unmount();
+  });
+
   it("shows feature-matrix counts and the ADR-0004 player policy", async () => {
     const { wrapper } = await openAbout();
     expect(wrapper.find('[data-testid="about-feature-total"]').text()).toContain("45");

@@ -394,6 +394,10 @@ mod tests {
         ) -> IpcResult<()> {
             Ok(())
         }
+
+        fn supports_playback(&self) -> bool {
+            true
+        }
     }
 
     /// A local fixture standing in for the patched engine's SD routes. It verifies the

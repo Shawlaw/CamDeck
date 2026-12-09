@@ -11,7 +11,7 @@ describe("camera tiles", () => {
     const { wrapper } = await mountApp();
     expect(wrapper.find('[data-testid="tile-phase-0"]').text()).toBe("播放器接口就绪");
     expect(wrapper.find('[data-testid="tile-0"]').text()).toContain("C08 接入");
-    expect(wrapper.find('[data-testid="tile-phase-2"]').text()).toBe("无法播放");
+    expect(wrapper.find('[data-testid="tile-phase-2"]').text()).toBe("视频暂不可用");
     expect(wrapper.find('[data-testid="tile-2"]').text()).toContain("设备离线");
     expect(wrapper.find('[data-testid="tile-phase-4"]').text()).toBe("H.265 条件支持");
     // Unsupported codec is terminal: no retry storm.

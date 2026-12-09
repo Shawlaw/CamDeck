@@ -356,6 +356,7 @@ impl DeviceService for MockDeviceService {
                 },
             )?),
             streams,
+            diagnostics: None,
         }))
     }
 }

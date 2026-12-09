@@ -263,7 +263,14 @@ impl AppState {
         let (account, streams, ids) = match plan {
             None => (None, Vec::new(), Vec::new()),
             Some(plan) => {
+                // C16f: the plan is self-explaining. One names/codes-only line records the
+                // cloud total, the camera-model filter count, the streams built, the skipped
+                // cameras and why — so the next owner run never silently registers `streams=0`.
+                if let Some(diagnostics) = &plan.diagnostics {
+                    eprintln!("camdeck-desktop: {}", diagnostics.diagnostic_line());
+                }
                 let mut registrations = Vec::new();
+                let mut refused = 0usize;
                 for stream in plan.streams {
                     // The real account plan uses `xiaomi://` sources; the mock/loopback
                     // scenarios register local RTSP sources. Both go through the engine
@@ -276,12 +283,20 @@ impl AppState {
                     match registration {
                         Ok(registration) => registrations.push(registration),
                         Err(error) => {
+                            refused = refused.saturating_add(1);
                             eprintln!(
                                 "camdeck-desktop: refusing engine stream registration: {error:?}"
                             );
                         }
                     }
                 }
+                // Defence in depth: the plan already classifies skip reasons, so a refusal
+                // here is a bug; make the count visible rather than losing it in a log line.
+                eprintln!(
+                    "camdeck-desktop: engine streams registered={} refused={}",
+                    registrations.len(),
+                    refused
+                );
                 let ids = registrations
                     .iter()
                     .map(|registration| registration.stream_id().to_string())
@@ -315,6 +330,11 @@ impl AppState {
                 eprintln!("camdeck-desktop: engine restart after account change failed: {error:?}")
             }
         }
+    }
+
+    /// Number of stream ids the installed player seam holds (startup diagnostic).
+    pub fn registered_stream_count(&self) -> usize {
+        self.inner.lifecycle.registered_stream_count()
     }
 
     /// Current layout.
@@ -1095,5 +1115,158 @@ mod tests {
         assert_eq!(stub.reconnect_calls.load(Ordering::SeqCst), 1);
         assert!(state.device_reconnect("bad id").is_err());
         assert_eq!(stub.reconnect_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A restored, already-signed-in account whose plan carries one synthetic Xiaomi camera.
+    ///
+    /// Used by the real-engine release gate: it exercises `reconcile_account_with_engine`
+    /// exactly like `main` does after `account.restore()` succeeded, without touching a real
+    /// account, the secret store or the network (the stream host is TEST-NET-1).
+    struct RestoredPlanDevices;
+
+    impl DeviceService for RestoredPlanDevices {
+        fn source(&self) -> DataSource {
+            DataSource::Live
+        }
+
+        fn list(&self, _refresh: bool) -> IpcResult<DeviceList> {
+            Ok(DeviceList {
+                devices: Vec::new(),
+                account: crate::services::device::demo_account(crate::ipc::types::AuthState::Valid),
+                fetched_at_ms: 1,
+                source: DataSource::Live,
+            })
+        }
+
+        fn reconnect(&self, device_id: &str) -> IpcResult<Device> {
+            crate::ipc::types::validate_id("deviceId", device_id)?;
+            Err(IpcError::unavailable(
+                Component::DeviceService,
+                UnavailableReason::NotIntegrated,
+            ))
+        }
+
+        fn switch_account(&self, account_id: &str) -> IpcResult<Account> {
+            crate::ipc::types::validate_id("accountId", account_id)?;
+            Ok(crate::services::device::demo_account(
+                crate::ipc::types::AuthState::Valid,
+            ))
+        }
+
+        fn logout(&self) -> IpcResult<Account> {
+            Ok(Account {
+                account_id: "signed-out".to_string(),
+                display_name: String::new(),
+                region: crate::ipc::types::Region::Cn,
+                shared_device_count: 0,
+                auth_state: crate::ipc::types::AuthState::SignedOut,
+            })
+        }
+
+        fn engine_plan(&self) -> IpcResult<Option<crate::services::account::AccountEnginePlan>> {
+            let pass_token = Arc::new(
+                camdeck_security::SecretBytes::from_utf8("V1:synthetic-pass-token")
+                    .expect("synthetic token"),
+            );
+            Ok(Some(crate::services::account::AccountEnginePlan {
+                user_id: "12345".to_string(),
+                pass_token,
+                streams: vec![crate::services::account::CameraStreamSource {
+                    stream_id: "cam_synthetic-did-0001".to_string(),
+                    source:
+                        "xiaomi://12345:cn@192.0.2.10?did=synthetic-did-0001&model=chuangmi.camera.ipc019"
+                            .to_string(),
+                }],
+                diagnostics: Some(camdeck_micloud::StreamPlanDiagnostics {
+                    total_devices: 21,
+                    filtered: 14,
+                    cameras: 7,
+                    built: 1,
+                    skipped: 0,
+                    cloud_only: 0,
+                    ..camdeck_micloud::StreamPlanDiagnostics::default()
+                }),
+            }))
+        }
+    }
+
+    /// C16f release gate: a **release** build that registers at least one stream when a
+    /// session is restored, with the real pinned engine binary.
+    ///
+    /// Not part of the default suite (`#[ignore]`): it spawns the real engine process named
+    /// by `CAMDECK_TEST_ENGINE_BIN` (an absolute path to the pinned `camdeck-engine`
+    /// executable). The command matrix under `.agent-local/evidence/C16f` runs it with
+    /// `--ignored` in the release profile. The plan is synthetic (TEST-NET-1 camera, synthetic
+    /// token); no real account or credential is used.
+    #[test]
+    #[ignore = "spawns the pinned camdeck-engine binary named by CAMDECK_TEST_ENGINE_BIN"]
+    fn release_build_registers_a_stream_when_a_session_is_restored() {
+        let binary = std::env::var("CAMDECK_TEST_ENGINE_BIN")
+            .expect("set CAMDECK_TEST_ENGINE_BIN to an absolute camdeck-engine binary path");
+        let binary = PathBuf::from(binary);
+        assert!(
+            binary.is_absolute() && binary.is_file(),
+            "CAMDECK_TEST_ENGINE_BIN must be an absolute existing file: {}",
+            binary.display()
+        );
+
+        let engine = Arc::new(
+            crate::engine::SupervisorEngine::new(crate::engine::EngineLaunchConfig {
+                binary_path: binary,
+                app_origin: origin().origin,
+                streams: Vec::new(),
+                ffmpeg_bin: None,
+                work_dir: None,
+            })
+            .expect("supervisor engine"),
+        );
+        // main's startup order: choose the player BEFORE the engine starts.
+        let (players, lifecycle, choice) = crate::player::build_player_seam(engine.clone());
+        assert_eq!(
+            choice,
+            crate::player::PlayerChoice::Desktop,
+            "a release build with the supervisor must install the real player"
+        );
+        let lifecycle = lifecycle.expect("real lifecycle");
+        let state = AppState::in_memory(origin(), Arc::new(RestoredPlanDevices), engine, players)
+            .with_lifecycle(lifecycle);
+
+        // The restored session path: apply the account plan, then (re)start the engine.
+        state.reconcile_account_with_engine();
+        let status = state.engine_status().expect("engine status");
+        assert_eq!(
+            status.state,
+            EngineState::Ready,
+            "the real pinned engine must start with the restored plan: {status:?}"
+        );
+        assert_eq!(
+            state.registered_stream_count(),
+            1,
+            "the restored account's camera stream must reach the player"
+        );
+        // Same diagnostic line `main` prints: resolved player + registered streams.
+        eprintln!(
+            "camdeck-desktop: {}",
+            crate::player::player_diagnostic_line(choice, state.registered_stream_count())
+        );
+
+        let grant = state
+            .issue_capability(
+                "cam_synthetic-did-0001",
+                crate::ipc::types::CapabilityScope::Playback,
+            )
+            .expect("release build mints a capability after the engine starts");
+        assert!(!grant.token.is_empty());
+        let opened = state
+            .stream_open(
+                "cam_synthetic-did-0001",
+                0,
+                crate::ipc::types::PlaybackTransport::Mse,
+                true,
+            )
+            .expect("stream_open against the registered stream");
+        assert!(opened.accepted);
+
+        state.shutdown().expect("shutdown");
     }
 }

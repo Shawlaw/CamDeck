@@ -11,11 +11,32 @@ import type { MessageKey } from "../i18n/locales";
 const store = useAppStore();
 const menuOpen = ref(false);
 
-const initial = computed(() => (store.state.account?.displayName || "?").slice(0, 1).toUpperCase());
+/**
+ * C16f: the real account has no display name (the QR login returns only the user id), so the
+ * chip must derive its signed-in state from `authState` instead of rendering an empty name as
+ * "未登录" while 21 devices are loaded. The account id itself is never shown.
+ */
+const signedIn = computed(() => store.state.account?.authState === "valid");
+const initial = computed(() => {
+  const name = store.state.account?.displayName ?? "";
+  if (name.length > 0) return name.slice(0, 1).toUpperCase();
+  return signedIn.value ? "米" : "?";
+});
+const accountName = computed(() => {
+  const name = store.state.account?.displayName ?? "";
+  if (name.length > 0) return name;
+  if (signedIn.value) return store.t("account.signedIn");
+  if (store.state.account?.authState === "expired") return store.t("account.expired");
+  return store.t("account.signedOut");
+});
 const regionKey = computed<MessageKey>(
   () => `account.region.${(store.state.account?.region ?? "cn") as Region}` as MessageKey,
 );
+const sharedDeviceCount = computed(() => store.state.account?.sharedDeviceCount ?? 0);
 const mockSource = computed(() => store.state.about?.dataSource === "mock");
+const privacyKey = computed<MessageKey>(() =>
+  mockSource.value ? "settings.privacyText.mock" : "settings.privacyText",
+);
 
 const STATE_KEYS: Record<Device["state"], MessageKey> = {
   loading: "status.loading",
@@ -86,10 +107,13 @@ async function logout(): Promise<void> {
       <div class="account-card__main">
         <span class="avatar" aria-hidden="true">{{ initial }}</span>
         <div class="account-card__text">
-          <strong class="account-card__name">{{ store.state.account.displayName || store.t('account.signedOut') }}</strong>
-          <span class="account-card__meta">
-            {{ store.t(regionKey) }} ·
-            {{ store.t('account.sharedDevices', { count: store.state.account.sharedDeviceCount }) }}
+          <strong class="account-card__name" data-testid="account-name">{{ accountName }}</strong>
+          <span class="account-card__meta" data-testid="account-meta">
+            {{ store.t(regionKey) }}
+            <template v-if="signedIn"> · {{ store.t('account.deviceCount', { count: store.state.devices.length }) }}</template>
+            <template v-if="sharedDeviceCount > 0">
+              · {{ store.t('account.sharedDevices', { count: sharedDeviceCount }) }}
+            </template>
           </span>
           <span v-if="mockSource" class="account-card__demo">{{ store.t('account.demoHint') }}</span>
         </div>
@@ -125,7 +149,9 @@ async function logout(): Promise<void> {
             <Icon name="user" :size="14" /> Demo account 2
           </button>
         </template>
-        <p v-else class="account-menu__note">{{ store.t('error.not_integrated') }}</p>
+        <p v-else class="account-menu__note">
+          {{ store.t(signedIn ? 'account.signedInHint' : 'account.signedOutHint') }}
+        </p>
         <button
           type="button"
           role="menuitem"
@@ -226,7 +252,7 @@ async function logout(): Promise<void> {
 
     <div class="rail__foot">
       <Icon name="shield" :size="12" />
-      <span>{{ store.t('settings.privacyText') }}</span>
+      <span data-testid="privacy-note">{{ store.t(privacyKey) }}</span>
     </div>
   </aside>
 </template>

@@ -85,9 +85,38 @@ What this build does:
   cached device list and calls `EngineControl::configure_account`, then restarts the engine
   (bounded, its own loop is unchanged) so the new in-memory YAML is delivered at spawn.
   Tiles continue to use `issue_capability` → `stream_open` exactly as before.
-* Cameras with no usable LAN address or with ids/models outside the safe alphabet are
-  skipped for streaming but still listed. An offline camera is reported offline; no
-  fabricated online state.
+* **Not every cloud record is a camera** (C16f). Upstream keeps only records whose model
+  contains `camera` or `ipc` (case-insensitive, `server.py:1371`); the port now applies the
+  same rule in `device::expand_dual_lens`, so the owner's speaker, vacuum, TV, lamps, plug and
+  scale create no rail row, no tile, no layout slot and no engine stream. The device count the
+  UI shows is the filtered camera count. A filtered record is **not listed anywhere** in the
+  app; it remains visible only in the raw Mi Home account. The plan diagnostic below records
+  the filtered count so the difference between "21 devices" and "N camera tiles" is explicit.
+* **A camera with no LAN address is still streamed** (C16f). The old code skipped it because
+  `localip` had to parse as an IP. The source now keeps the upstream URL shape with an empty
+  host (`xiaomi://<uid>:<region>@?did=<did>&model=<model>`): the engine's `xiaomi://` handler
+  performs its cloud MISS lookup from the userinfo and the patched CS2 producer falls back to
+  WAN direct / Xiaomi cloud relay (`cs2.DialOptions`, proven by the engine's
+  `TestHandshakeWANDirectP2P`; a non-empty host must be an IP literal). This is a structural
+  protocol decision, not a claim that a particular camera will be reachable: a legacy/TUTK
+  camera or an account without relay credentials fails at play time and the tile reports that
+  the engine has no video, never a fabricated "device error". A `localip` that is present but
+  is not an IP literal is still skipped (`unsafe_lan_host`).
+* **Plan diagnostics (C16f)**: every account reconcile logs one names/codes-only line
+  `stage=stream_plan total=… filtered=… cameras=… built=… skipped=… cloud_only=…
+  reasons=unsafe_id:…,unsafe_model:…,non_numeric_uid:…,unsafe_lan_host:…`. The non-numeric
+  account-id case is checked in the plan (the engine's `xiaomi:` section requires a numeric
+  uid), so a bad account id is reported as a reason instead of silently registering nothing.
+  The startup log also prints `player=<implementation> registered_streams=<n>`, which makes
+  the C16f release regression ("real player installed, streams actually registered") visible
+  in the owner's own stderr.
+* **Release player resolution (C16f)**: `main` builds the player before the engine starts (the
+  account plan must be in the engine's first spawn). The player is therefore selected
+  **structurally** from the engine implementation (`EngineControl::supports_playback`: real
+  `SupervisorEngine` → `DesktopPlayer`; `UnintegratedEngine`/mocks → the honest placeholder),
+  never from `origin()/session_key()` and never from an environment seam. A release build with
+  the supervisor always installs the real player; the placeholder remains only for a build
+  that genuinely has no engine.
 
 ### What is proven and what is not
 
