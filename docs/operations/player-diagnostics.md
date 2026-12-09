@@ -179,3 +179,34 @@ lines × 512 chars, ≤ 16 samples).
 - Threshold 12 s is a documented product choice, not an adaptive measurement; a camera that
   legitimately delivers fewer than one frame per 12 s would be reported as stalled (none of
   the supported live profiles do).
+
+## 8. Measuring the live UI (development only)
+
+When a layout or geometry complaint cannot be pinned down from a screenshot, the renderer can be
+inspected directly. WebView2 exposes the Chrome DevTools Protocol if the host process is started
+with the debug port:
+
+```powershell
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
+pwsh -File scripts/try/run-camdeck.ps1 -SkipBuild
+```
+
+Then, from the repository root:
+
+```powershell
+node scripts/ui/c19_live_measure.mjs   # every tile's rects, grid class, header overflow
+node scripts/ui/c19_live_shot.mjs out.png   # screenshot of the real window
+```
+
+`c19_live_measure.mjs` prints the grid template, the viewport, and for each tile the `head`, `foot`,
+`stage` and `video` rectangles plus the toolbar button count, the state chip text and whether the
+header content overflows. That is what established that the 4-up grid's stage was still
+`position: absolute` over the whole tile with `video.top` at the tile's top edge (C19).
+
+**Security note — never in a shipped build.** `--remote-debugging-port` exposes the renderer, and
+with it everything the page can do, to *any* local process, including the capability tokens the
+player writes into its own request headers. It must stay a developer technique on a machine the
+developer controls. CamDeck Fork does not read `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` itself and
+ships no switch for it; do not add one, and do not document it as a user-facing option. This is the
+same same-user residual class already recorded for the loopback control API.
+
