@@ -157,6 +157,8 @@ separately against the running release build in the C16 evidence. Runbook: `docs
 
 ## 6. What a 1.0 release would still require
 
+Agreed-but-not-built work (stream-quality switching, the direct-versus-relay indicator and its engine re-pin cost, real-device SD verification, and the dead dual-lens override) is tracked with its evidence and preconditions in [`docs/backlog.md`](../backlog.md).
+
 1. **Owner authorization** for a release (never granted; the ADR is PROVISIONAL and the 9-up
    transport decision is the only design authorization on record).
 2. **C14 evidence on target hardware**: ~~real camera frames~~ (confirmed 2026-12-09, §4.1),
