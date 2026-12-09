@@ -4,15 +4,14 @@
 Prepared by the lead agent from the repository's own evidence. Where a task is **complete**,
 its claim is backed by a merged pull request, an independent review verdict bound to a
 base/head SHA, and an artifact under `.agent-local/evidence/` (gitignored, retained outside
-the public history). Tasks that are **not** complete — C09 (parked), C09b (in flight),
-C14 (blocked) and C15 (this draft) — are marked as such in the task matrix and must not be read
-as accepted.
+the public history). Tasks that are **not** complete - C14 (blocked) and C15 (this draft) - are marked as such
+in the task matrix and must not be read as accepted.
 
 - Repository: `Shawlaw/CamDeck` (public fork of `lovemelong1/CamDeck`, MIT)
 - Baseline ported: upstream **v0.4.4** (`8c531280…`); engine **go2rtc `e220416` (v1.10.0)**
-- Merged PRs at the time of writing: **21** (`#7` docs-hygiene and `#17` ADR amendment are
-  cross-cutting and outside the task matrix; `#20` carried the C11 r3 fixes, `#21` the C16b
-  hardening)
+- Merged PRs at the time of writing: **25** (`#7` docs-hygiene and `#17` ADR amendment are
+  cross-cutting and outside the task matrix; `#20` C11 r3 fixes, `#21` C16b, `#23` C16c,
+  `#24` C16d, `#25` C09b)
 - GitHub Actions: **disabled** (`enabled:false`) — BY DESIGN until the owner authorizes
 - Releases: **none**. Tags: no release tag was created by this fork; the 9 tags are 8
   inherited upstream release tags plus the fork's own `fork-baseline/v0.4.4` baseline marker,
@@ -51,8 +50,8 @@ the owner's own account.
 | C13b | authorization binding, fail-closed lock loader, reusable-pin verification | #16 `c10a42b5` | PASS |
 | C16 | **real Xiaomi QR login (owner-prioritized)**, secret-store session, engine `xiaomi:` stream path, local try build | #19 `a880d7b2` | PASS (r2) |
 | C16b | C16 review observations (secret-only account construction) + the repository's red lint gate | #21 `a2d09b79` | PASS (r1); `XiaomiAccount` is now constructible only from a zeroizing `Secret`, and `cargo clippy -D warnings` / `cargo fmt --check` are green on `main` |
-| C09 | storage crate: atomic media writes, retention off by default, ffprobe-proven | branch `task/c09-storage` (parked) | storage verified by its own harness; not merged |
-| C09b | recording / snapshot / SD wiring + UI | in flight | in flight |
+| C09 | storage crate: atomic media writes, retention off by default, ffprobe-proven | #25 `ec15222` (via C09b) | PASS (as part of C09b; 46 unit tests) |
+| C09b | recording / snapshot / SD wiring + UI | #25 `ec15222` | PASS (r4-final); 25/25 product probe, ffprobe-verified artifacts |
 | C14 | real device / macOS / 24 h soak | **BLOCKED** | no authorized target-hardware run |
 | C15 | this report | draft | — |
 
@@ -135,7 +134,8 @@ separately against the running release build in the C16 evidence. Runbook: `docs
    24 h soak, against `docs/decisions/player-device-test-plan.md`.
 3. Installer + signing + notarisation + attestations, with the release workflow reviewed and
    SHA-pinned; Actions enabled by the owner under the documented permission model.
-4. C09b (recording/SD) accepted with its feature-disposition table.
+4. ~~C09b (recording/SD) accepted with its feature-disposition table~~ - **done** (`#25`), with
+   VID-16/17 partially deferred to C14 for real-device verification.
 5. A licence and notice freeze: re-audit third-party components against
    `THIRD_PARTY_NOTICES.txt`, confirm no copyleft or unknown-licence component entered the
    tree (the GPL-enabled libmpv path was rejected in C04), and keep the upstream MIT notices
