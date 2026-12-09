@@ -1124,6 +1124,17 @@ button:focus-visible,
   margin-left: auto;
 }
 
+/* Keep both control groups reachable when a dense tile or zoomed grid runs out of width. */
+:is(.grid--four, .grid--nine, .grid--sixteen) > .tile:not(.tile--focused) > .tile__foot {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
+:is(.grid--four, .grid--nine, .grid--sixteen) > .tile:not(.tile--focused) > .tile__foot > div {
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
 .cap-btn {
   display: inline-flex;
   align-items: center;

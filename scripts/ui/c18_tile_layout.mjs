@@ -598,7 +598,8 @@ function measureExpression() {
       const outside = buttons
         .filter((button) => {
           const box = button.getBoundingClientRect();
-          return box.left < barRect.left - 0.5 || box.right > barRect.right + 0.5;
+          return box.left < barRect.left - 0.5 || box.right > barRect.right + 0.5 ||
+            box.top < barRect.top - 0.5 || box.bottom > barRect.bottom + 0.5;
         })
         .map((button) => button.getAttribute('data-testid'));
       return { buttons: buttons.length, outside, allInside: outside.length === 0 };
@@ -1209,9 +1210,11 @@ async function main() {
           : null,
       );
     } else {
+      // The narrowest 16-up tiles can need a second 18 px button row and a 2 px gap.
+      const maxChromeHeight = scenario.grid === "sixteen" ? 62 : 56;
       check(
-        `${label}: the multi-tile chrome is a compact tier (head+foot <= 56 px; 1-up measures 74.5 px)`,
-        chromeHeights.length > 0 && Math.max(...chromeHeights) <= 56,
+        `${label}: the multi-tile chrome fits within ${maxChromeHeight} px`,
+        chromeHeights.length > 0 && Math.max(...chromeHeights) <= maxChromeHeight,
         scenario.chrome,
       );
     }
@@ -1239,34 +1242,18 @@ async function main() {
         ),
       playing.slice(0, 2).map((tile) => tile.headOverflow),
     );
-    const widestToolbar = Math.max(0, ...playing.map((tile) => tile.controls?.buttons ?? 0));
-    const clippedControls = playing.filter((tile) => tile.controls?.allInside === false);
+    const visibleToolbars = scenario.focused ? filledTiles.filter((tile) => tile.focused) : filledTiles;
+    const widestToolbar = Math.max(0, ...visibleToolbars.map((tile) => tile.controls?.buttons ?? 0));
+    const clippedControls = visibleToolbars.filter((tile) => tile.controls?.allInside !== true);
     scenario.controls = {
       widestToolbar,
       clipped: clippedControls.map((tile) => ({ tile: tile.index, outside: tile.controls?.outside })),
     };
-    if (["one", "four", "nine"].includes(scenario.grid)) {
-      check(
-        `${label}: every toolbar button is drawn inside its toolbar (no clipped control)`,
-        playing.length > 0 && clippedControls.length === 0,
-        scenario.controls,
-      );
-    } else {
-      // The deferred 16-up grid is flag-only: at minimised window sizes a ~158 px tile cannot
-      // hold a one-line toolbar. The measured overflow is recorded (the C19 invariant above
-      // still holds there, and the pre-fix overlay layout is strictly worse); it is not a
-      // product surface this task may change.
-      evidence.toolbarOverflow ??= [];
-      evidence.toolbarOverflow.push({
-        label,
-        widestToolbar,
-        clippedTiles: clippedControls.length,
-        footWidth: playing.length ? round(playing[0].rects.foot.width) : null,
-      });
-      log(
-        `${label}: 16-up toolbar measurement — ${clippedControls.length}/${playing.length} tiles cannot fit ${widestToolbar} buttons in a ${playing.length ? round(playing[0].rects.foot.width) : "?"} px toolbar (deferred grid, recorded)`,
-      );
-    }
+    check(
+      `${label}: every toolbar button is drawn inside its toolbar (no clipped control)`,
+      visibleToolbars.length > 0 && clippedControls.length === 0,
+      scenario.controls,
+    );
 
     // ---- the deferred 16-up notice is still the fork's own surface ------------------------
     if (scenario.grid === "sixteen") {
@@ -1311,32 +1298,15 @@ async function main() {
     // Tiles past the fifth concurrent MSE session use the real WebRTC transport; this
     // synthetic engine is MSE-only by design, so those slots legitimately show the honest
     // fallback phase instead of a picture. The C19 invariant on them follows structurally —
-    // same grid class, same component, identical measured chrome tier — so once a picture
-    // arrives its box is the same chrome-free box. The slot-offset passes measure exactly
-    // those slots with a live picture.
+    // the same grid and component. The slot-offset passes measure those other slots with live
+    // pictures. Toolbar height can vary with the controls available on each device.
     const fallbackTiles = filledTiles.filter((tile) => !tile.playing);
     if (scenario.filled > expectedPlaying) {
-      const tier = playing.length
-        ? `${round(playing[0].rects.head.height)}x${round(playing[0].rects.foot.height)}`
-        : null;
       check(
-        `${label}: the ${fallbackTiles.length} slots past the ${MSE_SESSION_BUDGET}-MSE budget keep an honest phase and the same chrome tier (so the picture box is identical)`,
+        `${label}: the ${fallbackTiles.length} slots past the ${MSE_SESSION_BUDGET}-MSE budget show their phase and keep reconnect`,
         fallbackTiles.length === scenario.filled - expectedPlaying &&
-          fallbackTiles.every(
-            (tile) =>
-              tile.phase.length > 0 &&
-              tile.controls.reconnect === true &&
-              tile.rects.head &&
-              tile.rects.foot &&
-              tier === `${round(tile.rects.head.height)}x${round(tile.rects.foot.height)}`,
-          ),
-        fallbackTiles.slice(0, 3).map((tile) => ({
-          tile: tile.index,
-          phase: tile.phase,
-          head: round(tile.rects.head?.height ?? 0),
-          foot: round(tile.rects.foot?.height ?? 0),
-          tier,
-        })),
+          fallbackTiles.every((tile) => tile.phase.length > 0 && tile.controls.reconnect === true),
+        fallbackTiles.map((tile) => ({ tile: tile.index, phase: tile.phase })),
       );
     }
 
@@ -1488,7 +1458,7 @@ async function main() {
   // The focused tile is a 1-up-sized surface, so it must reserve chrome space exactly like
   // 1-up, with the 1-up chrome tier; the grid stays `four` underneath and every session is
   // kept mounted (C08b-R05).
-  for (const size of [SIZES[0], SIZES[1]]) {
+  for (const size of SIZES) {
     if (args.filter && !`tile focus @ ${size.name}`.includes(args.filter)) continue;
     await setViewport(size);
     await click('[data-testid="grid-size-four"]');
@@ -1690,7 +1660,7 @@ async function main() {
         capacity: 16,
         deviceCount: count,
         slots,
-        sizes: [SIZES[0]],
+        sizes: SIZES,
         namePrefix: `sixteen-up slots ${first}-${first + count - 1} live`,
         shotPrefix: `sixteen_slots${first}`,
       });
