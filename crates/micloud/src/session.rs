@@ -644,7 +644,9 @@ impl AccountSession {
                 let credentials = session
                     .take_credentials()
                     .ok_or_else(|| CloudError::Protocol("QR success without credentials".into()))?;
-                match self.install_login(credentials).await {
+                // C16e R1: which field supplied the identity the refresh will send to SSO.
+                let identity_source = session.identity_source();
+                match self.install_login(credentials, identity_source).await {
                     Ok(account) => {
                         self.finish_qr();
                         Ok(QrLoginPoll {
@@ -756,7 +758,34 @@ impl AccountSession {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
-    async fn install_login(&self, credentials: Credentials) -> Result<SessionAccount, CloudError> {
+    /// Installs a completed QR login and reports it as successful.
+    ///
+    /// # C16e: the token pair is refreshed **before** the login is announced (a fork deviation)
+    ///
+    /// Upstream's QR flow stores the confirm payload's pair and signs business requests with it
+    /// (`server.py:2091-2100`), exchanging it only when the pair is missing
+    /// (`server.py:1468-1479`) or on a 401 (`micloud.py:343-346`). The port reproduced that, and
+    /// the live cloud refused the pair: the owner's log shows
+    /// `class=invalid_credentials cloud_code=70016`, a class only `perform_refresh` (and the
+    /// login-only `classify_sso_failure`) can produce — so the 401 branch was running and being
+    /// refused, not skipped.
+    ///
+    /// The fork therefore exchanges the pair here, before the login is reported successful, so
+    /// the first signed call already uses a token the business API accepts. It costs one extra
+    /// SSO request per login — the same request upstream makes on its first 401 — and is
+    /// validated on a real account (fresh scan, 21 devices, `token_source=refreshed`).
+    ///
+    /// [`MiCloudClient::install_login_credentials`] runs the exchange and persists the fresh
+    /// pair, falling back to the confirm payload's pair when the exchange fails (that fallback
+    /// *is* upstream's behaviour). The winning source is kept on the client for diagnostics.
+    ///
+    /// A secret-store failure still fails the whole login (fail closed): no in-memory token
+    /// survives a persistence error.
+    async fn install_login(
+        &self,
+        credentials: Credentials,
+        identity_source: Option<&'static str>,
+    ) -> Result<SessionAccount, CloudError> {
         let account_id = credentials.user_id().to_string();
         let pass_token = credentials
             .expose_pass_token()
@@ -768,9 +797,21 @@ impl AccountSession {
             region: self.region,
         };
         let client = self.builder().build()?;
-        // `install_credentials` persists first; a store failure returns before the client
-        // keeps the token (crates/micloud/src/client.rs `install_credentials`).
-        client.install_credentials(credentials).await?;
+        // Persists the winning pair first; a store failure returns before the client keeps it.
+        let outcome = client
+            .install_login_credentials(credentials, identity_source)
+            .await?;
+        // C16e: record which source won, and (repair R1) which field supplied the identity the
+        // exchange sent plus the number SSO answered. The next live `device_list` refusal can
+        // then be read against this line, which is what `cloud_code=70016` cannot say.
+        self.login_diagnostics
+            .record(&crate::diagnostics::format_install_refresh_line(
+                self.clock.now_ms(),
+                outcome.identity_source,
+                outcome.token_source.as_str(),
+                Some(outcome.refresh.as_str()),
+                outcome.sso_code,
+            ));
         self.write_marker(&account_id).await?;
         self.install_active(client, account.clone(), pass_token);
         Ok(account)
@@ -1204,7 +1245,7 @@ mod tests {
             1_700_000_000_000,
         )
         .expect("credentials");
-        assert!(session.install_login(credentials).await.is_err());
+        assert!(session.install_login(credentials, None).await.is_err());
         assert!(!session.signed_in());
         assert!(session.stream_plan().expect("no plan").is_none());
     }

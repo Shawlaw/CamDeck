@@ -126,11 +126,13 @@ describe("Rust ↔ TypeScript IPC contract", () => {
     ).toThrow();
   });
 
-  it("validates every typed error variant, including all four cloud shapes", () => {
-    // C16d: the cloud variant appears four times in the fixture — a plain failure, a
-    // business rejection (code + message), a rejected-token class, and a rejected token
-    // with an SSO code — so every wire shape is contract-tested.
-    expect(fixture.types.errors).toHaveLength(10);
+  it("validates every typed error variant, including all five cloud shapes", () => {
+    // C16d: the cloud variant appears as a plain failure, a business rejection
+    // (code + message), a rejected-token class, and a rejected token with an SSO code.
+    // C16e adds a fifth: a rejection the bounded authentication recovery did not fix, which
+    // carries the names/codes-only `authRecovery` summary — so every wire shape is
+    // contract-tested.
+    expect(fixture.types.errors).toHaveLength(11);
     const codes = fixture.types.errors.map((error, index) => {
       const parsed = ipcErrorSchema(error, `$.errors[${index}]`);
       return parsed.code;
@@ -146,7 +148,7 @@ describe("Rust ↔ TypeScript IPC contract", () => {
         "internal",
       ]),
     );
-    expect(codes.filter((code) => code === "cloud")).toHaveLength(4);
+    expect(codes.filter((code) => code === "cloud")).toHaveLength(5);
   });
 
   it("keeps a cloud rejection's business code typed and bounded", () => {

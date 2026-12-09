@@ -77,8 +77,10 @@ pub use device::{
 };
 pub use diagnostics::{LoginDiagnostics, NoLoginDiagnostics, PayloadShape};
 pub use error::{
-    CloudError, CloudRejection, ErrorClass, MAX_CLOUD_MESSAGE_CHARS, MIN_REDACTABLE_SECRET_LEN,
-    REDACTED, SecretValues, sanitize_cloud_message, sanitize_cloud_message_with_secrets,
+    AUTHENTICATION_BUSINESS_CODES, AuthRecovery, CloudError, CloudRejection, ErrorClass,
+    MAX_CLOUD_MESSAGE_CHARS, MIN_REDACTABLE_SECRET_LEN, REDACTED, RefreshOutcome, SecretValues,
+    is_business_authentication_rejection, sanitize_cloud_message,
+    sanitize_cloud_message_with_secrets,
 };
 pub use http::{
     HttpRequest, HttpResponse, HttpTransport, RetryPolicy, Timeouts, TransportError,
@@ -99,7 +101,8 @@ pub use sso_login::{
     TwoFactorChallenge,
 };
 pub use token::{
-    Clock, Credentials, DEFAULT_REFRESH_AFTER, RefreshSchedule, SystemClock, TokenState,
+    Clock, Credentials, DEFAULT_REFRESH_AFTER, RefreshSchedule, SystemClock, TokenSource,
+    TokenState,
 };
 
 #[cfg(test)]

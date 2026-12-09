@@ -91,6 +91,38 @@ impl RefreshSchedule {
     }
 }
 
+/// Where the installed `serviceToken`/`ssecurity` pair came from (C16e).
+///
+/// The QR confirm payload hands out a `serviceToken` that upstream signs business requests
+/// with directly (`server.py:2091-2100`). This fork instead exchanges it at login time
+/// (`passToken` → `pass/serviceLogin`, `micloud.py:260-296`) because that account's cloud
+/// refused the confirm-payload pair. Recording which pair is installed turns "the cloud says
+/// the credentials are invalid" into an answerable question, without ever logging a value.
+///
+/// This is diagnostics metadata only: it is **not** persisted in the credential blob, so a
+/// session restored from the OS secret store reports [`Self::Persisted`] regardless of which
+/// source won when it was first installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TokenSource {
+    /// The pair the SSO QR confirm payload handed out (installed before any refresh).
+    ConfirmPayload,
+    /// The pair a `passToken` → `pass/serviceLogin` refresh issued.
+    Refreshed,
+    /// A pair that was already stored/installed before this call (restore or plain install).
+    Persisted,
+}
+
+impl TokenSource {
+    /// Stable lowercase identifier used in logs and IPC detail (no secret, no value).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfirmPayload => "confirm-payload",
+            Self::Refreshed => "refreshed",
+            Self::Persisted => "persisted",
+        }
+    }
+}
+
 /// Redacted view of the credential state, safe for the UI and for logs.
 ///
 /// Carries no token value, no `ssecurity`, and not the raw account id (which is personal

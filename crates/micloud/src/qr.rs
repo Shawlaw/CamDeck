@@ -114,8 +114,12 @@ pub enum QrPollOutcome {
 /// |---|---|
 /// | `ssecurity` | body → `location` query → cookie jar |
 /// | `passToken` | body → cookie jar |
-/// | `userId` | body `userId` → body `cUserId` → cookie `userId` → cookie `cUserId` |
+/// | `userId` | body `userId` → cookie `userId` (**never** `cUserId`, see below) |
 /// | `serviceToken` | cookie jar (after following `location`) → body |
+///
+/// Upstream reads these with `str()` (`micloud.py:262-264`), so a JSON **number** counts as a
+/// value; `SsoJson::scalar_field` reproduces that (C16e repair R1). `cUserId` is a different
+/// identifier and is never accepted as the authentication identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PayloadSource {
     /// A top-level field of the JSON body.
@@ -190,36 +194,61 @@ impl LoginPayload {
         shape: PayloadShape,
     ) -> Result<Self, CloudError> {
         let query = location_query(location);
-        let body = |key: &str| json.str_field(key);
+        // C16e repair R1: `scalar_field`, not `str_field`. Upstream reads these with `str()`
+        // (`micloud.py:262-264`), which coerces a JSON **number** to its decimal text; `as_str()`
+        // silently dropped it. A dropped `userId` used to fall through to `cUserId` (a different
+        // identifier) and make the refresh fail with an un-diagnosable `70016`.
+        let body = |key: &str| json.scalar_field(key);
+        // Location-query values are already text: a URL query parameter has no JSON type, so
+        // there is nothing to coerce there.
+        let query_text = |name: &str| query_get(&query, name).map(str::to_string);
 
         let ssecurity = first_field(
             "ssecurity",
             [
                 (body("ssecurity"), PayloadSource::Body),
-                (query_get(&query, "ssecurity"), PayloadSource::LocationQuery),
-                (jar.get("ssecurity"), PayloadSource::Cookie),
+                (query_text("ssecurity"), PayloadSource::LocationQuery),
+                (
+                    jar.get("ssecurity").map(str::to_string),
+                    PayloadSource::Cookie,
+                ),
             ],
         )?;
         let pass_token = first_field(
             "passToken",
             [
                 (body("passToken"), PayloadSource::Body),
-                (jar.get("passToken"), PayloadSource::Cookie),
+                (
+                    jar.get("passToken").map(str::to_string),
+                    PayloadSource::Cookie,
+                ),
             ],
         )?;
+        // # The authentication identity is `userId` and nothing else
+        //
+        // Upstream reads `str(data.get("userId", ""))` and never consults `cUserId`
+        // (`micloud.py:262`). `cUserId` is a *different* identifier, so using it as the account
+        // id makes the refresh send `userId=<cUserId>`, which SSO refuses with `70016` — and,
+        // because the substitution is silent, the failure looks like "the token is stale".
+        //
+        // C16c had `body("cUserId")`/`jar.get("cUserId")` in this precedence chain. They are
+        // removed deliberately (C16e repair R1): a payload that carries only `cUserId` now
+        // reports `missing=userId` with `body_keys=[…cUserId…]` in the redacted diagnostics, so
+        // the next scan says exactly what was wrong instead of bouncing the user to login.
         let user_id = first_field(
             "userId",
             [
                 (body("userId"), PayloadSource::Body),
-                (body("cUserId"), PayloadSource::Body),
-                (jar.get("userId"), PayloadSource::Cookie),
-                (jar.get("cUserId"), PayloadSource::Cookie),
+                (jar.get("userId").map(str::to_string), PayloadSource::Cookie),
             ],
         )?;
         let service_token = first_field(
             "serviceToken",
             [
-                (jar.get("serviceToken"), PayloadSource::Cookie),
+                (
+                    jar.get("serviceToken").map(str::to_string),
+                    PayloadSource::Cookie,
+                ),
                 (body("serviceToken"), PayloadSource::Body),
             ],
         )?;
@@ -262,6 +291,21 @@ impl LoginPayload {
     /// Source the `userId` value came from (tests/diagnostics only).
     pub fn user_id_source(&self) -> Option<PayloadSource> {
         self.user_id.as_ref().map(|field| field.source)
+    }
+
+    /// Which exact field supplied the authentication identity, as a stable name (C16e R1).
+    ///
+    /// One of `body-userId` / `cookie-userId` (the only accepted identities), or
+    /// `location-query-userId` should that candidate ever be added. This is the value the
+    /// install-refresh diagnostics line records, so the next live scan says where the identity
+    /// that `serviceLogin` received came from — names only, never the id itself.
+    pub fn identity_source(&self) -> Option<&'static str> {
+        let field = self.user_id.as_ref()?;
+        Some(match field.source {
+            PayloadSource::Body => "body-userId",
+            PayloadSource::Cookie => "cookie-userId",
+            PayloadSource::LocationQuery => "location-query-userId",
+        })
     }
 
     /// Source the `passToken` value came from (tests/diagnostics only).
@@ -334,13 +378,13 @@ fn query_get<'a>(query: &'a [(&'static str, String)], name: &str) -> Option<&'a 
 /// Returns the first non-empty candidate, wrapping it into a [`Secret`].
 fn first_field<const N: usize>(
     field: &'static str,
-    candidates: [(Option<&str>, PayloadSource); N],
+    candidates: [(Option<String>, PayloadSource); N],
 ) -> Result<Option<ExtractedField>, CloudError> {
     for (value, source) in candidates {
         let Some(value) = value.filter(|value| !value.is_empty()) else {
             continue;
         };
-        let secret = SecretBytes::from_utf8(value).map_err(|_| {
+        let secret = SecretBytes::from_utf8(&value).map_err(|_| {
             CloudError::Protocol(format!("login payload field {field} is not storable"))
         })?;
         return Ok(Some(ExtractedField {
@@ -363,6 +407,8 @@ pub struct QrLoginSession {
     lp_url: Option<String>,
     created_at_ms: i64,
     credentials: Option<Credentials>,
+    /// Which field supplied the authentication identity of the completed login (C16e R1).
+    identity_source: Option<&'static str>,
     jar: CookieJar,
     cancelled: bool,
     diagnostics: Arc<dyn LoginDiagnostics>,
@@ -405,6 +451,7 @@ impl QrLoginSession {
             login_url: None,
             lp_url: None,
             credentials: None,
+            identity_source: None,
             jar: CookieJar::new(),
             cancelled: false,
             diagnostics: Arc::new(NoLoginDiagnostics),
@@ -462,6 +509,14 @@ impl QrLoginSession {
     /// Takes the credential produced by a successful login (exactly once).
     pub fn take_credentials(&mut self) -> Option<Credentials> {
         self.credentials.take()
+    }
+
+    /// Which field supplied the authentication identity of the completed login (C16e R1).
+    ///
+    /// Always `Some` once [`Self::take_credentials`] has produced a value, because the identity
+    /// is one of the four required fields.
+    pub fn identity_source(&self) -> Option<&'static str> {
+        self.identity_source
     }
 
     /// Marks the session cancelled; the next poll/wait returns `Expired`.
@@ -677,6 +732,9 @@ impl QrLoginSession {
             return Err(error);
         }
         let now_ms = self.sso.clock().now_ms();
+        // C16e R1: remember where the authentication identity came from before the payload is
+        // consumed, so the install-refresh line can name it.
+        let identity_source = payload.identity_source();
         let credentials = match payload.into_credentials(now_ms) {
             Ok(credentials) => credentials,
             Err(error) => {
@@ -688,6 +746,7 @@ impl QrLoginSession {
         };
         self.error = None;
         self.failure_detail = None;
+        self.identity_source = identity_source;
         self.credentials = Some(credentials);
         self.status = QrStatus::Success;
         Ok(QrPollOutcome::Success)
@@ -1102,16 +1161,25 @@ mod tests {
         assert_eq!(payload.user_id_source(), Some(PayloadSource::Cookie));
         assert_eq!(payload.service_token_source(), Some(PayloadSource::Cookie));
 
-        // `cUserId` in the body wins over a user id cookie, and loses to `userId`.
+        // C16e repair R1: `cUserId` is NOT an authentication identity.
+        //
+        // Upstream reads only `str(data.get("userId", ""))`, and `cUserId` is a different
+        // identifier: sending it as `userId` makes `serviceLogin` answer `70016`, which is
+        // indistinguishable from "stale token". So a payload carrying only `cUserId` must
+        // report `userId` as missing instead of quietly substituting.
         let json = sso_body(serde_json::json!({"code": 0, "cUserId": "body-cuid"}));
+        // No user-id cookie in play: only the body `cUserId` is on offer.
+        let jar = cookie_jar(&[]);
         let shape = PayloadShape::inspect(&json.value, None, &jar);
         let payload = LoginPayload::extract(&json, "", &jar, shape).expect("extract");
-        assert_eq!(payload.user_id_source(), Some(PayloadSource::Body));
-        assert_eq!(
-            payload.into_credentials(0).expect("credentials").user_id(),
-            "body-cuid"
+        assert_eq!(payload.user_id_source(), None);
+        assert_eq!(payload.identity_source(), None);
+        assert!(
+            payload.missing_required().contains(&"userId"),
+            "a cUserId-only payload must name userId as missing, never substitute: {:?}",
+            payload.missing_required()
         );
-        // A `cUserId` cookie is the last userId fallback.
+        // A `cUserId` cookie is equally not an identity.
         let json = sso_body(serde_json::json!({"code": 0}));
         let jar = cookie_jar(&[
             ("cUserId", "cookie-cuid"),
@@ -1120,11 +1188,14 @@ mod tests {
             ("serviceToken", "cookie-service"),
         ]);
         let shape = PayloadShape::inspect(&json.value, None, &jar);
-        let payload = LoginPayload::extract(&json, "", &jar, shape).expect("extract");
-        assert_eq!(payload.user_id_source(), Some(PayloadSource::Cookie));
-        assert_eq!(
-            payload.into_credentials(0).expect("credentials").user_id(),
-            "cookie-cuid"
+        let payload = LoginPayload::extract(&json, "", &jar, shape.clone()).expect("extract");
+        assert_eq!(payload.identity_source(), None);
+        assert_eq!(payload.missing_required(), vec!["userId"]);
+        // ...and the diagnostics detail still names it, so the log says what was there.
+        let detail = shape.missing_detail(&["userId"]);
+        assert!(
+            detail.contains("cUserId"),
+            "the payload shape must report the cUserId key name: {detail}"
         );
         // A serviceToken fallback in the body is still accepted when no cookie carries one.
         let json = sso_body(serde_json::json!({
@@ -1138,6 +1209,43 @@ mod tests {
         let shape = PayloadShape::inspect(&json.value, None, &jar);
         let payload = LoginPayload::extract(&json, "", &jar, shape).expect("extract");
         assert_eq!(payload.service_token_source(), Some(PayloadSource::Body));
+    }
+
+    /// C16e repair R1: a confirm payload whose fields are JSON **numbers** must work exactly as
+    /// upstream works, because upstream reads them with `str()` (`micloud.py:262-264`).
+    ///
+    /// Before this, `as_str()` saw nothing, `userId` fell through to `cUserId`, and the stored
+    /// account id was the wrong identifier — the refresh then sent it to `serviceLogin`, which
+    /// answered `70016`. With the old accessor this test fails at `identity_source`.
+    #[test]
+    fn a_numeric_confirm_payload_is_coerced_like_pythons_str() {
+        let jar = cookie_jar(&[]);
+        let json = sso_body(serde_json::json!({
+            "code": 0,
+            // Above 2^53: an `f64` round-trip would corrupt the low digits.
+            "userId": 9007199254740993_u64,
+            "passToken": 1234567890123_u64,
+            "ssecurity": "synthetic-numeric-ssecurity",
+            "serviceToken": 99887766_u64,
+        }));
+        let shape = PayloadShape::inspect(&json.value, None, &jar);
+        let payload = LoginPayload::extract(&json, "", &jar, shape).expect("extract");
+        assert_eq!(
+            payload.identity_source(),
+            Some("body-userId"),
+            "a numeric userId must still be the identity"
+        );
+        assert_eq!(payload.missing_required(), Vec::<&'static str>::new());
+        let credentials = payload
+            .into_credentials(1_700_000_000_000)
+            .expect("credentials");
+        assert_eq!(credentials.user_id(), "9007199254740993");
+        assert_eq!(credentials.expose_service_token(), Some("99887766"));
+        assert_eq!(
+            credentials.expose_pass_token(),
+            Some("1234567890123"),
+            "a numeric passToken must be usable as text"
+        );
     }
 
     #[tokio::test]

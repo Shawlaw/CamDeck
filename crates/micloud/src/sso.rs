@@ -139,6 +139,44 @@ impl SsoJson {
     pub fn str_or_empty(&self, key: &str) -> String {
         self.str_field(key).unwrap_or_default().to_string()
     }
+
+    /// Scalar field as text, mirroring Python's `str(data.get(key, ""))`.
+    ///
+    /// # Why this exists (C16e repair R1)
+    ///
+    /// Upstream reads the QR confirm payload with `str()` (`micloud.py:262-264`), which coerces
+    /// a **JSON number** to its decimal text. [`Self::str_field`] is `as_str()` only, so a
+    /// numeric `userId` was invisible: the C16c precedence then fell back to `cUserId` — a
+    /// *different identifier* — stored it as the account id, and sent it as
+    /// `serviceLogin?...&userId=<cUserId>`, which SSO rejects with `70016`. That is the most
+    /// plausible remaining explanation for the owner's fresh-scan bounce, and it is
+    /// undiagnosable precisely because the fallback was silent.
+    ///
+    /// Semantics, matching `str()` for the shapes a JSON payload can carry:
+    ///
+    /// * string → itself;
+    /// * number → its decimal text (integers **never** routed through `f64`, so a value above
+    ///   2^53 survives exactly; floats render as `1.5`, `1.0` like Python);
+    /// * bool → `True`/`False` (Python's `str(True)`);
+    /// * `null`, arrays and objects are **not** scalars and are treated as absent (Python would
+    ///   render `None`/a repr, neither of which is ever a usable identifier or token).
+    ///
+    /// Empty text is treated as absent, as before.
+    pub fn scalar_field(&self, key: &str) -> Option<String> {
+        let text = match self.value.get(key)? {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => {
+                if *flag {
+                    "True".to_string()
+                } else {
+                    "False".to_string()
+                }
+            }
+            _ => return None,
+        };
+        if text.is_empty() { None } else { Some(text) }
+    }
 }
 
 /// Shared SSO request context: transport + endpoint policy + timeouts + clock.
@@ -377,6 +415,84 @@ pub fn bound_message(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sso(value: serde_json::Value) -> SsoJson {
+        SsoJson {
+            value,
+            status: 200,
+            headers: Vec::new(),
+        }
+    }
+
+    /// C16e repair R1: `scalar_field` must reproduce Python's `str()` coercion, because that is
+    /// what upstream uses to read the confirm payload.
+    #[test]
+    fn scalar_field_coerces_like_pythons_str() {
+        // A string is passed through unchanged.
+        assert_eq!(
+            sso(serde_json::json!({"userId": "42"})).scalar_field("userId"),
+            Some("42".to_string())
+        );
+        // An integer becomes its decimal text (this is the case the old `as_str()` missed).
+        assert_eq!(
+            sso(serde_json::json!({"userId": 42})).scalar_field("userId"),
+            Some("42".to_string())
+        );
+        // Negative and zero.
+        assert_eq!(
+            sso(serde_json::json!({"userId": -7})).scalar_field("userId"),
+            Some("-7".to_string())
+        );
+        assert_eq!(
+            sso(serde_json::json!({"userId": 0})).scalar_field("userId"),
+            Some("0".to_string())
+        );
+        // Above 2^53: must not route through f64, or the low digits would be corrupted.
+        assert_eq!(
+            sso(serde_json::json!({"userId": 9007199254740993i64})).scalar_field("userId"),
+            Some("9007199254740993".to_string())
+        );
+        assert_eq!(
+            sso(serde_json::json!({"userId": 18446744073709551615u64})).scalar_field("userId"),
+            Some("18446744073709551615".to_string())
+        );
+        // Floats render like Python: `1.5` and `1.0`.
+        assert_eq!(
+            sso(serde_json::json!({"v": 1.5})).scalar_field("v"),
+            Some("1.5".to_string())
+        );
+        assert_eq!(
+            sso(serde_json::json!({"v": 1.0})).scalar_field("v"),
+            Some("1.0".to_string())
+        );
+        // Bools follow `str(True)`/`str(False)`.
+        assert_eq!(
+            sso(serde_json::json!({"v": true})).scalar_field("v"),
+            Some("True".to_string())
+        );
+        assert_eq!(
+            sso(serde_json::json!({"v": false})).scalar_field("v"),
+            Some("False".to_string())
+        );
+    }
+
+    /// C16e repair R1: absent, empty, null and non-scalar values are all "no value" — never a
+    /// synthesised `"None"` or a JSON repr.
+    #[test]
+    fn scalar_field_treats_non_scalars_and_empty_as_absent() {
+        let json = sso(serde_json::json!({
+            "missing": serde_json::Value::Null,
+            "empty": "",
+            "null": serde_json::Value::Null,
+            "array": [1, 2],
+            "object": {"a": 1},
+        }));
+        for key in ["absent", "empty", "null", "array", "object"] {
+            assert_eq!(json.scalar_field(key), None, "{key} must be absent");
+        }
+        // The strict accessor is unchanged, so existing callers keep their behaviour.
+        assert_eq!(sso(serde_json::json!({"n": 42})).str_field("n"), None);
+    }
 
     #[test]
     fn sso_json_parses_prefixed_payloads() {

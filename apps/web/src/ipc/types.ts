@@ -452,6 +452,18 @@ export type IpcErrorPayload =
         cloudCode?: number;
         /** C16d: bounded, sanitized server message for that rejection (absent if none). */
         message?: string;
+        /**
+         * C16e: names/codes-only summary of the bounded authentication recovery.
+         *
+         * `70016` with an empty message cannot say whether the client already refreshed the
+         * token, which source that token came from, or whether replaying the request changed
+         * anything. When the single-shot recovery ran, those answers arrive here so the UI can
+         * tell "a fresh token was refused too" (report it) from "we never refreshed" (retry).
+         *
+         * Shape: `class=… code=… refresh=… refresh_class=… token_source=… replay=…`.
+         * Never a token, `ssecurity`, cookie or account id.
+         */
+        authRecovery?: string;
       };
     }
   | { code: "internal"; detail: { reason: string } };

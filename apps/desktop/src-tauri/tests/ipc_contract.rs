@@ -343,7 +343,26 @@ fn build_fixture() -> Value {
                     cloud_class: Some("invalid_credentials".to_string()),
                     cloud_code: Some(70016),
                     message: None,
+                    auth_recovery: None,
                 },
+                // C16e: a business authentication rejection that the bounded recovery did not
+                // fix carries the names/codes-only recovery summary, so the renderer can show
+                // whether a refresh was already attempted (`70016` alone cannot say that).
+                camdeck_desktop::services::account::ipc_from_cloud(
+                    camdeck_micloud::CloudError::Rejected {
+                        code: 70016,
+                        message: String::new(),
+                    }
+                    .with_auth_recovery(camdeck_micloud::AuthRecovery {
+                        class: camdeck_micloud::ErrorClass::Rejected,
+                        code: Some(70016),
+                        refresh: camdeck_micloud::RefreshOutcome::Succeeded,
+                        identity: Some("body-userId"),
+                        token_source: camdeck_micloud::TokenSource::ConfirmPayload,
+                        replay_attempted: true,
+                        replay_changed_outcome: false,
+                    }),
+                ),
                 IpcError::Internal { reason: "unexpected".to_string() },
             ],
         }

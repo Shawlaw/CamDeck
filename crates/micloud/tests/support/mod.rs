@@ -230,6 +230,26 @@ pub struct MockConfig {
     /// the envelope shape Xiaomi uses for a refused operation. Used to prove that the real
     /// business code survives into the typed error and then into the IPC detail.
     pub device_list_rejection: Option<(i64, String)>,
+    /// C16e: refuse the device list with a business rejection **until a refresh happens**.
+    ///
+    /// Models the *replay* variant of the live refusal (S1 in the C16e evidence): the pair the
+    /// confirm payload supplied is answered with `{"code":70016}` at HTTP 200 (not a 401), and
+    /// the token a refresh installs is accepted. The owner's own run was the *other* shape — a
+    /// 401 whose refresh the cloud refused — so do not read this as that. This variant is what
+    /// makes the bounded replay testable: the first attempt fails, the client refreshes, and
+    /// the replay succeeds.
+    pub device_list_rejection_until_refresh: Option<(i64, String)>,
+    /// C16e: make the `pass/serviceLogin` refresh fail, so the install-time refresh falls back
+    /// to the confirm payload's pair (upstream behaviour) instead of installing a new one.
+    pub refresh_failure_code: Option<i64>,
+    /// C16e repair R2: accept any `serviceToken` cookie instead of the most recently issued one.
+    ///
+    /// `check_token` normally answers **401** to a request signed with a stale token, which is
+    /// what a real cloud does — but it means a `device_list` signed before a concurrent refresh
+    /// and delivered after it takes the *401* path instead of the scripted business rejection.
+    /// A test about the business-recovery path must not be contaminated by that second legal
+    /// path, so it sets this flag: every request then reaches the scripted envelope.
+    pub accept_any_service_token: bool,
     /// C16d repair R2-01: refuse the device list while **echoing the request body back** in
     /// the server message.
     ///
@@ -275,6 +295,9 @@ impl Default for MockConfig {
                 "chuangmi.camera.ipc019",
             )],
             device_list_rejection: None,
+            device_list_rejection_until_refresh: None,
+            refresh_failure_code: None,
+            accept_any_service_token: false,
             device_list_rejection_echoing_request: None,
             rpc_outcomes: VecDeque::new(),
             faults: VecDeque::new(),
@@ -678,6 +701,12 @@ fn service_login(inner: &mut Inner) -> MockResponse {
             .push("refresh request did not carry the passToken cookie".to_string());
         return MockResponse::sso_json(&json!({"code": 70016, "desc": "no passToken cookie"}));
     }
+    // C16e: a scripted refresh failure. The SSO refuses the pass token, which is what the
+    // install-time refresh must survive by falling back to the confirm payload's pair.
+    if let Some(code) = inner.config.refresh_failure_code {
+        inner.refresh_count += 1;
+        return MockResponse::sso_json(&json!({"code": code, "desc": "refresh refused"}));
+    }
     let base = format!("http://{}", host_of(inner, &request));
     inner.refresh_count += 1;
     inner.refreshed = true;
@@ -836,11 +865,18 @@ fn check_token(inner: &Inner, request: &RecordedRequest) -> Option<MockResponse>
         ));
     }
     let cookie = request.header("cookie").unwrap_or_default();
-    let expected = if inner.config.require_refresh {
-        inner.config.refreshed_service_token.as_str()
-    } else {
-        inner.config.initial_service_token.as_str()
-    };
+    // The mock accepts the token it most recently handed out — `initial_service_token` until a
+    // refresh happened, `refreshed_service_token` afterwards. That is what a real SSO does, and
+    // it is what makes the C16e install-time refresh observable: a client that keeps signing
+    // with the confirm payload's token is rejected, exactly like the live cloud.
+    //
+    // C16e repair R2: a scenario that wants *only* the scripted business envelope can turn the
+    // stale-token 401 off, so the two legal retry paths (401 reuse vs business recovery) can be
+    // tested independently.
+    if inner.config.accept_any_service_token {
+        return None;
+    }
+    let expected = inner.service_token.as_str();
     if !cookie.contains(&format!("serviceToken={expected}")) {
         return Some(MockResponse::json(
             401,
@@ -855,6 +891,13 @@ fn device_list(inner: &mut Inner, data: &str) -> MockResponse {
     // (`{"code": <n>, "message": "..."}`, HTTP 200) so refusal mapping is tested against the
     // exact wire form Xiaomi uses, not against a synthetic error type.
     if let Some((code, message)) = inner.config.device_list_rejection.clone() {
+        return MockResponse::json(200, &json!({"code": code, "message": message}));
+    }
+    // C16e: the *replay* variant — the confirm-payload token is refused with a
+    // business code *and* HTTP 200, and the token a refresh installs is accepted.
+    if let Some((code, message)) = inner.config.device_list_rejection_until_refresh.clone()
+        && !inner.refreshed
+    {
         return MockResponse::json(200, &json!({"code": code, "message": message}));
     }
     // C16d repair R2-01: a refusal that echoes the decoded `data` field the mock received.

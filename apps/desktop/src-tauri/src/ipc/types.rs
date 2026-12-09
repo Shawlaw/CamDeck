@@ -1134,6 +1134,22 @@ pub enum IpcError {
         /// `crates/micloud` before it can reach this layer.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        /// Names/codes-only summary of the bounded authentication recovery (C16e).
+        ///
+        /// Present only when the client ran its single-shot refresh-and-replay for an
+        /// authentication-class business rejection (for example `70016`). Shape:
+        /// `class=rejected code=70016 refresh=succeeded refresh_class=- token_source=refreshed replay=unchanged`.
+        ///
+        /// It exists because the code alone does not distinguish "the fresh token was refused"
+        /// from "we never refreshed"; the closed vocabulary here is class names, numeric codes,
+        /// the token *source name* and two outcome words. Never a token, `ssecurity`, cookie or
+        /// account id.
+        #[serde(
+            rename = "authRecovery",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        auth_recovery: Option<String>,
     },
     /// An unexpected internal failure (details are only logged locally, redacted).
     Internal {
@@ -1163,6 +1179,7 @@ impl IpcError {
             cloud_class: None,
             cloud_code: None,
             message: None,
+            auth_recovery: None,
         }
     }
 
@@ -1173,6 +1190,7 @@ impl IpcError {
             cloud_class: Some(cloud_class.to_string()),
             cloud_code: None,
             message: None,
+            auth_recovery: None,
         }
     }
 
@@ -1183,6 +1201,7 @@ impl IpcError {
             cloud_class: Some("rejected".to_string()),
             cloud_code: Some(cloud_code),
             message: Some(message),
+            auth_recovery: None,
         }
     }
 }
