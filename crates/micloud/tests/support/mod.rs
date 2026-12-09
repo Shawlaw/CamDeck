@@ -232,10 +232,12 @@ pub struct MockConfig {
     pub device_list_rejection: Option<(i64, String)>,
     /// C16e: refuse the device list with a business rejection **until a refresh happens**.
     ///
-    /// This models the live cloud exactly: the confirm payload's intermediate `serviceToken` is
-    /// answered with `{"code":70016}` (HTTP 200, not a 401), and the token a refresh installs is
-    /// accepted. It is what makes the bounded replay testable — the first attempt fails, the
-    /// client refreshes, and the replay succeeds.
+    /// Models the *replay* variant of the live refusal (S1 in the C16e evidence): the pair the
+    /// confirm payload supplied is answered with `{"code":70016}` at HTTP 200 (not a 401), and
+    /// the token a refresh installs is accepted. The owner's own run was the *other* shape — a
+    /// 401 whose refresh the cloud refused — so do not read this as that. This variant is what
+    /// makes the bounded replay testable: the first attempt fails, the client refreshes, and
+    /// the replay succeeds.
     pub device_list_rejection_until_refresh: Option<(i64, String)>,
     /// C16e: make the `pass/serviceLogin` refresh fail, so the install-time refresh falls back
     /// to the confirm payload's pair (upstream behaviour) instead of installing a new one.
@@ -891,7 +893,7 @@ fn device_list(inner: &mut Inner, data: &str) -> MockResponse {
     if let Some((code, message)) = inner.config.device_list_rejection.clone() {
         return MockResponse::json(200, &json!({"code": code, "message": message}));
     }
-    // C16e: the live shape — the intermediate (confirm-payload) token is refused with a
+    // C16e: the *replay* variant — the confirm-payload token is refused with a
     // business code *and* HTTP 200, and the token a refresh installs is accepted.
     if let Some((code, message)) = inner.config.device_list_rejection_until_refresh.clone()
         && !inner.refreshed
