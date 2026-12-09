@@ -389,9 +389,22 @@ impl HttpClient {
     /// Additive to [`HttpClient::get`]: the body is not read here and has no 256 KiB
     /// limit; callers pull bounded chunks with
     /// [`crate::stream::MediaStream::read_chunk`] and drop the stream to cancel the
-    /// engine consumer. Only the connect, request-write and response-head phases are
-    /// bounded by [`HttpTimeouts::connect`]; the stream itself is read under a timeout
-    /// chosen by the caller.
+    /// engine consumer.
+    ///
+    /// # Deadlines (C16g repair 1)
+    ///
+    /// One **absolute** deadline — `now + HttpTimeouts::total` — bounds the whole open:
+    /// the TCP connect, the request write, and the entire response-head read. The connect is
+    /// additionally bounded by `HttpTimeouts::connect` (whichever is sooner). The head read
+    /// applies that single deadline to *every* `read`, so a peer that accepts the connection and
+    /// dribbles bytes forever still resolves as [`HttpClientError::Timeout`] at the ceiling
+    /// instead of hanging.
+    ///
+    /// Before this, only the connect was bounded: `timeouts.total` was never applied on the
+    /// streaming path, so a wedged engine (accept, never answer) left `open_stream` — and with it
+    /// the `stream_open` IPC call that probed the codec — pending indefinitely. Only the body is
+    /// left unbounded here, and the caller owns that (see
+    /// [`crate::stream::MediaStream::set_read_timeout`]).
     ///
     /// The capability token (when the client presents one) is written only into the
     /// `Authorization` header by [`HttpClient::authorization`]; it never appears in the
@@ -410,9 +423,12 @@ impl HttpClient {
         let authorization = self.authorization()?;
         let signed = self.signature_headers("GET", path, &timestamp, &nonce)?;
         let host = self.endpoint.authority();
+        // One absolute deadline for the whole open. Computed before the connect so a slow connect
+        // eats into the same budget rather than extending it.
+        let deadline = tokio::time::Instant::now() + self.timeouts.total;
 
         let mut stream = match timeout(
-            self.timeouts.connect,
+            self.timeouts.connect.min(self.timeouts.total),
             TcpStream::connect(self.endpoint.socket_addr()),
         )
         .await
@@ -421,15 +437,24 @@ impl HttpClient {
             Ok(Err(error)) => return Err(HttpClientError::Connect(error.kind())),
             Err(_) => return Err(HttpClientError::Timeout),
         };
-        crate::stream::write_stream_request(
-            &mut stream,
-            &host,
-            path,
-            authorization.as_str(),
-            signed.as_str(),
+        // The request write is bounded too: a peer that stops reading can otherwise block on a
+        // full socket buffer before the head read is ever reached.
+        match tokio::time::timeout_at(
+            deadline,
+            crate::stream::write_stream_request(
+                &mut stream,
+                &host,
+                path,
+                authorization.as_str(),
+                signed.as_str(),
+            ),
         )
-        .await?;
-        let head = crate::stream::read_stream_head(&mut stream).await?;
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => return Err(HttpClientError::Timeout),
+        }
+        let head = crate::stream::read_stream_head(&mut stream, deadline).await?;
         if matches!(self.credential, Credential::Session(_)) {
             verify_server_proof(&self.credential, &head.headers, head.status, &nonce)?;
         }

@@ -90,6 +90,13 @@ export interface TileState {
   recording: boolean;
   /** C09b: bytes written by the active recording (progress display). */
   recordingBytes: number;
+  /**
+   * C16g: the codec the core measured for this stream (h264 / h265 / unknown).
+   *
+   * Null until `stream_open` answers. It is what MIME negotiation used, so a terminal message
+   * can name the real codec instead of guessing from the device model.
+   */
+  codec: string | null;
 }
 
 export type ToastKind = "info" | "success" | "warning" | "error";
@@ -285,6 +292,7 @@ function emptyTile(slot: number, muted: boolean): TileState {
     lens: 0,
     recording: false,
     recordingBytes: 0,
+    codec: null,
   };
 }
 
@@ -687,9 +695,15 @@ export function createAppStore(options: StoreOptions): AppStore {
   /**
    * Starts (or restarts) the UI-side tile lifecycle for one slot.
    *
-   * This is deliberately not a player: `ready` means the player interface is ready and
-   * C08 must attach the renderer. H.265 devices get the explicit ADR-0004 "conditional"
-   * state, never an endless spinner.
+   * This is deliberately not a player: `ready` means the player interface is ready and C08
+   * attaches the renderer.
+   *
+   * C16g: the `unsupported` phase is **not** decided here from `device.capabilities.h265`
+   * any more. That flag is `DeviceProfile::codec`-derived, and `chuangmi.camera.81ac1` has no
+   * profile, so it reads `false` even though the camera streams H.265 — which is exactly how a
+   * tile fell through to an `avc1` MediaSource it could never satisfy. The honest unsupported
+   * state is now produced by the *measured* codec inside the player controller (see
+   * `terminalCodecUnsupported`), and only after the core has actually asked the engine.
    */
   function startTile(slot: number, phase: TilePhase = "connecting"): void {
     if (!hasSlot(slot)) return;
@@ -711,10 +725,6 @@ export function createAppStore(options: StoreOptions): AppStore {
     if (!tile.activeStreamId) tile.activeStreamId = device.id;
     tile.failure = null;
     tile.muted = state.settings.defaultMuted;
-    if (device.capabilities.h265) {
-      tile.phase = "unsupported";
-      return;
-    }
     if (device.state === "offline" || device.state === "error") {
       tile.phase = "error";
       tile.failure = device.state === "offline" ? "device_offline" : "device_error";
@@ -1731,7 +1741,18 @@ export function createAppStore(options: StoreOptions): AppStore {
       // that create a sparse array (the renderer would iterate holes).
       if (!hasSlot(slot)) return;
       const tile = tileAt(slot);
-      if (patch.phase !== undefined) tile.phase = patch.phase;
+      if (patch.phase !== undefined) {
+        // C16g: a codec terminal state outranks a generic error for the same tile.
+        //
+        // The controller publishes `unsupported` (the honest "this machine cannot decode
+        // H.265" state, with its remedy) and then invokes `onTerminal` with the code. Any
+        // caller that turns that into a plain `error` would replace the owner's only
+        // actionable message with "video unavailable" — which is exactly how the H.265
+        // failure stayed invisible. So once a tile is in a codec terminal state, only an
+        // explicit restart (a non-error phase, e.g. `connecting`) may leave it.
+        const codecTerminal = tile.phase === "unsupported" && tile.codec !== null;
+        if (!(codecTerminal && patch.phase === "error")) tile.phase = patch.phase;
+      }
       if (patch.transport !== undefined) tile.transport = patch.transport;
       if (patch.playing !== undefined) tile.playing = patch.playing;
       if (patch.frames !== undefined) tile.frames = patch.frames;
@@ -1739,6 +1760,9 @@ export function createAppStore(options: StoreOptions): AppStore {
       if (patch.audioState !== undefined) tile.audioState = patch.audioState;
       if (patch.errorCode !== undefined) tile.errorCode = patch.errorCode;
       if (patch.fallbackCount !== undefined) tile.fallbackCount = patch.fallbackCount;
+      // C16g: a measured codec, and the bounded reconnect attempt the tile is on.
+      if (patch.codec !== undefined) tile.codec = patch.codec;
+      if (patch.attempt !== undefined) tile.attempt = patch.attempt;
     },
     async takeSnapshot(slot) {
       const device = deviceAtSlot(slot);

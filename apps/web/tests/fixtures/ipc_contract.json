@@ -463,12 +463,48 @@
     },
     "streamOpened": {
       "accepted": true,
+      "codec": {
+        "codecString": "avc1.42E01E",
+        "family": "h264",
+        "mseMime": "video/mp4; codecs=\"avc1.42E01E\"",
+        "probed": true
+      },
+      "streamId": "demo-cam-01",
+      "tile": 0,
+      "transport": "mse"
+    },
+    "streamOpenedH265": {
+      "accepted": true,
+      "codec": {
+        "codecString": "hvc1.1.6.L153.B0",
+        "family": "h265",
+        "mseMime": "video/mp4; codecs=\"hvc1.1.6.L153.B0\"",
+        "probed": true
+      },
+      "streamId": "demo-cam-01",
+      "tile": 0,
+      "transport": "mse"
+    },
+    "streamOpenedUnprobed": {
+      "accepted": true,
+      "codec": {
+        "codecString": null,
+        "family": "unknown",
+        "mseMime": "video/mp4; codecs=\"avc1.42E01E\"",
+        "probed": false
+      },
       "streamId": "demo-cam-01",
       "tile": 0,
       "transport": "mse"
     },
     "streamOpenedWebRtc": {
       "accepted": true,
+      "codec": {
+        "codecString": "avc1.42E01E",
+        "family": "h264",
+        "mseMime": "video/mp4; codecs=\"avc1.42E01E\"",
+        "probed": true
+      },
       "streamId": "demo-cam-01",
       "tile": 0,
       "transport": "webrtc"

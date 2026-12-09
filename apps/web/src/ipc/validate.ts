@@ -50,6 +50,7 @@ import {
   type SnapshotTaken,
   type StatsAccepted,
   type StreamClosed,
+  type StreamCodec,
   type StreamOpened,
   type StreamReconnect,
   type UpstreamPins,
@@ -367,11 +368,24 @@ export const statsAcceptedSchema: Schema<StatsAccepted> = object({ accepted: boo
 // ---------------------------------------------- C08 player lifecycle extension schemas
 
 
+/**
+ * The measured codec for one stream (C16g). The MIME is an opaque engine-announced value, so
+ * it is bounded text rather than a closed enum: a future profile/level must not need a
+ * renderer release.
+ */
+export const streamCodecSchema: Schema<StreamCodec> = object({
+  family: oneOf(["h264", "h265", "unknown"] as const),
+  codecString: nullable(boundedText(64)),
+  mseMime: boundedText(160),
+  probed: boolean,
+});
+
 export const streamOpenedSchema: Schema<StreamOpened> = object({
   streamId: opaqueId,
   tile: nonNegativeInteger,
   transport: playbackTransport,
   accepted: boolean,
+  codec: streamCodecSchema,
 });
 
 export const streamClosedSchema: Schema<StreamClosed> = object({

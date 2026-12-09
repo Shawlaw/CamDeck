@@ -142,12 +142,37 @@ export interface StatsAccepted {
 
 // -------------------------------------------------- C08 player lifecycle extension
 
+/**
+ * The codec the core measured for one stream (C16g).
+ *
+ * MSE requires `addSourceBuffer(mime)` **before** any media byte arrives, so the codec cannot
+ * be discovered by trial: the core asks the engine once (`GET /api/stream.mp4`, aborted after
+ * the response head) and reports what its `Content-Type` announced.
+ */
+export interface StreamCodec {
+  /** Closed vocabulary: `h264` | `h265` | `unknown`. */
+  family: "h264" | "h265" | "unknown";
+  /** The exact `codecs="…"` parameter the engine announced (null when unmeasured). */
+  codecString: string | null;
+  /** The `MediaSource` MIME the renderer must open for this stream. */
+  mseMime: string;
+  /**
+   * Whether the probe ran and answered.
+   *
+   * `false` means "not measured" (the engine was not reachable yet) and `mseMime` is then the
+   * historical H.264 default — the renderer must not treat a default as a measurement.
+   */
+  probed: boolean;
+}
+
 /** Result of `stream_open`: the core registered the tile session. */
 export interface StreamOpened {
   streamId: string;
   tile: number;
   transport: PlaybackTransport;
   accepted: boolean;
+  /** C16g (additive): the measured codec for this stream. */
+  codec: StreamCodec;
 }
 
 /** Result of `stream_close`. */

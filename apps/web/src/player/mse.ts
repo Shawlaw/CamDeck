@@ -18,9 +18,24 @@
  *    the MediaSource when the element detaches — measured, see C08b evidence);
  *  * a dropped reader re-opens only the HTTP reader, never the MediaSource;
  *  * only `close()` (tile removal, stream switch, explicit teardown) tears the session down.
+ *
+ * The MIME is negotiated per stream (C16g): `start()` receives the MIME the core measured
+ * from the engine's own `Content-Type`, so an H.265 (`hvc1…`) stream opens a MediaSource
+ * that can actually decode the payload instead of a hard-coded `avc1` one.
  */
 
-export const MSE_MIME = 'video/mp4; codecs="avc1.42E01E"';
+import { H264_BASELINE_MIME } from "./capabilities";
+
+/**
+ * The historical default MSE MIME (H.264 baseline).
+ *
+ * C16g: this is no longer the only MIME a session can use, and it is never assumed to
+ * describe the stream. `MediaSource` must be created with a concrete MIME *before* any
+ * media byte arrives, so the session opens the MIME the **core measured** for that stream
+ * (see `capabilities.ts`); this constant remains the default/fallback name (an unmeasured
+ * stream, or a test that does not negotiate).
+ */
+export const MSE_MIME = H264_BASELINE_MIME;
 export const MSE_PATH = "/api/stream.mp4";
 /**
  * WebView2 (Chromium) opens at most **6 concurrent HTTP/1.1 connections per origin** — measured
@@ -68,6 +83,14 @@ export type MseStartOptions = {
   token: string;
   /** Mints a fresh playback capability for a reader reopen (never logged). */
   mint: () => Promise<string>;
+  /**
+   * C16g: the MIME the core measured for **this stream** (`stream_open.codec.mseMime`).
+   *
+   * `MediaSource.addSourceBuffer` must be called before any media byte arrives, so this is
+   * the only chance to open the right codec. Omitted → the historical H.264 default (a test
+   * or an unmeasured stream), never a guess at H.265.
+   */
+  mime?: string;
 };
 
 function trace(message: string): void {
@@ -171,8 +194,13 @@ export class MseSession {
     this.video = video;
   }
 
-  static supported(): boolean {
-    return typeof MediaSource !== "undefined" && MediaSource.isTypeSupported(MSE_MIME);
+  static supported(mime: string = MSE_MIME): boolean {
+    return typeof MediaSource !== "undefined" && MediaSource.isTypeSupported(mime);
+  }
+
+  /** The MIME this session opened its one SourceBuffer with (C16g negotiation result). */
+  get mime(): string {
+    return this.options?.mime ?? MSE_MIME;
   }
 
   get stats(): MseStats {
@@ -246,7 +274,11 @@ export class MseSession {
       trace("source_open");
     } catch (error) {
       trace(`startup_fail ${String(error)}`);
-      if (!this.closed) this.hooks.onError("media_source");
+      // A MIME this MediaSource refuses is not a transient startup failure: reporting it as
+      // `media_source` would let the controller fall back and retry forever (C16g).
+      const message = error instanceof Error ? error.message : "";
+      const stage = message === "mime_not_supported" ? "codec" : "media_source";
+      if (!this.closed) this.hooks.onError(stage);
       return;
     }
     await new Promise<void>((resolve) => {
@@ -266,7 +298,22 @@ export class MseSession {
 
   /** Adds (or re-adds) the SourceBuffer and wires the serialized append pipeline. */
   private addSourceBuffer(mediaSource: MediaSource): SourceBuffer {
-    const buffer = mediaSource.addSourceBuffer(MSE_MIME);
+    // The negotiated MIME: H.264 → avc1, H.265 → the exact hvc1/hev1 string the engine
+    // reported for this stream. Opening `avc1` for an `hvc1` payload is what made every
+    // H.265 tile fail to decode and reconnect forever (C16g).
+    const mime = this.mime;
+    let buffer: SourceBuffer;
+    try {
+      buffer = mediaSource.addSourceBuffer(mime);
+    } catch (error) {
+      // `NotSupportedError`: this MediaSource refuses the MIME outright. Retrying with the
+      // same MIME can never succeed and a different MIME cannot decode the payload either,
+      // so the session reports the distinct `codec` stage instead of a transient one. The
+      // controller turns that into a terminal, honest unsupported state (C16g).
+      trace(`source_mime_rejected ${mime}`);
+      const name = (error as { name?: string } | null)?.name ?? "";
+      throw new Error(name === "NotSupportedError" ? "mime_not_supported" : "source_buffer");
+    }
     buffer.mode = "segments";
     buffer.addEventListener("updateend", () => this.onUpdateEnd(buffer));
     // Asynchronous parser errors are fatal for this session (the controller falls back).
