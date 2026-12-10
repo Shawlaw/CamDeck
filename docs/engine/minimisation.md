@@ -543,7 +543,9 @@ out-of-scope items as done.
   - independent-review fixes (revision 1): `OnInit` runs only while `WriteTo` is writing (a
     `writing` flag under the consumer mutex), so the response headers are never touched after
     the handler may return; an in-band parameter set replaces the cached one only when it is
-    structurally plausible (NAL type, payload after the header, RBSP stop bit present, SPS
+    structurally plausible (NAL type, payload after the header, last RBSP byte non-zero — the
+    stop bit is the last set bit, so a zero-padded or truncated tail is caught, while a cut
+    that happens to end on a non-zero byte is not; SPS
     parseable with a plausible size, H.265 SPS at least three bytes past the shortest prefix the
     decoder accepts) — any failing set skips the whole replacement. Known limit: VPS/PPS have
     no syntax decoder in this tree, so a truncation ending on a non-zero byte is not detected;
@@ -554,12 +556,18 @@ out-of-scope items as done.
     serving goroutine panicked; the *merged* sets (in-band where carried, cached otherwise) pass
     the same structural validation before any override. A malformed cached parameter set from a
     broken camera/SDP therefore no longer kills the shared engine process.
+  - By design, an in-band SPS/VPS/PPS that fails the structural validation is treated as absent:
+    the consumer keeps the codec's cached sets, so an implausible "recording" set produces the
+    pre-C22 picture rather than a broken init segment. Residual: a truncation that happens to
+    end on a non-zero byte is not detected for VPS/PPS (no syntax decoder in this tree), and the
+    contained failure ends as an empty 200 without `Content-Type`, which the renderer reports as
+    a terminal `codec` error instead of a retryable `fetch` failure.
 - Renderer side (same change, C22 "codec from the stream"): the SourceBuffer MIME is the
   `Content-Type` of the media response itself — the engine answers only once its producer is
   up — and an unmeasured `stream_open` codec (`probed=false`, the 2 s probe) is no longer
   treated as H.264. That removed the owner's reconnect storm (10 s camera login → probe
   timeout → H.264 decoder on an H.265 stream → WebRTC fallback → camera re-login refused).
-- Pin: `windows/amd64` 13,991,424 B / SHA-256
+- Pin: `windows/amd64` 13,996,032 B / SHA-256
   `da2d9d87157ee1228d874d7ddd0f90ad73ee029422216d76d0633924d23e1d15` (+15,872 B vs C21);
   module dependencies unchanged.
 - Verification (`.agent-local/evidence/C22-engine/`, gitignored): `go test` exit 0 for
@@ -575,10 +583,14 @@ out-of-scope items as done.
   recorder reading `/api/stream.mp4`) on this build; `negative_matrix.py` 111/112 for the
   host issue recorded in §12. Twelve builds from independent clean trees (four by the patch
   author, two through `scripts/engine/build_engine.py`, per revision) are byte-identical. A
-  synthetic MISS camera end to end (`.agent-local/evidence/C22-engine-e2e/`): a new consumer's
-  `hvcC` SPS is live → recorded → live across seek and return to live, while the previous
-  binary keeps the live SPS after the seek; an existing consumer's init prefix stays
-  byte-identical through the switches.
+  synthetic MISS camera end to end (`.agent-local/evidence/C22-engine-e2e-r2/`, captured on the
+  pinned binary): the fixture streams live H.265 1920×1088 and a recording built from the real
+  x265 3840×2160 parameter sets; a new consumer's `hvcC` SPS and `tkhd` are live (1920×1088) →
+  recorded (3840×2160) → live across seek and return to live, while the previous binary keeps
+  the live SPS after the seek; an existing consumer's init prefix stays byte-identical through
+  the switches. The first such run (`.agent-local/evidence/C22-engine-e2e/`) was captured on
+  revision 0, before the in-band validation existed, with a syntactically incomplete recorded
+  SPS, and is superseded.
 - Not proven: an in-place seek on a real camera with this build. The owner's 4K-recording
   camera is the acceptance test: after a seek the tile's `video_size` record should change to
   the recording's size and the picture should show the full frame.
