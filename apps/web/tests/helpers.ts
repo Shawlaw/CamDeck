@@ -21,6 +21,7 @@ import type {
   DeviceList,
   Layout,
   PickedDir,
+  SdSegment,
   Settings,
   StreamCodec,
 } from "../src/ipc/types";
@@ -86,10 +87,36 @@ export interface FakeIpc {
     codecs: Map<string, StreamCodec>;
     /** C17: lines returned by the fake `player_diagnostics`. */
     diagnosticsLines: string[];
+    /**
+     * C09b: the SD answers the fake engine seam returns. Tests set the timeline days/segments
+     * and the position the engine *accepted*, which differs from the requested position on
+     * purpose so the UI can be held to the acknowledged value.
+     */
+    sd: {
+      segments: SdSegment[];
+      days: string[];
+      seekFileStartMs: number;
+      seekOffsetMs: number;
+      liveAccepted: boolean;
+    };
   };
   failNext: (command: CommandName, error: IpcFailure) => void;
   callsFor: (command: CommandName) => unknown[];
+  /**
+   * Holds the next call of `command` until the returned handle is released/failed.
+   *
+   * Holding two commands lets a test resolve the *second* request first, which is the only
+   * way to prove the store drops a stale SD response instead of applying it.
+   */
+  hold: (command: CommandName) => { release: () => void; fail: (error: IpcFailure) => void };
 }
+
+interface HeldGate {
+  promise: Promise<void>;
+  release: () => void;
+  fail: (error: IpcFailure) => void;
+}
+
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
@@ -114,8 +141,21 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
         "2026-12-09T12:00:15.000Z source=player event=stall tile=0 phase=stalled stall_seconds=13 presented_frames=900 decoded_frames=905 dropped_frames=0 width=640 height=360 code=-",
       ],
     ),
+    sd: {
+      segments: [
+        { startMs: 1_700_000_000_000, endMs: 1_700_000_060_000, durationMs: 60_000, kind: 1 },
+        { startMs: 1_700_000_120_000, endMs: 1_700_000_180_000, durationMs: 60_000, kind: 1 },
+      ],
+      days: ["2023-11-14"],
+      // The engine snaps a seek to the recorded file start + in-file offset; deliberately
+      // different from the requested position so a UI that echoes the request fails.
+      seekFileStartMs: 1_700_000_120_000,
+      seekOffsetMs: 3_000,
+      liveAccepted: true,
+    },
   };
   const calls: RecordedCall[] = [];
+  const gates = new Map<CommandName, HeldGate[]>();
 
   function handler(command: CommandName, args: Record<string, unknown>): unknown {
     switch (command) {
@@ -371,11 +411,8 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
       case "sd_timeline":
         return {
           streamId: String(args.streamId),
-          days: ["2023-11-14"],
-          segments: [
-            { startMs: 1_700_000_000_000, endMs: 1_700_000_060_000, durationMs: 60_000, kind: 1 },
-            { startMs: 1_700_000_120_000, endMs: 1_700_000_180_000, durationMs: 60_000, kind: 1 },
-          ],
+          days: [...state.sd.days],
+          segments: state.sd.segments.map((segment) => ({ ...segment })),
         };
       case "sd_seek": {
         const speed = Number(args.speed);
@@ -385,17 +422,26 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
             detail: { field: "speed", reason: "unsupported" },
           });
         }
+        const timestampMs = Number(args.timestampMs);
+        // Mirror the core: the engine takes whole Unix seconds, so a sub-second target is
+        // refused locally instead of being truncated.
+        if (!Number.isInteger(timestampMs) || timestampMs % 1000 !== 0) {
+          throw IpcFailure.fromUnknown({
+            code: "invalid_argument",
+            detail: { field: "timestampMs", reason: "not_whole_second" },
+          });
+        }
         return {
           streamId: String(args.streamId),
-          timestampMs: Number(args.timestampMs),
+          timestampMs,
           speed,
-          fileStartMs: 1_700_000_000_000,
-          offsetMs: 1200,
+          fileStartMs: state.sd.seekFileStartMs,
+          offsetMs: state.sd.seekOffsetMs,
           accepted: true,
         };
       }
       case "sd_live":
-        return { streamId: String(args.streamId), accepted: true };
+        return { streamId: String(args.streamId), accepted: state.sd.liveAccepted };
       case "ptz_move":
         return { streamId: String(args.streamId), accepted: true };
       case "dual_lens_switch": {
@@ -420,6 +466,21 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
     }
   }
 
+  function hold(command: CommandName): { release: () => void; fail: (error: IpcFailure) => void } {
+    let release!: () => void;
+    let fail!: (error: IpcFailure) => void;
+    const promise = new Promise<void>((resolve, reject) => {
+      release = resolve;
+      fail = (error) => reject(error);
+    });
+    // A gate no call ever awaits must not surface as an unhandled rejection.
+    promise.catch(() => undefined);
+    const list = gates.get(command) ?? [];
+    list.push({ promise, release, fail });
+    gates.set(command, list);
+    return { release, fail };
+  }
+
   const client: IpcClient = {
     transport: "fake",
     async call<K extends CommandName>(command: K, args?: CommandArgs<K>): Promise<CommandResult<K>> {
@@ -428,6 +489,8 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
       if (queued && queued.length > 0) {
         throw queued.shift();
       }
+      const gate = gates.get(command)?.shift();
+      if (gate) await gate.promise;
       return handler(command, (args ?? {}) as Record<string, unknown>) as CommandResult<K>;
     },
   };
@@ -444,6 +507,7 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
     callsFor(command) {
       return calls.filter((call) => call.command === command).map((call) => call.args);
     },
+    hold,
   };
 }
 

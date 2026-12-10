@@ -179,13 +179,32 @@ export interface RecordingUiState {
 /** C09b: SD timeline drawer state. */
 export interface SdUiState {
   open: boolean;
+  slot: number | null;
   streamId: string | null;
   phase: "closed" | "loading" | "ready" | "error";
   segments: SdSegment[];
   days: string[];
-  speed: number;
   positionMs: number | null;
-  errorCode: string | null;
+  needsLive: boolean;
+  seeking: boolean;
+  closing: boolean;
+  error: MessageKey | null;
+}
+
+function emptySd(): SdUiState {
+  return {
+    open: false,
+    slot: null,
+    streamId: null,
+    phase: "closed",
+    segments: [],
+    days: [],
+    positionMs: null,
+    needsLive: false,
+    seeking: false,
+    closing: false,
+    error: null,
+  };
 }
 
 export interface AppStoreState {
@@ -354,14 +373,12 @@ export interface AppStore {
   refreshRecordings: () => Promise<void>;
   /** C09b: open the SD timeline drawer for one tile. */
   openSd: (slot: number) => Promise<void>;
-  /** C09b: close the SD drawer (no playback change). */
-  closeSd: () => void;
-  /** C09b: change the SD playback speed and seek to the current position. */
-  setSdSpeed: (speed: number) => Promise<void>;
-  /** C09b: seek the SD timeline to a recorded position. */
+  /** Close the SD drawer after returning its stream to live. */
+  closeSd: () => Promise<boolean>;
+  /** Whether the drawer's tile is presenting video and can request an SD seek. */
+  sdHasVideo: ComputedRef<boolean>;
+  /** Seek the SD timeline to a recorded position. */
   sdSeek: (timestampMs: number) => Promise<void>;
-  /** C09b: leave SD playback and return to live. */
-  sdLive: () => Promise<void>;
   ptzMove: (slot: number, pan: number, tilt: number, zoom: number) => Promise<void>;
   dualLensSwitch: (slot: number, lens: number) => Promise<void>;
   /** C16: true when the live build has no usable account session and the login panel must show. */
@@ -438,16 +455,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       errorCode: null,
     },
     recordings: [],
-    sd: {
-      open: false,
-      streamId: null,
-      phase: "closed",
-      segments: [],
-      days: [],
-      speed: 1,
-      positionMs: null,
-      errorCode: null,
-    },
+    sd: emptySd(),
   });
 
   const tileTimers = new Map<number, ReturnType<typeof setTimeout>>();
@@ -796,6 +804,10 @@ export function createAppStore(options: StoreOptions): AppStore {
 
   function syncTiles(): void {
     const capacity = gridCapacity.value;
+    const sdSlot = state.sd.slot;
+    if (sdSlot !== null && (sdSlot >= capacity || deviceAtSlot(sdSlot)?.id !== state.tiles[sdSlot]?.deviceId)) {
+      invalidateSd();
+    }
     state.tiles = resizeTiles(state.tiles, capacity, state.settings.defaultMuted);
     for (let slot = 0; slot < capacity; slot += 1) {
       const device = deviceAtSlot(slot);
@@ -1057,6 +1069,9 @@ export function createAppStore(options: StoreOptions): AppStore {
       return;
     }
     state.engine = response.value;
+    if (previous.state === "ready" && (state.engine.state !== "ready" || previous.port !== state.engine.port)) {
+      invalidateSd();
+    }
     const readyPort =
       state.engine.state === "ready" && typeof state.engine.port === "number" && state.engine.port > 0
         ? state.engine.port
@@ -1076,6 +1091,7 @@ export function createAppStore(options: StoreOptions): AppStore {
     const seenPort = storageGet(lastEnginePortKey);
     const portChanged = readyPort !== null && seenPort !== null && seenPort !== String(readyPort);
     if (portChanged) {
+      invalidateSd();
       storageSet(lastEnginePortKey, String(readyPort));
       // The reload itself is the recovery: record that a reload for this port is pending so
       // the fresh document runs its explicit bootstrap→open sequence instead of waiting for
@@ -1150,6 +1166,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       return;
     }
     if (event.kind === "session-revoked") {
+      invalidateSd();
       void closeAllControllers();
       if (state.account) {
         state.account = { ...state.account, authState: "expired" };
@@ -1161,6 +1178,7 @@ export function createAppStore(options: StoreOptions): AppStore {
     const controller = controllers.get(slot);
     switch (event.payload.op) {
       case "close":
+        if (state.sd.slot === slot) invalidateSd();
         void controller?.close();
         controllers.delete(slot);
         // The core closes the old consumer on an engine restart; reopen with a fresh
@@ -1405,40 +1423,135 @@ export function createAppStore(options: StoreOptions): AppStore {
    * idempotent in the core.
    */
   async function releaseTile(slot: number): Promise<void> {
+    if (state.sd.slot === slot) invalidateSd();
     if (!hasSlot(slot)) return;
     await safeCall("stream_close", { tile: slot });
     await refreshRecordings();
   }
 
+  let sdOpenRequest = 0;
+  let sdSeekPending: Promise<void> | null = null;
+  let sdClosePending: Promise<boolean> | null = null;
+
+  const sdHasVideo = computed(() => {
+    const { slot, streamId } = state.sd;
+    const tile = slot === null ? undefined : state.tiles[slot];
+    return Boolean(tile?.playing && streamIdForTile(tile) === streamId);
+  });
+
   function resetSd(): void {
-    state.sd = {
-      open: false,
-      streamId: null,
-      phase: "closed",
-      segments: [],
-      days: [],
-      speed: 1,
-      positionMs: null,
-      errorCode: null,
-    };
+    state.sd = emptySd();
+    sdSeekPending = null;
+    sdClosePending = null;
+  }
+
+  // Replaced engine/session or a gone tile: its former requests cannot update a new drawer.
+  function invalidateSd(): void {
+    sdOpenRequest += 1;
+    resetSd();
+  }
+
+  function sdFailure(error: IpcFailure): MessageKey | null {
+    const reason = error.detail.reason;
+    if (reason === "auth_required" || reason === "auth_expired" || reason === "forbidden") return "sd.auth";
+    if (reason === "sd_unavailable" || reason === "unknown_stream" || reason === "not_integrated") return "sd.unavailable";
+    if (reason === "sd_timeout" || reason === "timeout") return "sd.timeout";
+    if (reason === "no_active_stream") return "sd.noActive";
+    if (reason === "device_unreachable") return "sd.deviceUnavailable";
+    if (reason === "unreachable") return "sd.engineUnavailable";
+    return null;
   }
 
   async function seekSd(timestampMs: number): Promise<void> {
-    const streamId = state.sd.streamId;
-    if (!streamId) return;
-    const response = await safeCall("sd_seek", {
-      streamId,
-      timestampMs,
-      speed: state.sd.speed,
-    });
-    if (!response.ok) {
-      state.sd.errorCode = describeFailure(response.error);
-      pushToast("error", describeFailure(response.error));
+    const sd = state.sd;
+    const { streamId } = sd;
+    if (!streamId || sd.phase !== "ready" || sd.seeking || sd.closing) return;
+    if (!sdHasVideo.value) {
+      sd.error = "sd.noActive";
       return;
     }
-    if (state.sd.streamId !== streamId) return;
-    state.sd.positionMs = response.value.timestampMs;
-    state.sd.errorCode = null;
+    sd.error = null;
+    sd.seeking = true;
+    const seek = async () => {
+      const response = await safeCall("sd_seek", { streamId, timestampMs: Math.floor(timestampMs / 1000) * 1000, speed: 1 });
+      if (state.sd !== sd) return;
+      if (!response.ok) {
+        sd.error = sdFailure(response.error) ?? "sd.seekFailed";
+        const reason = response.error.detail.reason;
+        // A lost or malformed acknowledgement can follow a seek that actually applied.
+        // Keep the previous confirmed position and try live on close in that case.
+        const definiteRejection = response.error.code === "invalid_argument" &&
+          ["no_active_stream", "seek_rejected", "sd_unavailable", "forbidden", "unknown_stream", "out_of_range"].includes(String(reason));
+        if (!definiteRejection && sd.error !== "sd.auth") sd.needsLive = true;
+      } else if (!response.value.accepted) {
+        // The core never acknowledges a seek it did not apply, but a `false` here would
+        // still mean "unknown state": keep cleanup armed rather than assuming live.
+        sd.error = "sd.seekFailed";
+        sd.needsLive = true;
+      } else {
+        const actualMs = response.value.fileStartMs + response.value.offsetMs;
+        sd.needsLive = true;
+        if (response.value.streamId === streamId && Number.isSafeInteger(actualMs) && actualMs > 0 && actualMs <= 8_640_000_000_000_000) {
+          sd.positionMs = actualMs;
+        } else {
+          sd.error = "sd.seekFailed";
+        }
+      }
+      sd.seeking = false;
+    };
+    const pending = seek();
+    sdSeekPending = pending;
+    await pending;
+    if (sdSeekPending === pending) sdSeekPending = null;
+  }
+
+  function finishSd(): Promise<boolean> {
+    const sd = state.sd;
+    const { streamId } = sd;
+    if (sdClosePending) return sdClosePending;
+    if (!streamId || (!sd.needsLive && !sdSeekPending)) {
+      resetSd();
+      return Promise.resolve(true);
+    }
+    sd.closing = true;
+    const finish = async () => {
+      await sdSeekPending;
+      if (state.sd !== sd) return true;
+      if (sd.needsLive) {
+        const result = await safeCall("sd_live", { streamId });
+        if (state.sd !== sd) return true;
+        if (!result.ok || !result.value.accepted || result.value.streamId !== streamId) {
+          sd.error = !result.ok ? sdFailure(result.error) ?? "sd.liveFailed" : "sd.liveFailed";
+          sd.closing = false;
+          return false;
+        }
+        pushToast("success", t("toast.sdLive"));
+      }
+      resetSd();
+      return true;
+    };
+    const pending = finish();
+    sdClosePending = pending;
+    void pending.then(() => { if (sdClosePending === pending) sdClosePending = null; });
+    return pending;
+  }
+
+  function closeSd(): Promise<boolean> {
+    sdOpenRequest += 1;
+    return finishSd();
+  }
+
+  /**
+   * Closes the drawer when a layout change would drop its slot.
+   *
+   * A drawer whose slot disappears cannot be returned to live by the user any more, so the
+   * layout action waits for the close (including any in-flight seek) instead of silently
+   * abandoning a camera in playback.
+   */
+  async function sdFitsCapacity(capacity: number): Promise<boolean> {
+    const slot = state.sd.slot;
+    if (slot !== null && slot >= capacity) return closeSd();
+    return true;
   }
 
   const store: AppStore = {
@@ -1563,7 +1676,8 @@ export function createAppStore(options: StoreOptions): AppStore {
     },
     refreshDevices,
     refreshEngine,
-    setView(view) {
+    async setView(view) {
+      if (view !== "live" && state.sd.open && !(await closeSd())) return;
       state.view = view;
       state.immersive = false;
       if (view !== "live") state.tileFullscreenSlot = null;
@@ -1605,6 +1719,7 @@ export function createAppStore(options: StoreOptions): AppStore {
     },
     async removeDevice(slot) {
       if (!state.layout.slots[slot]) return;
+      if (state.sd.slot === slot && !(await closeSd())) return;
       clearTileTimer(slot);
       // C09B-R04: finalize a tile-owned recording before the slot disappears, even when the
       // tile has no live/terminal-ok player session (the core stops by tile id).
@@ -1636,6 +1751,8 @@ export function createAppStore(options: StoreOptions): AppStore {
       // Growing the grid (1 → 4 → 9) must assign the remaining devices to the new empty
       // slots; otherwise only the slots carried over from the smaller grid would play.
       const slots = reconcileSlots(grid, state.layout.slots, state.devices);
+      const sdSlot = state.sd.slot;
+      if (sdSlot !== null && slots[sdSlot] !== state.layout.slots[sdSlot] && !(await closeSd())) return;
       const next: Layout = { grid, slots, fullscreenSlot: null };
       applyLayout(grid, slots);
       if (state.settings.autoLayout) {
@@ -1652,6 +1769,7 @@ export function createAppStore(options: StoreOptions): AppStore {
           const grid = gridForCount(
             Math.max(1, Math.min(Math.max(occupiedCount.value, state.devices.length), 16)),
           );
+          if (!(await sdFitsCapacity(GRID_CAPACITY[grid]))) return;
           applyLayout(grid, reconcileSlots(grid, state.layout.slots, state.devices));
           await persistLayout(state.layout);
         }
@@ -1672,6 +1790,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       const device = deviceAtSlot(slot);
       const tile = tileAt(slot);
       if (!device) return;
+      if (state.sd.slot === slot && !(await closeSd())) return;
       // C17: an explicit reconnect (tile toolbar, stalled banner) must replace the session.
       // A *stalled* controller is neither closed nor terminated — its transport is still
       // "healthy" as far as every API knows — so reusing it would keep showing the frozen
@@ -1702,9 +1821,10 @@ export function createAppStore(options: StoreOptions): AppStore {
       startTile(slot, "connecting");
       if (response.value.state === "online") pushToast("success", t("toast.deviceRecovered"));
     },
-    stopTile(slot) {
+    async stopTile(slot) {
       const tile = tileAt(slot);
       if (!tile.deviceId) return;
+      if (state.sd.slot === slot && !(await closeSd())) return;
       clearTileTimer(slot);
       tile.phase = "stopped";
       const controller = controllers.get(slot);
@@ -1843,51 +1963,30 @@ export function createAppStore(options: StoreOptions): AppStore {
     refreshRecordings,
     releaseTile,
     async openSd(slot) {
-      const device = deviceAtSlot(slot);
-      if (!device) return;
-      const streamId = streamIdForTile(tileAt(slot)) ?? device.id;
-      state.sd = {
-        open: true,
-        streamId,
-        phase: "loading",
-        segments: [],
-        days: [],
-        speed: 1,
-        positionMs: null,
-        errorCode: null,
-      };
+      const tile = state.tiles[slot];
+      const streamId = tile && streamIdForTile(tile);
+      if (!streamId || !state.devices.find((device) => device.id === streamId)?.capabilities.sdPlayback) return;
+      const request = ++sdOpenRequest;
+      const previous = state.sd;
+      if (previous.slot === slot && previous.streamId === streamId && !previous.closing && previous.phase !== "error") return;
+      if (previous.open && !(await finishSd())) return;
+      if (request !== sdOpenRequest || state.tiles[slot] !== tile || streamIdForTile(tile) !== streamId) return;
+      state.sd = { ...emptySd(), open: true, slot, streamId, phase: "loading" };
+      const sd = state.sd;
       const response = await safeCall("sd_timeline", { streamId });
-      if (state.sd.streamId !== streamId) return;
-      if (!response.ok) {
-        state.sd.phase = "error";
-        state.sd.errorCode = describeFailure(response.error);
+      if (state.sd !== sd) return;
+      if (!response.ok || response.value.streamId !== streamId) {
+        sd.phase = "error";
+        sd.error = !response.ok ? sdFailure(response.error) ?? "sd.error" : "sd.error";
         return;
       }
-      state.sd.segments = response.value.segments;
-      state.sd.days = response.value.days;
-      state.sd.phase = "ready";
-      state.sd.positionMs = response.value.segments[0]?.startMs ?? null;
+      sd.segments = response.value.segments;
+      sd.days = response.value.days;
+      sd.phase = "ready";
     },
-    closeSd() {
-      resetSd();
-    },
-    async setSdSpeed(speed) {
-      if (speed !== 1 && speed !== 4 && speed !== 16) return;
-      state.sd.speed = speed;
-      if (state.sd.positionMs !== null) await seekSd(state.sd.positionMs);
-    },
+    closeSd,
+    sdHasVideo,
     sdSeek: seekSd,
-    async sdLive() {
-      const streamId = state.sd.streamId;
-      if (!streamId) return;
-      const response = await safeCall("sd_live", { streamId });
-      if (!response.ok) {
-        pushToast("error", describeFailure(response.error));
-        return;
-      }
-      resetSd();
-      pushToast("success", t("toast.sdLive"));
-    },
     async ptzMove(slot, pan, tilt, zoom) {
       const device = deviceAtSlot(slot);
       if (!device) return;
@@ -1897,6 +1996,7 @@ export function createAppStore(options: StoreOptions): AppStore {
     async dualLensSwitch(slot, lens) {
       const device = deviceAtSlot(slot);
       if (!device) return;
+      if (state.sd.slot === slot && !(await closeSd())) return;
       const response = await safeCall("dual_lens_switch", { streamId: device.id, lens });
       if (!response.ok) {
         pushToast("error", describeFailure(response.error));
@@ -1927,6 +2027,9 @@ export function createAppStore(options: StoreOptions): AppStore {
       if (response.value.state === "online") pushToast("success", t("toast.deviceRecovered"));
     },
     async switchAccount(accountId) {
+      // The old account's sessions and engine registrations are revoked by the switch; a
+      // drawer request that answers late must not update the new account's device.
+      invalidateSd();
       const response = await safeCall("account_switch", { accountId });
       if (!response.ok) {
         pushToast("error", describeFailure(response.error));
@@ -1942,6 +2045,8 @@ export function createAppStore(options: StoreOptions): AppStore {
     },
     async logout() {
       resetLogin();
+      // Logout revokes the engine registrations; drop the drawer before the reply arrives.
+      invalidateSd();
       const response = await safeCall("account_logout", {});
       if (!response.ok) {
         pushToast("error", describeFailure(response.error));

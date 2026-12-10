@@ -2315,6 +2315,25 @@ kbd {
   margin-bottom: 10px;
 }
 
+.sd-drawer__days {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.sd-drawer__select {
+  flex: 1;
+  padding: 3px 6px;
+  color: inherit;
+  background: rgba(53, 201, 232, 0.08);
+  border: 1px solid var(--border, #24344a);
+  border-radius: 6px;
+  font-size: 0.78rem;
+}
+
+.sd-drawer__inline { margin: 0 0 10px; }
+
 .sd-drawer__foot {
   display: flex;
   justify-content: flex-end;
