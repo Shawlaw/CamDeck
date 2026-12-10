@@ -396,8 +396,55 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
       }
       case "sd_live":
         return { streamId: String(args.streamId), accepted: true };
-      case "ptz_move":
-        return { streamId: String(args.streamId), accepted: true };
+      case "ptz_move": {
+        // Camera controls (#36): the id is the opaque control target, never the playback
+        // stream id, and only one finite single axis is a direction.
+        const controlId = String(args.streamId);
+        const device = state.devices.find((entry) => entry.controlId === controlId);
+        if (!device) {
+          throw IpcFailure.fromUnknown({
+            code: "invalid_argument",
+            detail: { field: "streamId", reason: "unknown_control_target" },
+          });
+        }
+        if (!device.capabilities.ptz) {
+          throw IpcFailure.fromUnknown({
+            code: "invalid_argument",
+            detail: { field: "streamId", reason: "unsupported_control" },
+          });
+        }
+        if (Number(args.zoom) !== 0) {
+          throw IpcFailure.fromUnknown({
+            code: "invalid_argument",
+            detail: { field: "zoom", reason: "unsupported_control" },
+          });
+        }
+        if (Number(args.pan) !== 0 && Number(args.tilt) !== 0) {
+          throw IpcFailure.fromUnknown({
+            code: "invalid_argument",
+            detail: { field: "pan", reason: "single_axis_required" },
+          });
+        }
+        return { streamId: controlId, accepted: true };
+      }
+      case "camera_power_set": {
+        const controlId = String(args.deviceId);
+        const device = state.devices.find((entry) => entry.controlId === controlId);
+        if (!device) {
+          throw IpcFailure.fromUnknown({
+            code: "invalid_argument",
+            detail: { field: "deviceId", reason: "unknown_control_target" },
+          });
+        }
+        if (typeof args.on !== "boolean") {
+          throw IpcFailure.fromUnknown({
+            code: "invalid_argument",
+            detail: { field: "on", reason: "expected_boolean" },
+          });
+        }
+        // An acknowledgement only: the fake never turns it into a device state change.
+        return { accepted: true };
+      }
       case "dual_lens_switch": {
         const streamId = String(args.streamId);
         const lens = Number(args.lens);

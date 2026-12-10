@@ -18,7 +18,8 @@ use serde_json::{json, Value};
 
 use crate::ipc::types::{
     expect_closed_object, expect_no_args, optional_bool, required_str, required_typed, AboutInfo,
-    Account, AppOrigin, CapabilityGrant, CapabilityScope, Device, DeviceList, DualLensSwitched,
+    Account, AppOrigin, CameraPowerSet, CapabilityGrant, CapabilityScope, Device, DeviceList,
+    DualLensSwitched,
     EngineStatus, EventsPoll, Layout, PickKind, PickedDir, PlaybackTransport, PlayerDiagnostics,
     PlayerStatsDto, PtzMoved, RecordingResult, RecordingStarted, RecordingStatus, SdLive,
     SdPlayback, SdTimeline, Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed,
@@ -315,6 +316,14 @@ pub mod core {
         state.ptz_move(stream_id, pan, tilt, zoom)
     }
 
+    /// Physical camera power; payload: `{ deviceId: string, on: boolean }`.
+    pub fn camera_power_set(state: &AppState, payload: &Value) -> IpcResult<CameraPowerSet> {
+        let map = expect_closed_object(payload, &["deviceId", "on"])?;
+        let device_id = required_str(map, "deviceId")?;
+        let on = required_typed::<bool>(map, "on")?;
+        state.camera_power_set(device_id, on)
+    }
+
     /// Dual-lens switch; payload: `{ streamId: string, lens: 0|1 }`.
     pub fn dual_lens_switch(state: &AppState, payload: &Value) -> IpcResult<DualLensSwitched> {
         let map = expect_closed_object(payload, &["streamId", "lens"])?;
@@ -435,6 +444,7 @@ pub fn dispatch(
         "sd_seek" => serialized(core::sd_seek(state, payload)),
         "sd_live" => serialized(core::sd_live(state, payload)),
         "ptz_move" => serialized(core::ptz_move(state, payload)),
+        "camera_power_set" => serialized(core::camera_power_set(state, payload)),
         "dual_lens_switch" => serialized(core::dual_lens_switch(state, payload)),
         "events_poll" => serialized(core::events_poll(state, payload)),
         _ => Err(IpcError::invalid("command", "unknown")),

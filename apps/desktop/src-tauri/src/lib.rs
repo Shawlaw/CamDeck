@@ -9,6 +9,7 @@
 
 pub mod assets;
 pub mod buildinfo;
+pub mod camera_controls;
 pub mod control;
 pub mod engine;
 pub mod ipc;

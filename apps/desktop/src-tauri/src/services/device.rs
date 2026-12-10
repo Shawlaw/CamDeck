@@ -9,6 +9,9 @@
 
 use std::sync::Mutex;
 
+use camdeck_micloud::PtzDirection;
+
+use crate::camera_controls::LocalPtz;
 use crate::ipc::types::{
     Account, AccountQrPoll, AccountQrStart, AccountSessionStatus, AuthState, CameraState,
     Capabilities, CloudFailure, Component, DataSource, Device, DeviceList, IpcError, IpcResult,
@@ -16,6 +19,19 @@ use crate::ipc::types::{
 };
 use crate::services::account::{mock_qr_png, AccountEnginePlan};
 use camdeck_security::SecretBytes;
+
+/// One QR long-poll step that has not yet installed a login (camera-controls #36).
+///
+/// The network half and the account-transition half are separate calls so the shell can
+/// keep its account-transition lock out of a long cloud poll: a control submitted during
+/// the wait is refused with a typed `busy` instead of queueing behind the poll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QrPollStep {
+    /// The poll produced a public answer; nothing was installed.
+    Poll(AccountQrPoll),
+    /// The cloud confirmed the scan; `qr_poll_finish` installs it under the transition lock.
+    Confirmed,
+}
 
 /// Device list, reconnect, account and QR-login commands consumed by the UI.
 pub trait DeviceService: Send + Sync {
@@ -30,6 +46,20 @@ pub trait DeviceService: Send + Sync {
     /// Signs the active account out. Never returns tokens.
     fn logout(&self) -> IpcResult<Account>;
 
+    /// Executes one bounded PTZ step or stop for a session-scoped control target.
+    fn camera_ptz(
+        &self,
+        _target: &str,
+        _direction: PtzDirection,
+        _local: Option<LocalPtz<'_>>,
+    ) -> IpcResult<()> {
+        Err(not_integrated())
+    }
+    /// Sets physical power for a session-scoped control target.
+    fn camera_power(&self, _target: &str, _on: bool) -> IpcResult<()> {
+        Err(not_integrated())
+    }
+
     // ---------------------------------------------------------------- C16 account extension
 
     /// Current account login state.
@@ -40,7 +70,19 @@ pub trait DeviceService: Send + Sync {
     fn qr_start(&self) -> IpcResult<AccountQrStart> {
         Err(not_integrated())
     }
-    /// Performs one QR long-poll step.
+    /// Performs one QR long-poll step **without** installing a confirmed login.
+    ///
+    /// The default composes [`Self::qr_poll`] so a synchronous service (the synthetic mock)
+    /// keeps its one-call behaviour; the real cloud service overrides it with the split
+    /// network/transition halves.
+    fn qr_poll_begin(&self, session_id: &str) -> IpcResult<QrPollStep> {
+        Ok(QrPollStep::Poll(self.qr_poll(session_id)?))
+    }
+    /// Installs the login confirmed by [`Self::qr_poll_begin`].
+    fn qr_poll_finish(&self) -> IpcResult<AccountQrPoll> {
+        Err(not_integrated())
+    }
+    /// Performs one QR long-poll step and installs a confirmed login.
     fn qr_poll(&self, _session_id: &str) -> IpcResult<AccountQrPoll> {
         Err(not_integrated())
     }
@@ -139,6 +181,31 @@ struct MockState {
     reconnect_pending: Vec<String>,
     signed_in: bool,
     qr: Option<MockQr>,
+    control_generation: u64,
+}
+
+impl MockState {
+    fn control_id(&self, device: &Device) -> Option<String> {
+        (self.signed_in && self.account.auth_state == AuthState::Valid && !device.shared)
+            .then(|| format!("demo-control-{}-{}", self.control_generation, device.id))
+    }
+
+    fn project(&self, device: &Device) -> Device {
+        let mut device = device.clone();
+        device.control_id = self.control_id(&device);
+        device
+    }
+
+    fn control_device(&self, field: &str, id: &str) -> IpcResult<&Device> {
+        if !self.signed_in {
+            return Err(IpcError::cloud(CloudFailure::AuthRequired));
+        }
+        if self.account.auth_state != AuthState::Valid {
+            return Err(IpcError::cloud(CloudFailure::AuthExpired));
+        }
+        self.devices.iter().find(|device| self.control_id(device).as_deref() == Some(id))
+            .ok_or_else(|| IpcError::invalid(field, "unknown_control_target"))
+    }
 }
 
 /// Synthetic QR login state machine for the mock service / E2E tests.
@@ -175,6 +242,7 @@ impl MockDeviceService {
                 reconnect_pending: vec!["demo-cam-03".to_string(), "demo-cam-04".to_string()],
                 signed_in,
                 qr: None,
+                control_generation: 0,
             }),
         }
     }
@@ -195,7 +263,7 @@ impl DeviceService for MockDeviceService {
             return Err(IpcError::cloud(CloudFailure::AuthRequired));
         }
         Ok(DeviceList {
-            devices: state.devices.clone(),
+            devices: state.devices.iter().map(|device| state.project(device)).collect(),
             account: state.account.clone(),
             fetched_at_ms: 1_765_000_000_000,
             source: DataSource::Mock,
@@ -219,7 +287,20 @@ impl DeviceService for MockDeviceService {
         if pending {
             device.state = CameraState::Online;
         }
-        Ok(device.clone())
+        let device = device.clone();
+        Ok(state.project(&device))
+    }
+
+    fn camera_ptz(&self, id: &str, _direction: PtzDirection, _local: Option<LocalPtz<'_>>) -> IpcResult<()> {
+        if !self.lock().control_device("streamId", id)?.capabilities.ptz {
+            return Err(IpcError::invalid("streamId", "unsupported_control"));
+        }
+        Ok(())
+    }
+
+    fn camera_power(&self, id: &str, _on: bool) -> IpcResult<()> {
+        self.lock().control_device("deviceId", id)?;
+        Ok(())
     }
 
     fn switch_account(&self, account_id: &str) -> IpcResult<Account> {
@@ -237,6 +318,7 @@ impl DeviceService for MockDeviceService {
             _ => return Err(IpcError::invalid("accountId", "unknown")),
         };
         state.account = account.clone();
+        state.control_generation += 1;
         state.devices = if account_id == "demo-account-01" {
             demo_devices()
         } else {
@@ -311,6 +393,7 @@ impl DeviceService for MockDeviceService {
         state.qr = None;
         state.signed_in = true;
         state.account = demo_account(AuthState::Valid);
+        state.control_generation += 1;
         Ok(AccountQrPoll {
             state: QrLoginState::Confirmed,
             failure: None,
@@ -413,6 +496,7 @@ pub fn demo_devices() -> Vec<Device> {
     let mut devices = Vec::new();
     devices.push(Device {
         id: "demo-cam-01".to_string(),
+        control_id: None,
         name: "Demo camera A".to_string(),
         model: "demo.camera.h264".to_string(),
         state: CameraState::Online,
@@ -429,6 +513,7 @@ pub fn demo_devices() -> Vec<Device> {
     });
     devices.push(Device {
         id: "demo-cam-02".to_string(),
+        control_id: None,
         name: "Demo camera B".to_string(),
         model: "demo.camera.dual".to_string(),
         state: CameraState::Online,
@@ -443,6 +528,7 @@ pub fn demo_devices() -> Vec<Device> {
     });
     devices.push(Device {
         id: "demo-cam-03".to_string(),
+        control_id: None,
         name: "Demo camera C".to_string(),
         model: "demo.camera.h264".to_string(),
         state: CameraState::Offline,
@@ -456,6 +542,7 @@ pub fn demo_devices() -> Vec<Device> {
     });
     devices.push(Device {
         id: "demo-cam-04".to_string(),
+        control_id: None,
         name: "Demo camera D".to_string(),
         model: "demo.camera.h264".to_string(),
         state: CameraState::Error,
@@ -469,6 +556,7 @@ pub fn demo_devices() -> Vec<Device> {
     });
     devices.push(Device {
         id: "demo-cam-05".to_string(),
+        control_id: None,
         name: "Demo camera E (H.265)".to_string(),
         model: "demo.camera.h265".to_string(),
         state: CameraState::Online,
@@ -484,6 +572,7 @@ pub fn demo_devices() -> Vec<Device> {
     });
     devices.push(Device {
         id: "demo-cam-06".to_string(),
+        control_id: None,
         name: "Demo doorbell F".to_string(),
         model: "demo.doorbell".to_string(),
         state: CameraState::Online,
@@ -497,6 +586,7 @@ pub fn demo_devices() -> Vec<Device> {
     });
     devices.push(Device {
         id: "demo-cam-07".to_string(),
+        control_id: None,
         name: "Demo camera G".to_string(),
         model: "demo.camera.h264".to_string(),
         state: CameraState::Online,

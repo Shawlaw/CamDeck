@@ -7,23 +7,26 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::buildinfo;
+use crate::camera_controls::{self, LocalPtz};
 use crate::engine::{EngineAccountConfig, EngineControl};
 use crate::ipc::types::{
     validate_layout, validate_player_stats, validate_settings_shape, AboutInfo, Account,
-    AccountQrPoll, AccountQrStart, AccountSessionStatus, AppOrigin, CapabilityGrant,
-    CapabilityScope, DataSource, Device, DeviceList, DualLensSwitched, EngineStatus, EventsPoll,
-    IpcError, IpcResult, Layout, PersistOperation, PickKind, PickedDir, PlaybackTransport,
-    PlayerDiagnostics, PlayerStatsDto, PtzMoved, QrLoginState, RecordingResult, RecordingStarted,
-    RecordingStatus, SdLive, SdPlayback, SdTimeline, Settings, ShutdownState, SnapshotTaken,
-    StatsAccepted, StreamClosed, StreamOpened, StreamReconnect,
+    AccountQrPoll, AccountQrStart, AccountSessionStatus, AppOrigin, CameraControlFailure,
+    CameraPowerSet, CapabilityGrant, CapabilityScope, DataSource, Device, DeviceList,
+    DualLensSwitched, EngineState, EngineStatus, EventsPoll, IpcError, IpcResult, Layout,
+    PersistOperation, PickKind, PickedDir, PlaybackTransport, PlayerDiagnostics, PlayerStatsDto,
+    PtzMoved, QrLoginState, RecordingResult, RecordingStarted, RecordingStatus, SdLive, SdPlayback,
+    SdTimeline, Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed, StreamOpened,
+    StreamReconnect,
 };
 use crate::player::{PlayerBridge, PlayerLifecycle, UnintegratedPlayer};
 use crate::recording::{RecordingControl, UnavailableRecording};
 use crate::sd::{SdControl, UnavailableSd};
-use crate::services::device::DeviceService;
+use crate::services::device::{DeviceService, QrPollStep};
 use crate::services::store::JsonStore;
 
 /// Default layout for a fresh profile: an empty 4-grid (upstream's most common start).
@@ -48,6 +51,41 @@ struct AppStateInner {
     settings: JsonStore<Settings>,
     layout: JsonStore<Layout>,
     picked_dirs: Mutex<BTreeSet<PathBuf>>,
+    // Camera sends hold a shared guard through stop/acknowledgement. Transitions publish a
+    // fresh engine registration set before another control can run.
+    camera_session: RwLock<CameraSession>,
+    // Set for the whole account transition (including the wait for the write guard), so a
+    // control submitted while a transition is pending is refused promptly as `busy`
+    // instead of queueing behind it (and instead of barging ahead of the writer).
+    camera_transition: AtomicBool,
+}
+
+#[derive(Default)]
+struct CameraSession {
+    streams: BTreeSet<String>,
+    shutting_down: bool,
+}
+
+/// Holds the account-transition write guard for the duration of a transition.
+///
+/// Dropping it clears the transition flag and releases the write guard. Controls observe
+/// the flag before and after taking their read guard, so they either run wholly before the
+/// transition or are refused with a typed `busy` — never interleaved with the session swap.
+struct CameraTransition<'a> {
+    inner: &'a AppStateInner,
+    session: RwLockWriteGuard<'a, CameraSession>,
+}
+
+impl CameraTransition<'_> {
+    fn streams(&mut self) -> &mut BTreeSet<String> {
+        &mut self.session.streams
+    }
+}
+
+impl Drop for CameraTransition<'_> {
+    fn drop(&mut self) {
+        self.inner.camera_transition.store(false, Ordering::SeqCst);
+    }
 }
 
 impl AppState {
@@ -94,6 +132,8 @@ impl AppState {
                 settings,
                 layout,
                 picked_dirs: Mutex::new(picked),
+                camera_session: RwLock::default(),
+                camera_transition: AtomicBool::new(false),
             }),
         }
     }
@@ -186,6 +226,7 @@ impl AppState {
     /// sticky `session-revoked` event is published on the events_poll channel.
     pub fn account_switch(&self, account_id: &str) -> IpcResult<Account> {
         crate::ipc::types::validate_id("accountId", account_id)?;
+        let mut transition = self.begin_camera_transition();
         let account = self.inner.devices.switch_account(account_id)?;
         // Recordings own engine consumers: finalize them before the session is revoked.
         self.inner
@@ -194,13 +235,15 @@ impl AppState {
         self.inner
             .lifecycle
             .session_revoked(camdeck_player::events::RevokeReason::AccountSwitched);
-        self.sync_account_engine();
+        self.sync_account_engine(transition.streams());
         Ok(account)
     }
 
     /// Sign out. The session is revoked locally (capabilities dropped, tiles closed, sticky
     /// `session-revoked` event); a server-side revocation cannot be proven here.
     pub fn account_logout(&self) -> IpcResult<Account> {
+        let mut transition = self.begin_camera_transition();
+        transition.streams().clear();
         let account = self.inner.devices.logout()?;
         self.inner
             .recording
@@ -208,7 +251,7 @@ impl AppState {
         self.inner
             .lifecycle
             .session_revoked(camdeck_player::events::RevokeReason::Logout);
-        self.sync_account_engine();
+        self.sync_account_engine(transition.streams());
         Ok(account)
     }
 
@@ -224,13 +267,33 @@ impl AppState {
 
     /// Performs one QR long-poll step. On `confirmed` the engine is reconfigured with the
     /// account's cameras and restarted (bounded) so the next tile can play.
+    ///
+    /// The network poll runs **without** the account-transition lock: a QR long poll can
+    /// wait for the owner's phone for many seconds, and camera controls must not be starved
+    /// for that whole time. Only the bounded confirmation (install + engine reconcile) is a
+    /// transition; a control submitted then is refused with a typed `busy`.
     pub fn account_qr_poll(&self, session_id: &str) -> IpcResult<AccountQrPoll> {
         crate::ipc::types::validate_id("sessionId", session_id)?;
-        let poll = self.inner.devices.qr_poll(session_id)?;
-        if poll.state == QrLoginState::Confirmed {
-            self.sync_account_engine();
+        match self.inner.devices.qr_poll_begin(session_id)? {
+            QrPollStep::Poll(poll) => {
+                if poll.state == QrLoginState::Confirmed {
+                    // A synchronous service (the synthetic mock) installs the login inside
+                    // the poll itself; still republish the engine plan before a control can
+                    // observe the new account.
+                    let mut transition = self.begin_camera_transition();
+                    self.sync_account_engine(transition.streams());
+                }
+                Ok(poll)
+            }
+            QrPollStep::Confirmed => {
+                let mut transition = self.begin_camera_transition();
+                let poll = self.inner.devices.qr_poll_finish()?;
+                if poll.state == QrLoginState::Confirmed {
+                    self.sync_account_engine(transition.streams());
+                }
+                Ok(poll)
+            }
         }
-        Ok(poll)
     }
 
     /// Fetches the pending QR PNG bytes for the same-origin asset route (C16).
@@ -244,7 +307,8 @@ impl AppState {
     /// Called once at startup, before the window exists; later logins/logouts call the same
     /// path from [`AppState::account_qr_poll`] / [`AppState::account_logout`].
     pub fn reconcile_account_with_engine(&self) {
-        self.sync_account_engine();
+        let mut transition = self.begin_camera_transition();
+        self.sync_account_engine(transition.streams());
     }
 
     /// Applies the account's engine plan and restarts the engine with it.
@@ -252,7 +316,8 @@ impl AppState {
     /// Engine-control failures are **not** login failures: a build without an engine (or
     /// with a failed engine start) must still let the owner sign in and see the device
     /// list. Invalid stream registrations are a programming error and are returned.
-    fn sync_account_engine(&self) {
+    fn sync_account_engine(&self, camera_streams: &mut BTreeSet<String>) {
+        camera_streams.clear();
         let plan = match self.inner.devices.engine_plan() {
             Ok(plan) => plan,
             Err(error) => {
@@ -297,7 +362,7 @@ impl AppState {
                     registrations.len(),
                     refused
                 );
-                let ids = registrations
+                let ids: Vec<_> = registrations
                     .iter()
                     .map(|registration| registration.stream_id().to_string())
                     .collect();
@@ -311,21 +376,30 @@ impl AppState {
                 )
             }
         };
+        let has_account = account.is_some();
         if let Err(error) = self.inner.engine.configure_account(account, streams) {
             eprintln!("camdeck-desktop: engine account configuration failed: {error:?}");
             return;
         }
-        if let Err(error) = self.inner.lifecycle.set_streams(ids) {
+        if let Err(error) = self.inner.lifecycle.set_streams(ids.clone()) {
             eprintln!("camdeck-desktop: player stream registration failed: {error:?}");
         }
         // The in-memory YAML is delivered at spawn, so the engine must be restarted for a
         // login/logout to take effect. Both calls are bounded; a failure keeps the app
         // usable (the engine banner reports it).
-        if let Err(error) = self.inner.engine.stop() {
+        let stopped = self.inner.engine.stop();
+        if let Err(error) = &stopped {
             eprintln!("camdeck-desktop: engine stop after account change: {error:?}");
         }
         match self.inner.engine.start() {
-            Ok(status) => self.inner.lifecycle.note_engine_status(&status),
+            Ok(status) => {
+                if has_account && stopped.is_ok_and(|status| status.state == EngineState::Stopped)
+                    && status.state == EngineState::Ready
+                {
+                    camera_streams.extend(ids);
+                }
+                self.inner.lifecycle.note_engine_status(&status);
+            }
             Err(error) => {
                 eprintln!("camdeck-desktop: engine restart after account change failed: {error:?}")
             }
@@ -449,6 +523,8 @@ impl AppState {
 
     /// Releases the engine and child processes. Idempotent; C08 replaces the placeholder.
     pub fn shutdown(&self) -> IpcResult<()> {
+        let mut transition = self.begin_camera_transition();
+        transition.session.shutting_down = true;
         // App exit path: finalize every recording (the sidecar records pp_exit) and
         // release player consumers before the engine process is torn down.
         self.inner
@@ -499,6 +575,7 @@ impl AppState {
 
     /// Starts the engine supervisor (C08). Idempotent.
     pub fn engine_start(&self) -> IpcResult<EngineStatus> {
+        let _transition = self.begin_camera_transition();
         let status = self.inner.engine.start()?;
         crate::ipc::types::validate_engine_status(&status)?;
         self.inner.lifecycle.note_engine_status(&status);
@@ -507,6 +584,7 @@ impl AppState {
 
     /// Stops the engine supervisor and every child process.
     pub fn engine_stop(&self) -> IpcResult<EngineStatus> {
+        let _transition = self.begin_camera_transition();
         self.inner
             .recording
             .stop_all(camdeck_storage::StopReason::AppExit);
@@ -678,10 +756,63 @@ impl AppState {
         self.inner.sd.live(stream_id)
     }
 
-    /// PTZ pass-through to the core-owned cloud seam (never a renderer URL).
+    /// Begins an account transition: from this point (flag set) every camera control is
+    /// refused as `busy`, and the write guard excludes a control that is already running.
+    fn begin_camera_transition(&self) -> CameraTransition<'_> {
+        self.inner.camera_transition.store(true, Ordering::SeqCst);
+        let session = self
+            .inner
+            .camera_session
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        CameraTransition {
+            inner: self.inner.as_ref(),
+            session,
+        }
+    }
+
+    /// Takes the shared control guard, refusing promptly while a transition is pending.
+    fn camera_session(&self) -> IpcResult<RwLockReadGuard<'_, CameraSession>> {
+        if self.inner.camera_transition.load(Ordering::SeqCst) {
+            return Err(camera_controls::failure(CameraControlFailure::Busy));
+        }
+        // `try_read` also fails while a writer holds (or is queued on) the lock, so a
+        // control can never wait behind an account transition.
+        let session = self
+            .inner
+            .camera_session
+            .try_read()
+            .map_err(|_| camera_controls::failure(CameraControlFailure::Busy))?;
+        if session.shutting_down {
+            return Err(camera_controls::failure(CameraControlFailure::Rejected));
+        }
+        Ok(session)
+    }
+
+    /// Moves or stops the PTZ motor of an authorized camera using the legacy wire fields.
     pub fn ptz_move(&self, stream_id: &str, pan: f64, tilt: f64, zoom: f64) -> IpcResult<PtzMoved> {
         crate::ipc::types::validate_id("streamId", stream_id)?;
-        self.inner.lifecycle.ptz_move(stream_id, pan, tilt, zoom)
+        let direction = camera_controls::direction(pan, tilt, zoom)?;
+        let session = self.camera_session()?;
+        let local = LocalPtz {
+            engine: self.inner.engine.as_ref(),
+            streams: &session.streams,
+        };
+        self.inner
+            .devices
+            .camera_ptz(stream_id, direction, Some(local))?;
+        Ok(PtzMoved {
+            stream_id: stream_id.to_string(),
+            accepted: true,
+        })
+    }
+
+    /// Sets physical power without changing the local player or assuming the new device state.
+    pub fn camera_power_set(&self, device_id: &str, on: bool) -> IpcResult<CameraPowerSet> {
+        crate::ipc::types::validate_id("deviceId", device_id)?;
+        let _session = self.camera_session()?;
+        self.inner.devices.camera_power(device_id, on)?;
+        Ok(CameraPowerSet { accepted: true })
     }
 
     /// Dual-lens channel selection.
@@ -835,6 +966,7 @@ mod tests {
             crate::ipc::types::validate_id("deviceId", device_id)?;
             Ok(Device {
                 id: device_id.to_string(),
+                control_id: None,
                 name: "x".into(),
                 model: "m".into(),
                 state: CameraState::Online,
@@ -860,6 +992,152 @@ mod tests {
                 auth_state: crate::ipc::types::AuthState::SignedOut,
             })
         }
+    }
+
+    /// Device double whose first PTZ control blocks until the test releases it.
+    ///
+    /// Used to hold a camera control in flight while an account transition starts, which is
+    /// the only way to observe the transition lock from the outside.
+    #[derive(Default)]
+    struct BlockingDevices {
+        started: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        calls: AtomicUsize,
+    }
+
+    impl BlockingDevices {
+        fn wait_started(&self) {
+            let (lock, condvar) = &*self.started;
+            let mut started = lock.lock().expect("started lock");
+            while !*started {
+                started = condvar.wait(started).expect("started wait");
+            }
+        }
+
+        fn release(&self) {
+            let (lock, condvar) = &*self.release;
+            *lock.lock().expect("release lock") = true;
+            condvar.notify_all();
+        }
+    }
+
+    impl DeviceService for BlockingDevices {
+        fn source(&self) -> DataSource {
+            DataSource::Mock
+        }
+
+        fn list(&self, _refresh: bool) -> IpcResult<DeviceList> {
+            Ok(DeviceList {
+                devices: Vec::new(),
+                account: crate::services::device::demo_account(crate::ipc::types::AuthState::Valid),
+                fetched_at_ms: 1,
+                source: DataSource::Mock,
+            })
+        }
+
+        fn reconnect(&self, device_id: &str) -> IpcResult<Device> {
+            crate::ipc::types::validate_id("deviceId", device_id)?;
+            Err(IpcError::unavailable(
+                Component::DeviceService,
+                UnavailableReason::NotIntegrated,
+            ))
+        }
+
+        fn switch_account(&self, account_id: &str) -> IpcResult<Account> {
+            crate::ipc::types::validate_id("accountId", account_id)?;
+            Ok(crate::services::device::demo_account(
+                crate::ipc::types::AuthState::Valid,
+            ))
+        }
+
+        fn logout(&self) -> IpcResult<Account> {
+            Ok(Account {
+                account_id: "signed-out".into(),
+                display_name: String::new(),
+                region: crate::ipc::types::Region::Cn,
+                shared_device_count: 0,
+                auth_state: crate::ipc::types::AuthState::SignedOut,
+            })
+        }
+
+        fn camera_ptz(
+            &self,
+            _target: &str,
+            _direction: camdeck_micloud::PtzDirection,
+            _local: Option<LocalPtz<'_>>,
+        ) -> IpcResult<()> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let (lock, condvar) = &*self.started;
+                *lock.lock().expect("started lock") = true;
+                condvar.notify_all();
+                let (lock, condvar) = &*self.release;
+                let mut released = lock.lock().expect("release lock");
+                while !*released {
+                    released = condvar.wait(released).expect("release wait");
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// A camera control submitted while an account transition is pending is refused with a
+    /// typed `busy` promptly, instead of queueing behind (or barging ahead of) the writer.
+    #[test]
+    fn a_control_during_an_account_transition_is_refused_as_busy_promptly() {
+        let devices = Arc::new(BlockingDevices::default());
+        let state = state(devices.clone());
+
+        let control_state = state.clone();
+        let control = std::thread::spawn(move || control_state.ptz_move("cam_demo", 1.0, 0.0, 0.0));
+        devices.wait_started();
+
+        let transition_state = state.clone();
+        let transition =
+            std::thread::spawn(move || transition_state.account_switch("demo-account-02"));
+
+        // The transition flag is set before the writer waits, so the very next control is
+        // refused without blocking on the in-flight send.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let started = std::time::Instant::now();
+            let result = state.ptz_move("cam_demo", 1.0, 0.0, 0.0);
+            match result {
+                Err(IpcError::CameraControl {
+                    reason: CameraControlFailure::Busy,
+                }) => {
+                    assert!(
+                        started.elapsed() < std::time::Duration::from_secs(1),
+                        "a control must not wait for the transition"
+                    );
+                    break;
+                }
+                other => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "control never reported busy: {other:?}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+        // Power uses the same guard.
+        assert_eq!(
+            state.camera_power_set("demo-control-id", true),
+            Err(IpcError::CameraControl {
+                reason: CameraControlFailure::Busy,
+            })
+        );
+
+        devices.release();
+        control
+            .join()
+            .expect("control thread")
+            .expect("initial control completes");
+        transition.join().expect("transition thread").expect("switch");
+        // After the transition the guard is free again (the stub accepts controls).
+        state
+            .ptz_move("cam_demo", 0.0, 1.0, 0.0)
+            .expect("control after the transition");
     }
 
     /// Recording seam double that records tile-addressed finalization calls.

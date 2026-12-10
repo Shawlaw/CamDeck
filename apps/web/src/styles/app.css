@@ -2322,3 +2322,98 @@ kbd {
   border-top: 1px solid var(--border, #24344a);
   padding-top: 10px;
 }
+
+/* ------------------------------------------------------------ camera controls (#36) */
+/* One panel per wall, opened from the tile toolbar's single camera-controls trigger. It
+   floats over the tile but is normal-flow content of its own; the tile toolbar keeps its
+   ten compact controls at 960x640 (C19), so this adds no permanent button. */
+.camera-controls {
+  position: absolute;
+  right: 8px;
+  bottom: 44px;
+  z-index: 12;
+  width: min(232px, calc(100% - 16px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border, #24344a);
+  border-radius: 10px;
+  background: var(--surface-raised, rgba(14, 22, 34, 0.96));
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  color: var(--text, #e7eef7);
+  font-size: 0.78rem;
+  outline: none;
+}
+
+.camera-controls:focus-visible {
+  border-color: #35c9e8;
+  box-shadow: 0 0 0 2px rgba(53, 201, 232, 0.45), 0 12px 28px rgba(0, 0, 0, 0.45);
+}
+
+.camera-controls__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.camera-controls__title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.camera-controls__pad {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-rows: repeat(2, 1fr);
+  gap: 6px;
+}
+
+.camera-controls__step--up { grid-column: 2; grid-row: 1; }
+.camera-controls__step--left { grid-column: 1; grid-row: 2; }
+.camera-controls__step--right { grid-column: 3; grid-row: 2; }
+.camera-controls__step--down { grid-column: 2; grid-row: 2; }
+
+.camera-controls__stop { grid-column: 1; grid-row: 1; }
+
+.camera-controls__step,
+.camera-controls__stop {
+  min-height: 34px;
+  justify-content: center;
+}
+
+.camera-controls__power {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-top: 1px solid var(--border, #24344a);
+  padding-top: 8px;
+}
+
+.camera-controls__power-label {
+  margin-right: auto;
+  color: var(--text-muted, #8fa3b8);
+}
+
+.camera-controls__confirm {
+  border: 1px solid #b45309;
+  border-radius: 8px;
+  padding: 8px;
+  background: rgba(180, 83, 9, 0.12);
+}
+
+.camera-controls__confirm p { margin: 0 0 8px; }
+
+.camera-controls__confirm .btn + .btn { margin-left: 6px; }
+
+.camera-controls__status { margin: 0; color: #35c9e8; }
+
+.camera-controls__error {
+  margin: 0;
+  color: #f6a5a5;
+}
+
+.camera-controls__hint { margin: 0; color: var(--text-muted, #8fa3b8); font-size: 0.72rem; }

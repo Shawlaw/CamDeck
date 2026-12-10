@@ -132,21 +132,23 @@ describe("camera tiles", () => {
     wrapper.unmount();
   });
 
-  it("renders capability controls only when the capability is present", async () => {
+  it("renders the single camera-controls trigger only for devices with a control target", async () => {
     const { wrapper } = await mountApp();
-    // Fixture A has PTZ, SD playback, snapshot and recording.
-    for (const key of ["ptz", "sd", "snapshot", "recording"]) {
+    // Fixture A has PTZ + SD playback + snapshot + recording. Camera controls (#36) replace
+    // the old PTZ button with one trigger that covers the PTZ pad and physical power.
+    for (const key of ["controls", "sd", "snapshot", "recording"]) {
       expect(wrapper.find(`[data-testid="tile-${key}-0"]`).exists()).toBe(true);
     }
-    // Dual lens only on B.
+    // Dual lens only on B; B has no PTZ but does have a power target, so the same trigger
+    // is rendered (power-only panel).
     expect(wrapper.find('[data-testid="tile-dual-1"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="tile-ptz-1"]').exists()).toBe(false);
-    // Shared doorbell has no PTZ/dual controls.
-    expect(wrapper.find('[data-testid="tile-ptz-5"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="tile-controls-1"]').exists()).toBe(true);
+    // Shared doorbell has no control target at all.
+    expect(wrapper.find('[data-testid="tile-controls-5"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="tile-snapshot-5"]').exists()).toBe(true);
 
-    await wrapper.find('[data-testid="tile-ptz-0"]').trigger("click");
-    expect(wrapper.text()).toContain("云台控制 将在 C08 接入");
+    await wrapper.find('[data-testid="tile-controls-0"]').trigger("click");
+    expect(wrapper.find('[data-testid="camera-controls-panel-0"]').exists()).toBe(true);
     wrapper.unmount();
   });
 

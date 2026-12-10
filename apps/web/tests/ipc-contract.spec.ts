@@ -59,19 +59,21 @@ const fixture = JSON.parse(
 };
 
 describe("Rust ↔ TypeScript IPC contract", () => {
-  it("exposes exactly the same 35 command names on both sides", () => {
+  it("exposes exactly the same 36 command names on both sides", () => {
     expect(fixture.schemaVersion).toBe(1);
     expect(fixture.commands).toEqual([...COMMAND_NAMES]);
     // 25 frozen C07/C08 commands + 3 C16 account/login commands + 6 C09b recording/SD
-    // commands + 1 C17 read-only diagnostics command (`player_diagnostics`). The length and
-    // the name set are both asserted so a deletion or an accidental addition fails here.
-    expect(fixture.commands).toHaveLength(35);
+    // commands + 1 C17 read-only diagnostics command (`player_diagnostics`) + 1
+    // camera-controls power command (#36). The length and the name set are both asserted
+    // so a deletion or an accidental addition fails here.
+    expect(fixture.commands).toHaveLength(36);
     expect(new Set(fixture.commands)).toEqual(new Set([...COMMAND_NAMES]));
     for (const command of [
       "account_qr_start",
       "account_qr_poll",
       "account_session_status",
       "player_diagnostics",
+      "camera_power_set",
     ] as const) {
       expect(fixture.commands).toContain(command);
     }
@@ -155,8 +157,8 @@ describe("Rust ↔ TypeScript IPC contract", () => {
     // (code + message), a rejected-token class, and a rejected token with an SSO code.
     // C16e adds a fifth: a rejection the bounded authentication recovery did not fix, which
     // carries the names/codes-only `authRecovery` summary — so every wire shape is
-    // contract-tested.
-    expect(fixture.types.errors).toHaveLength(11);
+    // contract-tested. Camera controls (#36) add the `camera` class.
+    expect(fixture.types.errors).toHaveLength(12);
     const codes = fixture.types.errors.map((error, index) => {
       const parsed = ipcErrorSchema(error, `$.errors[${index}]`);
       return parsed.code;
@@ -169,6 +171,7 @@ describe("Rust ↔ TypeScript IPC contract", () => {
         "unavailable",
         "persistence",
         "cloud",
+        "camera",
         "internal",
       ]),
     );
@@ -299,7 +302,8 @@ describe("Rust ↔ TypeScript IPC contract", () => {
       sd_timeline: { streamId: "demo-cam-01" },
       sd_seek: { streamId: "demo-cam-01", timestampMs: 1_700_000_000_000, speed: 1 },
       sd_live: { streamId: "demo-cam-01" },
-      ptz_move: { streamId: "demo-cam-01", pan: 0, tilt: 0, zoom: 0.2 },
+      ptz_move: { streamId: "demo-control-demo-cam-01", pan: 1, tilt: 0, zoom: 0 },
+      camera_power_set: { deviceId: "demo-control-demo-cam-01", on: true },
       dual_lens_switch: { streamId: "demo-cam-01", lens: 0 },
       events_poll: { afterSeq: 0 },
       player_diagnostics: {},

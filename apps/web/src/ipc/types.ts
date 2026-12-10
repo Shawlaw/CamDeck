@@ -37,6 +37,8 @@ export interface Capabilities {
 
 export interface Device {
   id: string;
+  /** Current account's opaque physical control target. Omitted for read-only slots. */
+  controlId?: string;
   name: string;
   model: string;
   state: CameraState;
@@ -322,6 +324,21 @@ export interface SdLive {
   accepted: boolean;
 }
 
+/** Physical power acknowledgement, independent of the device's online state. */
+export interface CameraPowerSet {
+  accepted: boolean;
+}
+
+/**
+ * Typed camera-control failure class (#36). No upstream payload is carried: the renderer
+ * localizes the class and never shows raw engine/cloud response text.
+ */
+export type CameraControlFailure =
+  | "busy"
+  | "rejected"
+  | "unconfirmed"
+  | "refresh_required";
+
 /** Result of `ptz_move`. */
 export interface PtzMoved {
   streamId: string;
@@ -431,6 +448,7 @@ export type IpcErrorCode =
   | "unavailable"
   | "persistence"
   | "cloud"
+  | "camera"
   | "internal";
 
 export type ComponentName = "device_service" | "engine_supervisor" | "file_picker" | "ui_server";
@@ -499,6 +517,7 @@ export type IpcErrorPayload =
       detail: { component: ComponentName; reason: UnavailableReason };
     }
   | { code: "persistence"; detail: { operation: PersistOperation } }
+  | { code: "camera"; detail: { reason: CameraControlFailure } }
   | {
       code: "cloud";
       detail: {
@@ -585,6 +604,9 @@ export interface IpcCommands {
   sd_seek: { args: { streamId: string; timestampMs: number; speed: number }; result: SdPlayback };
   sd_live: { args: { streamId: string }; result: SdLive };
   ptz_move: { args: { streamId: string; pan: number; tilt: number; zoom: number }; result: PtzMoved };
+  // Camera controls #36: physical power on the same control API (`ptz_move` keeps its
+  // legacy wire shape). The `deviceId` is the opaque control id, never a Xiaomi DID.
+  camera_power_set: { args: { deviceId: string; on: boolean }; result: CameraPowerSet };
   dual_lens_switch: { args: { streamId: string; lens: number }; result: DualLensSwitched };
   events_poll: { args: { afterSeq: number }; result: EventsPoll };
 }
@@ -630,6 +652,8 @@ export const COMMAND_NAMES: readonly CommandName[] = [
   "stream_open",
   "stream_reconnect",
   "window_set_fullscreen",
+  // Camera-controls inventory extension (#36). Same order as the Rust `COMMANDS` list.
+  "camera_power_set",
 ] as const;
 
 export const GRID_CAPACITY: Record<GridSize, number> = {
