@@ -61,10 +61,15 @@ could not be refreshed. The renderer's error is always the typed class
   power RPC);
 - account switch, logout, QR confirmation, engine reconciliation, engine start/stop and
   shutdown take the **write** guard;
-- a transition first sets a flag that a control observes **before** trying the read guard,
-  so a control submitted while a transition is pending returns
+- a transition announces itself **before** it waits for the write guard, and that
+  announcement is cleared only **after** the write guard has been released, so it covers a
+  transition that is active *or queued behind another transition* (two account transitions
+  can overlap: engine stop/start, logout and switch all take the guard);
+- a control observes that state before and after trying the read guard, so a control
+  submitted while a transition is active or pending returns
   `{ "code": "camera", "detail": { "reason": "busy" } }` promptly instead of queueing
-  behind (or barging ahead of) the writer.
+  behind (or barging ahead of) the writer. The no-transition state is restored only when no
+  transition is in flight and none is queued;
 
 The QR long poll is deliberately **not** a transition for its whole duration: the cloud
 network wait happens without the write guard (`AccountSession::poll_qr_begin` in
@@ -72,6 +77,13 @@ network wait happens without the write guard (`AccountSession::poll_qr_begin` in
 active-account install, engine reconcile) takes it. Camera controls therefore keep working
 while the owner is still scanning, and a control submitted during the confirmation is
 refused with `busy`.
+
+A QR confirmation is also bound to the login attempt that produced it: the attempt ends
+when the owner logs out, switches account, or starts a new QR session, and a confirmation
+held across any of those installs nothing, persists nothing and returns the existing
+ended-attempt answer (`expired`/`timeout`) instead of a protocol error. A repeated
+confirmation after a successful install returns the same typed answer. No IPC command or
+payload shape changes.
 
 One physical control per device is in flight at a time (`ControlGate`); a duplicate
 submission for the same device is refused with `busy`, released on every error path.
@@ -127,7 +139,14 @@ Mock-transport/mock-service coverage:
   switch, logout, stale cache).
 - desktop: direction mapping refusals, local engine step/stop (`camera_controls.rs` fixture
   server verifies the capability token), 409/404 fallback, rejection, uncertain outcome,
-  duplicate-in-flight gate, account-transition `busy`, inventory = 36, fixture regeneration.
+  duplicate-in-flight gate, account-transition `busy` (single transition under 100 ms;
+  two overlapping transitions keep every control `busy` — deterministic regression test
+  plus the 60-round overlapping-transition probe expecting zero executed controls),
+  inventory = 36, fixture regeneration.
+- `crates/micloud`: QR split regression tests (`qr_attempt_binding.rs`): a poll never
+  installs, the confirmation installs exactly once, a persistence failure fails closed, and
+  a confirmation held across a logout, an account switch or a new QR session installs
+  nothing.
 - web (`npm run verify`): panel open/close, direction buttons, in-progress, typed error,
   power-off confirmation, one strict power command, acknowledgement-only copy, stale-session
   refusal, shared device has no trigger.
