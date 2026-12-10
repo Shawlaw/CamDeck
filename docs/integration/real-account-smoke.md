@@ -18,8 +18,9 @@ Security rules for everyone involved:
 ## 0. What you need
 
 * Windows 10/11 x64 with WebView2 (already present on current Windows).
-* The pinned engine binary. Its SHA-256 is the last `binary_sha256` in
-  `engine/upstream.lock.toml`; the try script verifies the hash. The engine is a local/CI
+* The pinned engine binary. Its SHA-256 is the `sha256` of the `windows/amd64` target in
+  `engine/upstream.lock.toml` (`scripts/try/engine-pin.ps1` reads it); the try script verifies
+  the hash. The engine is a local/CI
   artifact and is not committed — build it with `scripts/engine/build_engine.py` (it requires
   `--work` and `--output`; see its `--help`), e.g. from the repository root:
 

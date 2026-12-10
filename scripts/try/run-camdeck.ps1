@@ -3,7 +3,7 @@
   Builds and launches the CamDeck Fork local "try" build (no installer, no signing).
 
 .DESCRIPTION
-  Produces the release desktop exe, places the pinned C10c engine binary next to it (the
+  Produces the release desktop exe, places the pinned engine binary next to it (the
   production engine-locating path looks for `camdeck-engine.exe` in the executable's own
   directory — no environment variable is read by a release build), and launches the app.
 
@@ -16,8 +16,8 @@
   The engine binary is NOT committed (engine builds are CI/local artifacts). Provide it via
   -EngineBin, or build it with `scripts/engine/build_engine.py` (it requires `--work` and
   `--output`; see its `--help`) and let the script find it in `.agent-local/build`,
-  `dist/engine` or `engine/`. The script verifies its SHA-256 against the last
-  `binary_sha256` pin in `engine/upstream.lock.toml`.
+  `dist/engine` or `engine/`. The script verifies its SHA-256 against the `sha256` of the
+  `windows/amd64` target in `engine/upstream.lock.toml` (see `engine-pin.ps1`).
 
   From a clean checkout the script also generates the gitignored
   `apps/desktop/src-tauri/icons/icon.ico` with `scripts/ui/make_icon.py` (tauri-build needs
@@ -63,16 +63,16 @@ function Fail([string]$Message) {
     exit 1
 }
 
-# --- pinned engine hash (engine/upstream.lock.toml `binary_sha256`) ----------------------
-# The authoritative engine pin lives in engine/upstream.lock.toml: the last `binary_sha256`
-# in that file is the shipped C10c repair build (the engine is a CI/local artifact, never
-# committed).
+# --- pinned engine hash (engine/upstream.lock.toml) ------------------------------------
+# The authoritative engine pin is the `sha256` key of the `windows/amd64` target table
+# in engine/upstream.lock.toml (the engine is a CI/local artifact, never committed). The
+# lookup is table-scoped: later sections of the lock record historical `binary_sha256`
+# values, which an unanchored "last match" search would resolve to instead (C21-R01).
 $lockPath = Join-Path $root "engine\upstream.lock.toml"
 if (-not (Test-Path -LiteralPath $lockPath)) { Fail "engine/upstream.lock.toml is missing" }
-$lock = Get-Content -Raw $lockPath
-$enginePins = [regex]::Matches($lock, 'binary_sha256\s*=\s*"([0-9a-fA-F]{64})"')
-if ($enginePins.Count -eq 0) { Fail "could not read the pinned engine sha256 from engine/upstream.lock.toml" }
-$expectedEngineSha = $enginePins[$enginePins.Count - 1].Groups[1].Value.ToLowerInvariant()
+. (Join-Path $PSScriptRoot "engine-pin.ps1")
+$expectedEngineSha = Get-EnginePinSha -LockPath $lockPath
+if (-not $expectedEngineSha) { Fail "could not read the pinned engine sha256 from the windows/amd64 target of engine/upstream.lock.toml" }
 
 # --- locate the engine (documented search set; independent of the checkout layout) ------
 function Find-PinnedEngine([string]$Path) {
@@ -91,7 +91,7 @@ if ($EngineBin) {
         $actual = if (Test-Path -LiteralPath $EngineBin) {
             (Get-FileHash -Algorithm SHA256 -LiteralPath $EngineBin).Hash.ToLowerInvariant()
         } else { "missing" }
-        Fail "engine binary $EngineBin does not match the pinned C10c build (actual $actual, expected $expectedEngineSha)"
+        Fail "engine binary $EngineBin does not match the pinned engine build (actual $actual, expected $expectedEngineSha)"
     }
     $EngineBin = $resolved
 } else {
@@ -116,12 +116,11 @@ if ($EngineBin) {
         if ($resolved) { $EngineBin = $resolved; break }
     }
     if (-not $EngineBin) {
-        # Single-quoted here-string: backticks stay literal. In a double-quoted here-string
-        # `` `b `` in `binary_sha256` would expand to a backspace character; every backtick
-        # below is PowerShell line continuation and is meant to be copy-pasted.
+        # Single-quoted here-string: backticks stay literal, so every backtick below is
+        # PowerShell line continuation for the copy-pasted build command.
         $message = @'
 engine binary not found (or no candidate matches the pin).
-The try build needs the pinned C10c engine with sha256:
+The try build needs the pinned engine with sha256:
   __EXPECTED_SHA__
 Options:
   * pass -EngineBin <absolute path to go2rtc-min.exe>, or
@@ -133,7 +132,7 @@ Options:
             --provenance .agent-local/build/c10/provenance-a.json
     (omit --clone to let the builder clone the pinned remote; this script searches
     .agent-local/build, dist/engine and engine/ in the repository)
-The pin is recorded in engine/upstream.lock.toml (`binary_sha256`).
+The pin is the `sha256` of the windows/amd64 target in engine/upstream.lock.toml.
 '@
         # Write to stderr directly: `Write-Error` collapses a multi-line message into one
         # line in PowerShell's default concise error view, which would put a space after
