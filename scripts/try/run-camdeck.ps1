@@ -68,10 +68,15 @@ function Fail([string]$Message) {
 # in engine/upstream.lock.toml (the engine is a CI/local artifact, never committed). The
 # lookup is table-scoped: later sections of the lock record historical `binary_sha256`
 # values, which an unanchored "last match" search would resolve to instead (C21-R01).
-$lockPath = Join-Path $root "engine\upstream.lock.toml"
-if (-not (Test-Path -LiteralPath $lockPath)) { Fail "engine/upstream.lock.toml is missing" }
-. (Join-Path $PSScriptRoot "engine-pin.ps1")
-$expectedEngineSha = Get-EnginePinSha -LockPath $lockPath
+$engineLockPath = Join-Path $root "engine\upstream.lock.toml"
+if (-not (Test-Path -LiteralPath $engineLockPath)) { Fail "engine/upstream.lock.toml is missing" }
+# The helper is dot-sourced inside a child scope (`& { … }`), so nothing it defines outside
+# its function can overwrite a launcher variable: a script-level `param()` in a dot-sourced
+# file runs in the caller's scope and once blanked `$lockPath` (C21-R02).
+$expectedEngineSha = & {
+    . (Join-Path $PSScriptRoot "engine-pin.ps1")
+    Get-EnginePinSha -LockPath $engineLockPath
+}
 if (-not $expectedEngineSha) { Fail "could not read the pinned engine sha256 from the windows/amd64 target of engine/upstream.lock.toml" }
 
 # --- locate the engine (documented search set; independent of the checkout layout) ------
