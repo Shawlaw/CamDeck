@@ -281,13 +281,21 @@ export class TileController {
   private lastReplacement: SessionReplacementOutcome | null = null;
   /** The staging `<video>` that receives the replacement session's frames. */
   private replacementVideo: HTMLVideoElement | null = null;
-  /** The Vue-owned element the replacement temporarily covers (restored on teardown). */
-  private primaryVideo: HTMLVideoElement | null = null;
-  /** The tile currently displays a promoted replacement element instead of the Vue one. */
-  private promoted = false;
+  /**
+   * C20-F1 invariant: the `<video>` element **Vue owns** for this tile.
+   *
+   * It is the restore target for every promotion/teardown path. It is only changed by
+   * `rebindVideo()` (the component handed the controller a genuinely new element). Keeping it
+   * separate from `this.video` is what makes repeated make-before-break swaps safe: a second
+   * replacement must never treat the first replacement's staging element as the primary.
+   */
+  private vueVideo: HTMLVideoElement;
+  /** The promoted staging element that currently displays the picture (null = Vue element). */
+  private promotedVideo: HTMLVideoElement | null = null;
 
   constructor(private readonly options: ControllerOptions) {
     this.video = options.video;
+    this.vueVideo = options.video;
     this.muted = options.muted;
     this.syncDiagnostics();
   }
@@ -426,9 +434,9 @@ export class TileController {
   rebindVideo(video: HTMLVideoElement): void {
     if (this.closed || this.video === video) return;
     const previous = this.video;
-    // C20: a promoted replacement element is not owned by Vue. Re-attaching the tile to the
-    // Vue-owned element first, then removing the staging element, keeps one visible video
-    // and one session (the MediaSource moves with `rebind`, no extra consumer is opened).
+    // C20-F1: a promoted replacement element is not owned by Vue. Re-attaching the tile to the
+    // element the component handed back restores the Vue element, removes every staging element
+    // and keeps one visible video (the MediaSource moves with `rebind`, no consumer is opened).
     const promoted = this.detachPromotedVideo();
     if (this.rtcStream) {
       previous.srcObject = null;
@@ -436,6 +444,7 @@ export class TileController {
       previous.removeAttribute("src");
       previous.load();
     }
+    this.vueVideo = video;
     this.video = video;
     if (this.rtcStream) {
       video.srcObject = this.rtcStream;
@@ -638,51 +647,68 @@ export class TileController {
   /**
    * C20: promotes the staging element to the tile's visible session and closes the old one.
    *
-   * The `data-testid` moves with the picture, so the tile keeps exactly one element that looks
-   * like its live video (`[data-testid="tile-video-<i>"]`); the closed Vue element is hidden
-   * until teardown. The old session is closed **last**, after the new one has a frame.
+   * The `data-testid` always moves from the **Vue-owned** element to the new staging element, so
+   * exactly one visible video owns the tile identity after any number of swaps. The previous
+   * promoted staging element (if any) is removed here — it is no longer displayed and must not
+   * accumulate in the stage. The Vue element stays hidden but restorable; `detachPromotedVideo`
+   * always restores it. The old session is closed **last**, after the new one has a frame.
    */
   private promoteReplacement(staging: HTMLVideoElement, session: MseSession): void {
     const previousSession = this.mse;
-    const primary = this.video;
+    const previousPromoted = this.promotedVideo;
     staging.style.opacity = "1";
-    const testId = primary.getAttribute("data-testid");
-    if (testId) staging.setAttribute("data-testid", testId);
-    primary.removeAttribute("data-testid");
-    primary.style.display = "none";
-    this.primaryVideo = primary;
+    staging.style.display = "block";
+    const testId = this.vueVideo.getAttribute("data-testid") ?? `tile-video-${this.options.tileIndex}`;
+    staging.setAttribute("data-testid", testId);
+    this.hideVueElement();
+    // The previously promoted element is no longer the displayed picture: remove it instead of
+    // leaving a growing chain of hidden `<video>`s in the stage (C20-F1).
+    if (previousPromoted) {
+      try {
+        previousPromoted.remove();
+      } catch {
+        /* already detached */
+      }
+    }
+    this.promotedVideo = staging;
     this.video = staging;
     this.mse = session;
     this.replacementVideo = null;
-    this.promoted = true;
     // A replacement is a new decoder session: its frame counter starts at zero, so the stall
     // watch must restart or a healthy swap would look frozen for 12 s.
     this.resetSessionWatch();
     previousSession?.close();
   }
 
+  /** C20-F1: hides the Vue-owned element while a promoted staging element displays the picture. */
+  private hideVueElement(): void {
+    const vue = this.vueVideo;
+    vue.removeAttribute("data-testid");
+    vue.style.display = "none";
+  }
+
+  /** C20-F1: restores the Vue-owned element to the state its component expects. */
+  private restoreVueElement(): void {
+    const vue = this.vueVideo;
+    vue.style.display = "";
+    vue.style.opacity = "";
+    vue.style.zIndex = "";
+    if (!vue.getAttribute("data-testid")) {
+      vue.setAttribute("data-testid", `tile-video-${this.options.tileIndex}`);
+    }
+  }
+
   /**
-   * C20: returns the tile to the Vue-owned `<video>` element and removes a promoted staging
-   * element. Returns the element that must be detached (if any) so `rebindVideo` can remove
-   * it after the MediaSource move.
+   * C20: returns the tile to the Vue-owned `<video>` element and removes the promoted staging
+   * element. Returns the element that must be detached (if any) so callers can remove it after
+   * the MediaSource move. Idempotent: calling it with no promoted element is a no-op.
    */
   private detachPromotedVideo(): HTMLVideoElement | null {
-    const promotedElement = this.promoted ? this.video : null;
-    if (this.promoted) {
-      const primary = this.primaryVideo;
-      if (primary) {
-        primary.style.display = "";
-        primary.style.opacity = "";
-        primary.style.zIndex = "";
-        if (!primary.getAttribute("data-testid")) {
-          primary.setAttribute("data-testid", `tile-video-${this.options.tileIndex}`);
-        }
-        this.video = primary;
-      }
-      this.primaryVideo = null;
-      this.promoted = false;
-      this.replacementVideo = null;
-    }
+    const promotedElement = this.promotedVideo;
+    this.promotedVideo = null;
+    this.restoreVueElement();
+    this.video = this.vueVideo;
+    this.replacementVideo = null;
     return promotedElement;
   }
 
@@ -820,7 +846,7 @@ export class TileController {
     this.stopStats();
     this.mse?.close();
     this.mse = null;
-    // C20: a promoted staging element is ours, not Vue's; remove it and restore the tile's
+    // C20-F1: a promoted staging element is ours, not Vue's; remove it and restore the tile's
     // own `<video>` so a later controller/tile never inherits a stale hidden element. An
     // in-flight replacement is closed by its own `finally` (it observes `closed`).
     const promoted = this.detachPromotedVideo();
@@ -832,6 +858,8 @@ export class TileController {
       }
     }
     this.discardReplacementVideo(this.replacementVideo);
+    this.restoreVueElement();
+    this.video = this.vueVideo;
     this.rtc?.close();
     this.rtc = null;
     this.audioRtc?.close();
@@ -997,6 +1025,9 @@ export class TileController {
     const origin = this.originOrFail();
     const session = new MseSession(this.video, {
       onFirstFrame: (elapsed) => {
+        // C20-F1 race guard: an old session that is superseded by a promoted replacement must
+        // never drive the tile's state (its close is asynchronous from the decoder's view).
+        if (this.closed || this.mse !== session) return;
         this.clearFirstFrameWatchdog();
         // C16g: only a decoded frame proves the stream works, so only a decoded frame may
         // refill the reconnect budget.
@@ -1010,6 +1041,10 @@ export class TileController {
         });
       },
       onError: (stage, status) => {
+        // C20-F1 race guard: error recovery belongs to the session that is actually displayed.
+        // After a promotion the old session is closed; a late callback must not reconnect or
+        // fall back a tile that already shows the replacement picture.
+        if (this.closed || this.mse !== session) return;
         void this.onMseError(stage, status);
       },
       onMediaSourceCreated: () => {
