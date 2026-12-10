@@ -139,6 +139,11 @@ export type ControllerOptions = {
   audio: HTMLAudioElement;
   onUpdate: (patch: TilePlaybackPatch) => void;
   onTerminal: (code: string) => void;
+  /**
+   * C20-F2: absolute bound for one replacement (tests inject a short bound; production uses
+   * {@link REPLACEMENT_TIMEOUT_MS}). It covers mint, response head and first frame.
+   */
+  replacementTimeoutMs?: number;
 };
 
 type E2EDiagnostics = Record<number, TileDiagnostics>;
@@ -211,12 +216,14 @@ export const STALL_AFTER_MS = 12_000;
 const STATS_SAMPLE_MS = 500;
 
 /**
- * C20: how long a replacement media session may take to present its first frame before the
- * attempt is abandoned and the old picture is kept. The engine's measured worst first-keyframe
- * delivery on a loaded grid is ~8 s (C08b), and a replacement reuses the already-connected
- * camera, so a bounded 10 s wait is generous without ever leaving a tile blank.
+ * C20: absolute bound for one complete make-before-break replacement — capability mint,
+ * connection/response head (`MseSession.start`) **and** the new session's first frame.
+ *
+ * C20-F2: the first-frame timer alone was not a bound: `start()` could await a response head
+ * forever, leaving `replacing` true, the single above-budget reservation leaked and the drawer
+ * unable to close. One deadline covers every phase, the same shape as the C16g codec probe.
  */
-const REPLACEMENT_FIRST_FRAME_TIMEOUT_MS = 10_000;
+const REPLACEMENT_TIMEOUT_MS = 10_000;
 /** Poll cadence of the replacement's decode readiness fallback (rVFC may be throttled). */
 const REPLACEMENT_READY_POLL_MS = 100;
 
@@ -281,6 +288,10 @@ export class TileController {
   private lastReplacement: SessionReplacementOutcome | null = null;
   /** The staging `<video>` that receives the replacement session's frames. */
   private replacementVideo: HTMLVideoElement | null = null;
+  /** C20-F2: the candidate session of an in-flight replacement (aborted on close/cancel). */
+  private replacementCandidate: MseSession | null = null;
+  /** C20-F2: resolves the in-flight replacement's races with an "aborted" sentinel. */
+  private cancelReplacementWait: (() => void) | null = null;
   /**
    * C20-F1 invariant: the `<video>` element **Vue owns** for this tile.
    *
@@ -364,7 +375,7 @@ export class TileController {
       maxVideoWidth: this.maxVideoWidth,
       maxVideoHeight: this.maxVideoHeight,
       mediaSourceCreations: this.mediaSourceCreations,
-      bufferedSeconds: this.mse?.stats.bufferedSeconds ?? 0,
+      bufferedSeconds: this.mse?.stats?.bufferedSeconds ?? 0,
       mseAttempts: this.mseAttempts,
       mseFailures: this.mseFailures,
       videoConnected: this.video.isConnected,
@@ -492,9 +503,11 @@ export class TileController {
     if (this.closed || this.terminated) return "skipped";
     if (this.replacementInFlight) return "refused";
     if (this.transport !== "mse" || !this.mse || !this.mseSlotHeld || !this.mseSlotOrigin) {
-      // Only an MSE session can be replaced in place. A WebRTC tile has no in-place seek
-      // problem (the engine's playback switch only affects the already-connected MISS/MSE
-      // consumer), and a tile without a live session has nothing to preserve.
+      // Only an MSE session can be replaced in place. A WebRTC tile is deliberately skipped:
+      // the engine's playback switch only affects the already-connected MISS/MSE consumer, and
+      // a WebRTC peer has no decoder fed by that in-place switch. A tile without a live session
+      // has nothing to preserve either. This is documented as a known limitation in
+      // docs/operations/player-diagnostics.md and REPORT.md.
       return "skipped";
     }
     const origin = this.mseSlotOrigin;
@@ -505,20 +518,29 @@ export class TileController {
     }
     this.replacementInFlight = true;
     trace(`replace_start tile=${this.options.tileIndex}`);
+    const deadline =
+      performance.now() + (this.options.replacementTimeoutMs ?? REPLACEMENT_TIMEOUT_MS);
+    let cancelled = false;
+    const cancel = new Promise<"aborted">((resolve) => {
+      this.cancelReplacementWait = () => {
+        cancelled = true;
+        resolve("aborted");
+      };
+    });
     let session: MseSession | null = null;
     let staging: HTMLVideoElement | null = null;
     let keep = false;
     try {
       staging = this.createReplacementVideo();
-      if (!staging) {
-        this.lastReplacement = "failed";
-        return "failed";
+      if (!staging) return this.replacementFailed("no_stage");
+      const minted = await this.raceReplacement(this.mint("playback"), deadline, cancel);
+      if (minted.kind !== "value") {
+        return this.replacementFailed(
+          cancelled || minted.kind === "aborted" ? "cancelled" : "mint_timeout",
+        );
       }
-      const token = await this.mint("playback");
-      if (this.closed || this.terminated) {
-        this.lastReplacement = "skipped";
-        return "skipped";
-      }
+      if (this.closed || this.terminated) return this.replacementFailed("closed");
+      const token = minted.value;
       let settleFirstFrame: ((outcome: "frame" | "error") => void) | null = null;
       const firstFrame = new Promise<"frame" | "error">((resolve) => {
         settleFirstFrame = resolve;
@@ -531,27 +553,38 @@ export class TileController {
         },
       });
       session = candidate;
-      await candidate.start({
-        engineOrigin: origin,
-        streamId: this.options.streamId,
-        token,
-        mint: () => this.mint("playback"),
-        mime: this.decision?.mime ?? H264_BASELINE_MIME,
-      });
-      if (this.closed || this.terminated) {
-        this.lastReplacement = "skipped";
-        return "skipped";
+      this.replacementCandidate = candidate;
+      // C20-F2: `start()` is raced against the one absolute deadline too. An engine that
+      // accepts the connection and never sends response headers used to hang here forever.
+      const started = await this.raceReplacement(
+        candidate
+          .start({
+            engineOrigin: origin,
+            streamId: this.options.streamId,
+            token,
+            mint: () => this.mint("playback"),
+            mime: this.decision?.mime ?? H264_BASELINE_MIME,
+          })
+          .then(() => "started" as const)
+          .catch(() => "error" as const),
+        deadline,
+        cancel,
+      );
+      if (started.kind !== "value" || started.value !== "started") {
+        return this.replacementFailed(
+          cancelled || started.kind === "aborted"
+            ? "cancelled"
+            : started.kind === "timeout"
+              ? "start_timeout"
+              : "start_error",
+        );
       }
-      const outcome = await this.waitForReplacementFrame(staging, firstFrame);
-      if (this.closed || this.terminated) {
-        this.lastReplacement = "skipped";
-        return "skipped";
-      }
+      if (this.closed || this.terminated) return this.replacementFailed("closed");
+      const outcome = await this.waitForReplacementFrame(staging, firstFrame, deadline, cancel);
       if (outcome !== "frame") {
-        trace(`replace_no_frame tile=${this.options.tileIndex} outcome=${outcome}`);
-        this.lastReplacement = "failed";
-        return "failed";
+        return this.replacementFailed(outcome === "aborted" ? "cancelled" : "no_frame");
       }
+      if (this.closed || this.terminated) return this.replacementFailed("closed");
       keep = true;
       this.promoteReplacement(staging, candidate);
       this.lastReplacement = "swapped";
@@ -559,11 +592,11 @@ export class TileController {
       trace(`replace_swapped tile=${this.options.tileIndex}`);
       return "swapped";
     } catch {
-      trace(`replace_failed tile=${this.options.tileIndex}`);
-      this.lastReplacement = "failed";
-      return "failed";
+      return this.replacementFailed("exception");
     } finally {
       this.replacementInFlight = false;
+      this.cancelReplacementWait = null;
+      this.replacementCandidate = null;
       releaseMseReplacementSlot(origin);
       if (!keep) {
         session?.close();
@@ -574,20 +607,66 @@ export class TileController {
   }
 
   /**
+   * C20-F2: public abort for a replacement (caller close, engine restart/logout invalidation).
+   *
+   * It closes the candidate (aborting its HTTP reader) and resolves the in-flight races so
+   * `replaceSession()` takes its failure path, releases the above-budget reservation and keeps
+   * the old picture. Safe to call at any time and idempotent.
+   */
+  cancelReplacement(): void {
+    if (!this.replacementInFlight) return;
+    trace(`replace_cancel tile=${this.options.tileIndex}`);
+    this.replacementCandidate?.close();
+    this.cancelReplacementWait?.();
+  }
+
+  /** C20-F2: one failure exit that keeps the old picture and records why. */
+  private replacementFailed(reason: string): SessionReplacementOutcome {
+    if (this.closed || this.terminated) {
+      this.lastReplacement = "skipped";
+      return "skipped";
+    }
+    trace(`replace_failed tile=${this.options.tileIndex} reason=${reason}`);
+    this.lastReplacement = "failed";
+    return "failed";
+  }
+
+  /** C20-F2: races one replacement stage against the absolute deadline and the abort signal. */
+  private raceReplacement<T>(
+    promise: Promise<T>,
+    deadline: number,
+    cancel: Promise<"aborted">,
+  ): Promise<{ kind: "value"; value: T } | { kind: "timeout" } | { kind: "aborted" }> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<{ kind: "timeout" }>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: "timeout" }), Math.max(0, deadline - performance.now()));
+    });
+    return Promise.race([
+      promise.then((value) => ({ kind: "value" as const, value })),
+      timeout,
+      cancel.then(() => ({ kind: "aborted" as const })),
+    ]).finally(() => {
+      if (timer !== null) clearTimeout(timer);
+    });
+  }
+
+  /**
    * C20: waits for the replacement to present (or at least decode) its first frame.
    *
    * `requestVideoFrameCallback` is the primary signal; a ready-state/videoWidth poll covers a
    * staging element the compositor may throttle while the old, fully opaque picture still
-   * covers it. A `ready` decode with a natural size is enough to swap, and the tile's own
-   * `videoWidth`/`videoHeight` diagnostics then show the recording's resolution.
+   * covers it. The whole wait is bounded by the replacement's absolute deadline and aborts when
+   * the authored request is cancelled/closed.
    */
   private waitForReplacementFrame(
     video: HTMLVideoElement,
     firstFrame: Promise<"frame" | "error">,
-  ): Promise<"frame" | "error" | "timeout"> {
+    deadline: number,
+    cancel: Promise<"aborted">,
+  ): Promise<"frame" | "error" | "timeout" | "aborted"> {
     return new Promise((resolve) => {
       let settled = false;
-      const finish = (outcome: "frame" | "error" | "timeout"): void => {
+      const finish = (outcome: "frame" | "error" | "timeout" | "aborted"): void => {
         if (settled) return;
         settled = true;
         clearInterval(poll);
@@ -597,8 +676,12 @@ export class TileController {
       const poll = setInterval(() => {
         if (video.readyState >= 2 && video.videoWidth > 0) finish("frame");
       }, REPLACEMENT_READY_POLL_MS);
-      const timer = setTimeout(() => finish("timeout"), REPLACEMENT_FIRST_FRAME_TIMEOUT_MS);
+      const timer = setTimeout(
+        () => finish("timeout"),
+        Math.max(0, deadline - performance.now()),
+      );
       void firstFrame.then(finish);
+      void cancel.then(() => finish("aborted"));
     });
   }
 
@@ -844,11 +927,16 @@ export class TileController {
     this.timers.dispose();
     this.releaseMseSlot();
     this.stopStats();
+    // C20-F2: a hung replacement must never outlive the tile. Closing the candidate aborts its
+    // HTTP read and resolving the race makes `replaceSession()` take its failure path (which
+    // releases the above-budget reservation in `finally`).
+    this.replacementCandidate?.close();
+    this.cancelReplacementWait?.();
     this.mse?.close();
     this.mse = null;
     // C20-F1: a promoted staging element is ours, not Vue's; remove it and restore the tile's
     // own `<video>` so a later controller/tile never inherits a stale hidden element. An
-    // in-flight replacement is closed by its own `finally` (it observes `closed`).
+    // in-flight replacement is closed/aborted below and by its own `finally`.
     const promoted = this.detachPromotedVideo();
     if (promoted) {
       try {

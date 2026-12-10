@@ -1493,6 +1493,10 @@ export function createAppStore(options: StoreOptions): AppStore {
 
   // Replaced engine/session or a gone tile: its former requests cannot update a new drawer.
   function invalidateSd(): void {
+    // C20-F2: engine restart/logout during a replacement must abort and bound the candidate
+    // instead of leaving the single above-budget reservation held forever.
+    const slot = state.sd.slot;
+    if (slot !== null) controllers.get(slot)?.cancelReplacement();
     sdOpenRequest += 1;
     resetSd();
   }
