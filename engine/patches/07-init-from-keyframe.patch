@@ -1,0 +1,1156 @@
+diff --git a/internal/mp4/mp4.go b/internal/mp4/mp4.go
+index 9316ed6c..6b23e86b 100644
+--- a/internal/mp4/mp4.go
++++ b/internal/mp4/mp4.go
+@@ -140,6 +140,19 @@ func handlerMP4(w http.ResponseWriter, r *http.Request) {
+ 	cons.Protocol = "http"
+ 	cons.WithRequest(r)
+ 
++	// The consumer builds its init segment lazily, from the parameter sets of its own
++	// first keyframe (an in-place seek can switch the stream inside one producer). The
++	// headers therefore have to wait until that init is resolved, otherwise Content-Type
++	// would describe a codec the client does not receive.
++	cons.OnInit = func(codecs string) {
++		setNoStore(w)
++		header := w.Header()
++		header.Set("Content-Type", codecs)
++		if filename := query.Get("filename"); filename != "" {
++			header.Set("Content-Disposition", `attachment; filename="`+filename+`"`)
++		}
++	}
++
+ 	if err := stream.AddConsumer(cons); err != nil {
+ 		writeAddConsumerError(w, err)
+ 		return
+@@ -156,14 +169,6 @@ func handlerMP4(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 	}
+ 
+-	header := w.Header()
+-	setNoStore(w)
+-	header.Set("Content-Type", mp4.ContentType(cons.Codecs()))
+-
+-	if filename := query.Get("filename"); filename != "" {
+-		header.Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+-	}
+-
+ 	ctx := r.Context() // handle when the client drops the connection
+ 
+ 	if timeout := core.ParseDuration(query.Get("duration"), 0); timeout > 0 {
+diff --git a/pkg/mp4/consumer.go b/pkg/mp4/consumer.go
+index 34849863..d72b85b6 100644
+--- a/pkg/mp4/consumer.go
++++ b/pkg/mp4/consumer.go
+@@ -1,6 +1,8 @@
+ package mp4
+ 
+ import (
++	"bytes"
++	"encoding/base64"
+ 	"errors"
+ 	"io"
+ 	"sync"
+@@ -8,6 +10,7 @@ import (
+ 	"github.com/AlexxIT/go2rtc/pkg/aac"
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+ 	"github.com/AlexxIT/go2rtc/pkg/h264"
++	"github.com/AlexxIT/go2rtc/pkg/h264/annexb"
+ 	"github.com/AlexxIT/go2rtc/pkg/h265"
+ 	"github.com/AlexxIT/go2rtc/pkg/pcm"
+ 	"github.com/pion/rtp"
+@@ -18,7 +21,17 @@ type Consumer struct {
+ 	wr    *core.WriteBuffer
+ 	muxer *Muxer
+ 	mu    sync.Mutex
++	// start is set when the first video keyframe has been accepted, or when WriteTo
++	// begins for an audio-only consumer. Audio packets stay silent until then.
+ 	start bool
++	// ready is set once the init segment has been written into wr; only then may
++	// fragments be written.
++	ready bool
++
++	// OnInit, when not nil, is called exactly once, immediately before the first byte
++	// is written to the response writer, with the Content-Type that describes the init
++	// segment that is actually sent.
++	OnInit func(codecs string)
+ 
+ 	Rotate int `json:"-"`
+ 	ScaleX int `json:"-"`
+@@ -69,20 +82,7 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
+ 	switch track.Codec.Name {
+ 	case core.CodecH264:
+ 		handler.Handler = func(packet *rtp.Packet) {
+-			if !c.start {
+-				if !h264.IsKeyframe(packet.Payload) {
+-					return
+-				}
+-				c.start = true
+-			}
+-
+-			// important to use Mutex because right fragment order
+-			c.mu.Lock()
+-			b := c.muxer.GetPayload(trackID, packet)
+-			if n, err := c.wr.Write(b); err == nil {
+-				c.Send += n
+-			}
+-			c.mu.Unlock()
++			c.handleVideo(trackID, core.CodecH264, h264.IsKeyframe, packet)
+ 		}
+ 
+ 		if track.Codec.IsRTP() {
+@@ -93,20 +93,7 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
+ 
+ 	case core.CodecH265:
+ 		handler.Handler = func(packet *rtp.Packet) {
+-			if !c.start {
+-				if !h265.IsKeyframe(packet.Payload) {
+-					return
+-				}
+-				c.start = true
+-			}
+-
+-			// important to use Mutex because right fragment order
+-			c.mu.Lock()
+-			b := c.muxer.GetPayload(trackID, packet)
+-			if n, err := c.wr.Write(b); err == nil {
+-				c.Send += n
+-			}
+-			c.mu.Unlock()
++			c.handleVideo(trackID, core.CodecH265, h265.IsKeyframe, packet)
+ 		}
+ 
+ 		if track.Codec.IsRTP() {
+@@ -117,17 +104,7 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
+ 
+ 	default:
+ 		handler.Handler = func(packet *rtp.Packet) {
+-			if !c.start {
+-				return
+-			}
+-
+-			// important to use Mutex because right fragment order
+-			c.mu.Lock()
+-			b := c.muxer.GetPayload(trackID, packet)
+-			if n, err := c.wr.Write(b); err == nil {
+-				c.Send += n
+-			}
+-			c.mu.Unlock()
++			c.handleOther(trackID, packet)
+ 		}
+ 
+ 		switch track.Codec.Name {
+@@ -158,20 +135,79 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
+ 
+ 	c.muxer.AddTrack(codec)
+ 
+-	handler.HandleRTP(track)
++	// Bind only; the sender is started by WriteTo, after AddConsumer has finished
++	// adding every track. The init segment built at the first keyframe then always
++	// describes the complete consumer, not just the tracks added before it.
++	handler.Bind(track)
+ 	c.Senders = append(c.Senders, handler)
+ 
+ 	return nil
+ }
+ 
+-func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
+-	if len(c.Senders) == 1 && c.Senders[0].Codec.IsAudio() {
++// handleVideo gates a video track on its first keyframe. The init segment is built and
++// written into wr before the keyframe's first fragment, so the wire order stays
++// ftyp+moov, then moof/mdat.
++func (c *Consumer) handleVideo(trackID byte, codecName string, isKeyframe func([]byte) bool, packet *rtp.Packet) {
++	c.mu.Lock()
++
++	if !c.ready {
++		if c.start {
++			// The init segment could not be built; drop everything.
++			c.mu.Unlock()
++			return
++		}
++		if !isKeyframe(packet.Payload) {
++			c.mu.Unlock()
++			return
++		}
+ 		c.start = true
++		c.writeInitLocked(trackID, codecName, packet.Payload)
++		if !c.ready {
++			c.mu.Unlock()
++			return
++		}
+ 	}
+ 
++	// important to use Mutex because right fragment order
++	b := c.muxer.GetPayload(trackID, packet)
++	if n, err := c.wr.Write(b); err == nil {
++		c.Send += n
++	}
++	c.mu.Unlock()
++}
++
++func (c *Consumer) handleOther(trackID byte, packet *rtp.Packet) {
++	c.mu.Lock()
++	if !c.ready {
++		c.mu.Unlock()
++		return
++	}
++
++	b := c.muxer.GetPayload(trackID, packet)
++	if n, err := c.wr.Write(b); err == nil {
++		c.Send += n
++	}
++	c.mu.Unlock()
++}
++
++// writeInitLocked builds the init segment for the codecs currently registered in the
++// muxer and writes it into wr. trackID/codecName/keyframe identify the first video
++// keyframe, whose in-band parameter sets may replace the codec's sprop-* sets; an
++// empty codecName (audio-only consumer) keeps the codec as is.
++func (c *Consumer) writeInitLocked(trackID byte, codecName string, keyframe []byte) {
++	if c.ready {
++		return
++	}
++
++	c.refreshCodecLocked(trackID, codecName, keyframe)
++
+ 	init, err := c.muxer.GetInit()
+ 	if err != nil {
+-		return 0, err
++		// Without an init segment the response can never be valid, and WriteTo may be
++		// blocked on the buffer: end the stream instead of waiting for a keyframe that
++		// could not be used anyway.
++		_ = c.wr.Close()
++		return
+ 	}
+ 
+ 	if c.Rotate != 0 {
+@@ -181,9 +217,226 @@ func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
+ 		PatchVideoScale(init, c.ScaleX, c.ScaleY)
+ 	}
+ 
+-	if _, err = wr.Write(init); err != nil {
+-		return 0, err
++	if c.OnInit != nil {
++		c.OnInit(ContentType(c.Codecs()))
++	}
++
++	if _, err = c.wr.Write(init); err != nil {
++		return
++	}
++
++	c.ready = true
++}
++
++// refreshCodecLocked replaces the track's codec when the first keyframe carries
++// parameter sets that differ from the codec's sprop-* sets. The new codec is used by
++// both the muxer (init segment) and the connection (Content-Type).
++func (c *Consumer) refreshCodecLocked(trackID byte, codecName string, keyframe []byte) {
++	if codecName == "" || int(trackID) >= len(c.Senders) {
++		return
++	}
++
++	codec := c.Senders[trackID].Codec
++
++	var inBand, cached paramSets
++	switch codecName {
++	case core.CodecH264:
++		cached.sps, cached.pps = h264.GetParameterSet(codec.FmtpLine)
++		inBand = frameParamSets(core.CodecH264, keyframe)
++	case core.CodecH265:
++		cached.vps, cached.sps, cached.pps = h265.GetParameterSet(codec.FmtpLine)
++		inBand = frameParamSets(core.CodecH265, keyframe)
++	default:
++		return
++	}
++
++	inBand = inBand.sanitize()
++	if !inBand.changedFrom(cached) {
++		return
++	}
++
++	merged := paramSets{
++		vps: firstNALU(inBand.vps, cached.vps),
++		sps: firstNALU(inBand.sps, cached.sps),
++		pps: firstNALU(inBand.pps, cached.pps),
++	}
++	fmtp := buildFmtp(codecName, merged)
++	if fmtp == "" {
++		// Not enough parameter sets to describe a decodable track; keep the codec.
++		return
++	}
++
++	codec = codec.Clone()
++	codec.FmtpLine = fmtp
++
++	c.Senders[trackID].Codec = codec
++	c.muxer.SetCodec(trackID, codec)
++}
++
++func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
++	c.mu.Lock()
++	// Keep the audio-only consumer eager, exactly like before: there is no video
++	// keyframe that could resolve the init segment later.
++	if !c.start && len(c.Senders) == 1 && c.Senders[0].Codec.IsAudio() {
++		c.start = true
++		c.writeInitLocked(0, "", nil)
++	}
++	c.mu.Unlock()
++
++	// Start the senders only now, after AddConsumer finished adding every track.
++	for _, sender := range c.Senders {
++		sender.Start()
+ 	}
+ 
+ 	return c.wr.WriteTo(wr)
+ }
++
++// maxParamSetBase64 bounds one parameter set copied from a keyframe. Real VPS/SPS/PPS
++// NAL units are tens of bytes; anything close to this limit is not a parameter set.
++const maxParamSetBase64 = 4096
++
++// paramSets is the VPS/SPS/PPS carried in-band by an H.265 keyframe, or the SPS/PPS of
++// an H.264 keyframe. The slices alias the AVCC payload and are only valid during the
++// call that produced them.
++type paramSets struct {
++	vps, sps, pps []byte
++}
++
++func (p paramSets) present() bool {
++	return len(p.vps) > 0 || len(p.sps) > 0 || len(p.pps) > 0
++}
++
++// changedFrom reports whether any parameter set carried in-band differs from the
++// codec's cached sprop-* counterpart. A set that is not carried in-band is not a change.
++func (p paramSets) changedFrom(cached paramSets) bool {
++	return p.naluChanged(p.vps, cached.vps) ||
++		p.naluChanged(p.sps, cached.sps) ||
++		p.naluChanged(p.pps, cached.pps)
++}
++
++func (p paramSets) naluChanged(inBand, cached []byte) bool {
++	if len(inBand) == 0 {
++		return false
++	}
++	return !bytes.Equal(inBand, trimStartCode(cached))
++}
++
++// sanitize drops empty and oversized parameter sets, so a malformed keyframe cannot
++// bloat the init segment or replace a set with garbage.
++func (p paramSets) sanitize() paramSets {
++	p.vps = saneNALU(p.vps)
++	p.sps = saneNALU(p.sps)
++	p.pps = saneNALU(p.pps)
++	return p
++}
++
++func saneNALU(nalu []byte) []byte {
++	if len(nalu) == 0 {
++		return nil
++	}
++	if len(base64.StdEncoding.EncodeToString(nalu)) > maxParamSetBase64 {
++		return nil
++	}
++	return nalu
++}
++
++// frameParamSets extracts the first VPS/SPS/PPS carried in-band by a keyframe in AVCC
++// format (copied from pkg/xiaomi/miss's diagnostic helper). The slices alias avcc and
++// are only valid during the call.
++func frameParamSets(codecName string, avcc []byte) paramSets {
++	var ps paramSets
++
++	var vpsType, spsType, ppsType byte
++	switch codecName {
++	case core.CodecH264:
++		vpsType, spsType, ppsType = 0xFF, h264.NALUTypeSPS, h264.NALUTypePPS
++	case core.CodecH265:
++		vpsType, spsType, ppsType = h265.NALUTypeVPS, h265.NALUTypeSPS, h265.NALUTypePPS
++	default:
++		return ps
++	}
++
++	for len(avcc) > 0 {
++		size := annexb.AVCCNALUSize(avcc)
++		if size == 0 {
++			break
++		}
++		if size > 4 {
++			nalu := avcc[4:size]
++			switch typ := frameNALUType(codecName, nalu); {
++			case typ == vpsType && ps.vps == nil:
++				ps.vps = nalu
++			case typ == spsType && ps.sps == nil:
++				ps.sps = nalu
++			case typ == ppsType && ps.pps == nil:
++				ps.pps = nalu
++			}
++		}
++		avcc = avcc[size:]
++	}
++
++	return ps
++}
++
++// frameNALUType is the NAL unit type of a non-empty AVCC NAL unit, 0xFF when it has no
++// complete header: 5 bits after a 1-byte header for H.264, 6 bits after a 2-byte header
++// for H.265.
++func frameNALUType(codecName string, nalu []byte) byte {
++	if codecName == core.CodecH264 {
++		if len(nalu) < 1 {
++			return 0xFF
++		}
++		return nalu[0] & 0x1F
++	}
++	if len(nalu) < 2 {
++		return 0xFF
++	}
++	return (nalu[0] >> 1) & 0x3F
++}
++
++// trimStartCode removes an Annex B start code that some cameras put in front of a
++// parameter set inside the fmtp line.
++func trimStartCode(b []byte) []byte {
++	for len(b) >= 4 && b[0] == 0 && b[1] == 0 {
++		if b[2] == 1 {
++			b = b[3:]
++		} else if b[2] == 0 && b[3] == 1 {
++			b = b[4:]
++		} else {
++			break
++		}
++	}
++	return b
++}
++
++// firstNALU prefers the in-band parameter set and falls back to the codec's cached one.
++func firstNALU(inBand, cached []byte) []byte {
++	if len(inBand) > 0 {
++		return inBand
++	}
++	return trimStartCode(cached)
++}
++
++// buildFmtp rebuilds fmtp exactly like h264.AVCCToCodec / h265.AVCCToCodec do for the
++// same parameter sets. It returns "" when the sets cannot describe a decodable track.
++func buildFmtp(codecName string, ps paramSets) string {
++	switch codecName {
++	case core.CodecH264:
++		// h264.EncodeConfig needs 4 SPS bytes for the profile, AVCCToCodec needs 8 for
++		// profile-level-id and sprop-parameter-sets.
++		if len(ps.sps) < 8 || len(ps.pps) == 0 {
++			return ""
++		}
++		return h264.AVCCToCodec(h264.JoinNALU(ps.sps, ps.pps)).FmtpLine
++
++	case core.CodecH265:
++		// hvcC needs the VPS/SPS/PPS. Mixing a real set with the muxer's dummy fallback
++		// would create a config the decoder cannot use, so require all three.
++		if len(ps.vps) == 0 || len(ps.sps) < 6 || len(ps.pps) == 0 {
++			return ""
++		}
++		return h265.AVCCToCodec(h264.JoinNALU(ps.vps, ps.sps, ps.pps)).FmtpLine
++	}
++
++	return ""
++}
+diff --git a/pkg/mp4/init_from_keyframe_test.go b/pkg/mp4/init_from_keyframe_test.go
+new file mode 100644
+index 00000000..c11d2369
+--- /dev/null
++++ b/pkg/mp4/init_from_keyframe_test.go
+@@ -0,0 +1,675 @@
++package mp4
++
++import (
++	"bytes"
++	"encoding/binary"
++	"encoding/hex"
++	"io"
++	"math/rand"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/h264"
++	"github.com/AlexxIT/go2rtc/pkg/h265"
++	"github.com/AlexxIT/go2rtc/pkg/iso"
++	"github.com/pion/rtp"
++)
++
++// Real encoder parameter-set vectors, generated with the local ffmpeg 8.0.1
++// (libx265 4.1+215 / libx264 core 165) from synthetic testsrc2 frames. The geometry of
++// each SPS is asserted below through the shared h265.DecodeSPS / h264.DecodeSPS that
++// the muxer itself uses for tkhd.
++//
++// The x265 320x180 picture is coded as 320x192 with conf_win_bottom_offset = 6; like
++// the rest of this tree the muxer uses the coded size (layer 06 measured the same for
++// 1920x1082 recording sets, tkhd 1920x1088), so that SPS yields tkhd 320x192.
++const (
++	// 320x180 yuv420p, one x265 frame (main profile).
++	h265VPS320 = "40010c01ffff01600000030090000003000003003c959409"
++	h265SPS320 = "42010101600000030090000003000003003ca00a080c1f3e595952930bc05a020000030002000003000a10"
++	h265PPS320 = "4401c073c189"
++	// 3840x2160 yuv420p, one x265 frame (main profile).
++	h265VPS2160 = "40010c01ffff016000000300900000030000030096959409"
++	h265SPS2160 = "420101016000000300900000030000030096a001e020021c5965654a4c2f0168080000030008000003002840"
++	h265PPS2160 = "4401c073c189"
++
++	// 320x180 yuv420p, one x264 high-profile frame.
++	h264SPS320High = "6764100bacb82833f3e0220000030002000003001408"
++	h264PPS320High = "68ee0f2c8b"
++	// 320x180 yuv420p, one x264 baseline-profile frame.
++	h264SPS320Baseline = "6742c00bdc1419f9f0110000030001000003000a0f142b80"
++	h264PPS320Baseline = "68ce0f2c80"
++	// 1280x720 yuv420p, one x264 high-profile frame.
++	h264SPS720 = "6764101facb80a00b760220000030002000003001408"
++	h264PPS720 = "68ee0f2c8b"
++)
++
++var (
++	// Minimal IDR/P-frame NAL units: only the NAL unit type matters to the muxer.
++	idrH265    = []byte{0x26, 0x01, 0xaf, 0xe5, 0x9a, 0xe2} // IDR_W_RADL, type 19
++	pFrameH265 = []byte{0x02, 0x01, 0xaf, 0xe5, 0x9a, 0xe2} // TRAIL_N, type 1
++	idrH264    = []byte{0x65, 0x88, 0x84, 0x00}             // IDR, type 5
++	pFrameH264 = []byte{0x41, 0x9a, 0x00}                   // non-IDR, type 1
++)
++
++func mustHex(t *testing.T, s string) []byte {
++	t.Helper()
++	b, err := hex.DecodeString(s)
++	if err != nil {
++		t.Fatalf("bad hex vector: %v", err)
++	}
++	return b
++}
++
++// avccNALUs joins NAL units with the 4-byte length prefixes of the AVCC format.
++func avccNALUs(nalus ...[]byte) []byte {
++	var out []byte
++	for _, nalu := range nalus {
++		out = binary.BigEndian.AppendUint32(out, uint32(len(nalu)))
++		out = append(out, nalu...)
++	}
++	return out
++}
++
++func h265Codec(t *testing.T, vps, sps, pps string) *core.Codec {
++	t.Helper()
++	return h265.AVCCToCodec(h264.JoinNALU(
++		mustHex(t, vps), mustHex(t, sps), mustHex(t, pps),
++	))
++}
++
++func h264Codec(t *testing.T, sps, pps string) *core.Codec {
++	t.Helper()
++	return h264.AVCCToCodec(h264.JoinNALU(mustHex(t, sps), mustHex(t, pps)))
++}
++
++// testConsumer drives a Consumer without goroutines: the wrapped sender handler is
++// invoked synchronously and its output stays in the core.WriteBuffer until flush.
++type testConsumer struct {
++	cons        *Consumer
++	contentType string
++	onInitCalls int
++}
++
++func newTestConsumer(t *testing.T, codecs ...*core.Codec) *testConsumer {
++	t.Helper()
++
++	medias := make([]*core.Media, len(codecs))
++	for i, codec := range codecs {
++		medias[i] = &core.Media{
++			Kind:      codec.Kind(),
++			Direction: core.DirectionSendonly,
++			Codecs:    []*core.Codec{codec},
++		}
++	}
++
++	cons := NewConsumer(medias)
++	tc := &testConsumer{cons: cons}
++	cons.OnInit = func(codecs string) {
++		tc.contentType = codecs
++		tc.onInitCalls++
++	}
++
++	for i, codec := range codecs {
++		track := core.NewReceiver(medias[i], codec)
++		if err := cons.AddTrack(medias[i], codec, track); err != nil {
++			t.Fatalf("AddTrack(%s): %v", codec.Name, err)
++		}
++	}
++
++	t.Cleanup(func() { _ = cons.Stop() })
++	return tc
++}
++
++// feed runs one packet through a track's handler (including the depay/repair wrapper).
++func (tc *testConsumer) feed(trackID int, payload []byte) {
++	tc.cons.Senders[trackID].Handler(&rtp.Packet{Payload: payload})
++}
++
++// flush releases the consumer exactly like WriteTo after the transport was closed: the
++// buffered init + fragments are copied to wr in order. Video tests feed the keyframe
++// before this call, so the init is already in the buffer.
++func (tc *testConsumer) flush(t *testing.T) []byte {
++	t.Helper()
++	_ = tc.cons.wr.Close()
++	var buf bytes.Buffer
++	_, _ = tc.cons.WriteTo(&buf)
++	return buf.Bytes()
++}
++
++// initLength returns the length of the leading ftyp+moov boxes and asserts their order.
++func initLength(t *testing.T, wire []byte) int {
++	t.Helper()
++
++	var kinds []string
++	off := 0
++	for off+8 <= len(wire) {
++		size := int(binary.BigEndian.Uint32(wire[off:]))
++		if size < 8 || off+size > len(wire) {
++			t.Fatalf("bad atom at offset %d: size %d (wire %d bytes)", off, size, len(wire))
++		}
++		kind := string(wire[off+4 : off+8])
++		kinds = append(kinds, kind)
++		off += size
++		if kind == "moov" {
++			break
++		}
++	}
++
++	if len(kinds) < 2 || kinds[0] != "ftyp" || kinds[1] != "moov" {
++		t.Fatalf("init does not start with ftyp+moov: %v", kinds)
++	}
++	return off
++}
++
++// videoTrack returns the video sample entry name/config and the tkhd width/height.
++func videoTrack(t *testing.T, init []byte) (name string, config []byte, width, height uint16) {
++	t.Helper()
++
++	atoms, err := iso.DecodeAtoms(init)
++	if err != nil {
++		t.Fatalf("decode init: %v", err)
++	}
++	for _, atom := range atoms {
++		if video, ok := atom.(*iso.AtomVideo); ok {
++			name, config = video.Name, video.Config
++		}
++	}
++	if name == "" {
++		t.Fatal("init has no video sample entry")
++	}
++
++	i := bytes.Index(init, []byte("tkhd"))
++	if i < 4 {
++		t.Fatal("init has no tkhd atom")
++	}
++	start := i - 4
++	size := int(binary.BigEndian.Uint32(init[start:]))
++	if size < 8 || start+size > len(init) {
++		t.Fatalf("bad tkhd atom: size %d", size)
++	}
++	end := start + size
++	width = uint16(binary.BigEndian.Uint32(init[end-8:]) >> 16)
++	height = uint16(binary.BigEndian.Uint32(init[end-4:]) >> 16)
++	return
++}
++
++func referenceInit(t *testing.T, codec *core.Codec) []byte {
++	t.Helper()
++	m := &Muxer{}
++	m.AddTrack(codec.Clone())
++	init, err := m.GetInit()
++	if err != nil {
++		t.Fatalf("reference GetInit: %v", err)
++	}
++	return init
++}
++
++// TestInitFromFirstKeyframe is the core of B2: the init segment must be built from the
++// parameter sets carried by the consumer's own first keyframe, not from the producer's
++// codec, which was probed on another stream (live 1080p vs recorded 4K).
++func TestInitFromFirstKeyframe(t *testing.T) {
++	const (
++		contentTypePrefix = `video/mp4; codecs="`
++	)
++
++	cases := []struct {
++		name        string
++		codec       *core.Codec
++		keyframe    []byte
++		wantW       uint16
++		wantH       uint16
++		wantName    string
++		wantConfig  []byte
++		wantFmtp    string
++		oldW, oldH  uint16
++		checkCodecs func(t *testing.T, tc *testConsumer, wantFmtp, oldContentType string)
++	}{
++		{
++			name:       "h265_in_band_4k_over_320_codec",
++			codec:      h265Codec(t, h265VPS320, h265SPS320, h265PPS320),
++			keyframe:   avccNALUs(mustHex(t, h265VPS2160), mustHex(t, h265SPS2160), mustHex(t, h265PPS2160), idrH265),
++			wantW:      3840,
++			wantH:      2160,
++			wantName:   "hev1",
++			wantConfig: h265.EncodeConfig(mustHex(t, h265VPS2160), mustHex(t, h265SPS2160), mustHex(t, h265PPS2160)),
++			wantFmtp:   h265.AVCCToCodec(h264.JoinNALU(mustHex(t, h265VPS2160), mustHex(t, h265SPS2160), mustHex(t, h265PPS2160))).FmtpLine,
++			oldW:       320,
++			oldH:       192,
++			checkCodecs: func(t *testing.T, tc *testConsumer, wantFmtp, oldContentType string) {
++				t.Helper()
++				if got := tc.cons.Senders[0].Codec.FmtpLine; got != wantFmtp {
++					t.Fatalf("codec fmtp not rebuilt from in-band sets:\ngot  %s\nwant %s", got, wantFmtp)
++				}
++				// The MIME type is a fixed H.265 constant in this tree, but it must be
++				// the one Content-Type(c.Codecs()) produces for the updated codec.
++				if want := ContentType(tc.cons.Codecs()); tc.contentType != want {
++					t.Fatalf("Content-Type %q, want %q", tc.contentType, want)
++				}
++				if !strings.HasPrefix(tc.contentType, contentTypePrefix) || !strings.Contains(tc.contentType, "hvc1") {
++					t.Fatalf("unexpected H.265 Content-Type %q", tc.contentType)
++				}
++			},
++		},
++		{
++			name:       "h264_in_band_720_over_baseline_320_codec",
++			codec:      h264Codec(t, h264SPS320Baseline, h264PPS320Baseline),
++			keyframe:   avccNALUs(mustHex(t, h264SPS720), mustHex(t, h264PPS720), idrH264),
++			wantW:      1280,
++			wantH:      720,
++			wantName:   "avc1",
++			wantConfig: h264.EncodeConfig(mustHex(t, h264SPS720), mustHex(t, h264PPS720)),
++			wantFmtp:   h264.AVCCToCodec(h264.JoinNALU(mustHex(t, h264SPS720), mustHex(t, h264PPS720))).FmtpLine,
++			oldW:       320,
++			oldH:       180,
++			checkCodecs: func(t *testing.T, tc *testConsumer, wantFmtp, oldContentType string) {
++				t.Helper()
++				if got := tc.cons.Senders[0].Codec.FmtpLine; got != wantFmtp {
++					t.Fatalf("codec fmtp not rebuilt from in-band sets:\ngot  %s\nwant %s", got, wantFmtp)
++				}
++				// The header has to track the in-band SPS: the baseline 320x180 codec
++				// becomes avc1.420029, the high-profile 1280x720 SPS becomes 64001F.
++				want := ContentType([]*core.Codec{{Name: core.CodecH264, FmtpLine: wantFmtp}})
++				if tc.contentType != want {
++					t.Fatalf("Content-Type %q, want in-band %q", tc.contentType, want)
++				}
++				if tc.contentType == oldContentType {
++					t.Fatalf("Content-Type still derived from the old codec: %q", tc.contentType)
++				}
++			},
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			old := referenceInit(t, tc.codec)
++			if _, _, w, h := videoTrack(t, old); w != tc.oldW || h != tc.oldH {
++				t.Fatalf("reference init is %dx%d, want %dx%d (test vector problem)", w, h, tc.oldW, tc.oldH)
++			}
++			oldContentType := ContentType([]*core.Codec{tc.codec.Clone()})
++
++			consumer := newTestConsumer(t, tc.codec)
++			consumer.feed(0, tc.keyframe)
++			if consumer.onInitCalls != 1 {
++				t.Fatalf("OnInit called %d times, want 1", consumer.onInitCalls)
++			}
++
++			wire := consumer.flush(t)
++			initLen := initLength(t, wire)
++			if initLen == len(wire) || string(wire[initLen+4:initLen+8]) != "moof" {
++				t.Fatalf("wire order is not ftyp+moov then moof/mdat (init %d of %d bytes)", initLen, len(wire))
++			}
++
++			name, config, width, height := videoTrack(t, wire[:initLen])
++			if width != tc.wantW || height != tc.wantH {
++				t.Fatalf("tkhd %dx%d, want in-band %dx%d", width, height, tc.wantW, tc.wantH)
++			}
++			if name != tc.wantName {
++				t.Fatalf("video sample entry %q, want %q", name, tc.wantName)
++			}
++			if !bytes.Equal(config, tc.wantConfig) {
++				t.Fatalf("hvcC/avcC does not carry the in-band parameter sets\ngot  %x\nwant %x", config, tc.wantConfig)
++			}
++			if bytes.Equal(wire[:initLen], old) {
++				t.Fatal("init is byte-identical to the codec-based init; the in-band sets were ignored")
++			}
++			tc.checkCodecs(t, consumer, tc.wantFmtp, oldContentType)
++		})
++	}
++}
++
++// TestInitUnchangedWhenSetsMatch requires the new lazy path to produce byte-identical
++// output when the keyframe carries the same parameter sets as the codec.
++func TestInitUnchangedWhenSetsMatch(t *testing.T) {
++	cases := []struct {
++		name     string
++		codec    *core.Codec
++		keyframe []byte
++	}{
++		{
++			name:     "h265_same_sets",
++			codec:    h265Codec(t, h265VPS320, h265SPS320, h265PPS320),
++			keyframe: avccNALUs(mustHex(t, h265VPS320), mustHex(t, h265SPS320), mustHex(t, h265PPS320), idrH265),
++		},
++		{
++			name:     "h264_same_sets",
++			codec:    h264Codec(t, h264SPS320High, h264PPS320High),
++			keyframe: avccNALUs(mustHex(t, h264SPS320High), mustHex(t, h264PPS320High), idrH264),
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			want := referenceInit(t, tc.codec)
++			consumer := newTestConsumer(t, tc.codec)
++			consumer.feed(0, tc.keyframe)
++			wire := consumer.flush(t)
++			initLen := initLength(t, wire)
++			if !bytes.Equal(wire[:initLen], want) {
++				t.Fatalf("init changed although the in-band sets match the codec (init %d bytes, reference %d bytes)", initLen, len(want))
++			}
++		})
++	}
++}
++
++// TestInitUnchangedWithoutInBandSets requires the codec's own sets to be used when the
++// keyframe carries none. For a RAW producer h264/h265.RepairAVCC prepends the codec's
++// sets, so this also covers that path; the RTP path simply sees no sets at all.
++func TestInitUnchangedWithoutInBandSets(t *testing.T) {
++	cases := []struct {
++		name     string
++		codec    *core.Codec
++		keyframe []byte
++	}{
++		{
++			name:     "h265_idr_only",
++			codec:    h265Codec(t, h265VPS320, h265SPS320, h265PPS320),
++			keyframe: avccNALUs(idrH265),
++		},
++		{
++			name:     "h264_idr_only",
++			codec:    h264Codec(t, h264SPS320High, h264PPS320High),
++			keyframe: avccNALUs(idrH264),
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			want := referenceInit(t, tc.codec)
++			consumer := newTestConsumer(t, tc.codec)
++			consumer.feed(0, tc.keyframe)
++			wire := consumer.flush(t)
++			initLen := initLength(t, wire)
++			if !bytes.Equal(wire[:initLen], want) {
++				t.Fatalf("init changed without in-band sets (init %d bytes, reference %d bytes)", initLen, len(want))
++			}
++		})
++	}
++}
++
++// TestInitWithoutInBandSetsOnTheDecisionPath feeds a keyframe with no parameter sets
++// directly to the init builder. This bypasses h265.RepairAVCC, which would prepend the
++// codec's own sets for a RAW producer, so the "no in-band sets -> codec sets" decision
++// itself is covered (the RTP depay path produces exactly this payload shape).
++func TestInitWithoutInBandSetsOnTheDecisionPath(t *testing.T) {
++	codec := h265Codec(t, h265VPS320, h265SPS320, h265PPS320)
++	want := referenceInit(t, codec)
++
++	consumer := newTestConsumer(t, codec)
++	consumer.cons.mu.Lock()
++	consumer.cons.start = true
++	consumer.cons.writeInitLocked(0, core.CodecH265, avccNALUs(idrH265))
++	consumer.cons.mu.Unlock()
++
++	wire := consumer.flush(t)
++	initLen := initLength(t, wire)
++	if !bytes.Equal(wire[:initLen], want) {
++		t.Fatal("codec sets were not used when the keyframe carries none")
++	}
++}
++
++// TestCodecWithoutSprop covers a codec whose probe could not read any sprop-* set: the
++// init must be rebuilt from the keyframe's in-band sets instead of the dummy fallback.
++func TestCodecWithoutSprop(t *testing.T) {
++	cases := []struct {
++		name       string
++		codec      *core.Codec
++		keyframe   []byte
++		wantW      uint16
++		wantH      uint16
++		wantName   string
++		wantConfig []byte
++		wantFmtp   string
++	}{
++		{
++			name:       "h265",
++			codec:      &core.Codec{Name: core.CodecH265, ClockRate: 90000, PayloadType: core.PayloadTypeRAW},
++			keyframe:   avccNALUs(mustHex(t, h265VPS2160), mustHex(t, h265SPS2160), mustHex(t, h265PPS2160), idrH265),
++			wantW:      3840,
++			wantH:      2160,
++			wantName:   "hev1",
++			wantConfig: h265.EncodeConfig(mustHex(t, h265VPS2160), mustHex(t, h265SPS2160), mustHex(t, h265PPS2160)),
++			wantFmtp:   h265.AVCCToCodec(h264.JoinNALU(mustHex(t, h265VPS2160), mustHex(t, h265SPS2160), mustHex(t, h265PPS2160))).FmtpLine,
++		},
++		{
++			name:       "h264",
++			codec:      &core.Codec{Name: core.CodecH264, ClockRate: 90000, PayloadType: core.PayloadTypeRAW},
++			keyframe:   avccNALUs(mustHex(t, h264SPS720), mustHex(t, h264PPS720), idrH264),
++			wantW:      1280,
++			wantH:      720,
++			wantName:   "avc1",
++			wantConfig: h264.EncodeConfig(mustHex(t, h264SPS720), mustHex(t, h264PPS720)),
++			wantFmtp:   h264.AVCCToCodec(h264.JoinNALU(mustHex(t, h264SPS720), mustHex(t, h264PPS720))).FmtpLine,
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			consumer := newTestConsumer(t, tc.codec)
++			consumer.feed(0, tc.keyframe)
++
++			wire := consumer.flush(t)
++			initLen := initLength(t, wire)
++			name, config, width, height := videoTrack(t, wire[:initLen])
++			if width != tc.wantW || height != tc.wantH || name != tc.wantName {
++				t.Fatalf("video track %s %dx%d, want %s %dx%d", name, width, height, tc.wantName, tc.wantW, tc.wantH)
++			}
++			if !bytes.Equal(config, tc.wantConfig) {
++				t.Fatal("hvcC/avcC does not carry the in-band sets of a codec without sprop")
++			}
++			if got := consumer.cons.Senders[0].Codec.FmtpLine; got != tc.wantFmtp {
++				t.Fatalf("codec fmtp not rebuilt from in-band sets:\ngot  %s\nwant %s", got, tc.wantFmtp)
++			}
++		})
++	}
++}
++
++// TestNonKeyframeBeforeFirstKeyframeProducesNoOutput covers the gate itself: P-frames
++// must not write anything (not even the init) before the first keyframe.
++func TestNonKeyframeBeforeFirstKeyframeProducesNoOutput(t *testing.T) {
++	cases := []struct {
++		name   string
++		codec  *core.Codec
++		pFrame []byte
++	}{
++		{"h265", h265Codec(t, h265VPS320, h265SPS320, h265PPS320), avccNALUs(pFrameH265)},
++		{"h264", h264Codec(t, h264SPS320High, h264PPS320High), avccNALUs(pFrameH264)},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			consumer := newTestConsumer(t, tc.codec)
++			for i := 0; i < 5; i++ {
++				consumer.feed(0, tc.pFrame)
++			}
++			if consumer.onInitCalls != 0 {
++				t.Fatalf("OnInit called %d times without a keyframe", consumer.onInitCalls)
++			}
++			if wire := consumer.flush(t); len(wire) != 0 {
++				t.Fatalf("%d bytes written before the first keyframe", len(wire))
++			}
++		})
++	}
++}
++
++// TestMalformedKeyframesNeverPanic feeds truncated, empty, oversized and garbage AVCC
++// payloads through the real handler chain. The consumer must keep running with the
++// codec's sets (or produce nothing for non-keyframes) and never panic.
++func TestMalformedKeyframesNeverPanic(t *testing.T) {
++	codec := h265Codec(t, h265VPS320, h265SPS320, h265PPS320)
++	idr := avccNALUs(idrH265)
++
++	oversizedSPS := make([]byte, 4000)
++	oversizedSPS[0] = h265.NALUTypeSPS << 1 // valid NAL unit type, absurd size
++	oversizedSPS[1] = 1
++
++	shortSPS := []byte{0x42, 0x01, 0x01, 0x01} // SPS type, too short for hvcC
++
++	cases := []struct {
++		name       string
++		payload    []byte
++		wantOutput bool
++	}{
++		{"empty", nil, false},
++		{"truncated_prefix", []byte{0, 0, 0}, false},
++		{"missing_prefix", []byte{0x26, 0x01, 0xaf}, false},
++		{"oversized_prefix", []byte{0xff, 0xff, 0xff, 0xff, 0x26, 0x01}, false},
++		{"empty_nalu_then_idr", append([]byte{0, 0, 0, 0}, idr...), true},
++		// h265.RepairAVCC rejects these as malformed before the consumer sees them.
++		{"short_nalu_then_idr", append([]byte{0, 0, 0, 1, 0x26}, idr...), false},
++		{"truncated_tail_after_idr", append(append([]byte{}, idr...), 0, 0, 0, 0x42), false},
++		{"empty_nalu_after_idr", append(append([]byte{}, idr...), 0, 0, 0, 0), true},
++		{"garbage_after_idr", append(append([]byte{}, idr...), 0xde, 0xad, 0xbe, 0xef), false},
++		{"oversized_sps", avccNALUs(oversizedSPS, idrH265), true},
++		{"short_sps", avccNALUs(shortSPS, idrH265), true},
++		{"only_pps", avccNALUs(mustHex(t, h265PPS320), idrH265), true},
++		{"different_short_sps", avccNALUs(shortSPS, mustHex(t, h265PPS320), idrH265), true},
++		{"zero_length_nalu_only", avccNALUs([]byte{}), false},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			consumer := newTestConsumer(t, codec)
++			consumer.feed(0, tc.payload) // must not panic
++			wire := consumer.flush(t)
++
++			if !tc.wantOutput {
++				if len(wire) != 0 {
++					t.Fatalf("%d bytes written for %q", len(wire), tc.name)
++				}
++				return
++			}
++			if len(wire) == 0 {
++				t.Fatalf("no output for a malformed keyframe (%q)", tc.name)
++			}
++			initLen := initLength(t, wire)
++			if _, _, w, h := videoTrack(t, wire[:initLen]); w == 0 || h == 0 {
++				t.Fatalf("malformed keyframe produced a zero-sized tkhd (%dx%d)", w, h)
++			}
++		})
++	}
++}
++
++// TestFrameParamSetsNeverPanics exercises the copied helpers directly on arbitrary
++// bytes (every truncation of a real set, random payloads and malformed prefixes).
++func TestFrameParamSetsNeverPanics(t *testing.T) {
++	sps := mustHex(t, h265SPS320)
++	for n := 0; n <= len(sps); n++ {
++		_ = frameParamSets(core.CodecH265, avccNALUs(sps[:n], idrH265))
++		_ = frameParamSets(core.CodecH265, sps[:n])
++	}
++
++	rnd := rand.New(rand.NewSource(22))
++	for i := 0; i < 2000; i++ {
++		b := make([]byte, rnd.Intn(64))
++		_, _ = rnd.Read(b)
++		for _, codec := range []string{core.CodecH264, core.CodecH265, "H266"} {
++			ps := frameParamSets(codec, b)
++			_ = ps.present()
++			_ = ps.changedFrom(paramSets{})
++			_ = ps.sanitize()
++			_ = firstNALU(ps.vps, b)
++			_ = trimStartCode(b)
++			_ = buildFmtp(codec, ps)
++		}
++	}
++}
++
++// TestAudioOnlyConsumerIsEager keeps the audio-only path exactly as before: the init is
++// written as soon as WriteTo starts, without waiting for (or having) a video keyframe.
++func TestAudioOnlyConsumerIsEager(t *testing.T) {
++	codec := &core.Codec{
++		Name:      core.CodecAAC,
++		ClockRate: 48000,
++		Channels:  2,
++		FmtpLine:  "config=1210",
++	}
++
++	tc := newTestConsumer(t, codec)
++
++	written := make(chan []byte, 4)
++	done := make(chan struct{})
++	go func() {
++		_, _ = tc.cons.WriteTo(writerFunc(func(p []byte) (int, error) {
++			written <- append([]byte(nil), p...)
++			return len(p), nil
++		}))
++		close(done)
++	}()
++
++	var wire []byte
++	select {
++	case wire = <-written:
++	case <-time.After(5 * time.Second):
++		t.Fatal("audio-only consumer wrote nothing without a keyframe")
++	}
++	_ = tc.cons.wr.Close()
++	<-done
++
++	if tc.onInitCalls != 1 {
++		t.Fatalf("OnInit called %d times, want 1", tc.onInitCalls)
++	}
++	if want := ContentType(tc.cons.Codecs()); tc.contentType != want {
++		t.Fatalf("Content-Type %q, want %q", tc.contentType, want)
++	}
++
++	initLen := initLength(t, wire)
++	if initLen != len(wire) {
++		t.Fatalf("audio-only init has trailing fragments: %d of %d bytes", initLen, len(wire))
++	}
++	if want := referenceInit(t, codec); !bytes.Equal(wire, want) {
++		t.Fatal("audio-only init differs from the previous (eager) implementation")
++	}
++}
++
++// TestVideoAudioConsumerInitContainsBothTracks makes sure the lazily built init covers
++// every track of the consumer, not only the track whose first keyframe triggered it.
++func TestVideoAudioConsumerInitContainsBothTracks(t *testing.T) {
++	videoCodec := h265Codec(t, h265VPS320, h265SPS320, h265PPS320)
++	audioCodec := &core.Codec{
++		Name:      core.CodecAAC,
++		ClockRate: 48000,
++		Channels:  2,
++		FmtpLine:  "config=1210",
++	}
++
++	consumer := newTestConsumer(t, videoCodec, audioCodec)
++	consumer.feed(0, avccNALUs(mustHex(t, h265VPS2160), mustHex(t, h265SPS2160), mustHex(t, h265PPS2160), idrH265))
++
++	wire := consumer.flush(t)
++	initLen := initLength(t, wire)
++	atoms, err := iso.DecodeAtoms(wire[:initLen])
++	if err != nil {
++		t.Fatalf("decode init: %v", err)
++	}
++
++	var video, audio bool
++	for _, atom := range atoms {
++		switch atom.(type) {
++		case *iso.AtomVideo:
++			video = true
++		case *iso.AtomAudio:
++			audio = true
++		}
++	}
++	if !video || !audio {
++		t.Fatalf("init tracks: video=%v audio=%v, want both", video, audio)
++	}
++}
++
++// TestMuxerSetCodecOutOfRange keeps the new setter total.
++func TestMuxerSetCodecOutOfRange(t *testing.T) {
++	m := &Muxer{}
++	m.AddTrack(&core.Codec{Name: core.CodecH264})
++	m.SetCodec(0, &core.Codec{Name: core.CodecH264})
++	m.SetCodec(3, &core.Codec{Name: core.CodecH265}) // must not panic
++	m.SetCodec(255, nil)
++}
++
++type writerFunc func([]byte) (int, error)
++
++func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
++
++var _ io.Writer = writerFunc(nil)
+diff --git a/pkg/mp4/muxer.go b/pkg/mp4/muxer.go
+index b371f684..3b267a49 100644
+--- a/pkg/mp4/muxer.go
++++ b/pkg/mp4/muxer.go
+@@ -23,6 +23,16 @@ func (m *Muxer) AddTrack(codec *core.Codec) {
+ 	m.codecs = append(m.codecs, codec)
+ }
+ 
++// SetCodec replaces the codec of a track before GetInit is called. It is used when the
++// first keyframe of a consumer carries parameter sets that differ from the codec's
++// sprop-* sets (for example after an in-place seek switched the stream inside one
++// producer), so the init segment is built from the sets the frames actually use.
++func (m *Muxer) SetCodec(trackID byte, codec *core.Codec) {
++	if int(trackID) < len(m.codecs) {
++		m.codecs[trackID] = codec
++	}
++}
++
+ func (m *Muxer) GetInit() ([]byte, error) {
+ 	mv := iso.NewMovie(1024)
+ 	mv.WriteFileType()

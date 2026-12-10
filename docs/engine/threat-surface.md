@@ -16,7 +16,9 @@
   `engine/patches/03-security.patch` / `04-minimal.patch` / `05-integration.patch`
   (C10c adds `pkg/core/fanout_test.go` for the fan-out/teardown interleaving). C21's
   `06-diagnostics.patch` adds no surface: it logs from the MISS producer, and the config
-  validator admits exactly one module key at `info` (`docs/engine/minimisation.md` §12).
+  validator admits exactly one module key at `info` (`docs/engine/minimisation.md` §12). C22's
+  `07-init-from-keyframe.patch` adds no surface either: it changes when the mp4 init segment is
+  built, not which routes or parameters exist (§13).
 - Scope statement: C10 minimises the **Go engine**. Several D-items are Python/desktop
   server-scope (`server.py`, `docker-compose.yml`) and are **not** claimed as fixed here;
   they stay open for the tasks that port or retire that surface. They are marked

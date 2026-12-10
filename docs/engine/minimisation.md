@@ -50,7 +50,7 @@ remains reproducible (`build_engine.py --reference-patch`).
 
 ## 1. Layered patches
 
-The engine source is produced by applying six reviewable diffs to a pristine checkout of
+The engine source is produced by applying seven reviewable diffs to a pristine checkout of
 the pinned base commit, in this order. Each patch is verified against
 `engine/upstream.lock.toml` before `git apply --check`, and the check must pass before
 `git apply` is run. There is no fuzzy application.
@@ -63,6 +63,7 @@ the pinned base commit, in this order. Each patch is verified against
 | 4 | `04-minimal.patch` | `b5a4deed43875578d183be4c05bd24d1a8f9be2bbf9b1fc243591f2785a00b6c` | 115,362 | Build only the product modules (app/api/streams/rtsp/webrtc/mp4/mjpeg/xiaomi/ffmpeg); drop HLS, WebSocket API, hardware/device capture, third-party camera modules, tunnels; trim ffmpeg to a snapshot helper and MJPEG to `/api/frame.jpeg`. C10c adds element-copy child snapshots in `pkg/core` (with the deterministic `RemoveChild`-during-`Input` regression test), the per-stream consumer cap (16) with explicit 503/RTSP refusal, and concurrent-attach tests. |
 | 5 | `05-integration.patch` | `489a9e6f5b524200fc95db3014a80a3ff4414f79e1ae96038bbd8e3783a6d03c` | 19,438 | `CAMDECK-PIPE/1` stdin bootstrap: session key + in-memory YAML, EOF-required, digest-checked; no config file, path or flag; handshake tests. |
 | 6 | `06-diagnostics.patch` | `c04da8c45e10ef527d7613c04a48576e5fdee60a98cf7cf21fffd08ce0bcdb91` | 76,521 | C21, pure additions (§12): the MISS producer's dial and SD-seek keyframe lines (module `miss`), and the config validator admits exactly `log.miss: info`. No existing media-path line changes. |
+| 7 | `07-init-from-keyframe.patch` | `7b22df23d993f59cab6ff72447451b0816a245d3c9e02f8c5d1c649095715b90` | 38,183 | C22 (§13): the mp4 consumer builds its fMP4 init segment at its own first keyframe, from that keyframe's in-band VPS/SPS/PPS when they differ from the producer codec's sets, and sends `Content-Type` only once that init is resolved. No route, parameter or authentication change. |
 
 Order, base SHA and per-patch hashes are pinned in `engine/upstream.lock.toml`
 (`[engine.patch.layers]`). `scripts/engine/build_engine.py` applies the layers by default
@@ -77,8 +78,9 @@ Evidence that the patch set is complete and reproducible:
   trees built by the builder produce the **same** binary, `windows/amd64` 13,954,048 B,
   SHA-256 `424e5291b93dcb94ea4c9d3f8d778052017d3318775a6df541169f91dff04b16`
   (C10b's build was 13,947,904 B / `6542d25b…`; the hash changes because layer 04 now
-  carries the C10c fan-out fix and cap). **Since C21 (§12) the shipped binary is the
-  six-layer build: 13,980,160 B / `29e5d13056ee821d3b5e6734086fd92246f3667f7dbc7186e52c22d063aba494`;**
+  carries the C10c fan-out fix and cap). **Since C22 (§13) the shipped binary is the
+  seven-layer build: 13,991,424 B / `bd31e00859cac86c7851db474c62287406586deeec385dce9acf637046d8a351`
+  (the six-layer C21 build was 13,980,160 B / `29e5d130…`);**
   every earlier hash in this document is the historical record of its own step;
 - with only layers 01+02 applied the build still reproduces the C02 reference binary
   21,406,720 B / SHA-256 `9baef1a3…` exactly.
@@ -511,3 +513,51 @@ out-of-scope items as done.
   `scripts/engine/build_engine.py`) are byte-identical.
 - Not proven: anything on a real camera. The synthetic camera reproduces the protocol and
   scripted timestamps/parameter sets only.
+
+---
+
+## 13. C22 — the init segment from each consumer's first keyframe (`07-init-from-keyframe.patch`)
+
+- Date: 2026-12-10
+- Why: the owner's camera streams live H.265 at 1920×1080 but records H.265 at 3840×2160
+  (layer 06: `cached_w=1920 cached_h=1080 frame_w=3840 frame_h=2160 ps_changed=true`). An
+  in-place SD seek keeps the producer, so the renderer's fresh MSE consumer per seek received
+  an init segment built from the LIVE parameter sets and the 4K recording was shown in a 1080p
+  frame. Upstream dials a dedicated playback stream per seek so go2rtc probes the codec from
+  the recording; the minimised engine has no stream CRUD (§ threat-surface), so the init is
+  taken from each consumer's own first keyframe instead. No camera session is added.
+- What the layer changes (`pkg/mp4`, `internal/mp4`; +996/−53):
+  - the consumer's fMP4 init segment (`ftyp`+`moov`: `hvcC`/`avcC`, `tkhd` size) is built when
+    its **first accepted video keyframe** arrives, from the VPS/SPS/PPS that keyframe carries
+    in-band when they differ from the codec's `sprop-*` sets (the track codec is rebuilt
+    exactly as `AVCCToCodec` does, for both the muxer and the sender); when the sets are equal
+    the init is byte-identical to the previous implementation's; with no in-band sets the
+    codec's own sets are used;
+  - the init is written into the consumer's buffer before the first fragment, so the wire stays
+    `ftyp+moov` → `moof/mdat`; `Content-Type` is set only once the init is resolved (`OnInit`),
+    so it names the codec the client actually receives;
+  - senders start in `WriteTo` instead of `AddTrack`, so a keyframe can never build the init
+    before every track was added; the audio-only consumer keeps the eager init; no goroutine,
+    timer, I/O, route, parameter or authentication change; malformed AVCC never panics and
+    keeps the codec's sets when nothing can be rebuilt.
+- Renderer side (same change, C22 "codec from the stream"): the SourceBuffer MIME is the
+  `Content-Type` of the media response itself — the engine answers only once its producer is
+  up — and an unmeasured `stream_open` codec (`probed=false`, the 2 s probe) is no longer
+  treated as H.264. That removed the owner's reconnect storm (10 s camera login → probe
+  timeout → H.264 decoder on an H.265 stream → WebRTC fallback → camera re-login refused).
+- Pin: `windows/amd64` 13,991,424 B / SHA-256
+  `bd31e00859cac86c7851db474c62287406586deeec385dce9acf637046d8a351` (+11,264 B vs C21);
+  module dependencies unchanged.
+- Verification (`.agent-local/evidence/C22-engine/`, gitignored): `go test` exit 0 for
+  `./pkg/mp4/... ./internal/mp4/...` (11 tests / 24 sub-tests: the in-band override for H.265
+  and H.264 with the resulting `tkhd`/`stsd`/`hvcC` parsed, equal sets byte-identical, no
+  in-band sets → codec's, malformed input never panics, nothing before the first keyframe) and
+  the lock's package set; `gofmt` clean; `go vet` for the touched packages exit 0 and
+  `go vet ./...` the same 8 pre-existing upstream findings; `media_matrix.py` 9/9,
+  `multi_consumer.py` 23/23 and `c09b_product_probe.py` 25/25 (including the real fMP4
+  recorder reading `/api/stream.mp4`) on this build; `negative_matrix.py` 111/112 for the
+  host issue recorded in §12. Six builds from independent clean trees (four by the patch
+  author, two through `scripts/engine/build_engine.py`) are byte-identical.
+- Not proven: an in-place seek on a real camera with this build. The owner's 4K-recording
+  camera is the acceptance test: after a seek the tile's `video_size` record should change to
+  the recording's size and the picture should show the full frame.
