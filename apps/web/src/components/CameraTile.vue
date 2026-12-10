@@ -83,9 +83,12 @@ function ensurePlayer(): void {
     // this tile can open a fresh session with a new capability on retry/recovery.
     teardownPlayer();
   }
-  if (controller && controllerVideo !== videoEl.value) {
-    // Same session, new DOM element: re-attach instead of tearing down (C08-R10).
-    if (videoEl.value) {
+  if (controller && videoEl.value) {
+    // Same session, new DOM element: re-attach instead of tearing down (C08-R10). C20: a
+    // controller that promoted its own replacement `<video>` (after an SD seek) already
+    // displays a connected element; only a **detached** controller element needs a rebind.
+    const live = controller.videoElement();
+    if (live !== videoEl.value && !live.isConnected) {
       controller.rebindVideo(videoEl.value);
       controllerVideo = videoEl.value;
     }
@@ -101,11 +104,13 @@ function ensurePlayer(): void {
   ) {
     // Single owner: the store's live controller for this tile is reused. If its element was
     // replaced, re-attach the session to the current element instead of creating a new one.
-    if (videoEl.value && existing.videoElement() !== videoEl.value) {
+    // C20: never steal the session back from a connected replacement element the controller
+    // promoted itself (that would open another engine consumer and restart the reader).
+    if (videoEl.value && existing.videoElement() !== videoEl.value && !existing.videoElement().isConnected) {
       existing.rebindVideo(videoEl.value);
     }
     controller = existing;
-    controllerVideo = videoEl.value;
+    controllerVideo = existing.videoElement();
     return;
   }
   if (existing && (existing.isClosed() || existing.isTerminated())) {

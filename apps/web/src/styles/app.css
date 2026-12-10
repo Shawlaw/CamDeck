@@ -2212,18 +2212,48 @@ kbd {
   50% { opacity: 0.35; }
 }
 
+/*
+ * C09b/C20 SD drawer stacking.
+ *
+ * Single-tile fullscreen is a CSS focus of the mounted grid: the focused tile is
+ * `position: fixed; z-index: 60` and its (pointer-transparent) overlay is `61`. The drawer
+ * used to sit at `z-index: 40`, i.e. **underneath** the focused tile, so clicking SD in
+ * fullscreen rendered a panel nobody could see or reach. It now sits above the focused
+ * tile and its overlay, but below toasts (`80`) and modals (`90`) so a toast/modal is never
+ * buried by the panel.
+ */
 .sd-drawer {
   position: fixed;
   right: 18px;
   bottom: 58px;
-  z-index: 40;
+  z-index: 70;
   width: min(520px, calc(100vw - 36px));
+  /* The drawer must fit and stay usable at the 960x640 minimum window: scroll its content
+   * instead of drawing it off-screen. */
+  max-height: calc(100vh - 76px);
+  overflow-y: auto;
   padding: 14px 16px 12px;
   background: var(--panel, #111a24);
   color: var(--text, #dfe9f3);
   border: 1px solid var(--border, #24344a);
   border-radius: 14px;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+}
+
+/*
+ * Focus mode: dock the panel on the right edge, below the exit-fullscreen control, instead
+ * of floating over the middle of the picture. The exit button lives at the focused tile's
+ * top-right (`inset: 16px` + 10px); starting the panel at 64px keeps it clickable and keeps
+ * the camera picture's centre clear. At 960x640 the panel is 360x560, so every control is
+ * on screen and its content scrolls when it does not fit.
+ */
+.sd-drawer--focused {
+  top: 64px;
+  right: 16px;
+  bottom: 16px;
+  width: min(360px, calc(100vw - 32px));
+  max-height: none;
+  overflow-y: auto;
 }
 
 .sd-drawer__head {
@@ -2330,6 +2360,86 @@ kbd {
   border: 1px solid var(--border, #24344a);
   border-radius: 6px;
   font-size: 0.78rem;
+}
+
+/* C20: clear playback state (live / playing back from HH:MM:SS / seeking / returning). */
+.sd-drawer__status {
+  margin: 0 0 8px;
+  color: #35c9e8;
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+/* C20: hour ruler above the recorded runs, so a day's timeline is readable without a date. */
+.sd-drawer__ruler {
+  position: relative;
+  height: 14px;
+  margin-bottom: 2px;
+  color: var(--text-faint, #62768a);
+  font-size: 0.62rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.sd-drawer__tick {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  border-left: 1px solid rgba(143, 163, 184, 0.35);
+  padding-left: 3px;
+  white-space: nowrap;
+}
+
+/* C20: the accepted position, advanced at 1x on a monotonic clock. */
+.sd-drawer__playhead {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  margin-left: -1px;
+  background: #ffd166;
+  box-shadow: 0 0 4px rgba(255, 209, 102, 0.8);
+  pointer-events: none;
+}
+
+/* C20: target-time bubble next to the thumb while dragging (never a request). */
+.sd-drawer__slider-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.sd-drawer__preview {
+  position: absolute;
+  bottom: calc(100% + 2px);
+  transform: translateX(-50%);
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: #35c9e8;
+  color: #04222b;
+  font-size: 0.66rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.sd-drawer__track-hint {
+  margin: 0 0 10px;
+  font-size: 0.68rem;
+}
+
+/* C20: returning to live is the prominent recovery action, not a quiet footer button. */
+.sd-drawer__live {
+  background: #35c9e8;
+  border-color: #35c9e8;
+  color: #04222b;
+  font-weight: 600;
+}
+
+.sd-drawer__live:hover:not(:disabled) {
+  background: #5ad7ef;
+  border-color: #5ad7ef;
 }
 
 .sd-drawer__inline { margin: 0 0 10px; }

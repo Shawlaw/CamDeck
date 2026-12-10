@@ -548,6 +548,15 @@ pub struct PlayerStatsDto {
     pub width: u32,
     /// Video height (0 when unknown).
     pub height: u32,
+    /// Natural width of the renderer's `<video>` element (`videoWidth`), 0 when no frame has
+    /// decoded yet (C20, additive).
+    ///
+    /// This is what makes an in-place SD seek diagnosable: an in-place seek changes the
+    /// content the already-connected MSE decoder receives, so the owner's "picture got
+    /// enlarged" symptom shows up here as a size change the core can log.
+    pub video_width: u32,
+    /// Natural height of the renderer's `<video>` element (`videoHeight`), 0 when unknown.
+    pub video_height: u32,
     /// Audio state.
     pub audio_state: PlayerAudioState,
     /// Decoded audio energy (0.0..=1.0).
@@ -1550,6 +1559,9 @@ pub fn validate_player_stats(stats: &PlayerStatsDto) -> IpcResult<()> {
     if stats.width > MAX_VIDEO_DIMENSION || stats.height > MAX_VIDEO_DIMENSION {
         return Err(IpcError::invalid("stats.width", "out_of_range"));
     }
+    if stats.video_width > MAX_VIDEO_DIMENSION || stats.video_height > MAX_VIDEO_DIMENSION {
+        return Err(IpcError::invalid("stats.videoWidth", "out_of_range"));
+    }
     if !stats.audio_energy.is_finite() || !(0.0..=1.0).contains(&stats.audio_energy) {
         return Err(IpcError::invalid("stats.audioEnergy", "out_of_range"));
     }
@@ -1687,6 +1699,8 @@ mod tests {
             dropped_frames: 2,
             width: 1920,
             height: 1080,
+            video_width: 1920,
+            video_height: 1080,
             audio_state: PlayerAudioState::Muted,
             audio_energy: 0.0,
             capability_expires_at_ms: None,

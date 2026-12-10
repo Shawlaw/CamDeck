@@ -46,7 +46,11 @@ import {
 } from "../ipc/types";
 import { deferred16GridEnabled } from "../config/features";
 import { translate, type MessageKey } from "../i18n/locales";
-import { TileController, type TilePlaybackPatch } from "../player/controller";
+import {
+  TileController,
+  type SessionReplacementOutcome,
+  type TilePlaybackPatch,
+} from "../player/controller";
 
 export type View = "live" | "settings" | "about";
 
@@ -188,6 +192,14 @@ export interface SdUiState {
   needsLive: boolean;
   seeking: boolean;
   closing: boolean;
+  /** C20: the accepted seek's replacement picture is being attached (still "seeking"). */
+  replacing: boolean;
+  /**
+   * C20-F3: `sd_live` was acknowledged — the engine stream is live even if the picture swap
+   * that follows has not succeeded yet. The status line and playhead must reflect live from
+   * this moment on; a retry then re-runs only the swap, never another `sd_live`.
+   */
+  liveReturned: boolean;
   error: MessageKey | null;
 }
 
@@ -203,6 +215,8 @@ function emptySd(): SdUiState {
     needsLive: false,
     seeking: false,
     closing: false,
+    replacing: false,
+    liveReturned: false,
     error: null,
   };
 }
@@ -393,6 +407,8 @@ export interface AppStore {
   openSd: (slot: number) => Promise<void>;
   /** Close the SD drawer after returning its stream to live. */
   closeSd: () => Promise<boolean>;
+  /** C20-F3: retry only a failed return-to-live picture swap (the stream is already live). */
+  retrySdSwap: () => Promise<boolean>;
   /** Whether the drawer's tile is presenting video and can request an SD seek. */
   sdHasVideo: ComputedRef<boolean>;
   /** Seek the SD timeline to a recorded position. */
@@ -1486,6 +1502,10 @@ export function createAppStore(options: StoreOptions): AppStore {
 
   // Replaced engine/session or a gone tile: its former requests cannot update a new drawer.
   function invalidateSd(): void {
+    // C20-F2: engine restart/logout during a replacement must abort and bound the candidate
+    // instead of leaving the single above-budget reservation held forever.
+    const slot = state.sd.slot;
+    if (slot !== null) controllers.get(slot)?.cancelReplacement();
     sdOpenRequest += 1;
     resetSd();
   }
@@ -1501,16 +1521,43 @@ export function createAppStore(options: StoreOptions): AppStore {
     return null;
   }
 
+  /**
+   * C20: replaces the drawer tile's media session make-before-break.
+   *
+   * The engine switches the camera's already-connected session from live to a recording **in
+   * place**, so the same MSE session/decoder suddenly receives different content (the owner's
+   * "picture got enlarged"). After an accepted `sd_seek` (and after `sd_live` succeeds) the
+   * tile attaches a fresh consumer while the old one is still attached, waits for its first
+   * frame, then swaps and closes the old one. The engine tears the camera connection down when
+   * the last consumer leaves, so this must never be close-then-open.
+   *
+   * A tile without a live MSE session (no controller, WebRTC, stopped) has nothing to replace:
+   * `skipped` is not a failure and keeps the old UI behaviour.
+   */
+  async function replaceSdSession(): Promise<SessionReplacementOutcome> {
+    const slot = state.sd.slot;
+    const controller = slot === null ? null : controllers.get(slot);
+    if (!controller || controller.isClosed() || controller.isTerminated()) return "skipped";
+    return controller.replaceSession();
+  }
+
   async function seekSd(timestampMs: number): Promise<void> {
     const sd = state.sd;
     const { streamId } = sd;
-    if (!streamId || sd.phase !== "ready" || sd.seeking || sd.closing) return;
+    if (!streamId || sd.phase !== "ready" || sd.closing) return;
+    // C20: a seek while the accepted seek's replacement picture is still attaching is
+    // refused with a clear state instead of silently doing nothing (or racing two swaps).
+    if (sd.seeking) {
+      sd.error = "sd.busy";
+      return;
+    }
     if (!sdHasVideo.value) {
       sd.error = "sd.noActive";
       return;
     }
     sd.error = null;
     sd.seeking = true;
+    sd.replacing = false;
     const seek = async () => {
       const response = await safeCall("sd_seek", { streamId, timestampMs: Math.floor(timestampMs / 1000) * 1000, speed: 1 });
       if (state.sd !== sd) return;
@@ -1530,10 +1577,22 @@ export function createAppStore(options: StoreOptions): AppStore {
       } else {
         const actualMs = response.value.fileStartMs + response.value.offsetMs;
         sd.needsLive = true;
+        sd.liveReturned = false;
         if (response.value.streamId === streamId && Number.isSafeInteger(actualMs) && actualMs > 0 && actualMs <= 8_640_000_000_000_000) {
           sd.positionMs = actualMs;
         } else {
           sd.error = "sd.seekFailed";
+        }
+        // The seek is acknowledged; now give the decoder a clean restart on the same stream.
+        // The visible "seeking" state lasts until this replacement has a picture (C20).
+        sd.replacing = true;
+        const outcome = await replaceSdSession();
+        if (state.sd !== sd) return;
+        sd.replacing = false;
+        if (outcome === "failed" || outcome === "refused") {
+          // The seek itself was accepted, so the position stays; only the picture swap failed
+          // and the previous picture is still displayed. Honest and retryable.
+          sd.error = outcome === "refused" ? "sd.replaceBusy" : "sd.replaceFailed";
         }
       }
       sd.seeking = false;
@@ -1544,11 +1603,11 @@ export function createAppStore(options: StoreOptions): AppStore {
     if (sdSeekPending === pending) sdSeekPending = null;
   }
 
-  function finishSd(): Promise<boolean> {
+  function finishSd(retryPicture = false): Promise<boolean> {
     const sd = state.sd;
     const { streamId } = sd;
     if (sdClosePending) return sdClosePending;
-    if (!streamId || (!sd.needsLive && !sdSeekPending)) {
+    if (!streamId || (!sd.needsLive && !sdSeekPending && !sd.liveReturned)) {
       resetSd();
       return Promise.resolve(true);
     }
@@ -1556,11 +1615,33 @@ export function createAppStore(options: StoreOptions): AppStore {
     const finish = async () => {
       await sdSeekPending;
       if (state.sd !== sd) return true;
+      // After a live acknowledgement, only the explicit picture retry needs another swap.
+      // Closing the drawer must also let tile actions proceed if that swap keeps failing.
+      const replacePicture = sd.needsLive || retryPicture;
       if (sd.needsLive) {
         const result = await safeCall("sd_live", { streamId });
         if (state.sd !== sd) return true;
         if (!result.ok || !result.value.accepted || result.value.streamId !== streamId) {
           sd.error = !result.ok ? sdFailure(result.error) ?? "sd.liveFailed" : "sd.liveFailed";
+          sd.closing = false;
+          return false;
+        }
+        // C20-F3: the engine is live now — stop claiming playback immediately. The picture swap
+        // may still be pending or fail; the status line/playhead must never contradict the
+        // acknowledged engine state.
+        sd.needsLive = false;
+        sd.positionMs = null;
+        sd.liveReturned = true;
+      }
+      if (replacePicture && sd.liveReturned) {
+        // The live switch also needs a fresh decoder. An explicit retry refreshes the
+        // picture using the live state already acknowledged by the engine.
+        sd.replacing = true;
+        const outcome = await replaceSdSession();
+        if (state.sd !== sd) return true;
+        sd.replacing = false;
+        if (outcome === "failed" || outcome === "refused") {
+          sd.error = outcome === "refused" ? "sd.replaceBusy" : "sd.liveReplaceFailed";
           sd.closing = false;
           return false;
         }
@@ -1578,6 +1659,17 @@ export function createAppStore(options: StoreOptions): AppStore {
   function closeSd(): Promise<boolean> {
     sdOpenRequest += 1;
     return finishSd();
+  }
+
+  /**
+   * C20-F3: retry **only** the failed return-to-live picture swap.
+   *
+   * The engine is already live (`liveReturned`), so this must never send another `sd_live`; it
+   * re-runs the bounded make-before-break replacement and closes the drawer on success.
+   */
+  function retrySdSwap(): Promise<boolean> {
+    if (!state.sd.liveReturned || state.sd.closing) return Promise.resolve(false);
+    return finishSd(true);
   }
 
   /**
@@ -2112,6 +2204,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       sd.phase = "ready";
     },
     closeSd,
+    retrySdSwap,
     sdHasVideo,
     sdSeek: seekSd,
     openCameraControls,

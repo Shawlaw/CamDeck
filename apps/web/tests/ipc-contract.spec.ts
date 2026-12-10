@@ -41,6 +41,8 @@ const sampleStats = {
   droppedFrames: 2,
   width: 1920,
   height: 1080,
+  videoWidth: 1920,
+  videoHeight: 1080,
   audioState: "muted",
   audioEnergy: 0,
   capabilityExpiresAtMs: null,

@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use camdeck_engine::{HttpClient, HttpClientError, HttpTimeouts, LoopbackEndpoint, StreamRegistration};
 use camdeck_security::SessionKey;
@@ -28,6 +28,7 @@ use crate::engine::EngineControl;
 use crate::ipc::types::{
     Component, IpcError, IpcResult, SdLive, SdPlayback, SdSegment, SdTimeline, UnavailableReason,
 };
+use crate::services::session_diagnostics::{record_event, LogField};
 
 /// Playback speeds the engine route is expected to accept (VID-17). `1` is verified by the
 /// route contract; `4`/`16` are forwarded and marked deferred until a real device proves
@@ -286,101 +287,257 @@ impl SdControl for DesktopSd {
     }
 
     fn timeline(&self, stream_id: &str) -> IpcResult<SdTimeline> {
-        crate::ipc::types::validate_id("streamId", stream_id)?;
-        let _control = self.playback_control.lock().expect("SD playback control");
-        let channel = self.channel_for(stream_id)?;
-        let client = self.client(stream_id, TIMELINE_TIMEOUT)?;
-        // The engine reads the timeline over the camera's *already-connected* MISS session
-        // and only takes the channel from the registered source. With no active producer it
-        // would dial a second camera session, which this core never allows: check first.
-        if !self.active_session(&client, &playback_path(stream_id, channel))? {
-            return Err(IpcError::invalid("sd", "no_active_stream"));
-        }
-        let path = format!("/api/xiaomi/timeline?src={stream_id}");
-        let body = self.timeline_body(&client, &path)?;
-        parse_timeline(stream_id, &body)
+        let started = Instant::now();
+        let result = (|| {
+            crate::ipc::types::validate_id("streamId", stream_id)?;
+            let _control = self.playback_control.lock().expect("SD playback control");
+            let channel = self.channel_for(stream_id)?;
+            let client = self.client(stream_id, TIMELINE_TIMEOUT)?;
+            // The engine reads the timeline over the camera's *already-connected* MISS session
+            // and only takes the channel from the registered source. With no active producer it
+            // would dial a second camera session, which this core never allows: check first.
+            if !self.active_session(&client, &playback_path(stream_id, channel))? {
+                return Err(IpcError::invalid("sd", "no_active_stream"));
+            }
+            let path = format!("/api/xiaomi/timeline?src={stream_id}");
+            let body = self.timeline_body(&client, &path)?;
+            parse_timeline(stream_id, &body)
+        })();
+        log_timeline_outcome(stream_id, started, &result);
+        result
     }
 
     fn seek(&self, stream_id: &str, timestamp_ms: u64, speed: u8) -> IpcResult<SdPlayback> {
-        crate::ipc::types::validate_id("streamId", stream_id)?;
-        if !SUPPORTED_SPEEDS.contains(&speed) {
-            return Err(IpcError::invalid("speed", "unsupported"));
-        }
-        // C09B-R05: the engine takes whole Unix seconds. Reject values that would be
-        // silently truncated, implausibly old, or implausibly far in the future before the
-        // capability is minted or any request is sent.
-        if timestamp_ms % 1000 != 0 {
-            return Err(IpcError::invalid("timestampMs", "not_whole_second"));
-        }
-        let latest = Self::now_ms().saturating_add(MAX_SD_FUTURE_SKEW_MS);
-        if timestamp_ms < MIN_SD_TIMESTAMP_MS || timestamp_ms > latest {
-            return Err(IpcError::invalid("timestampMs", "out_of_range"));
-        }
-        let _control = self.playback_control.lock().expect("SD playback control");
-        let channel = self.channel_for(stream_id)?;
-        let path = playback_path(stream_id, channel);
-        let client = self.client(stream_id, PLAYBACK_TIMEOUT)?;
-        // `SeekActive` only works on the camera's already-connected MISS producer; it never
-        // opens a new camera session. Without one the engine answers 502 and the seek would
-        // be lost silently, so refuse with an honest typed reason.
-        if !self.active_session(&client, &path)? {
-            return Err(IpcError::invalid("sd", "no_active_stream"));
-        }
-        let timestamp_secs = timestamp_ms / 1000;
-        let path = format!("{path}&action=seek&ts={timestamp_secs}&speed={speed}");
-        let body = self.request_json(&client, &path, true)?;
-        let ack: EngineSeek = serde_json::from_slice(&body).map_err(|_| protocol_error())?;
-        if !ack.ok {
-            return Err(IpcError::invalid("sd", "seek_rejected"));
-        }
-        // Go reports the accepted file start and in-file offset in **seconds**. Convert
-        // exactly (rejecting overflow) and only report the position the engine accepted.
-        let file_start_ms = ack
-            .file_start
-            .and_then(|seconds| seconds.checked_mul(1000))
-            .filter(|start| *start >= MIN_SD_TIMESTAMP_MS)
-            .ok_or_else(protocol_error)?;
-        let offset_ms = ack
-            .offset
-            .and_then(|seconds| seconds.checked_mul(1000))
-            .ok_or_else(protocol_error)?;
-        if !file_start_ms
-            .checked_add(offset_ms)
-            .is_some_and(|actual| actual <= latest)
-        {
-            return Err(protocol_error());
-        }
-        Ok(SdPlayback {
-            stream_id: stream_id.to_string(),
-            timestamp_ms,
-            speed,
-            file_start_ms,
-            offset_ms,
-            accepted: true,
-        })
+        let started = Instant::now();
+        let result = (|| {
+            crate::ipc::types::validate_id("streamId", stream_id)?;
+            if !SUPPORTED_SPEEDS.contains(&speed) {
+                return Err(IpcError::invalid("speed", "unsupported"));
+            }
+            // C09B-R05: the engine takes whole Unix seconds. Reject values that would be
+            // silently truncated, implausibly old, or implausibly far in the future before the
+            // capability is minted or any request is sent.
+            if timestamp_ms % 1000 != 0 {
+                return Err(IpcError::invalid("timestampMs", "not_whole_second"));
+            }
+            let latest = Self::now_ms().saturating_add(MAX_SD_FUTURE_SKEW_MS);
+            if timestamp_ms < MIN_SD_TIMESTAMP_MS || timestamp_ms > latest {
+                return Err(IpcError::invalid("timestampMs", "out_of_range"));
+            }
+            let _control = self.playback_control.lock().expect("SD playback control");
+            let channel = self.channel_for(stream_id)?;
+            let path = playback_path(stream_id, channel);
+            let client = self.client(stream_id, PLAYBACK_TIMEOUT)?;
+            // `SeekActive` only works on the camera's already-connected MISS producer; it never
+            // opens a new camera session. Without one the engine answers 502 and the seek would
+            // be lost silently, so refuse with an honest typed reason.
+            if !self.active_session(&client, &path)? {
+                return Err(IpcError::invalid("sd", "no_active_stream"));
+            }
+            let timestamp_secs = timestamp_ms / 1000;
+            let path = format!("{path}&action=seek&ts={timestamp_secs}&speed={speed}");
+            let body = self.request_json(&client, &path, true)?;
+            let ack: EngineSeek = serde_json::from_slice(&body).map_err(|_| protocol_error())?;
+            if !ack.ok {
+                return Err(IpcError::invalid("sd", "seek_rejected"));
+            }
+            // Go reports the accepted file start and in-file offset in **seconds**. Convert
+            // exactly (rejecting overflow) and only report the position the engine accepted.
+            let file_start_ms = ack
+                .file_start
+                .and_then(|seconds| seconds.checked_mul(1000))
+                .filter(|start| *start >= MIN_SD_TIMESTAMP_MS)
+                .ok_or_else(protocol_error)?;
+            let offset_ms = ack
+                .offset
+                .and_then(|seconds| seconds.checked_mul(1000))
+                .ok_or_else(protocol_error)?;
+            if !file_start_ms
+                .checked_add(offset_ms)
+                .is_some_and(|actual| actual <= latest)
+            {
+                return Err(protocol_error());
+            }
+            Ok(SdPlayback {
+                stream_id: stream_id.to_string(),
+                timestamp_ms,
+                speed,
+                file_start_ms,
+                offset_ms,
+                accepted: true,
+            })
+        })();
+        log_seek_outcome(stream_id, speed, started, &result);
+        result
     }
 
     fn live(&self, stream_id: &str) -> IpcResult<SdLive> {
-        crate::ipc::types::validate_id("streamId", stream_id)?;
-        let _control = self.playback_control.lock().expect("SD playback control");
-        let channel = self.channel_for(stream_id)?;
-        let path = playback_path(stream_id, channel);
-        let client = self.client(stream_id, PLAYBACK_TIMEOUT)?;
-        // A producer that still exists may be in playback, or may still be applying a seek
-        // whose response was lost/timed out. Always ask it to return to live; the engine's
-        // `SwitchToLive` is idempotent when it is already live. If the producer is gone there
-        // is nothing to unwind (the engine would answer 502 "no active stream").
-        if self.active_session(&client, &path)? {
-            let body = self.request_json(&client, &format!("{path}&action=live"), true)?;
-            let ack: EngineLive = serde_json::from_slice(&body).map_err(|_| protocol_error())?;
-            if !ack.ok {
-                return Err(IpcError::invalid("sd", "live_rejected"));
+        let started = Instant::now();
+        let result = (|| {
+            crate::ipc::types::validate_id("streamId", stream_id)?;
+            let _control = self.playback_control.lock().expect("SD playback control");
+            let channel = self.channel_for(stream_id)?;
+            let path = playback_path(stream_id, channel);
+            let client = self.client(stream_id, PLAYBACK_TIMEOUT)?;
+            // A producer that still exists may be in playback, or may still be applying a seek
+            // whose response was lost/timed out. Always ask it to return to live; the engine's
+            // `SwitchToLive` is idempotent when it is already live. If the producer is gone there
+            // is nothing to unwind (the engine would answer 502 "no active stream").
+            if self.active_session(&client, &path)? {
+                let body = self.request_json(&client, &format!("{path}&action=live"), true)?;
+                let ack: EngineLive = serde_json::from_slice(&body).map_err(|_| protocol_error())?;
+                if !ack.ok {
+                    return Err(IpcError::invalid("sd", "live_rejected"));
+                }
             }
+            Ok(SdLive {
+                stream_id: stream_id.to_string(),
+                accepted: true,
+            })
+        })();
+        log_live_outcome(stream_id, started, &result);
+        result
+    }
+}
+
+/// C20: names-codes-and-counts-only diagnostic code for a typed SD failure.
+///
+/// The owner's log had no SD outcomes at all, so an incident (timeline/seek/live) could not
+/// be reconstructed. This maps the typed error to its own fixed vocabulary; engine text and
+/// absolute recording timestamps never reach the record (a timestamp would reveal when
+/// someone is at home, and the copied diagnostics payload leaves the machine).
+fn diagnostic_code(error: &IpcError) -> String {
+    match error {
+        IpcError::InvalidArgument { reason, .. } => format!("invalid_argument:{reason}"),
+        IpcError::Unavailable { reason, .. } => format!(
+            "unavailable:{}",
+            match reason {
+                UnavailableReason::NotIntegrated => "not_integrated",
+                UnavailableReason::Unreachable => "unreachable",
+                UnavailableReason::AuthRequired => "auth_required",
+            }
+        ),
+        IpcError::Internal { reason } => format!("internal:{reason}"),
+        IpcError::Persistence { .. } => "persistence".to_string(),
+        IpcError::Cloud { .. } => "cloud".to_string(),
+        IpcError::CameraControl { .. } => "camera_control".to_string(),
+        IpcError::NotPicked { .. } => "not_picked".to_string(),
+        IpcError::Cancelled { .. } => "cancelled".to_string(),
+    }
+}
+
+/// Short stable fingerprint of the stream (never the stream id itself).
+fn stream_fingerprint(stream_id: &str) -> String {
+    camdeck_security::hashing::sha256_hex(stream_id.as_bytes())
+        .chars()
+        .take(8)
+        .collect()
+}
+
+/// C20: one `timeline` outcome — segment/day counts and elapsed ms, or the typed error code.
+fn log_timeline_outcome(stream_id: &str, started: Instant, result: &IpcResult<SdTimeline>) {
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let stream = stream_fingerprint(stream_id);
+    match result {
+        Ok(timeline) => record_event(
+            "sd",
+            "timeline",
+            &[
+                ("stream", LogField::Text(&stream)),
+                ("accepted", LogField::Bool(true)),
+                (
+                    "segments",
+                    LogField::Num(u64::try_from(timeline.segments.len()).unwrap_or(u64::MAX)),
+                ),
+                (
+                    "days",
+                    LogField::Num(u64::try_from(timeline.days.len()).unwrap_or(u64::MAX)),
+                ),
+                ("elapsed_ms", LogField::Num(elapsed_ms)),
+            ],
+        ),
+        Err(error) => {
+            let code = diagnostic_code(error);
+            record_event(
+                "sd",
+                "timeline",
+                &[
+                    ("stream", LogField::Text(&stream)),
+                    ("accepted", LogField::Bool(false)),
+                    ("code", LogField::Text(&code)),
+                    ("elapsed_ms", LogField::Num(elapsed_ms)),
+                ],
+            );
         }
-        Ok(SdLive {
-            stream_id: stream_id.to_string(),
-            accepted: true,
-        })
+    }
+}
+
+/// C20: one `seek` outcome — accepted/reason, in-file offset in seconds and speed.
+fn log_seek_outcome(
+    stream_id: &str,
+    speed: u8,
+    started: Instant,
+    result: &IpcResult<SdPlayback>,
+) {
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let stream = stream_fingerprint(stream_id);
+    match result {
+        Ok(playback) => record_event(
+            "sd",
+            "seek",
+            &[
+                ("stream", LogField::Text(&stream)),
+                ("accepted", LogField::Bool(playback.accepted)),
+                ("reason", LogField::Text("ok")),
+                ("offset_seconds", LogField::Num(playback.offset_ms / 1000)),
+                ("speed", LogField::Num(u64::from(speed))),
+                ("elapsed_ms", LogField::Num(elapsed_ms)),
+            ],
+        ),
+        Err(error) => {
+            let code = diagnostic_code(error);
+            record_event(
+                "sd",
+                "seek",
+                &[
+                    ("stream", LogField::Text(&stream)),
+                    ("accepted", LogField::Bool(false)),
+                    ("reason", LogField::Text(&code)),
+                    ("speed", LogField::Num(u64::from(speed))),
+                    ("elapsed_ms", LogField::Num(elapsed_ms)),
+                ],
+            );
+        }
+    }
+}
+
+/// C20: one `live` outcome (accepted or the typed error code).
+fn log_live_outcome(stream_id: &str, started: Instant, result: &IpcResult<SdLive>) {
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let stream = stream_fingerprint(stream_id);
+    match result {
+        Ok(live) => record_event(
+            "sd",
+            "live",
+            &[
+                ("stream", LogField::Text(&stream)),
+                ("accepted", LogField::Bool(live.accepted)),
+                ("elapsed_ms", LogField::Num(elapsed_ms)),
+            ],
+        ),
+        Err(error) => {
+            let code = diagnostic_code(error);
+            record_event(
+                "sd",
+                "live",
+                &[
+                    ("stream", LogField::Text(&stream)),
+                    ("accepted", LogField::Bool(false)),
+                    ("code", LogField::Text(&code)),
+                    ("elapsed_ms", LogField::Num(elapsed_ms)),
+                ],
+            );
+        }
     }
 }
 

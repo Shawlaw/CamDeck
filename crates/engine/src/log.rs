@@ -137,10 +137,42 @@ fn redact_token(token: &str) -> String {
             }
         }
     }
-    if is_token_shaped(token) {
-        return "<redacted>".to_string();
+    redact_opaque_runs(token)
+}
+
+/// Whether `character` can appear in an opaque token run (base64/URL-safe alphabet).
+fn is_opaque_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '+' | '/' | '=' | '_' | '-' | '.')
+}
+
+/// Replaces every long, token-shaped run inside `token`, keeping its punctuation.
+///
+/// This is what catches a secret glued to JSON punctuation. Short words and numbers
+/// (`code`, `401`, `next`) are untouched, so the record stays readable and bounded.
+fn redact_opaque_runs(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut run = String::new();
+    fn flush(run: &mut String, out: &mut String) {
+        if run.is_empty() {
+            return;
+        }
+        if is_token_shaped(run) {
+            out.push_str("<redacted>");
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
     }
-    token.to_string()
+    for character in token.chars() {
+        if is_opaque_char(character) {
+            run.push(character);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(character);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
 }
 
 /// Whether `token` looks like an opaque credential (long, base64/URL-safe, has a digit).
@@ -336,6 +368,36 @@ mod tests {
         let line = redact_and_bound(&format!("key {TOKEN_B}"), MAX_ENGINE_LOG_LINE_CHARS);
         assert!(line.contains("<redacted>"), "{line}");
         assert_clean(&line);
+    }
+
+    #[test]
+    fn json_glued_opaque_values_are_redacted_with_punctuation_kept() {
+        // Synthetic value in the shape the owner's log had: a long opaque value glued to
+        // JSON quotes/colons/braces/commas, inside one whitespace-delimited token.
+        let opaque = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+        let raw = format!(r#"{{"code":401,"auth":"{opaque}","next":"ok"}}"#);
+        let line = redact_and_bound(&raw, MAX_ENGINE_LOG_LINE_CHARS);
+        assert!(!line.contains(opaque), "{line}");
+        assert!(line.contains("<redacted>"), "{line}");
+        // Punctuation and harmless fields survive, so the record is still readable.
+        assert!(line.contains("\"code\":401"), "{line}");
+        assert!(line.contains("\"next\":\"ok\""), "{line}");
+        assert_clean(&line);
+    }
+
+    #[test]
+    fn json_glued_secret_pairs_lose_their_value() {
+        // A secret-keyed pair whose value is too short to look token-shaped.
+        let raw = r#"{"pass_token":"shortvalue","x":"y"}"#;
+        let line = redact_and_bound(raw, MAX_ENGINE_LOG_LINE_CHARS);
+        assert!(!line.contains("shortvalue"), "{line}");
+        assert_clean(&line);
+    }
+
+    #[test]
+    fn punctuation_and_plain_numbers_are_not_over_redacted() {
+        let raw = r#"{"code":401,"count":12,"ok":true}"#;
+        assert_eq!(redact_and_bound(raw, MAX_ENGINE_LOG_LINE_CHARS), raw);
     }
 
     #[test]
