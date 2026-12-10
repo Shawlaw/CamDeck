@@ -2362,6 +2362,86 @@ kbd {
   font-size: 0.78rem;
 }
 
+/* C20: clear playback state (live / playing back from HH:MM:SS / seeking / returning). */
+.sd-drawer__status {
+  margin: 0 0 8px;
+  color: #35c9e8;
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+/* C20: hour ruler above the recorded runs, so a day's timeline is readable without a date. */
+.sd-drawer__ruler {
+  position: relative;
+  height: 14px;
+  margin-bottom: 2px;
+  color: var(--text-faint, #62768a);
+  font-size: 0.62rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.sd-drawer__tick {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  border-left: 1px solid rgba(143, 163, 184, 0.35);
+  padding-left: 3px;
+  white-space: nowrap;
+}
+
+/* C20: the accepted position, advanced at 1x on a monotonic clock. */
+.sd-drawer__playhead {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  margin-left: -1px;
+  background: #ffd166;
+  box-shadow: 0 0 4px rgba(255, 209, 102, 0.8);
+  pointer-events: none;
+}
+
+/* C20: target-time bubble next to the thumb while dragging (never a request). */
+.sd-drawer__slider-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.sd-drawer__preview {
+  position: absolute;
+  bottom: calc(100% + 2px);
+  transform: translateX(-50%);
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: #35c9e8;
+  color: #04222b;
+  font-size: 0.66rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.sd-drawer__track-hint {
+  margin: 0 0 10px;
+  font-size: 0.68rem;
+}
+
+/* C20: returning to live is the prominent recovery action, not a quiet footer button. */
+.sd-drawer__live {
+  background: #35c9e8;
+  border-color: #35c9e8;
+  color: #04222b;
+  font-weight: 600;
+}
+
+.sd-drawer__live:hover:not(:disabled) {
+  background: #5ad7ef;
+  border-color: #5ad7ef;
+}
+
 .sd-drawer__inline { margin: 0 0 10px; }
 
 .sd-drawer__foot {
