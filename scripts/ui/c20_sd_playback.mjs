@@ -244,6 +244,8 @@ function generateSyntheticMedia(mediaDir, name, size) {
  */
 function startSyntheticEngine({ media, port, originRef }) {
   const modes = new Map();
+  /** `stream:live|playback` → "hang" | "no-frame" | "reject" (review-round regressions). */
+  const behaviors = new Map();
   const consumers = [];
   const active = new Map();
   let nextId = 1;
@@ -279,10 +281,22 @@ function startSyntheticEngine({ media, port, originRef }) {
     }
     const streamId = url.searchParams.get("src") ?? "";
     const mode = modes.get(streamId) ?? "live";
+    const behavior = behaviors.get(`${streamId}:${mode}`) ?? "normal";
     const id = nextId++;
     const nowActive = (active.get(streamId) ?? 0) + 1;
     active.set(streamId, nowActive);
     consumers.push({ id, streamId, mode, event: "open", active: nowActive, at: Date.now() });
+    const closeRecord = () => {
+      const remaining = Math.max(0, (active.get(streamId) ?? 1) - 1);
+      active.set(streamId, remaining);
+      consumers.push({ id, streamId, mode, event: "close", active: remaining, at: Date.now() });
+    };
+    if (behavior === "reject") {
+      res.writeHead(503, { ...cors(), "Cache-Control": "no-store" });
+      res.end("synthetic replacement rejected for the review regression\n");
+      closeRecord();
+      return;
+    }
     res.writeHead(200, {
       ...cors(),
       "Content-Type": 'video/mp4; codecs="avc1.42E01E"',
@@ -290,6 +304,28 @@ function startSyntheticEngine({ media, port, originRef }) {
       "X-CamDeck-Synthetic-Media": "c20-sd-harness",
       "X-CamDeck-Synthetic-Mode": mode,
     });
+    req.on("close", () => {
+      closeRecord();
+      try {
+        res.destroy();
+      } catch {
+        /* already gone */
+      }
+    });
+    if (behavior === "hang") {
+      // Accept the connection and never send a response body (review regression C20-F2).
+      return;
+    }
+    if (behavior === "no-frame") {
+      // A response head and bytes that can never form a frame (review regression C20-F2).
+      setTimeout(() => {
+        if (!res.destroyed) {
+          consumers.push({ id, streamId, mode, event: "first_bytes", active: nowActive, at: Date.now() });
+          res.write(Buffer.from("synthetic-c20: this is not fragmented MP4\n"));
+        }
+      }, 150);
+      return;
+    }
     const write = () => {
       if (res.destroyed) return;
       consumers.push({ id, streamId, mode, event: "first_bytes", active: nowActive, at: Date.now() });
@@ -300,16 +336,6 @@ function startSyntheticEngine({ media, port, originRef }) {
     } else {
       write();
     }
-    req.on("close", () => {
-      const remaining = Math.max(0, (active.get(streamId) ?? 1) - 1);
-      active.set(streamId, remaining);
-      consumers.push({ id, streamId, mode, event: "close", active: remaining, at: Date.now() });
-      try {
-        res.destroy();
-      } catch {
-        /* already gone */
-      }
-    });
   });
   return new Promise((resolveServer, reject) => {
     server.once("error", reject);
@@ -330,6 +356,13 @@ function startSyntheticEngine({ media, port, originRef }) {
         },
         eventsFor(streamId) {
           return consumers.filter((entry) => entry.streamId === streamId);
+        },
+        /** Review-round regression seam: make one stream/mode hang, no-frame or reject. */
+        setBehavior(streamId, mode, behavior) {
+          behaviors.set(`${streamId}:${mode}`, behavior);
+        },
+        clearBehaviors() {
+          behaviors.clear();
         },
       }),
     );
@@ -456,6 +489,21 @@ async function waitPage(cdp, expression, timeoutMs = 20000, label = expression) 
   throw new Error(`page condition not met: ${label}`);
 }
 
+/**
+ * C20-F4: a page condition that belongs to a **new feature**. On an older bundle it must become
+ * a recorded failure, never a fatal abort: every check stays evaluable and the run exits 1 with
+ * the complete failure list instead of 2 at the first missing prerequisite.
+ */
+async function waitPageSoft(cdp, expression, timeoutMs = 20000, label = expression) {
+  try {
+    await waitPage(cdp, expression, timeoutMs, label);
+    return true;
+  } catch {
+    log(`soft miss: ${label}`);
+    return false;
+  }
+}
+
 // ------------------------------------------------------------------ main
 
 const evidence = {
@@ -579,8 +627,11 @@ async function main() {
 
   // ---- mock IPC backend with synthetic devices and a synthetic timeline ---------------
   backend = createMockBackend({ scenario: "ready" });
+  const ipcCalls = { sd_seek: 0, sd_live: 0 };
   const mockHandle = backend.handle.bind(backend);
   backend.handle = async (command, payload = {}) => {
+    if (command === "sd_seek") ipcCalls.sd_seek += 1;
+    if (command === "sd_live") ipcCalls.sd_live += 1;
     if (command === "device_list") {
       const answer = await mockHandle(command, payload);
       if (!answer?.ok) return answer;
@@ -997,10 +1048,10 @@ async function main() {
   // Release: one seek, visible seeking state while the ack/replacement runs.
   await cdp.evaluate(`window.__C20_START__()`);
   await dragSlider(seekTarget, true);
-  await waitPage(cdp, `Boolean(document.querySelector('[data-testid="sd-seeking"]'))`, 4000, "seeking state");
+  await waitPageSoft(cdp, `Boolean(document.querySelector('[data-testid="sd-seeking"]'))`, 4000, "seeking state");
   await screenshot("03_focus_seeking");
   const playingAfterSeek = await waitDisplayedWidth(480, 20000);
-  await waitPage(
+  await waitPageSoft(
     cdp,
     `(() => { const d = window.__CAMDECK_E2E__?.[0]; return Boolean(d && d.replacements >= 1 && d.phase === 'ready'); })()`,
     15000,
@@ -1102,12 +1153,12 @@ async function main() {
   await cdp.evaluate(`window.__C20_START__()`);
   const consumersBeforeLive = engineServer.eventsFor(liveStreamId).length;
   await click('[data-testid="sd-live"]');
-  await waitPage(cdp, `Boolean(document.querySelector('[data-testid="sd-closing"]'))`, 5000, "returning state");
+  await waitPageSoft(cdp, `Boolean(document.querySelector('[data-testid="sd-closing"]'))`, 5000, "returning state");
   await screenshot("05_focus_returning_live");
   const liveAgain = await waitDisplayedWidth(320, 20000);
   const samplesAfterLive = await cdp.evaluate(`window.__C20_STOP__()`);
   evidence.samplesOneLive = samplesAfterLive;
-  await waitPage(cdp, `!document.querySelector('[data-testid="sd-drawer"]')`, 10000, "drawer closed");
+  await waitPageSoft(cdp, `!document.querySelector('[data-testid="sd-drawer"]')`, 10000, "drawer closed");
   const liveEvents = engineServer.eventsFor(liveStreamId).slice(consumersBeforeLive);
   const liveOpen = liveEvents.find((entry) => entry.event === "open" && entry.mode === "live");
   const playbackClose = liveEvents.find((entry) => entry.event === "close" && entry.mode === "playback");
@@ -1185,7 +1236,7 @@ async function main() {
   await cdp.evaluate(`window.__C20_START__()`);
   await dragSlider(BASE + 620_000, true);
   const fourAfter = await waitDisplayedWidth(480, 20000);
-  await waitPage(
+  await waitPageSoft(
     cdp,
     `(() => { const d = window.__CAMDECK_E2E__?.[0]; return Boolean(d && d.replacements >= 1); })()`,
     15000,
@@ -1235,7 +1286,7 @@ async function main() {
   await screenshot("07_four_up_playing_back");
 
   await click('[data-testid="sd-live"]');
-  await waitPage(cdp, `!document.querySelector('[data-testid="sd-drawer"]')`, 15000, "four-up drawer closed");
+  await waitPageSoft(cdp, `!document.querySelector('[data-testid="sd-drawer"]')`, 15000, "four-up drawer closed");
   const fourLive = await waitDisplayedWidth(320, 20000);
   await sleep(600);
   const fourLiveState = await tileState();
@@ -1249,15 +1300,267 @@ async function main() {
   );
   await screenshot("08_four_up_live_restored");
 
+  // ================================================================ review round 1 regressions
+  // C20-F1 repeated swaps + reconnect/stop-play, C20-F2 hung/no-frame replacement, C20-F3 live
+  // status. All waits that need a *new* feature are soft so an older bundle still evaluates every
+  // check and exits 1 with the complete failure list (C20-F4).
+  const reloadToOneTile = async () => {
+    await cdp.send("Page.navigate", { url: `${origin}/` });
+    await waitPage(cdp, `Boolean(document.querySelector('[data-testid="camera-grid"]'))`, 30000, "grid after reload");
+    await waitPage(cdp, `document.querySelectorAll('[data-testid^="device-row-"]').length > 0`, 20000, "devices after reload");
+    await waitPage(cdp, `document.querySelectorAll('.tile--playing').length > 0`, 45000, "playing after reload");
+    await click('[data-testid="grid-size-one"]');
+    await sleep(600);
+    return waitDisplayedWidth(320, 20000);
+  };
+  const videoSnapshot = () =>
+    cdp.evaluate(`(() => {
+      const tile = document.querySelector('[data-testid="tile-0"]');
+      if (!tile) return { count: 0, visible: 0, replacement: 0, testids: [], width: 0 };
+      const videos = [...tile.querySelectorAll('video')];
+      return {
+        count: videos.length,
+        visible: videos.filter((video) => getComputedStyle(video).display !== 'none').length,
+        replacement: videos.filter((video) => String(video.className || '').includes('tile__video--replacement')).length,
+        testids: videos.map((video) => video.getAttribute('data-testid')).filter(Boolean),
+        width: videos.find((video) => getComputedStyle(video).display !== 'none')?.videoWidth ?? 0,
+      };
+    })()`);
+  const drawerUiState = () =>
+    cdp.evaluate(`(() => {
+      const drawer = document.querySelector('[data-testid="sd-drawer"]');
+      return {
+        open: Boolean(drawer),
+        seeking: Boolean(document.querySelector('[data-testid="sd-seeking"]')),
+        closing: Boolean(document.querySelector('[data-testid="sd-closing"]')),
+        status: (document.querySelector('[data-testid="sd-status"]')?.textContent ?? '').trim(),
+        playhead: Boolean(document.querySelector('[data-testid="sd-playhead"]')),
+        retrySwap: Boolean(document.querySelector('[data-testid="sd-retry-swap"]')),
+        closeDisabled: Boolean(document.querySelector('[data-testid="sd-close"]')?.disabled),
+      };
+    })()`);
+  const drawerGone = async (timeoutMs = 15000) =>
+    waitPageSoft(cdp, `!document.querySelector('[data-testid="sd-drawer"]')`, timeoutMs, "drawer gone");
+  const reopenOneTileDrawer = async () => {
+    await click('[data-testid="tile-sd-0"]');
+    return waitPageSoft(cdp, `Boolean(document.querySelector('[data-testid="sd-drawer"]'))`, 8000, "drawer open");
+  };
+  const closeDrawerIfPossible = async () => {
+    if ((await drawerUiState()).open) {
+      await click('[data-testid="sd-close"]');
+      if (!(await drawerGone(12000))) await reloadToOneTile();
+    }
+  };
+
+  // ---- C20-F1: three seek/live swaps, then reconnect and stop/play --------------------
+  await reloadToOneTile();
+  let completedSwaps = 0;
+  for (let swap = 0; swap < 3; swap += 1) {
+    if (!(await reopenOneTileDrawer())) break;
+    await dragSlider(BASE + 620_000 + swap * 1_000, true);
+    const afterSeek = await waitDisplayedWidth(480, 15000);
+    if (afterSeek.displayed?.width === 480) completedSwaps += 1;
+    await click('[data-testid="sd-live"]');
+    await drawerGone(15000);
+    await waitDisplayedWidth(320, 15000);
+  }
+  check(
+    "C20-F1: three seek→live cycles each swap the decoder picture (the ordinary repeated path)",
+    completedSwaps === 3,
+    { completedSwaps },
+  );
+  await click('[data-testid="tile-fullscreen-exit"]').catch(() => false);
+  await click('[data-testid="tile-reconnect-0"]');
+  await waitPageSoft(
+    cdp,
+    `(() => { const d = window.__CAMDECK_E2E__?.[0]; return Boolean(d && d.phase === 'ready' && d.videoWidth === 320); })()`,
+    20000,
+    "F1 reconnect ready",
+  );
+  await sleep(500);
+  const f1Reconnect = await videoSnapshot();
+  const f1FramesA = (await tileState()).diagnostics?.frames ?? 0;
+  const f1FramesDeadline = Date.now() + 6000;
+  let f1FramesB = f1FramesA;
+  while (Date.now() < f1FramesDeadline && f1FramesB <= f1FramesA) {
+    await sleep(250);
+    f1FramesB = (await tileState()).diagnostics?.frames ?? 0;
+  }
+  check(
+    "C20-F1 after repeated swaps + reconnect: exactly one visible tile-video remains, it decodes the live stream and frames advance",
+    f1Reconnect.count === 1 &&
+      f1Reconnect.visible === 1 &&
+      f1Reconnect.replacement === 0 &&
+      f1Reconnect.testids.length === 1 &&
+      f1Reconnect.testids[0] === "tile-video-0" &&
+      f1Reconnect.width === 320 &&
+      f1FramesB > f1FramesA,
+    { video: f1Reconnect, frames: [f1FramesA, f1FramesB] },
+  );
+  await screenshot("09_review_f1_after_reconnect");
+
+  // Stop-then-play is the other ordinary recovery path. The stopped phase removes the
+  // diagnostics entry, so wait on the DOM control that only exists in the stopped state.
+  await click('[data-testid="tile-stop-0"]');
+  const stopped = await waitPageSoft(
+    cdp,
+    `Boolean(document.querySelector('[data-testid="tile-play-0"]'))`,
+    8000,
+    "F1 stopped",
+  );
+  if (stopped) await click('[data-testid="tile-play-0"]');
+  await waitPageSoft(
+    cdp,
+    `(() => { const d = window.__CAMDECK_E2E__?.[0]; return Boolean(d && d.phase === 'ready' && d.videoWidth === 320); })()`,
+    20000,
+    "F1 resumed",
+  );
+  await sleep(500);
+  const f1Resume = await videoSnapshot();
+  check(
+    "C20-F1 after repeated swaps + stop-then-play: the resumed controller decodes into the visible Vue element (no hidden target)",
+    stopped && f1Resume.count === 1 && f1Resume.visible === 1 && f1Resume.width === 320,
+    { stopped, ...f1Resume },
+  );
+
+  // ---- C20-F2: replacement that never answers headers ----------------------------------
+  await reloadToOneTile();
+  const f2Baseline = await tileState();
+  engineServer.setBehavior(liveStreamId, "playback", "hang");
+  await reopenOneTileDrawer();
+  await dragSlider(BASE + 630_000, true);
+  const f2Deadline = Date.now() + 13_000;
+  let f2Hang = null;
+  while (Date.now() < f2Deadline) {
+    f2Hang = await cdp.evaluate(`(() => {
+      const d = window.__CAMDECK_E2E__?.[0] ?? null;
+      const drawer = document.querySelector('[data-testid="sd-drawer"]');
+      return {
+        replacing: d?.replacing ?? null,
+        seeking: Boolean(document.querySelector('[data-testid="sd-seeking"]')),
+        slots: window.__CAMDECK_MSE_SLOTS__ ? window.__CAMDECK_MSE_SLOTS__(${JSON.stringify(ENGINE_ORIGIN)}) : null,
+        replacementSlots: window.__CAMDECK_MSE_REPLACEMENTS__ ? window.__CAMDECK_MSE_REPLACEMENTS__(${JSON.stringify(ENGINE_ORIGIN)}) : null,
+        width: (() => { const tile = document.querySelector('[data-testid="tile-0"]'); const videos = tile ? [...tile.querySelectorAll('video')] : []; return videos.find((video) => getComputedStyle(video).display !== 'none')?.videoWidth ?? 0; })(),
+        drawerOpen: Boolean(drawer),
+      };
+    })()`);
+    if (f2Hang.replacing === false && !f2Hang.seeking && f2Hang.drawerOpen) break;
+    await sleep(200);
+  }
+  check(
+    "C20-F2: a replacement whose engine never answers headers resolves within the absolute bound, releases the reservation and keeps the old picture",
+    f2Hang?.replacing === false &&
+      f2Hang?.seeking === false &&
+      f2Hang?.slots === f2Baseline.slots &&
+      f2Hang?.replacementSlots === 0 &&
+      f2Hang?.width === 320,
+    { hang: f2Hang, baseline: f2Baseline },
+  );
+  await screenshot("10_review_f2_hung_replacement");
+  engineServer.clearBehaviors();
+  // Recovery: on the reviewed head this drawer cannot close (both exits wait on the hung swap),
+  // so a reload is the honest way to continue and still evaluate the remaining checks.
+  if (!(await drawerGone(1000))) await reloadToOneTile();
+  else {
+    await waitDisplayedWidth(320, 15000);
+  }
+  // A later seek works again (the leaked reservation used to answer sd.replaceBusy).
+  const f2SeekBaseline = ipcCalls.sd_seek;
+  const reopenedForRetry = await reopenOneTileDrawer();
+  if (reopenedForRetry) {
+    await dragSlider(BASE + 631_000, true);
+    const afterFailureSeek = await waitDisplayedWidth(480, 20000);
+    check(
+      "C20-F2: after the failed replacement a later seek still swaps the picture (budget is not leaked)",
+      afterFailureSeek.displayed?.width === 480 && ipcCalls.sd_seek === f2SeekBaseline + 1,
+      { displayed: afterFailureSeek.displayed, seeks: ipcCalls.sd_seek - f2SeekBaseline },
+    );
+    await closeDrawerIfPossible();
+  } else {
+    check("C20-F2: after the failed replacement a later seek still swaps the picture (budget is not leaked)", false, { reopenedForRetry });
+  }
+
+  // ---- C20-F2b: response head accepted but no frame ever arrives ------------------------
+  await reloadToOneTile();
+  engineServer.setBehavior(liveStreamId, "playback", "no-frame");
+  await reopenOneTileDrawer();
+  await dragSlider(BASE + 635_000, true);
+  const f2bDeadline = Date.now() + 13_000;
+  let f2b = null;
+  while (Date.now() < f2bDeadline) {
+    f2b = await cdp.evaluate(`(() => {
+      const d = window.__CAMDECK_E2E__?.[0] ?? null;
+      return {
+        replacing: d?.replacing ?? null,
+        seeking: Boolean(document.querySelector('[data-testid="sd-seeking"]')),
+        replacementSlots: window.__CAMDECK_MSE_REPLACEMENTS__ ? window.__CAMDECK_MSE_REPLACEMENTS__(${JSON.stringify(ENGINE_ORIGIN)}) : null,
+        width: (() => { const tile = document.querySelector('[data-testid="tile-0"]'); const videos = tile ? [...tile.querySelectorAll('video')] : []; return videos.find((video) => getComputedStyle(video).display !== 'none')?.videoWidth ?? 0; })(),
+      };
+    })()`);
+    if (f2b.replacing === false && !f2b.seeking) break;
+    await sleep(200);
+  }
+  check(
+    "C20-F2: a replacement that answers but never delivers a frame is bounded, cleaned up and keeps the old picture",
+    f2b?.replacing === false && f2b?.seeking === false && f2b?.replacementSlots === 0 && f2b?.width === 320,
+    f2b,
+  );
+  engineServer.clearBehaviors();
+  await closeDrawerIfPossible();
+
+  // ---- C20-F3: live acknowledged, picture swap failed ----------------------------------
+  await reloadToOneTile();
+  await reopenOneTileDrawer();
+  await dragSlider(BASE + 640_000, true);
+  await waitDisplayedWidth(480, 20000);
+  const liveCallsBefore = ipcCalls.sd_live;
+  engineServer.setBehavior(liveStreamId, "live", "reject");
+  await click('[data-testid="sd-live"]');
+  await sleep(2500);
+  const f3State = await drawerUiState();
+  check(
+    "C20-F3: after an acknowledged return to live with a failed swap the drawer says live, stops the playhead and offers a swap-only retry",
+    f3State.open &&
+      f3State.status.includes("实时") &&
+      !f3State.status.includes("回放中") &&
+      !f3State.playhead &&
+      f3State.retrySwap &&
+      ipcCalls.sd_live === liveCallsBefore + 1,
+    { drawer: f3State, liveCalls: ipcCalls.sd_live - liveCallsBefore },
+  );
+  await screenshot("11_review_f3_live_swap_failed");
+  engineServer.clearBehaviors();
+  if (f3State.retrySwap) {
+    await click('[data-testid="sd-retry-swap"]');
+    const retried = await drawerGone(15000);
+    check(
+      "C20-F3: the retry re-runs only the picture swap and never sends another sd_live",
+      retried && ipcCalls.sd_live === liveCallsBefore + 1,
+      { retried, liveCalls: ipcCalls.sd_live - liveCallsBefore },
+    );
+  } else {
+    check(
+      "C20-F3: the retry re-runs only the picture swap and never sends another sd_live",
+      false,
+      { reason: "no swap-only retry control on the reviewed head" },
+    );
+    await closeDrawerIfPossible();
+  }
+
   check(
     "no external network request was made (loopback app + engine only)",
     evidence.network.external.length === 0,
     evidence.network.external,
   );
+  // The C20-F3 regression deliberately makes the synthetic engine answer 503, which Chromium
+  // logs as a failed resource. Any other console error still fails the run.
+  const unexpectedConsole = evidence.console.errors.filter(
+    (entry) => !/503|Service Unavailable/i.test(entry),
+  );
   check(
-    "the renderer logged no console errors during the run",
-    evidence.console.errors.length === 0,
-    evidence.console.errors.slice(0, 5),
+    "the renderer logged no unexpected console errors during the run",
+    unexpectedConsole.length === 0,
+    unexpectedConsole.slice(0, 5),
   );
 
   evidence.consumers = engineServer.consumers;
