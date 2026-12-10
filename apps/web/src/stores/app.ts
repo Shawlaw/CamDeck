@@ -207,6 +207,22 @@ function emptySd(): SdUiState {
   };
 }
 
+/** One discrete PTZ direction the camera-controls panel can request (#36). */
+export type CameraDirection = "up" | "down" | "left" | "right" | "stop";
+
+/**
+ * Camera-controls panel state (#36).
+ *
+ * `slot` is the one tile whose panel is open (the toolbar has a single camera-controls
+ * trigger per tile). `error` is the localized failure of the last control on that panel;
+ * a power acknowledgement is never turned into a "camera is on/off" state.
+ */
+export interface CameraControlsUiState {
+  slot: number | null;
+  busy: boolean;
+  error: string | null;
+}
+
 export interface AppStoreState {
   bootPhase: "loading" | "ready";
   view: View;
@@ -245,6 +261,8 @@ export interface AppStoreState {
   recordings: RecordingUiState[];
   /** C09b: SD timeline drawer. */
   sd: SdUiState;
+  /** Camera controls (#36): one panel per wall, in-progress/error feedback. */
+  cameraControls: CameraControlsUiState;
   /**
    * Monotonic counter bumped whenever the store wants every tile to (re)attach its player.
    * `CameraTile` watches it, so a recovery path can explicitly re-run the open sequence even
@@ -379,7 +397,17 @@ export interface AppStore {
   sdHasVideo: ComputedRef<boolean>;
   /** Seek the SD timeline to a recorded position. */
   sdSeek: (timestampMs: number) => Promise<void>;
-  ptzMove: (slot: number, pan: number, tilt: number, zoom: number) => Promise<void>;
+  /**
+   * Camera controls (#36): open the single per-tile panel. It is available for any device
+   * that has an opaque control target (PTZ and/or power), including power-only devices.
+   */
+  openCameraControls: (slot: number) => void;
+  /** Closes the camera-controls panel (no effect on the camera). */
+  closeCameraControls: () => void;
+  /** Requests one bounded PTZ direction/stop for the tile's camera. */
+  cameraPtz: (slot: number, direction: CameraDirection) => Promise<void>;
+  /** Requests one physical power change; `on` is a strict boolean. */
+  cameraPower: (slot: number, on: boolean) => Promise<void>;
   dualLensSwitch: (slot: number, lens: number) => Promise<void>;
   /** C16: true when the live build has no usable account session and the login panel must show. */
   loginRequired: ComputedRef<boolean>;
@@ -456,6 +484,11 @@ export function createAppStore(options: StoreOptions): AppStore {
     },
     recordings: [],
     sd: emptySd(),
+    cameraControls: {
+      slot: null,
+      busy: false,
+      error: null,
+    },
   });
 
   const tileTimers = new Map<number, ReturnType<typeof setTimeout>>();
@@ -644,6 +677,12 @@ export function createAppStore(options: StoreOptions): AppStore {
       }
       case "persistence":
         return t("error.persistence");
+      // Camera controls (#36): the class says what happened (busy / refused / outcome
+      // unconfirmed / device list refresh needed). No raw engine or cloud text reaches here.
+      case "camera": {
+        const reason = String((failure.detail as { reason?: string }).reason ?? "rejected");
+        return t(`error.camera_${reason}` as MessageKey);
+      }
       default:
         return t("error.internal");
     }
@@ -1554,6 +1593,94 @@ export function createAppStore(options: StoreOptions): AppStore {
     return true;
   }
 
+  /**
+   * The tile's device when it has an opaque camera-control target (#36). The target is the
+   * only id a control command ever carries: never the playback stream id, a Xiaomi DID or a
+   * URL. Shared/read-only slots have no target and therefore no controls.
+   */
+  function cameraControlDevice(slot: number): (Device & { controlId: string }) | null {
+    if (!hasSlot(slot)) return null;
+    const device = deviceAtSlot(slot);
+    if (!device?.controlId) return null;
+    return device as Device & { controlId: string };
+  }
+
+  /** Maps one discrete direction to the legacy `ptz_move` fields (single finite axis). */
+  function cameraDirectionArgs(direction: CameraDirection): {
+    pan: number;
+    tilt: number;
+    zoom: number;
+  } {
+    switch (direction) {
+      case "up":
+        return { pan: 0, tilt: 1, zoom: 0 };
+      case "down":
+        return { pan: 0, tilt: -1, zoom: 0 };
+      case "left":
+        return { pan: -1, tilt: 0, zoom: 0 };
+      case "right":
+        return { pan: 1, tilt: 0, zoom: 0 };
+      case "stop":
+        return { pan: 0, tilt: 0, zoom: 0 };
+    }
+  }
+
+  function openCameraControls(slot: number): void {
+    if (!cameraControlDevice(slot)) return;
+    state.cameraControls.slot = slot;
+    state.cameraControls.busy = false;
+    state.cameraControls.error = null;
+  }
+
+  function closeCameraControls(): void {
+    state.cameraControls.slot = null;
+    state.cameraControls.busy = false;
+    state.cameraControls.error = null;
+  }
+
+  function cameraControlFailed(error: IpcFailure): void {
+    const message = describeFailure(error);
+    state.cameraControls.error = message;
+    pushToast("error", message);
+  }
+
+  async function cameraPtz(slot: number, direction: CameraDirection): Promise<void> {
+    const device = cameraControlDevice(slot);
+    if (!device) return;
+    if (state.cameraControls.busy) return;
+    state.cameraControls.busy = true;
+    state.cameraControls.error = null;
+    const response = await safeCall("ptz_move", {
+      streamId: device.controlId,
+      ...cameraDirectionArgs(direction),
+    });
+    state.cameraControls.busy = false;
+    if (!response.ok) cameraControlFailed(response.error);
+  }
+
+  async function cameraPower(slot: number, on: boolean): Promise<void> {
+    const device = cameraControlDevice(slot);
+    if (!device) return;
+    if (state.cameraControls.busy) return;
+    state.cameraControls.busy = true;
+    state.cameraControls.error = null;
+    const response = await safeCall("camera_power_set", {
+      deviceId: device.controlId,
+      on,
+    });
+    state.cameraControls.busy = false;
+    if (!response.ok) {
+      cameraControlFailed(response.error);
+      return;
+    }
+    // An acknowledgement only: the core does not prove the new hardware state, so the UI
+    // says "request accepted", never "camera is on/off".
+    pushToast(
+      "success",
+      on ? t("toast.cameraPowerOnAcknowledged") : t("toast.cameraPowerOffAcknowledged"),
+    );
+  }
+
   const store: AppStore = {
     state,
     ipc,
@@ -1987,12 +2114,10 @@ export function createAppStore(options: StoreOptions): AppStore {
     closeSd,
     sdHasVideo,
     sdSeek: seekSd,
-    async ptzMove(slot, pan, tilt, zoom) {
-      const device = deviceAtSlot(slot);
-      if (!device) return;
-      const response = await safeCall("ptz_move", { streamId: device.id, pan, tilt, zoom });
-      if (!response.ok) pushToast("error", describeFailure(response.error));
-    },
+    openCameraControls,
+    closeCameraControls,
+    cameraPtz,
+    cameraPower,
     async dualLensSwitch(slot, lens) {
       const device = deviceAtSlot(slot);
       if (!device) return;
@@ -2027,6 +2152,9 @@ export function createAppStore(options: StoreOptions): AppStore {
       if (response.value.state === "online") pushToast("success", t("toast.deviceRecovered"));
     },
     async switchAccount(accountId) {
+      // Control targets are session-scoped: the panel must not survive into another
+      // account's id namespace.
+      closeCameraControls();
       // The old account's sessions and engine registrations are revoked by the switch; a
       // drawer request that answers late must not update the new account's device.
       invalidateSd();
@@ -2045,6 +2173,7 @@ export function createAppStore(options: StoreOptions): AppStore {
     },
     async logout() {
       resetLogin();
+      closeCameraControls();
       // Logout revokes the engine registrations; drop the drawer before the reply arrives.
       invalidateSd();
       const response = await safeCall("account_logout", {});

@@ -91,7 +91,9 @@ pub(crate) fn registered_sd_channels(
         let Some((_, query)) = source.split_once('?') else {
             continue;
         };
-        let mut channel = query.split('&').filter_map(|pair| pair.strip_prefix("channel="));
+        let mut channel = query
+            .split('&')
+            .filter_map(|pair| pair.strip_prefix("channel="));
         let lens = match (channel.next(), channel.next()) {
             (None, None) => SdChannel::Primary,
             (Some("2"), None) => SdChannel::Second,
@@ -179,9 +181,8 @@ impl DesktopSd {
 
     /// Mints a scoped `read` capability for the given engine instance.
     fn client(&self, stream_id: &str, total: Duration) -> IpcResult<HttpClient> {
-        let unreachable = || {
-            IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable)
-        };
+        let unreachable =
+            || IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable);
         let origin = self.engine.origin().ok_or_else(unreachable)?;
         let key: Arc<SessionKey> = self.engine.session_key().ok_or_else(unreachable)?;
         if self.engine.origin().as_deref() != Some(origin.as_str()) {
@@ -230,17 +231,21 @@ impl DesktopSd {
             tokio::time::timeout(TIMELINE_TIMEOUT, async {
                 let mut response = client.open_stream(path).await.map_err(map_engine_error)?;
                 let mut body = Vec::new();
-                while let Some(chunk) = response.read_chunk().await.map_err(|error| match error {
-                    camdeck_engine::StreamError::TooLarge => response_too_large(),
-                    _ => protocol_error(),
-                })? {
+                while let Some(chunk) =
+                    response.read_chunk().await.map_err(|error| match error {
+                        camdeck_engine::StreamError::TooLarge => response_too_large(),
+                        _ => protocol_error(),
+                    })?
+                {
                     if body.len().saturating_add(chunk.len()) > SD_MAX_TIMELINE_BODY_BYTES {
                         return Err(response_too_large());
                     }
                     body.extend(chunk);
                 }
                 Ok(body)
-            }).await.map_err(|_| map_engine_error(HttpClientError::Timeout))?
+            })
+            .await
+            .map_err(|_| map_engine_error(HttpClientError::Timeout))?
         })
     }
 
@@ -406,7 +411,9 @@ pub fn parse_timeline(stream_id: &str, body: &[u8]) -> IpcResult<SdTimeline> {
             kind: segment.kind,
         });
     }
-    if parsed.days.iter().any(|day| !valid_day(day)) || segments.is_empty() != parsed.days.is_empty() {
+    if parsed.days.iter().any(|day| !valid_day(day))
+        || segments.is_empty() != parsed.days.is_empty()
+    {
         return Err(protocol_error());
     }
     segments.sort_by_key(|segment| segment.start_ms);
@@ -421,8 +428,14 @@ pub fn parse_timeline(stream_id: &str, body: &[u8]) -> IpcResult<SdTimeline> {
 
 fn valid_day(day: &str) -> bool {
     let bytes = day.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' ||
-        bytes.iter().enumerate().any(|(index, byte)| index != 4 && index != 7 && !byte.is_ascii_digit()) {
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes
+            .iter()
+            .enumerate()
+            .any(|(index, byte)| index != 4 && index != 7 && !byte.is_ascii_digit())
+    {
         return false;
     }
     let year: u32 = day[..4].parse().expect("ASCII year");
@@ -452,9 +465,9 @@ fn map_engine_error(error: HttpClientError) -> IpcError {
         HttpClientError::Status(502) | HttpClientError::Status(503) => {
             IpcError::invalid("sd", "device_unreachable")
         }
-        HttpClientError::Timeout | HttpClientError::Status(504) => {
-            IpcError::Internal { reason: "sd_timeout".to_string() }
-        }
+        HttpClientError::Timeout | HttpClientError::Status(504) => IpcError::Internal {
+            reason: "sd_timeout".to_string(),
+        },
         HttpClientError::Status(_) | HttpClientError::RedirectBlocked => IpcError::Internal {
             reason: "sd_engine_status".to_string(),
         },
@@ -508,8 +521,10 @@ mod tests {
     use crate::services::account::CloudAccountService;
     use crate::services::device::DeviceService;
     use crate::state::AppState;
-    use camdeck_micloud::{AccountSession, Clock, Credentials, DeviceProfileCatalog, HttpMethod,
-        HttpRequest, HttpResponse, HttpTransport, Region, SystemClock, TransportError};
+    use camdeck_micloud::{
+        AccountSession, Clock, Credentials, DeviceProfileCatalog, HttpMethod, HttpRequest,
+        HttpResponse, HttpTransport, Region, SystemClock, TransportError,
+    };
     use camdeck_security::store::MemorySecretStore;
     use std::future::Future;
     use std::io::{Read, Write};
@@ -635,11 +650,17 @@ mod tests {
                         let request = read_request(&mut socket);
                         let line = request.lines().next().unwrap_or_default().to_string();
                         hits.fetch_add(1, Ordering::SeqCst);
-                        events.lock().expect("events lock").push(format!("req {line}"));
+                        events
+                            .lock()
+                            .expect("events lock")
+                            .push(format!("req {line}"));
                         requests.lock().expect("requests lock").push(line.clone());
                         let response = respond(&key, &request, mode);
                         let _ = socket.write_all(&response);
-                        events.lock().expect("events lock").push(format!("res {line}"));
+                        events
+                            .lock()
+                            .expect("events lock")
+                            .push(format!("res {line}"));
                     });
                 }
             });
@@ -671,9 +692,11 @@ mod tests {
     }
 
     fn register(id: &str, did: &str, channel: &str) -> StreamRegistration {
-        StreamRegistration::xiaomi(id, format!(
-            "xiaomi://12345:cn@?did={did}&model=xiaomi.camera.082ac1{channel}"
-        )).expect("registration")
+        StreamRegistration::xiaomi(
+            id,
+            format!("xiaomi://12345:cn@?did={did}&model=xiaomi.camera.082ac1{channel}"),
+        )
+        .expect("registration")
     }
 
     fn read_request(socket: &mut TcpStream) -> String {
@@ -707,7 +730,10 @@ mod tests {
         let method = first.split(' ').next().unwrap_or("");
         let path = first.split(' ').nth(1).unwrap_or("");
         let token = capability_from(request);
-        let expected = path.split_once("?src=").and_then(|(_, query)| query.split('&').next()).unwrap_or_default();
+        let expected = path
+            .split_once("?src=")
+            .and_then(|(_, query)| query.split('&').next())
+            .unwrap_or_default();
         let verified = token::verify(
             key,
             token,
@@ -741,7 +767,10 @@ mod tests {
         if path.contains("/api/xiaomi/playback") {
             if method == "GET" {
                 let active = mode != FixtureMode::NoActive;
-                return status(200, &format!(r#"{{"active":{active},"is_playback":false}}"#));
+                return status(
+                    200,
+                    &format!(r#"{{"active":{active},"is_playback":false}}"#),
+                );
             }
             // The engine selects the MISS session (and therefore the lens) from the channel
             // the *request* carries for playback. Mirror that: a second-lens stream must send
@@ -757,7 +786,10 @@ mod tests {
                 return match mode {
                     FixtureMode::RejectSeek => status(200, r#"{"ok":false}"#),
                     FixtureMode::SeekTimeout => status(504, "seek timeout"),
-                    FixtureMode::MalformedAck => status(200, r#"{"ok":true,"file_start":1700000000,"offset":18446744073709551615}"#),
+                    FixtureMode::MalformedAck => status(
+                        200,
+                        r#"{"ok":true,"file_start":1700000000,"offset":18446744073709551615}"#,
+                    ),
                     _ => status(200, r#"{"ok":true,"file_start":1700000000,"offset":12}"#),
                 };
             }
@@ -826,7 +858,11 @@ mod tests {
                     {"did":"sd", "name":"Synthetic dual camera", "model":"xiaomi.camera.082ac1", "localip":"", "isOnline":true},
                     {"did":"bad-host", "name":"Synthetic invalid source", "model":"chuangmi.camera.ipc019", "localip":"invalid.example"}
                 ]}});
-                Ok(HttpResponse::new(200, vec![], payload.to_string().into_bytes()))
+                Ok(HttpResponse::new(
+                    200,
+                    vec![],
+                    payload.to_string().into_bytes(),
+                ))
             })
         }
     }
@@ -839,22 +875,52 @@ mod tests {
         let store = Arc::new(MemorySecretStore::default());
         let clock = Arc::new(SystemClock);
         let credentials = Credentials::from_login(
-            "12345", Some("synthetic-pass"), Some("synthetic-service"),
-            "c3ludGhldGlj", clock.now_ms(),
-        ).expect("synthetic credentials");
-        tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime")
-            .block_on(camdeck_micloud::token::persist(store.as_ref(), &credentials)).expect("memory store");
-        let account = Arc::new(CloudAccountService::new(AccountSession::new(
-            store, Arc::new(SyntheticAccountTransport), clock, Region::Cn, DeviceProfileCatalog::empty(),
-        )).expect("account service"));
-        account.switch_account("12345").expect("load synthetic account");
+            "12345",
+            Some("synthetic-pass"),
+            Some("synthetic-service"),
+            "c3ludGhldGlj",
+            clock.now_ms(),
+        )
+        .expect("synthetic credentials");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(camdeck_micloud::token::persist(
+                store.as_ref(),
+                &credentials,
+            ))
+            .expect("memory store");
+        let account = Arc::new(
+            CloudAccountService::new(AccountSession::new(
+                store,
+                Arc::new(SyntheticAccountTransport),
+                clock,
+                Region::Cn,
+                DeviceProfileCatalog::empty(),
+            ))
+            .expect("account service"),
+        );
+        account
+            .switch_account("12345")
+            .expect("load synthetic account");
         let origin = AppOrigin {
-            origin: "http://127.0.0.1:5000".to_string(), scheme: "http".to_string(),
-            host: "127.0.0.1".to_string(), port: 5000, allocation: OriginAllocation::Ephemeral,
+            origin: "http://127.0.0.1:5000".to_string(),
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 5000,
+            allocation: OriginAllocation::Ephemeral,
         };
-        let state = AppState::in_memory(origin, Arc::clone(&account) as Arc<dyn DeviceService>, Arc::clone(&engine), Arc::new(UnintegratedPlayer))
-            .with_sd(Arc::new(DesktopSd::new(engine).expect("SD service")));
-        let list = state.device_list(false).expect("production device projection");
+        let state = AppState::in_memory(
+            origin,
+            Arc::clone(&account) as Arc<dyn DeviceService>,
+            Arc::clone(&engine),
+            Arc::new(UnintegratedPlayer),
+        )
+        .with_sd(Arc::new(DesktopSd::new(engine).expect("SD service")));
+        let list = state
+            .device_list(false)
+            .expect("production device projection");
         assert_eq!(list.source, DataSource::Live);
         // The cloud/profile projection never proves SD playback (the profile has no field
         // for it); the capability below comes only from the accepted engine registration.
@@ -871,17 +937,41 @@ mod tests {
                 .all(|slot| !slot.camera.capabilities.sd_playback),
             "the projection must not inherit a model-derived SD claim"
         );
-        let projected: BTreeMap<_, _> = list.devices.into_iter().map(|device| (device.id, device.capabilities.sd_playback)).collect();
-        assert_eq!(projected, BTreeMap::from([
-            ("cam_bad-host".to_string(), false), ("cam_sd".to_string(), true), ("cam_sd_ch2".to_string(), true),
-        ]));
-        assert!(state.device_reconnect("cam_sd_ch2").expect("production reconnect").capabilities.sd_playback);
+        let projected: BTreeMap<_, _> = list
+            .devices
+            .into_iter()
+            .map(|device| (device.id, device.capabilities.sd_playback))
+            .collect();
+        assert_eq!(
+            projected,
+            BTreeMap::from([
+                ("cam_bad-host".to_string(), false),
+                ("cam_sd".to_string(), true),
+                ("cam_sd_ch2".to_string(), true),
+            ])
+        );
+        assert!(
+            state
+                .device_reconnect("cam_sd_ch2")
+                .expect("production reconnect")
+                .capabilities
+                .sd_playback
+        );
         state.reconcile_account_with_engine();
-        assert_eq!(state.sd_timeline("cam_bad-host"), Err(IpcError::invalid("streamId", "sd_unavailable")));
-        state.sd_timeline("cam_sd_ch2").expect("second lens timeline");
-        state.sd_seek("cam_sd_ch2", 1_700_000_005_000, 1).expect("second lens seek");
+        assert_eq!(
+            state.sd_timeline("cam_bad-host"),
+            Err(IpcError::invalid("streamId", "sd_unavailable"))
+        );
+        state
+            .sd_timeline("cam_sd_ch2")
+            .expect("second lens timeline");
+        state
+            .sd_seek("cam_sd_ch2", 1_700_000_005_000, 1)
+            .expect("second lens seek");
         state.sd_live("cam_sd_ch2").expect("second lens live");
-        state.sd_seek("cam_sd", 1_700_000_005_000, 1).expect("primary lens seek");
+        state
+            .sd_seek("cam_sd", 1_700_000_005_000, 1)
+            .expect("primary lens seek");
         // Every request went to the registered stream, and every second-lens request carried
         // the channel its registration selected (`channel=2`); the primary never did.
         assert_eq!(fixture.requests.lock().expect("requests").as_slice(), [
@@ -910,10 +1000,13 @@ mod tests {
         // The fixture verified the scoped capability from the Authorization header. The
         // activity check comes first so the engine never dials a second camera session.
         let requests = fixture.requests.lock().expect("requests");
-        assert_eq!(requests.as_slice(), [
-            "GET /api/xiaomi/playback?src=cam-sd HTTP/1.1",
-            "GET /api/xiaomi/timeline?src=cam-sd HTTP/1.1",
-        ]);
+        assert_eq!(
+            requests.as_slice(),
+            [
+                "GET /api/xiaomi/playback?src=cam-sd HTTP/1.1",
+                "GET /api/xiaomi/timeline?src=cam-sd HTTP/1.1",
+            ]
+        );
         assert_eq!(fixture.hits.load(Ordering::SeqCst), 2);
     }
 
@@ -940,7 +1033,10 @@ mod tests {
         assert_eq!(playback.speed, 4);
         assert_eq!(playback.file_start_ms, 1_700_000_000_000);
         assert_eq!(playback.offset_ms, 12_000);
-        assert_eq!(playback.file_start_ms + playback.offset_ms, 1_700_000_012_000);
+        assert_eq!(
+            playback.file_start_ms + playback.offset_ms,
+            1_700_000_012_000
+        );
         assert!(playback.accepted);
         let request = fixture.requests.lock().expect("requests")[1].clone();
         assert!(request.starts_with(
@@ -1033,7 +1129,12 @@ mod tests {
                 FixtureMode::Unauthorized,
                 IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::AuthRequired),
             ),
-            (FixtureMode::Timeout, IpcError::Internal { reason: "sd_timeout".to_string() }),
+            (
+                FixtureMode::Timeout,
+                IpcError::Internal {
+                    reason: "sd_timeout".to_string(),
+                },
+            ),
             // The patched engine coalesces device-unsupported, camera timeout and dial
             // failure into one 502 on the timeline route; it must become one honest code.
             (
@@ -1076,7 +1177,9 @@ mod tests {
             requests.iter().all(|line| line.starts_with("GET ")),
             "no state-changing request may be sent without a producer: {requests:?}"
         );
-        assert!(!requests.iter().any(|line| line.contains("/api/xiaomi/timeline")));
+        assert!(!requests
+            .iter()
+            .any(|line| line.contains("/api/xiaomi/timeline")));
     }
 
     #[test]
@@ -1086,9 +1189,13 @@ mod tests {
             register("cam-sd", "cam-sd", ""),
             register("cam-sd-ch2", "cam-sd", "&channel=2"),
         ]);
-        let primary = service.seek("cam-sd", 1_700_000_005_000, 1).expect("primary seek");
+        let primary = service
+            .seek("cam-sd", 1_700_000_005_000, 1)
+            .expect("primary seek");
         assert_eq!(primary.stream_id, "cam-sd");
-        let second = service.seek("cam-sd-ch2", 1_700_000_005_000, 1).expect("second seek");
+        let second = service
+            .seek("cam-sd-ch2", 1_700_000_005_000, 1)
+            .expect("second seek");
         assert_eq!(second.stream_id, "cam-sd-ch2");
         let requests = fixture.requests.lock().expect("requests");
         assert!(requests.iter().any(|line| line
@@ -1097,10 +1204,12 @@ mod tests {
             == "POST /api/xiaomi/playback?src=cam-sd-ch2&channel=2&action=seek&ts=1700000005&speed=1 HTTP/1.1"));
         // The core never aims a second-lens seek at channel 1 and never adds a channel to
         // the primary lens: the fixture answers 400 for a mismatched lens.
-        assert!(!requests.iter().any(|line| line.contains("src=cam-sd-ch2&action=")));
-        assert!(!requests.iter().any(|line| {
-            line.contains("src=cam-sd&") && line.contains("channel=2")
-        }));
+        assert!(!requests
+            .iter()
+            .any(|line| line.contains("src=cam-sd-ch2&action=")));
+        assert!(!requests
+            .iter()
+            .any(|line| { line.contains("src=cam-sd&") && line.contains("channel=2") }));
     }
 
     #[test]
@@ -1111,7 +1220,9 @@ mod tests {
         let service = fixture.service();
         assert_eq!(
             service.seek("cam-sd", 1_700_000_005_000, 1),
-            Err(IpcError::Internal { reason: "sd_timeout".to_string() })
+            Err(IpcError::Internal {
+                reason: "sd_timeout".to_string()
+            })
         );
         assert!(service.live("cam-sd").expect("cleanup").accepted);
         let requests = fixture.requests.lock().expect("requests");
@@ -1128,11 +1239,18 @@ mod tests {
                 FixtureMode::LiveGateway,
                 IpcError::invalid("sd", "device_unreachable"),
             ),
-            (FixtureMode::RejectLive, IpcError::invalid("sd", "live_rejected")),
+            (
+                FixtureMode::RejectLive,
+                IpcError::invalid("sd", "live_rejected"),
+            ),
         ] {
             let fixture = SdFixture::start(mode);
             let service = fixture.service();
-            assert_eq!(service.live("cam-sd").expect_err("refused"), expected, "{mode:?}");
+            assert_eq!(
+                service.live("cam-sd").expect_err("refused"),
+                expected,
+                "{mode:?}"
+            );
         }
     }
 
@@ -1162,7 +1280,11 @@ mod tests {
             })
             .map(|(index, _)| index)
             .collect();
-        assert_eq!(activity_checks.len(), 2, "one activity check per operation: {events:?}");
+        assert_eq!(
+            activity_checks.len(),
+            2,
+            "one activity check per operation: {events:?}"
+        );
         assert!(activity_checks[0] < seek_response);
         assert!(
             activity_checks[1] > seek_response,
@@ -1205,13 +1327,26 @@ mod tests {
 
     #[test]
     fn explicitly_empty_timeline_and_failed_playback_acknowledgments_remain_distinct() {
-        let empty = SdFixture::start(FixtureMode::Empty).service().timeline("cam-sd").expect("empty card");
+        let empty = SdFixture::start(FixtureMode::Empty)
+            .service()
+            .timeline("cam-sd")
+            .expect("empty card");
         assert!(empty.segments.is_empty());
         assert!(empty.days.is_empty());
-        assert_eq!(SdFixture::start(FixtureMode::MalformedAck).service().seek("cam-sd", 1_700_000_000_000, 1),
-            Err(protocol_error()));
-        assert_eq!(SdFixture::start(FixtureMode::RejectLive).service().live("cam-sd"),
-            Err(IpcError::invalid("sd", "live_rejected")));
+        assert_eq!(
+            SdFixture::start(FixtureMode::MalformedAck).service().seek(
+                "cam-sd",
+                1_700_000_000_000,
+                1
+            ),
+            Err(protocol_error())
+        );
+        assert_eq!(
+            SdFixture::start(FixtureMode::RejectLive)
+                .service()
+                .live("cam-sd"),
+            Err(IpcError::invalid("sd", "live_rejected"))
+        );
     }
 
     #[test]
@@ -1225,8 +1360,14 @@ mod tests {
             StreamRegistration::new("rtsp", "rtsp://127.0.0.1:1234/fixture").expect("rtsp"),
         ]);
         for stream in ["cam-sd", "ambiguous", "invalid-channel", "rtsp"] {
-            assert_eq!(service.timeline(stream), Err(IpcError::invalid("streamId", "sd_unavailable")));
-            assert_eq!(service.seek(stream, 1_700_000_000_000, 1), Err(IpcError::invalid("streamId", "sd_unavailable")));
+            assert_eq!(
+                service.timeline(stream),
+                Err(IpcError::invalid("streamId", "sd_unavailable"))
+            );
+            assert_eq!(
+                service.seek(stream, 1_700_000_000_000, 1),
+                Err(IpcError::invalid("streamId", "sd_unavailable"))
+            );
         }
         assert_eq!(fixture.hits.load(Ordering::SeqCst), 0);
     }

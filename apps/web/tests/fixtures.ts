@@ -34,6 +34,9 @@ function caps(overrides: Partial<Device["capabilities"]> = {}): Device["capabili
 export const fixtureDevices: Device[] = [
   {
     id: "fixture-cam-a",
+    // Camera controls (#36): opaque, session-scoped targets. The playback stream id is a
+    // different value, so tests fail if the UI ever sends `device.id` by mistake.
+    controlId: "fixture-control-a",
     name: "Fixture camera A",
     model: "fixture.camera.h264",
     state: "online",
@@ -43,6 +46,8 @@ export const fixtureDevices: Device[] = [
   },
   {
     id: "fixture-cam-b",
+    // Dual lens, no PTZ: the same single trigger is the power-only control.
+    controlId: "fixture-control-b",
     name: "Fixture camera B",
     model: "fixture.camera.dual",
     state: "online",
@@ -52,6 +57,7 @@ export const fixtureDevices: Device[] = [
   },
   {
     id: "fixture-cam-c",
+    controlId: "fixture-control-c",
     name: "Fixture camera C",
     model: "fixture.camera.h264",
     state: "offline",
@@ -61,6 +67,7 @@ export const fixtureDevices: Device[] = [
   },
   {
     id: "fixture-cam-d",
+    controlId: "fixture-control-d",
     name: "Fixture camera D",
     model: "fixture.camera.h264",
     state: "error",
@@ -70,6 +77,7 @@ export const fixtureDevices: Device[] = [
   },
   {
     id: "fixture-cam-e",
+    controlId: "fixture-control-e",
     name: "Fixture camera E (H.265)",
     model: "fixture.camera.h265",
     state: "online",
@@ -79,6 +87,7 @@ export const fixtureDevices: Device[] = [
   },
   {
     id: "fixture-cam-f",
+    // Shared (read-only) slot: no control target, so no camera-controls trigger.
     name: "Fixture doorbell F",
     model: "fixture.doorbell",
     state: "online",

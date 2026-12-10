@@ -91,9 +91,9 @@ pub use qr::{
 };
 pub use region::{Region, RegionHosts, is_allowed_qr_image_url, is_allowed_sso_url};
 pub use session::{
-    AccountSession, DeviceSnapshot, EngineStream, EngineStreamPlan, QrFailureReason, QrLoginPoll,
-    QrLoginStart, QrLoginState, SessionAccount, SessionStatus, StreamPlanDiagnostics,
-    StreamSkipReason, validate_png,
+    AccountSession, CameraControlDenied, CameraControlTarget, DeviceSnapshot, EngineStream,
+    EngineStreamPlan, QrFailureReason, QrLoginPoll, QrLoginStart, QrLoginState, QrPollStep,
+    SessionAccount, SessionStatus, StreamPlanDiagnostics, StreamSkipReason, validate_png,
 };
 pub use signing::{HttpMethod, RC4_DROP_BYTES, SignedRequest};
 pub use sso::{SsoContext, SsoJson};

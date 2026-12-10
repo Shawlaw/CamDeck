@@ -352,6 +352,17 @@ impl PtzDirection {
         }
     }
 
+    /// Direction name accepted by the local MISS route.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Stop => "stop",
+        }
+    }
+
     /// Parses a direction name with the upstream vocabulary (`up|down|left|right|stop`).
     pub fn parse(value: &str) -> Result<Self, CloudError> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -1192,6 +1203,18 @@ impl MiCloudClient {
         path: &str,
         data_json: &str,
     ) -> Result<String, CloudError> {
+        self.signed_call_with_replay(method, url, path, data_json, true)
+            .await
+    }
+
+    async fn signed_call_with_replay(
+        &self,
+        method: HttpMethod,
+        url: &str,
+        path: &str,
+        data_json: &str,
+        replay: bool,
+    ) -> Result<String, CloudError> {
         let mut attempt: u32 = 1;
         let mut refreshed_after_401 = false;
 
@@ -1226,7 +1249,7 @@ impl MiCloudClient {
                         return Ok(text);
                     }
                     401 => {
-                        if refreshed_after_401 || !credentials.has_pass_token() {
+                        if !replay || refreshed_after_401 || !credentials.has_pass_token() {
                             self.stats.auth_expired.fetch_add(1, Ordering::Relaxed);
                             return Err(CloudError::AuthExpired);
                         }
@@ -1276,7 +1299,7 @@ impl MiCloudClient {
                 }
             };
 
-            if attempt >= self.config.retry.max_attempts.max(1) {
+            if !replay || attempt >= self.config.retry.max_attempts.max(1) {
                 return Err(error);
             }
             attempt += 1;
@@ -1499,34 +1522,99 @@ impl MiCloudClient {
         self.rpc_payload(did, &payload).await
     }
 
-    /// PTZ with the upstream fallback chain (`micloud.py:535-553`).
-    async fn ptz_move_impl(&self, did: &str, direction: PtzDirection) -> Result<(), CloudError> {
-        let params = vec![Value::from(direction.opcode())];
-        match self.rpc_array(did, "set_motor", params.clone()).await {
-            Ok(_) => Ok(()),
-            Err(first_error) if is_structured_rejection(&first_error) => {
-                // Only a structured cloud/device rejection falls back; a transport error
-                // must propagate (`micloud.py:546-553`).
-                match self.rpc_array(did, "motor_control", params).await {
-                    Ok(_) => Ok(()),
-                    Err(second_error) => Err(CloudError::DeviceRejected {
-                        code: 0,
-                        message: bound_message(&format!(
-                            "set_motor rejected ({}); motor_control rejected ({})",
-                            first_error.class(),
-                            second_error.class()
-                        )),
-                    }),
-                }
+    /// Physical mutations bypass retries and auth replays. Loss of the acknowledgement
+    /// can happen after the device has acted.
+    async fn camera_control_rpc(
+        &self,
+        did: &str,
+        method: &str,
+        parameter: Value,
+    ) -> Result<(), CloudError> {
+        let payload = camera_control_payload(self.clock.now_ms(), method, parameter);
+        let data = payload.to_json()?;
+        let path = format!("/home/rpc/{did}");
+        let url = self.endpoints.api_url(self.config.region, &path);
+        let text = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            self.signed_call_with_replay(HttpMethod::Post, &url, &path, &data, false),
+        )
+        .await
+        .map_err(|_| CloudError::Timeout)??;
+        let response = crate::signing::parse_json(&text)
+            .map_err(|error| self.redact_cloud_error(error, &data))?;
+        validate_envelope(&response, method).map_err(|error| {
+            if is_business_authentication_rejection(&error) {
+                CloudError::AuthExpired
+            } else {
+                self.redact_cloud_error(error, &data)
             }
-            Err(other) => Err(other),
+        })?;
+        if response.get("code").and_then(Value::as_i64) != Some(0) {
+            return Err(CloudError::Protocol(
+                "camera control acknowledgement missing".into(),
+            ));
         }
+        Ok(())
+    }
+
+    /// PTZ with the upstream typed fallback. The returned method is also used for stop.
+    async fn ptz_send(
+        &self,
+        did: &str,
+        direction: PtzDirection,
+    ) -> (&'static str, Result<(), CloudError>) {
+        let opcode = Value::from(direction.opcode());
+        let result = self
+            .camera_control_rpc(did, "set_motor", opcode.clone())
+            .await;
+        match result {
+            // Business auth rejection is about the session, not motor method support.
+            Err(ref error)
+                if error.class() == ErrorClass::Rejected
+                    && !is_business_authentication_rejection(error) =>
+            {
+                (
+                    "motor_control",
+                    self.camera_control_rpc(did, "motor_control", opcode).await,
+                )
+            }
+            _ => ("set_motor", result),
+        }
+    }
+
+    /// Runs a short step and sends stop through the motor method that may have moved.
+    /// An explicit stop sends only the stop opcode.
+    pub(crate) async fn ptz_step(
+        &self,
+        did: &str,
+        direction: PtzDirection,
+    ) -> Result<(), CloudError> {
+        let (method, movement) = self.ptz_send(did, direction).await;
+        if direction == PtzDirection::Stop
+            || movement
+                .as_ref()
+                .is_err_and(|error| !error.camera_control_unconfirmed())
+        {
+            return movement;
+        }
+        if movement.is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        }
+        let stop = self
+            .camera_control_rpc(did, method, Value::from(PtzDirection::Stop.opcode()))
+            .await;
+        movement?;
+        stop.map_err(|_| CloudError::Protocol("camera stop acknowledgement missing".into()))
     }
 }
 
-/// Whether an error is a structured cloud/device rejection (the only PTZ fallback trigger).
-fn is_structured_rejection(error: &CloudError) -> bool {
-    matches!(error.class(), ErrorClass::Rejected)
+/// Builds the payload one physical camera control sends.
+///
+/// Kept as a named helper so the exact method/argument pair is unit-testable: the wire
+/// request body is RC4-encrypted, so an HTTP-level test can count requests but cannot read
+/// the method or the fixed `on`/`off` / direction opcode back out of it.
+fn camera_control_payload(clock_ms: i64, method: &str, parameter: Value) -> RpcPayload {
+    RpcPayload::new(clock_ms.rem_euclid(1_000_000), method, vec![parameter])
 }
 
 /// Validates a cloud response envelope (`micloud.py:382-395`).
@@ -1657,12 +1745,12 @@ impl CloudClient for MiCloudClient {
     }
 
     async fn set_power(&self, did: &str, on: bool) -> Result<(), CloudError> {
-        let params = vec![Value::from(if on { "on" } else { "off" })];
-        self.rpc_array(did, "set_power", params).await.map(|_| ())
+        let parameter = Value::from(if on { "on" } else { "off" });
+        self.camera_control_rpc(did, "set_power", parameter).await
     }
 
     async fn ptz_move(&self, did: &str, direction: PtzDirection) -> Result<(), CloudError> {
-        self.ptz_move_impl(did, direction).await
+        self.ptz_send(did, direction).await.1
     }
 
     async fn miot_action(&self, action: MiotActionRequest) -> Result<Value, CloudError> {
@@ -1989,8 +2077,10 @@ mod tests {
         let body = String::from_utf8(requests[0].body.clone()).expect("body");
         assert!(body.contains("data="), "{body}");
 
-        // Transport errors must not trigger the fallback; the same request is retried by
-        // the retry policy instead (3 attempts, no `motor_control`).
+        // C20 (camera controls): a physical mutation is never retried. A transport error may
+        // have reached the camera before the acknowledgement was lost, so the old retry
+        // policy (3 attempts) would re-send a move the owner only asked for once. The error
+        // propagates after exactly one attempt and `motor_control` is not tried.
         let transport = ScriptedTransport::new(vec![transport_error(TransportErrorKind::Network)]);
         let client = client_with_credentials(transport.clone(), clock);
         let error = client
@@ -1998,12 +2088,17 @@ mod tests {
             .await
             .expect_err("transport error propagates");
         assert_eq!(error.class(), ErrorClass::Network);
+        assert!(error.camera_control_unconfirmed());
         assert_eq!(
             transport.requests().len(),
-            3,
-            "retried, not switched to motor_control"
+            1,
+            "one attempt, never re-sent, not switched to motor_control"
         );
-        assert_eq!(client.stats().retries, 2);
+        assert_eq!(
+            client.stats().retries,
+            0,
+            "physical mutations are not retried"
+        );
     }
 
     #[tokio::test]
@@ -2023,7 +2118,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_power_encodes_on_off() {
+    async fn set_power_encodes_on_off_exactly_once_with_the_fixed_argument() {
+        // The request body is RC4-encrypted on the wire, so the payload shape is pinned
+        // directly: one `set_power` RPC whose single argument is the fixed string.
+        let on = camera_control_payload(7, "set_power", Value::from("on"))
+            .to_json()
+            .expect("payload");
+        let off = camera_control_payload(7, "set_power", Value::from("off"))
+            .to_json()
+            .expect("payload");
+        assert_eq!(on, r#"{"id":7,"method":"set_power","params":["on"]}"#);
+        assert_eq!(off, r#"{"id":7,"method":"set_power","params":["off"]}"#);
+
         let clock = Arc::new(ManualClock::new(1_700_000_000_000));
         let transport = ScriptedTransport::new(vec![
             ok_json(r#"{"code":0,"result":{}}"#),
@@ -2033,11 +2139,143 @@ mod tests {
         client.set_power("did-1", true).await.expect("on");
         client.set_power("did-1", false).await.expect("off");
         let requests = transport.requests();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 2, "one RPC per power change");
         for request in &requests {
-            let body = String::from_utf8(request.body.clone()).expect("body");
-            assert!(body.contains("data="), "{body}");
+            assert!(request.url.contains("/home/rpc/did-1"), "{}", request.url);
         }
+        assert_eq!(client.stats().retries, 0);
+    }
+
+    #[tokio::test]
+    async fn set_power_is_never_retried_and_a_timeout_is_unconfirmed() {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let transport = ScriptedTransport::new(vec![transport_error(TransportErrorKind::Timeout)]);
+        let client = client_with_credentials(transport.clone(), clock);
+        let error = client
+            .set_power("did-1", true)
+            .await
+            .expect_err("timeout propagates");
+        assert_eq!(error.class(), ErrorClass::Timeout);
+        assert!(
+            error.camera_control_unconfirmed(),
+            "a lost acknowledgement may still have switched the camera"
+        );
+        assert_eq!(
+            transport.requests().len(),
+            1,
+            "a power change is never re-sent"
+        );
+        assert_eq!(client.stats().retries, 0);
+    }
+
+    #[tokio::test]
+    async fn set_power_does_not_replay_after_a_business_auth_rejection() {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        // A business authentication refusal (`70016`) normally triggers one bounded token
+        // refresh + replay. A physical mutation must not be replayed: the first request may
+        // have reached the device, and the caller is told to sign in again instead.
+        let transport = ScriptedTransport::new(vec![ok_json(
+            r#"{"code":70016,"result":{"code":70016,"message":"auth"}}"#,
+        )]);
+        let client = client_with_credentials(transport.clone(), clock);
+        let error = client
+            .set_power("did-1", true)
+            .await
+            .expect_err("auth refusal");
+        assert_eq!(error.class(), ErrorClass::AuthExpired);
+        assert_eq!(transport.requests().len(), 1, "no replay");
+        assert_eq!(client.stats().retries, 0);
+    }
+
+    #[tokio::test]
+    async fn ptz_step_sends_one_bounded_step_then_a_stop_on_the_same_method() {
+        // Method/opcode pairing is pinned by the payload helper; the transport proves one
+        // step request and one stop request were really sent.
+        let step = camera_control_payload(9, "set_motor", Value::from(PtzDirection::Left.opcode()))
+            .to_json()
+            .expect("payload");
+        let stop = camera_control_payload(9, "set_motor", Value::from(PtzDirection::Stop.opcode()))
+            .to_json()
+            .expect("payload");
+        assert_eq!(step, r#"{"id":9,"method":"set_motor","params":[2]}"#);
+        assert_eq!(stop, r#"{"id":9,"method":"set_motor","params":[4]}"#);
+
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let transport = ScriptedTransport::new(vec![
+            ok_json(r#"{"code":0,"result":{"code":0}}"#),
+            ok_json(r#"{"code":0,"result":{"code":0}}"#),
+        ]);
+        let client = client_with_credentials(transport.clone(), clock);
+        client
+            .ptz_step("did-1", PtzDirection::Left)
+            .await
+            .expect("step and stop acknowledged");
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2, "one step + one stop");
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.url.contains("/home/rpc/did-1"))
+        );
+        assert_eq!(client.stats().retries, 0);
+    }
+
+    #[tokio::test]
+    async fn ptz_step_after_a_timeout_stops_but_never_re_sends_the_move() {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let transport = ScriptedTransport::new(vec![
+            transport_error(TransportErrorKind::Timeout),
+            ok_json(r#"{"code":0,"result":{"code":0}}"#),
+        ]);
+        let client = client_with_credentials(transport.clone(), clock);
+        let error = client
+            .ptz_step("did-1", PtzDirection::Right)
+            .await
+            .expect_err("the step outcome stays unknown");
+        assert_eq!(error.class(), ErrorClass::Timeout);
+        assert!(error.camera_control_unconfirmed());
+        assert_eq!(
+            transport.requests().len(),
+            2,
+            "the move is not retried; only the stop follows"
+        );
+        assert_eq!(client.stats().retries, 0);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_stop_sends_only_the_stop_command() {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let transport = ScriptedTransport::new(vec![ok_json(r#"{"code":0,"result":{"code":0}}"#)]);
+        let client = client_with_credentials(transport.clone(), clock);
+        client
+            .ptz_step("did-1", PtzDirection::Stop)
+            .await
+            .expect("stop acknowledged");
+        assert_eq!(
+            transport.requests().len(),
+            1,
+            "stop does not start a new step"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_definitely_rejected_step_does_not_send_a_stop() {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        // Both motor methods refused: no command reached the camera, so no stop is needed.
+        let transport = ScriptedTransport::new(vec![
+            ok_json(r#"{"code":0,"result":{"code":5,"message":"no set_motor"}}"#),
+            ok_json(r#"{"code":0,"result":{"code":6,"message":"no motor_control"}}"#),
+        ]);
+        let client = client_with_credentials(transport.clone(), clock);
+        client
+            .ptz_step("did-1", PtzDirection::Up)
+            .await
+            .expect_err("rejected");
+        assert_eq!(
+            transport.requests().len(),
+            2,
+            "set_motor + motor_control fallback, no stop"
+        );
     }
 
     #[tokio::test]

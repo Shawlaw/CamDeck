@@ -576,6 +576,18 @@ impl CloudError {
         }
     }
 
+    /// Whether a physical control might have reached the camera without confirmation.
+    pub fn camera_control_unconfirmed(&self) -> bool {
+        matches!(
+            self.class(),
+            ErrorClass::Network
+                | ErrorClass::Timeout
+                | ErrorClass::Tls
+                | ErrorClass::Server
+                | ErrorClass::Protocol
+        ) || matches!(self, Self::Client { status: 408 })
+    }
+
     /// Whether the retry policy may attempt this operation again.
     pub fn is_retryable(&self) -> bool {
         match self {

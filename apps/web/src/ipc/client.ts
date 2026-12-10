@@ -79,6 +79,7 @@ function isErrorCode(value: string): value is IpcErrorCode {
     "unavailable",
     "persistence",
     "cloud",
+    "camera",
     "internal",
   ].includes(value);
 }

@@ -20,6 +20,7 @@ import {
   type AccountQrStart,
   type AccountSessionStatus,
   type AppOrigin,
+  type CameraPowerSet,
   type Capabilities,
   type CapabilityGrant,
   type CommandName,
@@ -234,6 +235,9 @@ export const capabilitiesSchema: Schema<Capabilities> = object({
 
 export const deviceSchema: Schema<Device> = object({
   id: opaqueId,
+  // Camera-controls #36: an optional, session-scoped opaque target. Absent for read-only
+  // (shared) slots and for services that have no physical control path.
+  controlId: maybe(opaqueId),
   name: string,
   model: string,
   state: cameraState,
@@ -558,6 +562,18 @@ export const ptzMovedSchema: Schema<PtzMoved> = object({
   accepted: boolean,
 });
 
+/** Camera-controls #36: an acknowledgement, not a presented power state. */
+export const cameraPowerSetSchema: Schema<CameraPowerSet> = object({
+  accepted: boolean,
+});
+
+export const cameraControlFailure = oneOf([
+  "busy",
+  "rejected",
+  "unconfirmed",
+  "refresh_required",
+] as const);
+
 export const dualLensSwitchedSchema: Schema<DualLensSwitched> = object({
   streamId: opaqueId,
   activeStreamId: opaqueId,
@@ -764,6 +780,7 @@ const errorDetailSchemas: Record<IpcErrorPayload["code"], Schema<Record<string, 
   persistence: object({
     operation: oneOf(["load_settings", "save_settings", "load_layout", "save_layout"] as const),
   }),
+  camera: object({ reason: cameraControlFailure }),
   cloud: object({
     reason: cloudFailure,
     // C16d: the fine-grained cloud class (closed vocabulary from the Rust `ErrorClass`) and,
@@ -823,6 +840,7 @@ export const commandResultSchemas: Record<CommandName, Schema<unknown>> = {
   sd_seek: sdPlaybackSchema,
   sd_live: sdLiveSchema,
   ptz_move: ptzMovedSchema,
+  camera_power_set: cameraPowerSetSchema,
   dual_lens_switch: dualLensSwitchedSchema,
   events_poll: eventsPollSchema,
   app_origin: appOriginSchema,
@@ -871,12 +889,28 @@ export const commandArgSchemas: Record<CommandName, Schema<unknown>> = {
     speed: playbackSpeed,
   }),
   sd_live: object({ streamId: opaqueId }),
-  ptz_move: object({
-    streamId: opaqueId,
-    pan: finiteNumber,
-    tilt: finiteNumber,
-    zoom: finiteNumber,
-  }),
+  // Camera controls #36: the legacy `ptz_move` shape is kept, but only one finite axis at
+  // a time (or all zero = stop) is a direction. Zoom and diagonal input are refused here
+  // before a command leaves the renderer; the core refuses them again.
+  ptz_move: (value, path) => {
+    const parsed = object({
+      streamId: opaqueId,
+      pan: finiteNumber,
+      tilt: finiteNumber,
+      zoom: finiteNumber,
+    })(value, path);
+    for (const field of ["pan", "tilt", "zoom"] as const) {
+      if (parsed[field] < -1 || parsed[field] > 1) {
+        fail(`${path}.${field}`, "out_of_range");
+      }
+    }
+    if (parsed.zoom !== 0) fail(`${path}.zoom`, "unsupported_control");
+    if (parsed.pan !== 0 && parsed.tilt !== 0) {
+      fail(`${path}.pan`, "single_axis_required");
+    }
+    return parsed;
+  },
+  camera_power_set: object({ deviceId: opaqueId, on: boolean }),
   dual_lens_switch: object({ streamId: opaqueId, lens: nonNegativeInteger }),
   events_poll: object({ afterSeq: nonNegativeInteger }),
   app_origin: emptyArgs,

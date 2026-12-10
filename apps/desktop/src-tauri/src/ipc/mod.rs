@@ -18,11 +18,11 @@ use serde_json::{json, Value};
 
 use crate::ipc::types::{
     expect_closed_object, expect_no_args, optional_bool, required_str, required_typed, AboutInfo,
-    Account, AppOrigin, CapabilityGrant, CapabilityScope, Device, DeviceList, DualLensSwitched,
-    EngineStatus, EventsPoll, Layout, PickKind, PickedDir, PlaybackTransport, PlayerDiagnostics,
-    PlayerStatsDto, PtzMoved, RecordingResult, RecordingStarted, RecordingStatus, SdLive,
-    SdPlayback, SdTimeline, Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed,
-    StreamOpened, StreamReconnect, WindowState,
+    Account, AppOrigin, CameraPowerSet, CapabilityGrant, CapabilityScope, Device, DeviceList,
+    DualLensSwitched, EngineStatus, EventsPoll, Layout, PickKind, PickedDir, PlaybackTransport,
+    PlayerDiagnostics, PlayerStatsDto, PtzMoved, RecordingResult, RecordingStarted,
+    RecordingStatus, SdLive, SdPlayback, SdTimeline, Settings, ShutdownState, SnapshotTaken,
+    StatsAccepted, StreamClosed, StreamOpened, StreamReconnect, WindowState,
 };
 pub use crate::ipc::types::{IpcError, IpcResult};
 use crate::state::AppState;
@@ -315,6 +315,14 @@ pub mod core {
         state.ptz_move(stream_id, pan, tilt, zoom)
     }
 
+    /// Physical camera power; payload: `{ deviceId: string, on: boolean }`.
+    pub fn camera_power_set(state: &AppState, payload: &Value) -> IpcResult<CameraPowerSet> {
+        let map = expect_closed_object(payload, &["deviceId", "on"])?;
+        let device_id = required_str(map, "deviceId")?;
+        let on = required_typed::<bool>(map, "on")?;
+        state.camera_power_set(device_id, on)
+    }
+
     /// Dual-lens switch; payload: `{ streamId: string, lens: 0|1 }`.
     pub fn dual_lens_switch(state: &AppState, payload: &Value) -> IpcResult<DualLensSwitched> {
         let map = expect_closed_object(payload, &["streamId", "lens"])?;
@@ -435,6 +443,7 @@ pub fn dispatch(
         "sd_seek" => serialized(core::sd_seek(state, payload)),
         "sd_live" => serialized(core::sd_live(state, payload)),
         "ptz_move" => serialized(core::ptz_move(state, payload)),
+        "camera_power_set" => serialized(core::camera_power_set(state, payload)),
         "dual_lens_switch" => serialized(core::dual_lens_switch(state, payload)),
         "events_poll" => serialized(core::events_poll(state, payload)),
         _ => Err(IpcError::invalid("command", "unknown")),
@@ -571,6 +580,73 @@ mod tests {
         let envelope = envelope_of("layout_get", json!([1, 2]));
         assert_eq!(envelope["ok"], false);
         assert_eq!(envelope["error"]["detail"]["reason"], "expected_empty");
+    }
+
+    #[test]
+    fn camera_control_commands_reject_disallowed_input() {
+        // Camera controls (#36): the legacy ptz_move shape stays, but only one finite
+        // single axis (or all zero = stop) is a direction. These are refused before any
+        // device/engine call, with the same typed errors the renderer localizes.
+        let state = state();
+        let control = FakeWindowControl::default();
+        let case = |payload: serde_json::Value, field: &str, reason: &str| {
+            let envelope: Value =
+                serde_json::from_str(&dispatch(&state, &control, "ptz_move", &payload)).unwrap();
+            assert_eq!(envelope["ok"], false, "{payload}");
+            assert_eq!(envelope["error"]["code"], "invalid_argument", "{payload}");
+            assert_eq!(
+                envelope["error"]["detail"],
+                json!({ "field": field, "reason": reason }),
+                "{payload}"
+            );
+        };
+        case(
+            json!({"streamId": "opaque", "pan": "left", "tilt": 0.0, "zoom": 0.0}),
+            "pan",
+            "expected_number",
+        );
+        case(
+            json!({"streamId": "opaque", "pan": 2.0, "tilt": 0.0, "zoom": 0.0}),
+            "pan",
+            "out_of_range",
+        );
+        case(
+            json!({"streamId": "opaque", "pan": 0.0, "tilt": 0.0, "zoom": 0.1}),
+            "zoom",
+            "unsupported_control",
+        );
+        case(
+            json!({"streamId": "opaque", "pan": 1.0, "tilt": -1.0, "zoom": 0.0}),
+            "pan",
+            "single_axis_required",
+        );
+
+        // Power: a strict boolean, a closed payload and a required opaque target.
+        for (payload, field, reason) in [
+            (
+                json!({"deviceId": "opaque", "on": "true"}),
+                "on",
+                "invalid_type",
+            ),
+            (json!({"deviceId": "opaque", "on": 1}), "on", "invalid_type"),
+            (json!({"deviceId": "opaque"}), "on", "missing"),
+            (
+                json!({"deviceId": "opaque", "on": true, "extra": 1}),
+                "payload",
+                "unknown_field",
+            ),
+        ] {
+            let envelope: Value =
+                serde_json::from_str(&dispatch(&state, &control, "camera_power_set", &payload))
+                    .unwrap();
+            assert_eq!(envelope["ok"], false, "{payload}");
+            assert_eq!(envelope["error"]["code"], "invalid_argument", "{payload}");
+            assert_eq!(
+                envelope["error"]["detail"],
+                json!({ "field": field, "reason": reason }),
+                "{payload}"
+            );
+        }
     }
 
     #[test]

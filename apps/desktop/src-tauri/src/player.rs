@@ -526,27 +526,6 @@ struct PendingGrant {
     binding: CapabilityBinding,
 }
 
-/// Cloud PTZ seam. The real implementation is the C06 cloud client; the shipping shell
-/// has no cloud session in the synthetic/offline build, so it fails closed with a typed
-/// error instead of pretending the camera moved.
-pub trait PtzBridge: Send + Sync {
-    /// Issues one relative PTZ move for a registered stream.
-    fn move_ptz(&self, stream_id: &str, pan: f64, tilt: f64, zoom: f64) -> IpcResult<()>;
-}
-
-/// Default PTZ seam: no cloud session is wired into the shell in this build.
-#[derive(Debug, Default)]
-pub struct UnavailablePtz;
-
-impl PtzBridge for UnavailablePtz {
-    fn move_ptz(&self, _stream_id: &str, _pan: f64, _tilt: f64, _zoom: f64) -> IpcResult<()> {
-        Err(IpcError::unavailable(
-            Component::DeviceService,
-            UnavailableReason::NotIntegrated,
-        ))
-    }
-}
-
 /// Core lifecycle commands of the C08 inventory extension.
 pub trait PlayerLifecycle: Send + Sync {
     /// Registers the stream ids the core owns (the only ids the renderer may ask for).
@@ -571,14 +550,6 @@ pub trait PlayerLifecycle: Send + Sync {
     fn stream_reconnect(&self, tile: u32) -> IpcResult<StreamReconnect>;
     /// Fetches one JPEG with a snapshot capability and writes it inside `dir`.
     fn snapshot_take(&self, stream_id: &str, dir: &Path) -> IpcResult<SnapshotTaken>;
-    /// PTZ pass-through seam.
-    fn ptz_move(
-        &self,
-        stream_id: &str,
-        pan: f64,
-        tilt: f64,
-        zoom: f64,
-    ) -> IpcResult<crate::ipc::types::PtzMoved>;
     /// Dual-lens switch: returns the engine stream the renderer must reopen.
     fn dual_lens_switch(
         &self,
@@ -598,7 +569,7 @@ pub trait PlayerLifecycle: Send + Sync {
     fn on_shutdown(&self);
 }
 
-/// Real player service: minting, session registry, event queue, snapshot and PTZ seam.
+/// Real player service: minting, session registry, event queue, and snapshots.
 pub struct DesktopPlayer {
     engine: Arc<dyn EngineControl>,
     registry: Mutex<MediaSessionRegistry>,
@@ -610,7 +581,6 @@ pub struct DesktopPlayer {
     /// C17: latest accepted sample per tile (the read side of `report_stats`).
     latest: Mutex<BTreeMap<u32, crate::ipc::types::PlayerStatsDto>>,
     dual_lens: Mutex<BTreeMap<String, u8>>,
-    ptz: Arc<dyn PtzBridge>,
     runtime: tokio::runtime::Runtime,
     last_engine: Mutex<Option<EngineStatus>>,
     /// C16g: per-stream codec discovered from the engine's own `Content-Type`.
@@ -643,18 +613,11 @@ impl DesktopPlayer {
             stats: Mutex::new(Vec::new()),
             latest: Mutex::new(BTreeMap::new()),
             dual_lens: Mutex::new(BTreeMap::new()),
-            ptz: Arc::new(UnavailablePtz),
             runtime,
             last_engine: Mutex::new(None),
             codecs: Mutex::new(BTreeMap::new()),
             codec_origin: Mutex::new(None),
         })
-    }
-
-    /// Replaces the PTZ seam (tests / a future cloud wiring).
-    pub fn with_ptz(mut self, ptz: Arc<dyn PtzBridge>) -> Self {
-        self.ptz = ptz;
-        self
     }
 
     fn now_ms() -> u64 {
@@ -1309,28 +1272,6 @@ impl PlayerLifecycle for DesktopPlayer {
         })
     }
 
-    fn ptz_move(
-        &self,
-        stream_id: &str,
-        pan: f64,
-        tilt: f64,
-        zoom: f64,
-    ) -> IpcResult<crate::ipc::types::PtzMoved> {
-        self.require_stream(stream_id)?;
-        for (field, value) in [("pan", pan), ("tilt", tilt), ("zoom", zoom)] {
-            // C17 gate: `!RangeInclusive::contains` (the pre-existing manual comparison was a
-            // Clippy finding on the base commit; same behaviour, no contract change).
-            if !value.is_finite() || !(-1.0..=1.0).contains(&value) {
-                return Err(IpcError::invalid(field, "out_of_range"));
-            }
-        }
-        self.ptz.move_ptz(stream_id, pan, tilt, zoom)?;
-        Ok(crate::ipc::types::PtzMoved {
-            stream_id: stream_id.to_string(),
-            accepted: true,
-        })
-    }
-
     fn dual_lens_switch(
         &self,
         stream_id: &str,
@@ -1596,16 +1537,6 @@ impl PlayerLifecycle for UnintegratedPlayer {
         Err(not_integrated())
     }
 
-    fn ptz_move(
-        &self,
-        _stream_id: &str,
-        _pan: f64,
-        _tilt: f64,
-        _zoom: f64,
-    ) -> IpcResult<crate::ipc::types::PtzMoved> {
-        Err(not_integrated())
-    }
-
     fn dual_lens_switch(
         &self,
         _stream_id: &str,
@@ -1683,19 +1614,6 @@ impl PlayerLifecycle for MockPlayer {
             Component::EngineSupervisor,
             UnavailableReason::NotIntegrated,
         ))
-    }
-
-    fn ptz_move(
-        &self,
-        stream_id: &str,
-        _pan: f64,
-        _tilt: f64,
-        _zoom: f64,
-    ) -> IpcResult<crate::ipc::types::PtzMoved> {
-        Ok(crate::ipc::types::PtzMoved {
-            stream_id: stream_id.to_string(),
-            accepted: true,
-        })
     }
 
     fn dual_lens_switch(

@@ -389,7 +389,7 @@ describe("C18/C19 tile layout invariant (the picture never owns the tile)", () =
       "tile-mute-0",
       "tile-fullscreen-0",
       "tile-remove-0",
-      "tile-ptz-0",
+      "tile-controls-0",
       "tile-snapshot-0",
     ]) {
       expect(wrapper.find(`[data-testid="${testId}"]`).exists(), `missing ${testId}`).toBe(true);

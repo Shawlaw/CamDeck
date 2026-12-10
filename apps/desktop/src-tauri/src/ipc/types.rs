@@ -71,6 +71,8 @@ pub const COMMANDS: &[&str] = &[
     "stream_open",
     "stream_reconnect",
     "window_set_fullscreen",
+    // Camera controls inventory extension (#36). A physical power change is distinct from playback.
+    "camera_power_set",
 ];
 
 // --------------------------------------------------------------------------- primitives
@@ -195,8 +197,11 @@ pub struct Capabilities {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Device {
-    /// Opaque device id.
+    /// Opaque playback device id.
     pub id: String,
+    /// Session-scoped target for physical camera controls. Omitted for read-only slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_id: Option<String>,
     /// Account-owner display name.
     pub name: String,
     /// Device model string.
@@ -874,15 +879,21 @@ pub struct SdLive {
     pub accepted: bool,
 }
 
-/// Result of `ptz_move`. The cloud PTZ path is a core-owned seam (ADR-0004 §3.8.4): the
-/// renderer only asks, the core issues the signed cloud request. Synthetic/offline
-/// devices surface a typed unavailable error instead.
+/// Result of `ptz_move` with the legacy field names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PtzMoved {
-    /// Engine stream id.
+    /// The requested session-scoped control target.
     pub stream_id: String,
-    /// Accepted by the core PTZ seam.
+    /// The step and any required stop were acknowledged.
+    pub accepted: bool,
+}
+
+/// Acknowledgement of one `camera_power_set` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraPowerSet {
+    /// The action was acknowledged. Online and hardware power state are reported separately.
     pub accepted: bool,
 }
 
@@ -1159,6 +1170,20 @@ pub enum PersistOperation {
     SaveLayout,
 }
 
+/// Typed camera-control failure with no upstream response data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraControlFailure {
+    /// Another physical control or account transition is in progress.
+    Busy,
+    /// The control was refused or could not be sent.
+    Rejected,
+    /// A command may have executed without an acknowledgement.
+    Unconfirmed,
+    /// A current device list could not be obtained before sending.
+    RefreshRequired,
+}
+
 /// Typed IPC error returned by every command.
 ///
 /// Serialized as `{ "code": "...", "detail": { ... } }`. Messages are codes, not prose,
@@ -1244,6 +1269,12 @@ pub enum IpcError {
             skip_serializing_if = "Option::is_none"
         )]
         auth_recovery: Option<String>,
+    },
+    /// A physical camera control failed.
+    #[serde(rename = "camera")]
+    CameraControl {
+        /// Stable result class with no raw response data.
+        reason: CameraControlFailure,
     },
     /// An unexpected internal failure (details are only logged locally, redacted).
     Internal {
@@ -1555,12 +1586,17 @@ mod tests {
         }
         // 25 frozen C07/C08 + 3 C16 account/login + 6 C09b recording/SD + 1 C17 read-only
         // diagnostics command (`player_diagnostics`, recorded inventory extension #35).
-        assert_eq!(COMMANDS.len(), 35);
+        assert_eq!(
+            COMMANDS.len(),
+            36,
+            "35 frozen commands + the camera-controls #36 power command"
+        );
         for command in [
             "account_qr_start",
             "account_qr_poll",
             "account_session_status",
             "player_diagnostics",
+            "camera_power_set",
         ] {
             assert!(COMMANDS.contains(&command), "{command} missing");
         }

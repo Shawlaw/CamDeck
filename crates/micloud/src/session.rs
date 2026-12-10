@@ -61,10 +61,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use camdeck_security::{AccountId, SecretBytes, SecretError, SecretStore};
+use camdeck_security::{AccountId, SecretBytes, SecretError, SecretStore, SessionKey, mac};
 
-use crate::client::{CloudClient, MiCloudClient, MiCloudClientBuilder};
-use crate::device::{CameraSlot, CloudDevice, DeviceProfileCatalog, expand_dual_lens};
+use crate::client::{CloudClient, MiCloudClient, MiCloudClientBuilder, PtzDirection};
+use crate::device::{CameraSlot, CloudDevice, DeviceProfileCatalog, LensRole, expand_dual_lens};
 use crate::diagnostics::{
     LoginDiagnostics, NoLoginDiagnostics, PayloadShape, format_login_event_line,
 };
@@ -248,9 +248,25 @@ pub struct QrLoginPoll {
     pub account: Option<SessionAccount>,
 }
 
+/// One QR long-poll step that has **not** installed a login yet.
+///
+/// [`AccountSession::poll_qr_begin`] returns this so the shell can keep its
+/// account-transition lock out of the network wait: only
+/// [`AccountSession::finish_qr_login`] is a transition.
+#[derive(Debug)]
+pub enum QrPollStep {
+    /// The poll produced a public answer; nothing was installed.
+    Poll(QrLoginPoll),
+    /// The cloud confirmed the scan. The credentials are held in the pending QR session
+    /// until [`AccountSession::finish_qr_login`] installs them.
+    Confirmed,
+}
+
 /// One cached device-list read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceSnapshot {
+    /// Account status captured with the slots.
+    pub status: SessionStatus,
     /// Camera slots (dual-lens expanded, capabilities derived).
     pub slots: Vec<CameraSlot>,
     /// Cloud records the slots were derived from.
@@ -409,6 +425,99 @@ struct ActiveAccount {
     client: Arc<MiCloudClient>,
     pass_token: Option<Arc<SecretBytes>>,
     expired: AtomicBool,
+    control_key: Option<SessionKey>,
+}
+
+impl ActiveAccount {
+    fn status(&self) -> SessionStatus {
+        SessionStatus {
+            signed_in: self.client.token_state().is_usable(),
+            account: Some(self.account.clone()),
+            expired: self.expired.load(Ordering::SeqCst),
+        }
+    }
+}
+
+/// A camera-control authorization failure before any operation is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraControlDenied {
+    /// An account must be signed in first.
+    AuthRequired,
+    /// The current login is expired.
+    AuthExpired,
+    /// The opaque target is missing from the current account's device cache.
+    UnknownTarget,
+    /// The target does not authorize this control (e.g. a fixed camera for PTZ).
+    Unsupported,
+}
+
+/// An authorized physical camera. The selected cloud client is bound to its cache owner.
+/// Callers should keep account changes excluded for the duration of the operation.
+pub struct CameraControlTarget<'a> {
+    session: &'a AccountSession,
+    owner: Arc<MiCloudClient>,
+    stream_id: String,
+    did: camdeck_core::CameraId,
+    id: String,
+    ptz: bool,
+    stale: bool,
+}
+
+impl CameraControlTarget<'_> {
+    /// Core-owned registration for the local engine path.
+    pub fn stream_id(&self) -> &str {
+        &self.stream_id
+    }
+
+    /// Core-owned cloud ID, for matching the local engine acknowledgement.
+    pub fn did(&self) -> &str {
+        self.did.as_str()
+    }
+
+    /// The cached target needs a list refresh before it may be used.
+    pub fn needs_refresh(&self) -> bool {
+        self.stale
+    }
+
+    /// Sets physical camera power through the authorized account.
+    pub async fn set_power(&self, on: bool) -> Result<(), CloudError> {
+        self.check_current(false)?;
+        let result = self.owner.set_power(self.did(), on).await;
+        self.record_result(&result);
+        result
+    }
+
+    /// Rechecks the PTZ authorization immediately before the local engine send.
+    pub fn confirm_local_ptz(&self) -> Result<(), CloudError> {
+        self.check_current(true)
+    }
+
+    /// Sends one bounded camera step or an explicit stop through the authorized account.
+    pub async fn ptz_step(&self, direction: PtzDirection) -> Result<(), CloudError> {
+        self.check_current(true)?;
+        let result = self.owner.ptz_step(self.did(), direction).await;
+        self.record_result(&result);
+        result
+    }
+
+    fn check_current(&self, ptz: bool) -> Result<(), CloudError> {
+        if ptz != self.ptz {
+            return Err(CloudError::NotConfigured("camera operation not authorized"));
+        }
+        match self.session.camera_control_target(&self.id, ptz) {
+            Ok(current) if Arc::ptr_eq(&current.owner, &self.owner) && !current.stale => Ok(()),
+            Err(CameraControlDenied::AuthExpired) => Err(CloudError::AuthExpired),
+            _ => Err(CloudError::NotConfigured("camera authorization changed")),
+        }
+    }
+
+    fn record_result(&self, result: &Result<(), CloudError>) {
+        if let Err(error) = result
+            && error.class() == ErrorClass::AuthExpired
+        {
+            self.session.mark_client_expired(&self.owner);
+        }
+    }
 }
 
 struct QrRecord {
@@ -419,6 +528,7 @@ struct QrRecord {
 }
 
 struct DeviceCache {
+    owner: Arc<MiCloudClient>,
     devices: Vec<CloudDevice>,
     slots: Vec<CameraSlot>,
     fetched_at_ms: i64,
@@ -586,16 +696,15 @@ impl AccountSession {
         account: SessionAccount,
         pass_token: Option<SecretBytes>,
     ) {
-        *self.lock_active() = Some(ActiveAccount {
+        let mut active = self.lock_active();
+        *self.lock_cache() = None;
+        *active = Some(ActiveAccount {
             account,
             client: Arc::new(client),
             pass_token: pass_token.map(Arc::new),
             expired: AtomicBool::new(false),
+            control_key: SessionKey::generate().ok(),
         });
-        *self
-            .cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     /// Rebuilds the active account from the secret store at startup.
@@ -634,11 +743,7 @@ impl AccountSession {
     pub fn status(&self) -> SessionStatus {
         let guard = self.lock_active();
         match guard.as_ref() {
-            Some(active) => SessionStatus {
-                signed_in: active.client.token_state().is_usable(),
-                account: Some(active.account.clone()),
-                expired: active.expired.load(Ordering::SeqCst),
-            },
+            Some(active) => active.status(),
             None => SessionStatus {
                 signed_in: false,
                 account: None,
@@ -649,6 +754,20 @@ impl AccountSession {
 
     fn mark_expired(&self) {
         if let Some(active) = self.lock_active().as_ref() {
+            active.expired.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, Option<DeviceCache>> {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn mark_client_expired(&self, client: &Arc<MiCloudClient>) {
+        if let Some(active) = self.lock_active().as_ref()
+            && Arc::ptr_eq(&active.client, client)
+        {
             active.expired.store(true, Ordering::SeqCst);
         }
     }
@@ -696,27 +815,48 @@ impl AccountSession {
     /// `failed` + `not_configured`; a confirm payload that cannot produce a usable token set
     /// is reported as `failed` + `protocol` with the redacted `detail`.
     pub async fn poll_qr(&self, session_id: &str) -> Result<QrLoginPoll, CloudError> {
+        match self.poll_qr_begin(session_id).await? {
+            QrPollStep::Poll(poll) => Ok(poll),
+            QrPollStep::Confirmed => self.finish_qr_login().await,
+        }
+    }
+
+    /// Performs exactly one QR long-poll step **without installing a login**.
+    ///
+    /// This is the network half of [`Self::poll_qr`]. The caller receives
+    /// [`QrPollStep::Poll`] for every non-terminal answer; on [`QrPollStep::Confirmed`] the
+    /// credentials are still held in the pending QR session and the caller must call
+    /// [`Self::finish_qr_login`] to install them. The split exists so a long cloud poll does
+    /// not hold the shell's account-transition lock: only the bounded confirmation is a
+    /// transition, and camera controls keep working while the poll waits.
+    pub async fn poll_qr_begin(&self, session_id: &str) -> Result<QrPollStep, CloudError> {
         if !self.qr_matches(session_id) {
-            return Ok(self.session_ended_poll("unknown QR session"));
+            return Ok(QrPollStep::Poll(
+                self.session_ended_poll("unknown QR session"),
+            ));
         }
         // C16-R1-04: enforce the advertised `expiresAtMs` in the poll state machine. The
         // asset route already 404s after expiry; the poll must not keep saying `pending`.
         if self.qr_expired(session_id) {
             self.finish_qr();
             *self.qr.lock().await = None;
-            return Ok(QrLoginPoll {
+            return Ok(QrPollStep::Poll(QrLoginPoll {
                 state: QrLoginState::Expired,
                 failure: Some(QrFailureReason::Timeout),
                 detail: None,
                 account: None,
-            });
+            }));
         }
         let mut guard = self.qr.lock().await;
         let Some(session) = guard.as_mut() else {
-            return Ok(self.session_ended_poll("no QR session is pending"));
+            return Ok(QrPollStep::Poll(
+                self.session_ended_poll("no QR session is pending"),
+            ));
         };
         if session.id() != session_id {
-            return Ok(self.session_ended_poll("unknown QR session"));
+            return Ok(QrPollStep::Poll(
+                self.session_ended_poll("unknown QR session"),
+            ));
         }
         let outcome = session.poll_once().await;
         match outcome {
@@ -725,52 +865,32 @@ impl AccountSession {
                 if self.qr_expired(session_id) {
                     self.finish_qr();
                     *guard = None;
-                    return Ok(QrLoginPoll {
+                    return Ok(QrPollStep::Poll(QrLoginPoll {
                         state: QrLoginState::Expired,
                         failure: Some(QrFailureReason::Timeout),
                         detail: None,
                         account: None,
-                    });
+                    }));
                 }
-                Ok(QrLoginPoll {
+                Ok(QrPollStep::Poll(QrLoginPoll {
                     state: QrLoginState::Pending,
                     failure: None,
                     detail: None,
                     account: None,
-                })
+                }))
             }
             Ok(QrPollOutcome::Expired) => {
                 self.finish_qr();
-                Ok(QrLoginPoll {
+                Ok(QrPollStep::Poll(QrLoginPoll {
                     state: QrLoginState::Expired,
                     failure: None,
                     detail: None,
                     account: None,
-                })
+                }))
             }
-            Ok(QrPollOutcome::Success) => {
-                let credentials = session
-                    .take_credentials()
-                    .ok_or_else(|| CloudError::Protocol("QR success without credentials".into()))?;
-                // C16e R1: which field supplied the identity the refresh will send to SSO.
-                let identity_source = session.identity_source();
-                match self.install_login(credentials, identity_source).await {
-                    Ok(account) => {
-                        self.finish_qr();
-                        Ok(QrLoginPoll {
-                            state: QrLoginState::Confirmed,
-                            failure: None,
-                            detail: None,
-                            account: Some(account),
-                        })
-                    }
-                    Err(error) => {
-                        // Fail closed: no in-memory token survives a persistence failure.
-                        self.finish_qr();
-                        Err(error)
-                    }
-                }
-            }
+            // Credentials stay in the pending session; the caller installs them under its
+            // account-transition lock through `finish_qr_login`.
+            Ok(QrPollOutcome::Success) => Ok(QrPollStep::Confirmed),
             Err(error)
                 if matches!(
                     &error,
@@ -781,12 +901,12 @@ impl AccountSession {
                 // A finished session is a normal end of the flow: `expired` + `timeout` so
                 // the UI says "scan again", not "the local login component is broken".
                 self.finish_qr();
-                Ok(QrLoginPoll {
+                Ok(QrPollStep::Poll(QrLoginPoll {
                     state: QrLoginState::Expired,
                     failure: Some(QrFailureReason::Timeout),
                     detail: None,
                     account: None,
-                })
+                }))
             }
             Err(error) => {
                 // Transient transport/HTTP failures are swallowed by `poll_once` as
@@ -797,7 +917,7 @@ impl AccountSession {
                 let detail = session.failure_detail().map(str::to_string);
                 let expired = matches!(error.class(), ErrorClass::QrExpired);
                 self.finish_qr();
-                Ok(QrLoginPoll {
+                Ok(QrPollStep::Poll(QrLoginPoll {
                     state: if expired {
                         QrLoginState::Expired
                     } else {
@@ -806,7 +926,40 @@ impl AccountSession {
                     failure: Some(failure),
                     detail,
                     account: None,
+                }))
+            }
+        }
+    }
+
+    /// Installs the login confirmed by [`Self::poll_qr_begin`] and reports it.
+    ///
+    /// The secret-store write, the active-account marker and the in-memory install happen
+    /// here, so the caller can exclude camera controls for the transition. A persistence
+    /// failure still fails closed: no in-memory token survives it.
+    pub async fn finish_qr_login(&self) -> Result<QrLoginPoll, CloudError> {
+        let mut guard = self.qr.lock().await;
+        let Some(session) = guard.as_mut() else {
+            return Ok(self.session_ended_poll("no QR session is pending"));
+        };
+        let credentials = session
+            .take_credentials()
+            .ok_or_else(|| CloudError::Protocol("QR success without credentials".into()))?;
+        // C16e R1: which field supplied the identity the refresh will send to SSO.
+        let identity_source = session.identity_source();
+        match self.install_login(credentials, identity_source).await {
+            Ok(account) => {
+                self.finish_qr();
+                Ok(QrLoginPoll {
+                    state: QrLoginState::Confirmed,
+                    failure: None,
+                    detail: None,
+                    account: Some(account),
                 })
+            }
+            Err(error) => {
+                // Fail closed: no in-memory token survives a persistence failure.
+                self.finish_qr();
+                Err(error)
             }
         }
     }
@@ -925,6 +1078,46 @@ impl AccountSession {
         Ok(account)
     }
 
+    fn cache_is_stale(&self, cache: &DeviceCache) -> bool {
+        let age = self.clock.now_ms().saturating_sub(cache.fetched_at_ms);
+        !(0..DEVICE_CACHE_TTL_MS).contains(&age)
+    }
+
+    /// Resolves an opaque control id against the current account and its own cached list.
+    pub fn camera_control_target(
+        &self,
+        id: &str,
+        ptz: bool,
+    ) -> Result<CameraControlTarget<'_>, CameraControlDenied> {
+        let active = self.lock_active();
+        let active = active.as_ref().ok_or(CameraControlDenied::AuthRequired)?;
+        if !active.client.token_state().is_usable() || active.expired.load(Ordering::SeqCst) {
+            return Err(CameraControlDenied::AuthExpired);
+        }
+        let cache = self.lock_cache();
+        let cache = cache
+            .as_ref()
+            .filter(|cache| Arc::ptr_eq(&cache.owner, &active.client))
+            .ok_or(CameraControlDenied::UnknownTarget)?;
+        let slot = cache
+            .slots
+            .iter()
+            .find(|slot| slot.control_id.as_deref() == Some(id))
+            .ok_or(CameraControlDenied::UnknownTarget)?;
+        if ptz && !slot.is_ptz_capable() {
+            return Err(CameraControlDenied::Unsupported);
+        }
+        Ok(CameraControlTarget {
+            session: self,
+            owner: Arc::clone(&active.client),
+            stream_id: slot.stream_id.clone(),
+            did: slot.camera.id.clone(),
+            id: id.to_string(),
+            ptz,
+            stale: self.cache_is_stale(cache),
+        })
+    }
+
     /// Fetches (or serves from cache) the active account's device list.
     pub async fn devices(&self, refresh: bool) -> Result<DeviceSnapshot, CloudError> {
         let client = {
@@ -932,45 +1125,50 @@ impl AccountSession {
             let Some(active) = guard.as_ref() else {
                 return Err(CloudError::NotConfigured("no account is signed in"));
             };
-            Arc::clone(&active.client)
-        };
-        if !refresh
-            && let Some(cached) = self
-                .cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_ref()
-        {
-            let age = self.clock.now_ms().saturating_sub(cached.fetched_at_ms);
-            if age < DEVICE_CACHE_TTL_MS {
+            if !refresh
+                && let Some(cached) = self.lock_cache().as_ref()
+                && Arc::ptr_eq(&cached.owner, &active.client)
+                && !self.cache_is_stale(cached)
+            {
                 return Ok(DeviceSnapshot {
+                    status: active.status(),
                     slots: cached.slots.clone(),
                     devices: cached.devices.clone(),
                     fetched_at_ms: cached.fetched_at_ms,
                     from_cache: true,
                 });
             }
-        }
+            Arc::clone(&active.client)
+        };
         let devices = match client.device_list().await {
             Ok(devices) => devices,
             Err(error) => {
                 if error.class() == ErrorClass::AuthExpired {
-                    self.mark_expired();
+                    self.mark_client_expired(&client);
                 }
                 return Err(error);
             }
         };
-        let slots = expand_dual_lens(&self.catalog, &devices, false, &BTreeMap::new())?;
+        let mut slots = expand_dual_lens(&self.catalog, &devices, false, &BTreeMap::new())?;
+        let guard = self.lock_active();
+        let active = guard
+            .as_ref()
+            .filter(|active| Arc::ptr_eq(&active.client, &client))
+            .ok_or(CloudError::NotConfigured(
+                "camera account changed during device refresh",
+            ))?;
+        if let Some(key) = &active.control_key {
+            assign_control_ids(key, &mut slots);
+        }
         let fetched_at_ms = self.clock.now_ms();
-        *self
-            .cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(DeviceCache {
+        *self.lock_cache() = Some(DeviceCache {
+            owner: client,
             devices: devices.clone(),
             slots: slots.clone(),
             fetched_at_ms,
         });
         Ok(DeviceSnapshot {
+            status: active.status(),
             slots,
             devices,
             fetched_at_ms,
@@ -1022,7 +1220,11 @@ impl AccountSession {
     /// The Xiaomi-side session is not revoked (there is no proven revoke endpoint); the UI
     /// must not claim otherwise.
     pub async fn logout(&self) -> Result<(), CloudError> {
-        let snapshot = self.lock_active().take();
+        let snapshot = {
+            let mut active = self.lock_active();
+            *self.lock_cache() = None;
+            active.take()
+        };
         let mut first_error = None;
         if let Some(active) = snapshot
             && let Err(error) = active.client.sign_out().await
@@ -1032,10 +1234,6 @@ impl AccountSession {
         if let Err(error) = self.clear_marker().await {
             first_error.get_or_insert(error);
         }
-        *self
-            .cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.finish_qr();
         match first_error {
             Some(error) => Err(error),
@@ -1048,7 +1246,7 @@ impl AccountSession {
     /// Returns `None` when no account is signed in. Requires a device-list read first
     /// ([`Self::devices`]); the plan is built from the cache so it never performs I/O.
     pub fn stream_plan(&self) -> Result<Option<EngineStreamPlan>, CloudError> {
-        let (account_id, region, pass_token) = {
+        let (account_id, region, pass_token, devices) = {
             let guard = self.lock_active();
             let Some(active) = guard.as_ref() else {
                 return Ok(None);
@@ -1058,20 +1256,19 @@ impl AccountSession {
                     "the active session has no pass token for the engine",
                 ));
             };
+            let cache = self.lock_cache();
+            let Some(cache) = cache
+                .as_ref()
+                .filter(|cache| Arc::ptr_eq(&cache.owner, &active.client))
+            else {
+                return Ok(None);
+            };
             (
                 active.account.account_id.clone(),
                 self.region,
                 token.clone(),
+                cache.devices.clone(),
             )
-        };
-        let cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map(|cache| cache.devices.clone());
-        let Some(devices) = cache else {
-            return Ok(None);
         };
         let mut streams = Vec::new();
         let mut diagnostics = StreamPlanDiagnostics {
@@ -1254,6 +1451,28 @@ fn streams_for_device(
     })
 }
 
+fn assign_control_ids(key: &SessionKey, slots: &mut [CameraSlot]) {
+    let mut counts = BTreeMap::new();
+    for slot in slots.iter() {
+        *counts.entry(slot.stream_id.clone()).or_insert(0) += 1;
+    }
+    for slot in slots {
+        let did = slot.camera.id.as_str();
+        if slot.lens_role == LensRole::Primary
+            && slot.camera.shared_from.is_none()
+            && counts.get(&slot.stream_id) == Some(&1)
+            && safe_engine_id(did)
+            && !matches!(did, "." | "..")
+        {
+            slot.control_id = Some(mac::sign_hex(
+                key,
+                b"camdeck.camera-control-id.v1",
+                &[did.as_bytes()],
+            ));
+        }
+    }
+}
+
 /// Engine-safe opaque id alphabet (no query separators, no whitespace).
 fn safe_engine_id(raw: &str) -> bool {
     !raw.is_empty()
@@ -1303,30 +1522,132 @@ mod tests {
     }
 
     /// A session with an installed account and a cached device list (no network I/O).
+    ///
+    /// The cached slots carry the session-scoped control ids, exactly as a real
+    /// `devices()` refresh would produce them.
     fn signed_in_session(devices: Vec<CloudDevice>) -> AccountSession {
-        let session = session();
-        let client = session.builder().build().expect("client");
+        signed_in_session_with(DeviceProfileCatalog::empty(), devices)
+    }
+
+    /// Like [`signed_in_session`], with an explicit profile catalog (e.g. the shipped one,
+    /// so a fixed-lens model really derives `ptz: false`).
+    fn signed_in_session_with(
+        catalog: DeviceProfileCatalog,
+        devices: Vec<CloudDevice>,
+    ) -> AccountSession {
+        let session = AccountSession::new(
+            Arc::new(UnsupportedSecretStore::default()),
+            Arc::new(crate::test_support::NullTransport),
+            Arc::new(ManualClock::new(1_700_000_000_000)),
+            Region::Cn,
+            catalog,
+        );
+        let client = signed_in_client(&session, "12345");
+        let key = SessionKey::generate().expect("session key");
+        let mut slots =
+            expand_dual_lens(&session.catalog, &devices, false, &BTreeMap::new()).expect("slots");
+        assign_control_ids(&key, &mut slots);
         *session.lock_active() = Some(ActiveAccount {
             account: SessionAccount {
                 account_id: "12345".to_string(),
                 display_name: String::new(),
                 region: Region::Cn,
             },
-            client: Arc::new(client),
+            client: Arc::clone(&client),
             pass_token: Some(Arc::new(
                 SecretBytes::from_utf8("synthetic-pass-token").expect("secret"),
             )),
             expired: AtomicBool::new(false),
+            control_key: Some(key),
         });
         *session
             .cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(DeviceCache {
+            owner: client,
             devices,
-            slots: Vec::new(),
-            fetched_at_ms: 0,
+            slots,
+            fetched_at_ms: 1_700_000_000_000,
         });
         session
+    }
+
+    /// The shipped device-profile table, so capability derivation matches production.
+    fn shipped_catalog() -> DeviceProfileCatalog {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(crate::device::DEVICE_PROFILES_PATH);
+        DeviceProfileCatalog::from_json(
+            &std::fs::read_to_string(path).expect("device_profiles.json is present"),
+        )
+        .expect("profiles parse")
+    }
+
+    /// Reinstalls the active account with a fresh client and a fresh control key (the same
+    /// effect an account switch + device refresh has), without any network I/O.
+    fn switch_account_for_test(
+        session: &AccountSession,
+        account_id: &str,
+        devices: Vec<CloudDevice>,
+    ) {
+        let client = signed_in_client(session, account_id);
+        let key = SessionKey::generate().expect("session key");
+        let mut slots =
+            expand_dual_lens(&session.catalog, &devices, false, &BTreeMap::new()).expect("slots");
+        assign_control_ids(&key, &mut slots);
+        *session.lock_active() = Some(ActiveAccount {
+            account: SessionAccount {
+                account_id: account_id.to_string(),
+                display_name: String::new(),
+                region: Region::Cn,
+            },
+            client: Arc::clone(&client),
+            pass_token: None,
+            expired: AtomicBool::new(false),
+            control_key: Some(key),
+        });
+        *session.lock_cache() = Some(DeviceCache {
+            owner: client,
+            devices,
+            slots,
+            fetched_at_ms: 1_700_000_000_000,
+        });
+    }
+
+    /// Builds a usable signed client for an account switch in a test (no network).
+    fn signed_in_client(session: &AccountSession, user_id: &str) -> Arc<MiCloudClient> {
+        let credentials = Credentials::from_login(
+            user_id,
+            Some("synthetic-pass-token"),
+            Some("synthetic-service-token"),
+            "c3ludGhldGljLXNzZWN1cml0eQ==",
+            1_700_000_000_000,
+        )
+        .expect("credentials");
+        Arc::new(
+            session
+                .builder()
+                .credentials(credentials)
+                .build()
+                .expect("client"),
+        )
+    }
+
+    /// Cached slots of the signed-in session (clone; no live guard leaks out of a test).
+    fn cached_slots(session: &AccountSession) -> Vec<CameraSlot> {
+        session
+            .lock_cache()
+            .as_ref()
+            .map(|cache| cache.slots.clone())
+            .unwrap_or_default()
+    }
+
+    /// The control id cached for one stream id, if any.
+    fn control_id_for(session: &AccountSession, stream_id: &str) -> Option<String> {
+        cached_slots(session)
+            .into_iter()
+            .find(|slot| slot.stream_id == stream_id)
+            .and_then(|slot| slot.control_id)
     }
 
     #[test]
@@ -1607,5 +1928,205 @@ mod tests {
         assert!(session.install_login(credentials, None).await.is_err());
         assert!(!session.signed_in());
         assert!(session.stream_plan().expect("no plan").is_none());
+    }
+
+    // ------------------------------------------------------- camera controls (#36)
+
+    #[test]
+    fn control_ids_are_opaque_per_session_and_only_for_owned_primary_slots() {
+        let mut shared = device("did-shared", "chuangmi.camera.ipc019", "192.168.1.52");
+        shared.shared_from = Some("owner-account".to_string());
+        let devices = vec![
+            device("did-single", "chuangmi.camera.ipc019", "192.168.1.50"),
+            device("did-dual", "chuangmi.camera.dual", "192.168.1.51"),
+            shared,
+            device("did 1", "chuangmi.camera.ipc019", "192.168.1.53"),
+        ];
+        let session = signed_in_session_with(shipped_catalog(), devices);
+
+        let single = control_id_for(&session, "cam_did-single").expect("single control target");
+        // Opaque: a MAC over the core-owned device id with a per-session key. It never
+        // contains the device id and is never persisted.
+        assert_eq!(single.len(), 64);
+        assert!(single.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert!(!single.contains("did-single"));
+
+        // A dual-lens camera is one physical device: only the primary slot exposes a target,
+        // so the power control cannot be shown twice.
+        assert!(control_id_for(&session, "cam_did-dual").is_some());
+        assert_eq!(
+            control_id_for(&session, "cam_did-dual_ch2"),
+            None,
+            "the fixed second lens has no control target"
+        );
+        let power_targets = cached_slots(&session)
+            .iter()
+            .filter(|slot| slot.camera.id.as_str() == "did-dual" && slot.control_id.is_some())
+            .count();
+        assert_eq!(power_targets, 1, "one power target per physical device");
+
+        // Shared (read-only) devices and ids that cannot be an engine stream are refused.
+        assert!(
+            cached_slots(&session)
+                .iter()
+                .filter(|slot| slot.camera.shared_from.is_some())
+                .all(|slot| slot.control_id.is_none())
+        );
+        assert!(
+            cached_slots(&session)
+                .iter()
+                .filter(|slot| slot.camera.id.as_str() == "did 1")
+                .all(|slot| slot.control_id.is_none())
+        );
+
+        // A new login session (new control key) issues different ids; both directions of the
+        // cross-session lookup are unknown.
+        let other = signed_in_session(vec![device(
+            "did-single",
+            "chuangmi.camera.ipc019",
+            "192.168.1.50",
+        )]);
+        let other_single = control_id_for(&other, "cam_did-single").expect("other control");
+        assert_ne!(single, other_single);
+        assert_eq!(
+            other.camera_control_target(&single, false).map(|_| ()),
+            Err(CameraControlDenied::UnknownTarget),
+            "an id from another session is refused"
+        );
+        assert_eq!(
+            session
+                .camera_control_target(&other_single, false)
+                .map(|_| ()),
+            Err(CameraControlDenied::UnknownTarget)
+        );
+    }
+
+    #[test]
+    fn camera_control_target_refuses_unknown_unsigned_expired_and_fixed_lens() {
+        // Signed out: no authorization at all.
+        let anonymous = session();
+        assert_eq!(
+            anonymous
+                .camera_control_target("anything", false)
+                .map(|_| ()),
+            Err(CameraControlDenied::AuthRequired)
+        );
+
+        // A fixed-lens camera (mijia.camera.v1 has ptz_direction 0) still accepts the power
+        // control but never PTZ.
+        let session = signed_in_session_with(
+            shipped_catalog(),
+            vec![device("did-fixed", "mijia.camera.v1", "192.168.1.70")],
+        );
+        let fixed = control_id_for(&session, "cam_did-fixed").expect("power target");
+        assert_eq!(
+            session.camera_control_target(&fixed, true).map(|_| ()),
+            Err(CameraControlDenied::Unsupported),
+            "fixed-lens cameras are refused for PTZ"
+        );
+        assert!(
+            session.camera_control_target(&fixed, false).is_ok(),
+            "power may be attempted on an offline/fixed camera"
+        );
+        assert_eq!(
+            session
+                .camera_control_target("unknown-target", false)
+                .map(|_| ()),
+            Err(CameraControlDenied::UnknownTarget)
+        );
+
+        // An expired session refuses even a known target before any send.
+        if let Some(active) = session.lock_active().as_ref() {
+            active.expired.store(true, Ordering::SeqCst);
+        }
+        assert_eq!(
+            session.camera_control_target(&fixed, false).map(|_| ()),
+            Err(CameraControlDenied::AuthExpired)
+        );
+    }
+
+    #[test]
+    fn a_stale_device_cache_target_requires_a_refresh() {
+        let session = signed_in_session(vec![device(
+            "did-single",
+            "chuangmi.camera.ipc019",
+            "192.168.1.50",
+        )]);
+        let id = control_id_for(&session, "cam_did-single").expect("control");
+        assert!(
+            !session
+                .camera_control_target(&id, false)
+                .expect("fresh")
+                .needs_refresh()
+        );
+        if let Some(cache) = session.lock_cache().as_mut() {
+            cache.fetched_at_ms = 1;
+        }
+        assert!(
+            session
+                .camera_control_target(&id, false)
+                .expect("stale target still resolves")
+                .needs_refresh(),
+            "an old cache must be refreshed before a control is sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_control_target_is_refused_after_an_account_switch() {
+        let devices = vec![device(
+            "did-single",
+            "chuangmi.camera.ipc019",
+            "192.168.1.50",
+        )];
+        let session = signed_in_session_with(shipped_catalog(), devices.clone());
+        let old_id = control_id_for(&session, "cam_did-single").expect("control");
+        let old_target = session
+            .camera_control_target(&old_id, false)
+            .expect("target");
+
+        switch_account_for_test(&session, "67890", devices);
+        assert_eq!(
+            session.camera_control_target(&old_id, false).map(|_| ()),
+            Err(CameraControlDenied::UnknownTarget),
+            "an id from the previous account session is refused"
+        );
+        // The already-resolved target re-checks before sending, so the stale operation stops
+        // before any cloud request is made.
+        let error = old_target
+            .set_power(true)
+            .await
+            .expect_err("stale target refused");
+        assert_eq!(error.class(), ErrorClass::NotConfigured);
+    }
+
+    #[tokio::test]
+    async fn a_control_target_is_refused_after_logout() {
+        let session = signed_in_session(vec![device(
+            "did-single",
+            "chuangmi.camera.ipc019",
+            "192.168.1.50",
+        )]);
+        let id = control_id_for(&session, "cam_did-single").expect("control");
+        let target = session.camera_control_target(&id, false).expect("target");
+        // The unsupported secret store cannot clear its marker; logout still revokes the
+        // in-memory session/cache first, which is what the control path observes.
+        let _ = session.logout().await;
+        assert_eq!(
+            session.camera_control_target(&id, false).map(|_| ()),
+            Err(CameraControlDenied::AuthRequired)
+        );
+        assert_eq!(
+            target.set_power(false).await.expect_err("refused").class(),
+            ErrorClass::NotConfigured
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_qr_login_without_a_pending_session_installs_nothing() {
+        let session = session();
+        let poll = session.finish_qr_login().await.expect("ended poll");
+        assert_eq!(poll.state, QrLoginState::Expired);
+        assert!(poll.account.is_none());
+        assert!(!session.signed_in());
     }
 }

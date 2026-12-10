@@ -20,22 +20,25 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use camdeck_engine::StreamRegistration;
 
 use camdeck_micloud::{
-    AccountSession, CameraSlot, CloudError, QrLoginState as CloudQrState, Region,
+    AccountSession, CameraControlTarget, CameraSlot, CloudError, ErrorClass, PtzDirection,
+    QrLoginPoll, QrLoginState as CloudQrState, QrPollStep as CloudQrPollStep, Region,
     StreamPlanDiagnostics,
 };
 use camdeck_security::SecretBytes;
 
+use crate::camera_controls::{self, ControlGate, ControlPermit, LocalPtz};
 use crate::ipc::types::{
-    Account, AccountQrPoll, AccountQrStart, AccountSessionStatus, AuthState, CameraState,
-    Capabilities, CloudFailure, DataSource, Device, DeviceList, IpcError, IpcResult,
+    Account, AccountQrPoll, AccountQrStart, AccountSessionStatus, AuthState, CameraControlFailure,
+    CameraState, Capabilities, CloudFailure, DataSource, Device, DeviceList, IpcError, IpcResult,
     QrFailureReason, QrLoginState,
 };
 use crate::sd::{registered_sd_channels, SdChannel};
-use crate::services::device::DeviceService;
+use crate::services::device::{DeviceService, QrPollStep};
 use crate::services::device_diagnostics;
 use crate::services::qr_image;
 
@@ -78,6 +81,7 @@ impl std::fmt::Debug for AccountEnginePlan {
 pub struct CloudAccountService {
     session: Arc<AccountSession>,
     runtime: tokio::runtime::Runtime,
+    control_gate: ControlGate,
 }
 
 impl CloudAccountService {
@@ -93,6 +97,7 @@ impl CloudAccountService {
         Ok(Self {
             session: Arc::new(session),
             runtime,
+            control_gate: ControlGate::default(),
         })
     }
 
@@ -105,6 +110,68 @@ impl CloudAccountService {
         self.runtime.block_on(future)
     }
 
+    /// Resolves one opaque control target and claims the device for the operation.
+    ///
+    /// The target is bound to the currently signed-in account's own cached device list
+    /// (`camera_control_target`), so the renderer's id is the only input. A stale cache is
+    /// refreshed (bounded) before any send; a refresh failure is a typed refusal, never a
+    /// guess. The returned permit holds the per-device in-flight claim and releases it on
+    /// drop, including error paths.
+    async fn permit_camera_control<'a>(
+        &'a self,
+        id: &str,
+        ptz: bool,
+    ) -> IpcResult<(CameraControlTarget<'a>, ControlPermit<'a>)> {
+        let field = if ptz { "streamId" } else { "deviceId" };
+        let resolve = || {
+            self.session
+                .camera_control_target(id, ptz)
+                .map_err(|error| camera_controls::denied(field, error))
+        };
+        let mut target = resolve()?;
+        let device = target.stream_id().to_string();
+        let Some(permit) = self.control_gate.begin(&device) else {
+            return Err(camera_controls::failure(CameraControlFailure::Busy));
+        };
+        if target.needs_refresh() {
+            match tokio::time::timeout(Duration::from_secs(3), self.session.devices(false)).await {
+                Ok(Ok(_)) => target = resolve()?,
+                Ok(Err(error)) if error.class() == ErrorClass::AuthExpired => {
+                    return Err(IpcError::cloud(CloudFailure::AuthExpired));
+                }
+                _ => {
+                    return Err(camera_controls::failure(
+                        CameraControlFailure::RefreshRequired,
+                    ));
+                }
+            }
+        }
+        Ok((target, permit))
+    }
+
+    /// Maps one cloud QR answer to the wire DTO (account auth state included).
+    fn map_qr_poll(&self, poll: QrLoginPoll) -> AccountQrPoll {
+        let account = poll.account.as_ref().map(|account| {
+            let status = self.session.status();
+            map_account(
+                &account.account_id,
+                account.region,
+                if status.signed_in {
+                    AuthState::Valid
+                } else {
+                    AuthState::Expired
+                },
+            )
+        });
+        AccountQrPoll {
+            state: map_qr_state(poll.state),
+            failure: poll.failure.map(map_qr_failure),
+            // C16c: redacted, names-only payload-shape detail (never a token/user id).
+            detail: poll.detail,
+            account,
+        }
+    }
+
     fn sd_channels(&self) -> BTreeMap<String, SdChannel> {
         // The plan uses the same cached account data as the device list. Its Xiaomi
         // registrations determine where a timeline query is allowed; card presence is
@@ -112,9 +179,11 @@ impl CloudAccountService {
         let Ok(Some(plan)) = self.session.stream_plan() else {
             return BTreeMap::new();
         };
-        let registrations = plan.streams.into_iter().filter_map(|stream| {
-            StreamRegistration::xiaomi(stream.stream_id, stream.source).ok()
-        }).collect::<Vec<_>>();
+        let registrations = plan
+            .streams
+            .into_iter()
+            .filter_map(|stream| StreamRegistration::xiaomi(stream.stream_id, stream.source).ok())
+            .collect::<Vec<_>>();
         registered_sd_channels(&registrations)
     }
 
@@ -320,6 +389,7 @@ fn map_slot(slot: &CameraSlot, sd_channels: &BTreeMap<String, SdChannel>) -> Dev
     };
     Device {
         id: slot.stream_id.clone(),
+        control_id: slot.control_id.clone(),
         name: if camera.name.trim().is_empty() {
             camera.model.clone()
         } else {
@@ -356,7 +426,7 @@ impl DeviceService for CloudAccountService {
             record_device_failure(&error);
             ipc_from_cloud(error)
         })?;
-        let status = self.session.status();
+        let status = &snapshot.status;
         let account = status
             .account
             .as_ref()
@@ -377,7 +447,11 @@ impl DeviceService for CloudAccountService {
         account_dto.shared_device_count = u32::try_from(shared).unwrap_or(u32::MAX);
         let sd_channels = self.sd_channels();
         Ok(DeviceList {
-            devices: snapshot.slots.iter().map(|slot| map_slot(slot, &sd_channels)).collect(),
+            devices: snapshot
+                .slots
+                .iter()
+                .map(|slot| map_slot(slot, &sd_channels))
+                .collect(),
             account: account_dto,
             fetched_at_ms: u64::try_from(snapshot.fetched_at_ms).unwrap_or(0),
             source: DataSource::Live,
@@ -389,6 +463,36 @@ impl DeviceService for CloudAccountService {
             .block_on(self.session.reconnect(device_id))
             .map_err(ipc_from_cloud)?;
         Ok(map_slot(&slot, &self.sd_channels()))
+    }
+
+    fn camera_ptz(
+        &self,
+        id: &str,
+        direction: PtzDirection,
+        local: Option<LocalPtz<'_>>,
+    ) -> IpcResult<()> {
+        self.block_on(async {
+            let (target, _permit) = self.permit_camera_control(id, true).await?;
+            if let Some(local) = local {
+                if local.step(&target, direction).await? {
+                    return Ok(());
+                }
+            }
+            target
+                .ptz_step(direction)
+                .await
+                .map_err(camera_controls::from_cloud)
+        })
+    }
+
+    fn camera_power(&self, id: &str, on: bool) -> IpcResult<()> {
+        self.block_on(async {
+            let (target, _permit) = self.permit_camera_control(id, false).await?;
+            target
+                .set_power(on)
+                .await
+                .map_err(camera_controls::from_cloud)
+        })
     }
 
     fn switch_account(&self, account_id: &str) -> IpcResult<Account> {
@@ -446,28 +550,29 @@ impl DeviceService for CloudAccountService {
     }
 
     fn qr_poll(&self, session_id: &str) -> IpcResult<AccountQrPoll> {
-        let poll = self
-            .block_on(self.session.poll_qr(session_id))
+        match self.qr_poll_begin(session_id)? {
+            QrPollStep::Poll(poll) => Ok(poll),
+            QrPollStep::Confirmed => self.qr_poll_finish(),
+        }
+    }
+
+    fn qr_poll_begin(&self, session_id: &str) -> IpcResult<QrPollStep> {
+        let step = self
+            .block_on(self.session.poll_qr_begin(session_id))
             .map_err(ipc_from_cloud)?;
-        let account = poll.account.as_ref().map(|account| {
-            let status = self.session.status();
-            map_account(
-                &account.account_id,
-                account.region,
-                if status.signed_in {
-                    AuthState::Valid
-                } else {
-                    AuthState::Expired
-                },
-            )
-        });
-        Ok(AccountQrPoll {
-            state: map_qr_state(poll.state),
-            failure: poll.failure.map(map_qr_failure),
-            // C16c: redacted, names-only payload-shape detail (never a token/user id).
-            detail: poll.detail,
-            account,
+        Ok(match step {
+            CloudQrPollStep::Poll(poll) => QrPollStep::Poll(self.map_qr_poll(poll)),
+            CloudQrPollStep::Confirmed => QrPollStep::Confirmed,
         })
+    }
+
+    fn qr_poll_finish(&self) -> IpcResult<AccountQrPoll> {
+        // The account install (secret-store write, marker, in-memory session) happens here;
+        // the shell calls this under its account-transition lock.
+        let poll = self
+            .block_on(self.session.finish_qr_login())
+            .map_err(ipc_from_cloud)?;
+        Ok(self.map_qr_poll(poll))
     }
 
     fn qr_png(&self, session_id: &str) -> IpcResult<Vec<u8>> {

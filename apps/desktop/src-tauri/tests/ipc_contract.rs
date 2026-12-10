@@ -56,6 +56,11 @@ fn sample_stream_codec_h265() -> StreamCodecDto {
 fn sample_device() -> Device {
     Device {
         id: "demo-cam-01".to_string(),
+        // Camera-controls #36: an opaque, session-scoped target (a MAC over the device id,
+        // never the device id itself). Present only for owned primary slots.
+        control_id: Some(
+            "9f6c1d7a3b4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8".to_string(),
+        ),
         name: "Demo camera A".to_string(),
         model: "demo.camera.h264".to_string(),
         state: CameraState::Online,
@@ -289,6 +294,8 @@ fn build_fixture() -> Value {
                 accepted: true,
             },
             "ptzMoved": PtzMoved { stream_id: "demo-cam-01".to_string(), accepted: true },
+            // Camera controls #36: a power acknowledgement is not a power state.
+            "cameraPowerSet": camdeck_desktop::ipc::types::CameraPowerSet { accepted: true },
             "dualLensSwitched": DualLensSwitched {
                 stream_id: "demo-cam-01".to_string(),
                 active_stream_id: "demo-cam-01-lens1".to_string(),
@@ -464,6 +471,11 @@ fn build_fixture() -> Value {
                     }),
                 ),
                 IpcError::Internal { reason: "unexpected".to_string() },
+                // Camera controls #36: a physical control can fail without an upstream
+                // payload; the class is what the UI explains (never raw response text).
+                IpcError::CameraControl {
+                    reason: camdeck_desktop::ipc::types::CameraControlFailure::Unconfirmed,
+                },
             ],
         }
     })
@@ -502,13 +514,15 @@ fn ipc_fixture_matches_the_committed_contract() {
 
 #[test]
 fn command_surface_is_explicit() {
-    // 34 frozen C07/C08/C09b/C16 commands + the C17 read-only `player_diagnostics`
-    // extension (#35). See `docs/operations/player-diagnostics.md` for why the stats had
-    // to become readable rather than staying write-only.
-    assert_eq!(COMMANDS.len(), 35);
+    // 35 frozen C07/C08/C09b/C16/C17 commands + the camera-controls inventory extension
+    // (#36): a physical power change is distinct from playback, so it gets its own command
+    // on the same control API (`camera_power_set`). PTZ keeps the existing `ptz_move` wire
+    // shape. See `docs/operations/camera-controls.md` for the authorization design.
+    assert_eq!(COMMANDS.len(), 36);
     assert!(COMMANDS.contains(&"app_origin"));
     assert!(COMMANDS.contains(&"about_info"));
     assert!(COMMANDS.contains(&"player_diagnostics"));
+    assert!(COMMANDS.contains(&"camera_power_set"));
     // C16 recorded inventory extension: QR login lives on the same control API.
     for command in [
         "account_qr_start",
@@ -526,5 +540,21 @@ fn command_surface_is_explicit() {
             "{command} missing from the inventory"
         );
     }
-    // C08 recorded inventory extension: the lifecycle commands live on the same API.\n    for command in ["engine_start", "engine_stop", "stream_open", "stream_close", "stream_reconnect", "snapshot_take", "ptz_move", "dual_lens_switch", "events_poll"] {\n        assert!(COMMANDS.contains(&command), "{command} missing from the inventory");\n    }
+    // C08 recorded inventory extension: the lifecycle commands live on the same API.
+    for command in [
+        "engine_start",
+        "engine_stop",
+        "stream_open",
+        "stream_close",
+        "stream_reconnect",
+        "snapshot_take",
+        "ptz_move",
+        "dual_lens_switch",
+        "events_poll",
+    ] {
+        assert!(
+            COMMANDS.contains(&command),
+            "{command} missing from the inventory"
+        );
+    }
 }

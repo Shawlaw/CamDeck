@@ -9,6 +9,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
+import CameraControlsPanel from "./CameraControlsPanel.vue";
 import Icon from "./Icon.vue";
 import { useAppStore } from "../stores/context";
 import type { Device } from "../ipc/types";
@@ -191,13 +192,17 @@ function runCapability(action: TileAction): void {
     void store.openSd(props.index);
     return;
   }
+  if (action.key === "controls") {
+    // Camera controls (#36) do not depend on a playing tile: the core owns the physical
+    // operation, so the panel can open for a power-only or idle camera too.
+    store.openCameraControls(props.index);
+    return;
+  }
   if (!store.state.playbackEnabled) {
     store.deferredFeature(action.featureKey);
     return;
   }
-  if (action.key === "ptz") {
-    void store.ptzMove(props.index, 0, 0, 0.1);
-  } else if (action.key === "dual") {
+  if (action.key === "dual") {
     // Toggle the selected sensor: request the *other* lens so the second stream opens.
     void store.dualLensSwitch(props.index, props.tile.lens === 0 ? 1 : 0);
   } else {
@@ -292,8 +297,18 @@ const capabilityActions = computed<TileAction[]>(() => {
   const device = props.device;
   if (!device) return [];
   const actions: TileAction[] = [];
-  if (device.capabilities.ptz)
-    actions.push({ key: "ptz", icon: "ptz", labelKey: "grid.tile.ptz", featureKey: "feature.ptz" });
+  // Camera controls (#36): a **single** trigger covers both the PTZ pad and physical power.
+  // It reuses the old PTZ slot so the nine-up toolbar still fits ten compact controls at the
+  // 960x640 minimum (C19); a power-only camera uses the same trigger. Shared/read-only slots
+  // have no opaque control target and therefore no controls at all.
+  if (device.controlId) {
+    actions.push({
+      key: "controls",
+      icon: "ptz",
+      labelKey: "grid.tile.cameraControls",
+      featureKey: "feature.cameraControls",
+    });
+  }
   if (device.capabilities.dualLens)
     actions.push({
       key: "dual",
@@ -535,5 +550,14 @@ function remove(): void {
         </button>
       </div>
     </footer>
+
+    <!-- Camera controls (#36): one panel per wall, opened from the single toolbar trigger.
+         It covers the PTZ pad and physical power; the tile's stop button still only stops
+         local playback. -->
+    <CameraControlsPanel
+      v-if="device && store.state.cameraControls.slot === index"
+      :device="device"
+      :tile-index="index"
+    />
   </article>
 </template>

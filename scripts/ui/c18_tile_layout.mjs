@@ -174,8 +174,13 @@ function syntheticDevices(size) {
   return Array.from({ length: size }, (_, index) => {
     const number = String(index + 1).padStart(2, "0");
     const allCapabilities = index === 0;
+    const shared = index % 5 === 2;
     return {
       id: `harness-cam-${number}`,
+      // Camera controls (#36): owned slots carry an opaque target, so the single
+      // camera-controls trigger occupies the old PTZ slot and the widest toolbar stays
+      // five capability buttons + five tile actions. Shared slots carry none.
+      ...(shared ? {} : { controlId: `harness-control-${number}` }),
       name: `Synthetic camera ${number}`,
       model: "harness.camera.h264",
       state: "online",
@@ -190,7 +195,7 @@ function syntheticDevices(size) {
         recording: allCapabilities || index % 3 === 0,
       },
       lensCount: allCapabilities || index % 4 === 1 ? 2 : 1,
-      shared: index % 5 === 2,
+      shared,
     };
   });
 }

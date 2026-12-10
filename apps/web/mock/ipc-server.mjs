@@ -296,11 +296,51 @@ export function createMockBackend(options = {}) {
 
   function deviceList() {
     return {
-      devices: clone(state.devices),
+      devices: state.devices.map(projectDevice),
       account: clone(state.account),
       fetchedAtMs: 1_765_000_000_000,
       source: "mock",
     };
+  }
+
+  // Camera-controls #36: the opaque, session-scoped physical control target. The mock
+  // derives it the same way the UI treats it (an opaque string, never the playback stream
+  // id) and never exposes it for shared (read-only) devices. The Rust core additionally
+  // rotates it per login session; the synthetic preview does not need that.
+  function demoControlId(device) {
+    return `demo-control-${device.id}`;
+  }
+
+  function projectDevice(device) {
+    const copy = clone(device);
+    if (copy.shared) {
+      delete copy.controlId;
+    } else {
+      copy.controlId = demoControlId(copy);
+    }
+    return copy;
+  }
+
+  function controlDevice(field, id) {
+    if (!state.account || state.account.authState !== "valid") {
+      return {
+        ok: false,
+        error: {
+          code: "cloud",
+          detail: {
+            reason: state.account?.authState === "expired" ? "auth_expired" : "auth_required",
+          },
+        },
+      };
+    }
+    const device = state.devices.find((entry) => !entry.shared && demoControlId(entry) === id);
+    if (!device) {
+      return {
+        ok: false,
+        error: { code: "invalid_argument", detail: { field, reason: "unknown_control_target" } },
+      };
+    }
+    return { device };
   }
 
   /**
@@ -356,6 +396,7 @@ export function createMockBackend(options = {}) {
     sd_seek: ["streamId", "timestampMs", "speed"],
     sd_live: ["streamId"],
     ptz_move: ["streamId", "pan", "tilt", "zoom"],
+    camera_power_set: ["deviceId", "on"],
     dual_lens_switch: ["streamId", "lens"],
     events_poll: ["afterSeq"],
   };
@@ -460,7 +501,7 @@ export function createMockBackend(options = {}) {
         const device = state.devices.find((entry) => entry.id === payload.deviceId);
         if (!device) return invalid("deviceId", "unknown");
         device.state = "online";
-        return { ok: true, data: clone(device) };
+        return { ok: true, data: projectDevice(device) };
       }
       case "account_switch": {
         const failure = validateId("accountId", payload?.accountId);
@@ -726,14 +767,28 @@ export function createMockBackend(options = {}) {
         return { ok: true, data: { streamId: payload.streamId, accepted: true } };
       }
       case "ptz_move": {
-        const failure = validateId("streamId", payload?.streamId);
-        if (failure) return failure;
+        // Camera-controls #36: the id is the opaque control target, and only one finite
+        // single axis is a direction (mirrors the Rust core, which refuses it again).
+        const control = controlDevice("streamId", payload?.streamId);
+        if (!control.device) return control;
         for (const field of ["pan", "tilt", "zoom"]) {
           if (typeof payload?.[field] !== "number" || payload[field] < -1 || payload[field] > 1) {
             return invalid(field, "out_of_range");
           }
         }
+        if (payload.zoom !== 0) return invalid("zoom", "unsupported_control");
+        if (payload.pan !== 0 && payload.tilt !== 0) {
+          return invalid("pan", "single_axis_required");
+        }
+        if (!control.device.capabilities.ptz) return invalid("streamId", "unsupported_control");
         return { ok: true, data: { streamId: payload.streamId, accepted: true } };
+      }
+      case "camera_power_set": {
+        const control = controlDevice("deviceId", payload?.deviceId);
+        if (!control.device) return control;
+        if (typeof payload?.on !== "boolean") return invalid("on", "expected_boolean");
+        // An acknowledgement only: the mock never claims the camera is now on/off.
+        return { ok: true, data: { accepted: true } };
       }
       case "dual_lens_switch": {
         const failure = validateId("streamId", payload?.streamId);
