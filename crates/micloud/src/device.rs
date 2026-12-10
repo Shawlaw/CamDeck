@@ -357,6 +357,7 @@ impl DeviceProfileCatalog {
             ..Capabilities::default()
         };
         camera.lens_count = if dual_lens { 2 } else { 1 };
+        camera.shared_from = device.shared_from.clone();
         Ok(camera)
     }
 }
@@ -386,6 +387,9 @@ pub struct CameraSlot {
     pub lens_role: LensRole,
     /// Camera record shown in the UI.
     pub camera: Camera,
+    /// Opaque control target scoped to the active account session. Never persisted.
+    #[serde(skip)]
+    pub control_id: Option<String>,
 }
 
 impl CameraSlot {
@@ -452,27 +456,26 @@ pub fn expand_dual_lens(
         let dual = primary_camera.capabilities.dual_lens;
         let base_name = device.display_name().to_string();
 
-        let mut primary = primary_camera;
         slots.push(CameraSlot {
             stream_id: format!("cam_{}", device.did),
             channel: None,
             lens_role: LensRole::Primary,
-            camera: primary.clone(),
+            camera: primary_camera.clone(),
+            control_id: None,
         });
 
         if dual {
-            let mut fixed = primary.clone();
+            let mut fixed = primary_camera;
             // The second lens is fixed: no PTZ, and the UI labels it as such.
             fixed.name = format!("{base_name} · fixed");
             fixed.capabilities.ptz = false;
             fixed.lens_count = 2;
-            primary.capabilities.ptz = true;
-            slots[0].camera = primary;
             slots.push(CameraSlot {
                 stream_id: format!("cam_{}_ch2", device.did),
                 channel: Some(2),
                 lens_role: LensRole::FixedSecondLens,
                 camera: fixed,
+                control_id: None,
             });
         }
     }
