@@ -353,6 +353,18 @@ export const playerPhase = oneOf([
   "unsupported",
 ] as const);
 
+/** Outcomes a statistics sample may report for a session replacement (C21 closed vocabulary). */
+export const replacementResult = oneOf(["swapped", "failed", "refused", "skipped"] as const);
+
+/** A closed snake_case replacement reason (`no_frame`, `start_timeout`, …), never text. */
+const replacementReason: Schema<string | null> = (value, path) => {
+  const parsed = nullable(boundedText(32))(value, path);
+  if (parsed !== null && !/^[a-z][a-z_]*$/.test(parsed)) {
+    fail(path, "expected a code, not text");
+  }
+  return parsed;
+};
+
 /** A bounded player error/reason code (`mse_fetch_503`, `reconnect_exhausted`, …). */
 export const playerErrorCode: Schema<string | null> = (value, path) => {
   const parsed = nullable(boundedText(64))(value, path);
@@ -383,6 +395,10 @@ export const playerStatsSchema: Schema<PlayerStats> = (value, path) => {
     audioEnergy: finiteNumber,
     capabilityExpiresAtMs: nullable(nonNegativeInteger),
     fallbackCount: nonNegativeInteger,
+    replacements: nonNegativeInteger,
+    replacementSeq: nonNegativeInteger,
+    replacementResult: nullable(replacementResult),
+    replacementReason,
   })(value, path);
   if (parsed.tile > 15) fail(`${path}.tile`, "out of range");
   for (const key of ["presentedFrames", "decodedFrames", "droppedFrames"] as const) {

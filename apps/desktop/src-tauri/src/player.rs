@@ -787,6 +787,45 @@ impl DesktopPlayer {
 
     /// C17: logs the statistics transitions that make a frozen picture diagnosable.
     ///
+    /// C21: whether a make-before-break replacement attempt finished between two samples.
+    ///
+    /// The renderer bumps `replacement_seq` once per attempt, so a changed counter is the
+    /// one signal that works for a failed swap too (a failure changes no tile phase).
+    fn replacement_finished(
+        previous: Option<&PlayerStatsDto>,
+        stats: &PlayerStatsDto,
+    ) -> bool {
+        stats.replacement_seq != previous.map_or(0, |previous| previous.replacement_seq)
+    }
+
+    /// C21: the persisted record of one finished replacement attempt (closed vocabulary).
+    fn replacement_fields(
+        stats: &PlayerStatsDto,
+    ) -> Vec<(&'static str, crate::services::session_diagnostics::LogField<'_>)> {
+        use crate::services::session_diagnostics::LogField;
+        let transport = match stats.transport {
+            Some(PlaybackTransport::Mse) => "mse",
+            Some(PlaybackTransport::WebRtc) => "webrtc",
+            None => "-",
+        };
+        vec![
+            ("tile", LogField::Num(u64::from(stats.tile))),
+            (
+                "result",
+                LogField::Text(stats.replacement_result.as_deref().unwrap_or("-")),
+            ),
+            (
+                "reason",
+                LogField::Text(stats.replacement_reason.as_deref().unwrap_or("-")),
+            ),
+            (
+                "replacements",
+                LogField::Num(u64::from(stats.replacements)),
+            ),
+            ("transport", LogField::Text(transport)),
+        ]
+    }
+
     /// The renderer samples every 500 ms and reports every 2 s (and immediately on a phase
     /// change); this compares consecutive samples for one tile and writes one bounded,
     /// names/numbers-only record per transition:
@@ -854,6 +893,12 @@ impl DesktopPlayer {
                     ("transport", LogField::Text(transport)),
                 ],
             );
+        }
+        // C21: one record per finished make-before-break session replacement (an accepted SD
+        // seek or an acknowledged return to live). The outcome and its reason lived only in
+        // renderer memory, so a seek whose picture never swapped left nothing in the file.
+        if Self::replacement_finished(Some(previous), stats) {
+            record_event("player", "replacement", &Self::replacement_fields(stats));
         }
         if previous.phase != stats.phase {
             record_event(
@@ -1534,6 +1579,11 @@ pub fn facade_stats_to_dto(stats: &FacadeStats) -> PlayerStatsDto {
         audio_energy: stats.audio_energy,
         capability_expires_at_ms: Some(stats.capability_expires_at_ms),
         fallback_count: stats.fallback_count,
+        // The facade path never replaces a session (C21).
+        replacements: 0,
+        replacement_seq: 0,
+        replacement_result: None,
+        replacement_reason: None,
     }
 }
 
@@ -2716,7 +2766,45 @@ mod diagnostics_tests {
             audio_energy: 0.0,
             capability_expires_at_ms: None,
             fallback_count: 0,
+            replacements: 0,
+            replacement_seq: 0,
+            replacement_result: None,
+            replacement_reason: None,
         }
+    }
+
+    #[test]
+    fn a_finished_session_replacement_is_recorded_once_with_its_outcome() {
+        // C21: the replacement outcome existed only in renderer memory, so an SD seek whose
+        // picture never swapped left no record. The shell records it when the attempt
+        // counter advances, and only then (the 2 s statistics tick must not repeat it).
+        let mut previous = sample("ready", Some(640), 10, 0, false, None);
+        previous.replacements = 3;
+        previous.replacement_seq = 4;
+        previous.replacement_result = Some("swapped".to_string());
+        let mut current = previous.clone();
+        current.replacement_seq = 5;
+        current.replacement_result = Some("failed".to_string());
+        current.replacement_reason = Some("no_frame".to_string());
+        assert!(DesktopPlayer::replacement_finished(Some(&previous), &current));
+        assert!(!DesktopPlayer::replacement_finished(Some(&current), &current));
+        assert!(!DesktopPlayer::replacement_finished(Some(&previous), &previous));
+        let line = session_diagnostics::format_event(
+            "player",
+            "replacement",
+            &DesktopPlayer::replacement_fields(&current),
+        );
+        for expected in [
+            "event=replacement",
+            "tile=2",
+            "result=failed",
+            "reason=no_frame",
+            "replacements=3",
+            "transport=mse",
+        ] {
+            assert!(line.contains(expected), "{expected} missing from {line}");
+        }
+        assert!(!line.contains("swapped"), "{line}");
     }
 
     #[test]
@@ -2753,6 +2841,14 @@ mod diagnostics_tests {
         ] {
             assert!(players.report_stats(&stats).expect("accepted").accepted);
         }
+        // C21: a finished session replacement reaches the file with its outcome; the
+        // unchanged sample after it must not repeat the record.
+        let mut swapped = sample("ready", Some(640), 970, 1, false, None);
+        swapped.replacements = 1;
+        swapped.replacement_seq = 1;
+        swapped.replacement_result = Some("swapped".to_string());
+        players.report_stats(&swapped).expect("accepted");
+        players.report_stats(&swapped).expect("accepted");
 
         // Read side: the latest sample per tile, not the whole ring.
         let latest = players.latest_stats();
@@ -2761,7 +2857,8 @@ mod diagnostics_tests {
         assert_eq!(latest[0].phase, "ready");
         assert_eq!(latest[0].reader_reopens, 1);
         assert!(!latest[0].stalled);
-        assert_eq!(latest[0].presented_frames, 960);
+        assert_eq!(latest[0].presented_frames, 970);
+        assert_eq!(latest[0].replacement_seq, 1);
 
         // Persisted side: the lifecycle transitions the owner needs after a frozen picture.
         let lines = session_diagnostics::tail(session_diagnostics::MAX_DIAGNOSTICS_TAIL_LINES);
@@ -2775,6 +2872,15 @@ mod diagnostics_tests {
             "event=stall_recovered",
         ] {
             assert!(text.contains(event), "{event} missing from:\n{text}");
+        }
+        let replacement_lines: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("event=replacement") && line.contains("tile=2"))
+            .collect();
+        assert_eq!(replacement_lines.len(), 1, "one record per attempt: {replacement_lines:?}");
+        let replacement_line = replacement_lines[0];
+        for expected in ["result=swapped", "reason=-", "replacements=1", "transport=mse"] {
+            assert!(replacement_line.contains(expected), "{expected} missing from {replacement_line}");
         }
         let open_line = lines
             .iter()

@@ -565,7 +565,29 @@ pub struct PlayerStatsDto {
     pub capability_expires_at_ms: Option<u64>,
     /// Fallback count (max 1 per open).
     pub fallback_count: u8,
+    /// Make-before-break media-session replacements this tile completed (C21, additive).
+    ///
+    /// An accepted SD seek and an acknowledged return to live each replace the tile's MSE
+    /// session so the decoder restarts on the new content.
+    pub replacements: u32,
+    /// Increments once per replacement attempt, whether or not it swapped (C21, additive).
+    ///
+    /// A change between two samples is what tells the shell that an attempt finished, so
+    /// the attempt is logged exactly once even when the tile's phase did not change.
+    pub replacement_seq: u32,
+    /// Outcome of the most recent replacement attempt (C21, additive): one of
+    /// [`REPLACEMENT_RESULTS`], `None` before the first attempt.
+    pub replacement_result: Option<String>,
+    /// Why the most recent attempt did not swap: a closed snake_case code from the renderer
+    /// such as `no_frame` or `start_timeout` (C21, additive).
+    pub replacement_reason: Option<String>,
 }
+
+/// Outcomes a statistics sample may report for a session replacement (C21).
+pub const REPLACEMENT_RESULTS: [&str; 4] = ["swapped", "failed", "refused", "skipped"];
+
+/// Upper bound for the per-tile replacement counters (sanity bound, not a product limit).
+const MAX_REPLACEMENTS: u32 = 1_000_000;
 
 /// Renderer phases a statistics sample may name (C17).
 ///
@@ -1568,6 +1590,32 @@ pub fn validate_player_stats(stats: &PlayerStatsDto) -> IpcResult<()> {
     if stats.fallback_count > 1 {
         return Err(IpcError::invalid("stats.fallbackCount", "out_of_range"));
     }
+    // C21: the replacement outcome is a closed vocabulary and the reason is a bounded code,
+    // so the persisted replacement record can never carry renderer text.
+    if stats.replacements > MAX_REPLACEMENTS || stats.replacement_seq > MAX_REPLACEMENTS {
+        return Err(IpcError::invalid("stats.replacementSeq", "out_of_range"));
+    }
+    if let Some(result) = &stats.replacement_result {
+        if !REPLACEMENT_RESULTS.contains(&result.as_str()) {
+            return Err(IpcError::invalid(
+                "stats.replacementResult",
+                "unknown_variant",
+            ));
+        }
+    }
+    if let Some(reason) = &stats.replacement_reason {
+        let valid = !reason.is_empty()
+            && reason.len() <= 32
+            && reason
+                .chars()
+                .all(|character| character.is_ascii_lowercase() || character == '_');
+        if !valid {
+            return Err(IpcError::invalid(
+                "stats.replacementReason",
+                "invalid_characters",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1705,6 +1753,10 @@ mod tests {
             audio_energy: 0.0,
             capability_expires_at_ms: None,
             fallback_count: 0,
+            replacements: 1,
+            replacement_seq: 2,
+            replacement_result: Some("failed".to_string()),
+            replacement_reason: Some("no_frame".to_string()),
         };
         assert!(validate_player_stats(&stats).is_ok());
         // C17: the closed field vocabulary is enforced at the IPC boundary, not only in the
@@ -1757,6 +1809,37 @@ mod tests {
         stats.width = 1920;
         stats.first_frame_ms = Some(4_000_000);
         assert!(validate_player_stats(&stats).is_err());
+        // C21: the replacement outcome is a closed vocabulary and its reason a bounded
+        // snake_case code, so the persisted record cannot carry renderer text.
+        stats.first_frame_ms = Some(450);
+        stats.replacement_result = Some("swapped!".to_string());
+        assert_eq!(
+            validate_player_stats(&stats),
+            Err(IpcError::invalid(
+                "stats.replacementResult",
+                "unknown_variant"
+            ))
+        );
+        stats.replacement_result = Some("swapped".to_string());
+        stats.replacement_reason = Some("No Frame".to_string());
+        assert_eq!(
+            validate_player_stats(&stats),
+            Err(IpcError::invalid(
+                "stats.replacementReason",
+                "invalid_characters"
+            ))
+        );
+        stats.replacement_reason = Some("start_timeout".to_string());
+        assert!(validate_player_stats(&stats).is_ok());
+        stats.replacement_seq = MAX_REPLACEMENTS + 1;
+        assert_eq!(
+            validate_player_stats(&stats),
+            Err(IpcError::invalid("stats.replacementSeq", "out_of_range"))
+        );
+        stats.replacement_seq = 2;
+        stats.replacement_result = None;
+        stats.replacement_reason = None;
+        assert!(validate_player_stats(&stats).is_ok());
     }
 
     #[test]

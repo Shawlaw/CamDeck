@@ -16,6 +16,7 @@
 //! activity check and the state-changing request.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ use crate::engine::EngineControl;
 use crate::ipc::types::{
     Component, IpcError, IpcResult, SdLive, SdPlayback, SdSegment, SdTimeline, UnavailableReason,
 };
-use crate::services::session_diagnostics::{record_event, LogField};
+use crate::services::session_diagnostics::{format_event, record_body, LogField};
 
 /// Playback speeds the engine route is expected to accept (VID-17). `1` is verified by the
 /// route contract; `4`/`16` are forwarded and marked deferred until a real device proves
@@ -156,7 +157,50 @@ pub struct DesktopSd {
     /// Serialises timeline/seek/live so one drawer's operations cannot interleave
     /// (a late seek must not apply after a return-to-live, or vice versa).
     playback_control: Mutex<()>,
+    /// C21: bumped by every timeline/seek/live call. A deferred playback probe only records
+    /// when this is unchanged, so a superseded seek never logs a stale state.
+    probe_generation: Arc<AtomicU64>,
+    /// C21: deferred probe threads alive at once (a user dragging the timeline).
+    probes_in_flight: Arc<AtomicU32>,
+    /// C21: when to sample the engine's playback state after an acknowledged seek/live.
+    /// Empty vectors disable the sampling (deterministic tests).
+    probe_delays: ProbeDelays,
+    /// C21: test seam. When set, playback probes are delivered here instead of the
+    /// diagnostics file, so a test can observe the samples deterministically.
+    probe_sink: Option<PlaybackProbeSink>,
 }
+
+/// C21: receiver of one sampled playback state (see [`DesktopSd::probe_sink`]).
+type PlaybackProbeSink = Arc<
+    dyn Fn(&str, &str, Duration, &Result<PlaybackProbe, String>) + Send + Sync,
+>;
+/// C21: delays after an acknowledged operation at which the engine's playback state is
+/// sampled and recorded.
+///
+/// An in-place seek is expected to deliver its first recording keyframe in well under a
+/// second, and the engine clears its `seeking` flag only when such a keyframe passes its
+/// filters. So a late sample that still says `seeking=true` is the direct evidence that the
+/// camera accepted the command but never delivered a playable recording; a late sample with
+/// `seeking=false` and an advancing position proves frames are flowing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeDelays {
+    seek: Vec<Duration>,
+    live: Vec<Duration>,
+}
+
+impl Default for ProbeDelays {
+    fn default() -> Self {
+        Self {
+            seek: vec![Duration::from_millis(1_500), Duration::from_secs(6)],
+            live: vec![Duration::from_millis(1_500)],
+        }
+    }
+}
+
+/// Upper bound on deferred probe threads alive at once.
+const MAX_PLAYBACK_PROBES: u32 = 8;
+/// Largest in-file position (seconds) considered plausible in a sampled state.
+const MAX_PLAYBACK_POSITION_S: u64 = 10_000_000;
 
 impl DesktopSd {
     /// Creates the service for one app instance.
@@ -173,7 +217,39 @@ impl DesktopSd {
             runtime,
             channels: RwLock::default(),
             playback_control: Mutex::new(()),
+            probe_generation: Arc::new(AtomicU64::new(0)),
+            probes_in_flight: Arc::new(AtomicU32::new(0)),
+            probe_delays: ProbeDelays::default(),
+            probe_sink: None,
         })
+    }
+
+    /// Disables the deferred playback probes (deterministic tests; diagnostics only).
+    #[doc(hidden)]
+    pub fn without_playback_probes(mut self) -> Self {
+        self.probe_delays = ProbeDelays {
+            seek: Vec::new(),
+            live: Vec::new(),
+        };
+        self
+    }
+
+    /// Overrides the deferred playback probe delays (deterministic tests; diagnostics only).
+    #[doc(hidden)]
+    pub fn with_playback_probe_delays(mut self, delays: ProbeDelays) -> Self {
+        self.probe_delays = delays;
+        self
+    }
+
+    /// Delivers the deferred playback probes to `sink` instead of the diagnostics file
+    /// (deterministic tests; diagnostics only).
+    #[cfg(test)]
+    fn with_playback_probe_sink<S>(mut self, sink: S) -> Self
+    where
+        S: Fn(&str, &str, Duration, &Result<PlaybackProbe, String>) + Send + Sync + 'static,
+    {
+        self.probe_sink = Some(Arc::new(sink));
+        self
     }
 
     fn now_ms() -> u64 {
@@ -182,45 +258,12 @@ impl DesktopSd {
 
     /// Mints a scoped `read` capability for the given engine instance.
     fn client(&self, stream_id: &str, total: Duration) -> IpcResult<HttpClient> {
-        let unreachable =
-            || IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable);
-        let origin = self.engine.origin().ok_or_else(unreachable)?;
-        let key: Arc<SessionKey> = self.engine.session_key().ok_or_else(unreachable)?;
-        if self.engine.origin().as_deref() != Some(origin.as_str()) {
-            return Err(unreachable());
-        }
-        let endpoint = LoopbackEndpoint::parse(&origin).map_err(|_| IpcError::Internal {
-            reason: "engine_origin".to_string(),
-        })?;
-        let token = token::issue(
-            &key,
-            stream_id,
-            CapabilityOps::READ,
-            Duration::from_secs(SD_CAPABILITY_TTL_SECS),
-            Self::now_ms() / 1000,
-        )
-        .map_err(|_| IpcError::invalid("streamId", "invalid_stream"))?;
-        Ok(HttpClient::new_capability(
-            endpoint,
-            token,
-            HttpTimeouts {
-                connect: Duration::from_secs(2),
-                total,
-            },
-        ))
+        mint_client(self.engine.as_ref(), stream_id, total)
     }
 
+    /// Reads one bounded JSON document from the engine on the service runtime.
     fn request_json(&self, client: &HttpClient, path: &str, post: bool) -> IpcResult<Vec<u8>> {
-        let response = if post {
-            self.runtime.block_on(client.post(path))
-        } else {
-            self.runtime.block_on(client.get(path))
-        };
-        let response = response.map_err(map_engine_error)?;
-        if response.body.len() > SD_MAX_BODY_BYTES {
-            return Err(response_too_large());
-        }
-        Ok(response.body)
+        self.runtime.block_on(request_json(client, path, post))
     }
 
     fn timeline_body(&self, client: &HttpClient, path: &str) -> IpcResult<Vec<u8>> {
@@ -251,11 +294,13 @@ impl DesktopSd {
     }
 
     /// Reads the engine's playback state for one registered stream.
-    fn active_session(&self, client: &HttpClient, path: &str) -> IpcResult<bool> {
+    fn playback_state(
+        &self,
+        client: &HttpClient,
+        path: &str,
+    ) -> IpcResult<EnginePlaybackStatus> {
         let body = self.request_json(client, path, false)?;
-        let status: EnginePlaybackStatus =
-            serde_json::from_slice(&body).map_err(|_| protocol_error())?;
-        Ok(status.active)
+        serde_json::from_slice(&body).map_err(|_| protocol_error())
     }
 
     /// The lens channel the accepted registration selects for this stream.
@@ -267,6 +312,236 @@ impl DesktopSd {
             .copied()
             .ok_or_else(|| IpcError::invalid("streamId", "sd_unavailable"))
     }
+
+    /// C21: starts a new operation generation, so probes queued by an earlier seek or
+    /// return to live are dropped instead of recording a state that no longer applies.
+    fn begin_operation(&self) -> u64 {
+        self.probe_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// C21: samples the engine's playback state at each delay and records it.
+    ///
+    /// Each sample runs on its own short-lived thread: it must never delay the IPC response
+    /// (the drawer stays responsive) and never holds the playback-control lock.
+    fn schedule_playback_probes(
+        &self,
+        stream_id: &str,
+        channel: SdChannel,
+        op: &'static str,
+        generation: u64,
+        delays: &[Duration],
+    ) {
+        let recorder = match &self.probe_sink {
+            Some(sink) => ProbeRecorder::Sink(Arc::clone(sink)),
+            None => ProbeRecorder::Log,
+        };
+        self.schedule_playback_probes_with(stream_id, channel, op, generation, delays, recorder)
+    }
+
+    /// C21: the scheduling half of [`Self::schedule_playback_probes`], with the record sink
+    /// injected so a test can observe the samples deterministically.
+    fn schedule_playback_probes_with(
+        &self,
+        stream_id: &str,
+        channel: SdChannel,
+        op: &'static str,
+        generation: u64,
+        delays: &[Duration],
+        recorder: ProbeRecorder,
+    ) {
+        if delays.is_empty() {
+            return;
+        }
+        let in_flight = self.probes_in_flight.load(Ordering::SeqCst);
+        if in_flight.saturating_add(delays.len() as u32) > MAX_PLAYBACK_PROBES {
+            return;
+        }
+        self.probes_in_flight
+            .fetch_add(delays.len() as u32, Ordering::SeqCst);
+        let recorder = Arc::new(recorder);
+        for delay in delays.iter().copied() {
+            let engine = Arc::clone(&self.engine);
+            let generation_counter = Arc::clone(&self.probe_generation);
+            let in_flight = Arc::clone(&self.probes_in_flight);
+            let recorder = Arc::clone(&recorder);
+            let stream_id = stream_id.to_string();
+            let _ = std::thread::Builder::new()
+                .name("sd-playback-probe".to_string())
+                .spawn(move || {
+                    std::thread::sleep(delay);
+                    // A newer seek/live superseded this operation: its state is not ours.
+                    if generation_counter.load(Ordering::SeqCst) == generation {
+                        let probe = sample_playback(engine.as_ref(), &stream_id, channel);
+                        match recorder.as_ref() {
+                            ProbeRecorder::Sink(sink) => sink(&stream_id, op, delay, &probe),
+                            ProbeRecorder::Log => {
+                                record_playback_probe(&stream_id, op, delay, &probe)
+                            }
+                        }
+                    }
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                });
+        }
+    }
+}
+
+/// C21: where a deferred playback probe is delivered: the diagnostics file, or a test sink.
+enum ProbeRecorder {
+    Log,
+    Sink(PlaybackProbeSink),
+}
+
+/// Mints a scoped `read` capability for the given engine instance (C21: shared with the
+/// deferred playback probe, which runs outside the service).
+fn mint_client(
+    engine: &dyn EngineControl,
+    stream_id: &str,
+    total: Duration,
+) -> IpcResult<HttpClient> {
+    let unreachable =
+        || IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable);
+    let origin = engine.origin().ok_or_else(unreachable)?;
+    let key: Arc<SessionKey> = engine.session_key().ok_or_else(unreachable)?;
+    if engine.origin().as_deref() != Some(origin.as_str()) {
+        return Err(unreachable());
+    }
+    let endpoint = LoopbackEndpoint::parse(&origin).map_err(|_| IpcError::Internal {
+        reason: "engine_origin".to_string(),
+    })?;
+    let token = token::issue(
+        &key,
+        stream_id,
+        CapabilityOps::READ,
+        Duration::from_secs(SD_CAPABILITY_TTL_SECS),
+        camdeck_storage::now_ms() / 1000,
+    )
+    .map_err(|_| IpcError::invalid("streamId", "invalid_stream"))?;
+    Ok(HttpClient::new_capability(
+        endpoint,
+        token,
+        HttpTimeouts {
+            connect: Duration::from_secs(2),
+            total,
+        },
+    ))
+}
+
+/// One bounded JSON request to the engine (typed errors, never the engine's text).
+async fn request_json(client: &HttpClient, path: &str, post: bool) -> IpcResult<Vec<u8>> {
+    let response = if post {
+        client.post(path).await
+    } else {
+        client.get(path).await
+    };
+    let response = response.map_err(map_engine_error)?;
+    if response.body.len() > SD_MAX_BODY_BYTES {
+        return Err(response_too_large());
+    }
+    Ok(response.body)
+}
+
+/// C21: one sample of the engine's playback state for a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlaybackProbe {
+    /// A producer exists for the stream.
+    active: bool,
+    /// The engine believes the camera is playing a recording.
+    playback: bool,
+    /// The engine is still waiting for the first recording keyframe (none arrived yet).
+    seeking: bool,
+    speed: u8,
+    /// In-file position in seconds (`timestamp − file_start`), when both are known.
+    position_offset_s: Option<u64>,
+}
+
+/// C21: reads the engine's playback state once, or the typed error code that stopped it.
+fn sample_playback(
+    engine: &dyn EngineControl,
+    stream_id: &str,
+    channel: SdChannel,
+) -> Result<PlaybackProbe, String> {
+    let client =
+        mint_client(engine, stream_id, PLAYBACK_TIMEOUT).map_err(|error| diagnostic_code(&error))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "internal:sd_runtime".to_string())?;
+    let body = runtime
+        .block_on(request_json(&client, &playback_path(stream_id, channel), false))
+        .map_err(|error| diagnostic_code(&error))?;
+    Ok(playback_probe(&parse_playback_status(&body)?))
+}
+
+/// C21: parses one playback-status document (typed protocol error, never engine text).
+fn parse_playback_status(body: &[u8]) -> Result<EnginePlaybackStatus, String> {
+    serde_json::from_slice(body).map_err(|_| "internal:sd_protocol".to_string())
+}
+
+/// C21: reduces a playback-status document to the names/numbers a record may carry.
+fn playback_probe(status: &EnginePlaybackStatus) -> PlaybackProbe {
+    let position_offset_s = (status.is_playback && status.timestamp >= status.start_time)
+        .then(|| status.timestamp - status.start_time)
+        .filter(|offset| (status.timestamp > 0) && *offset <= MAX_PLAYBACK_POSITION_S);
+    PlaybackProbe {
+        active: status.active,
+        playback: status.is_playback,
+        seeking: status.seeking,
+        speed: status.speed,
+        position_offset_s,
+    }
+}
+
+/// C21: names/numbers-only record of one sampled playback state.
+fn playback_probe_line(
+    stream_id: &str,
+    op: &str,
+    delay: Duration,
+    probe: &Result<PlaybackProbe, String>,
+) -> String {
+    let stream = stream_fingerprint(stream_id);
+    let mut fields = vec![
+        ("stream", LogField::Text(&stream)),
+        ("op", LogField::Text(op)),
+        (
+            "since_ms",
+            LogField::Num(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
+        ),
+    ];
+    match probe {
+        Ok(probe) => {
+            fields.extend([
+                ("result", LogField::Text("ok")),
+                ("active", LogField::Bool(probe.active)),
+                ("playback", LogField::Bool(probe.playback)),
+                ("seeking", LogField::Bool(probe.seeking)),
+                ("speed", LogField::Num(u64::from(probe.speed))),
+                (
+                    "position_offset_s",
+                    match probe.position_offset_s {
+                        Some(offset) => LogField::Num(offset),
+                        None => LogField::Text("-"),
+                    },
+                ),
+            ]);
+        }
+        Err(code) => {
+            fields.extend([
+                ("result", LogField::Text("error")),
+                ("code", LogField::Text(code)),
+            ]);
+        }
+    }
+    format_event("sd", "playback", &fields)
+}
+
+/// C21: the playback state observed right before a timeline/seek/live call (`pre_*`).
+fn playback_state_fields(status: &EnginePlaybackStatus) -> Vec<(&'static str, LogField<'static>)> {
+    vec![
+        ("pre_active", LogField::Bool(status.active)),
+        ("pre_playback", LogField::Bool(status.is_playback)),
+        ("pre_seeking", LogField::Bool(status.seeking)),
+        ("pre_speed", LogField::Num(u64::from(status.speed))),
+    ]
 }
 
 fn protocol_error() -> IpcError {
@@ -288,6 +563,8 @@ impl SdControl for DesktopSd {
 
     fn timeline(&self, stream_id: &str) -> IpcResult<SdTimeline> {
         let started = Instant::now();
+        self.begin_operation();
+        let mut pre_state = None;
         let result = (|| {
             crate::ipc::types::validate_id("streamId", stream_id)?;
             let _control = self.playback_control.lock().expect("SD playback control");
@@ -296,19 +573,23 @@ impl SdControl for DesktopSd {
             // The engine reads the timeline over the camera's *already-connected* MISS session
             // and only takes the channel from the registered source. With no active producer it
             // would dial a second camera session, which this core never allows: check first.
-            if !self.active_session(&client, &playback_path(stream_id, channel))? {
+            let status = self.playback_state(&client, &playback_path(stream_id, channel))?;
+            pre_state = Some(status);
+            if !status.active {
                 return Err(IpcError::invalid("sd", "no_active_stream"));
             }
             let path = format!("/api/xiaomi/timeline?src={stream_id}");
             let body = self.timeline_body(&client, &path)?;
             parse_timeline(stream_id, &body)
         })();
-        log_timeline_outcome(stream_id, started, &result);
+        log_timeline_outcome(stream_id, started, &result, pre_state.as_ref());
         result
     }
 
     fn seek(&self, stream_id: &str, timestamp_ms: u64, speed: u8) -> IpcResult<SdPlayback> {
         let started = Instant::now();
+        let generation = self.begin_operation();
+        let mut pre_state = None;
         let result = (|| {
             crate::ipc::types::validate_id("streamId", stream_id)?;
             if !SUPPORTED_SPEEDS.contains(&speed) {
@@ -331,7 +612,9 @@ impl SdControl for DesktopSd {
             // `SeekActive` only works on the camera's already-connected MISS producer; it never
             // opens a new camera session. Without one the engine answers 502 and the seek would
             // be lost silently, so refuse with an honest typed reason.
-            if !self.active_session(&client, &path)? {
+            let status = self.playback_state(&client, &path)?;
+            pre_state = Some(status);
+            if !status.active {
                 return Err(IpcError::invalid("sd", "no_active_stream"));
             }
             let timestamp_secs = timestamp_ms / 1000;
@@ -358,6 +641,15 @@ impl SdControl for DesktopSd {
             {
                 return Err(protocol_error());
             }
+            // C21: the acknowledgement only proves the command was written. Sample the
+            // engine's playback state afterwards to learn whether a recording started.
+            self.schedule_playback_probes(
+                stream_id,
+                channel,
+                "seek",
+                generation,
+                &self.probe_delays.seek,
+            );
             Ok(SdPlayback {
                 stream_id: stream_id.to_string(),
                 timestamp_ms,
@@ -367,12 +659,14 @@ impl SdControl for DesktopSd {
                 accepted: true,
             })
         })();
-        log_seek_outcome(stream_id, speed, started, &result);
+        log_seek_outcome(stream_id, speed, started, &result, pre_state.as_ref());
         result
     }
 
     fn live(&self, stream_id: &str) -> IpcResult<SdLive> {
         let started = Instant::now();
+        let generation = self.begin_operation();
+        let mut pre_state = None;
         let result = (|| {
             crate::ipc::types::validate_id("streamId", stream_id)?;
             let _control = self.playback_control.lock().expect("SD playback control");
@@ -383,19 +677,29 @@ impl SdControl for DesktopSd {
             // whose response was lost/timed out. Always ask it to return to live; the engine's
             // `SwitchToLive` is idempotent when it is already live. If the producer is gone there
             // is nothing to unwind (the engine would answer 502 "no active stream").
-            if self.active_session(&client, &path)? {
+            let status = self.playback_state(&client, &path)?;
+            pre_state = Some(status);
+            if status.active {
                 let body = self.request_json(&client, &format!("{path}&action=live"), true)?;
                 let ack: EngineLive = serde_json::from_slice(&body).map_err(|_| protocol_error())?;
                 if !ack.ok {
                     return Err(IpcError::invalid("sd", "live_rejected"));
                 }
+                // C21: confirm afterwards that the stream really left playback.
+                self.schedule_playback_probes(
+                    stream_id,
+                    channel,
+                    "live",
+                    generation,
+                    &self.probe_delays.live,
+                );
             }
             Ok(SdLive {
                 stream_id: stream_id.to_string(),
                 accepted: true,
             })
         })();
-        log_live_outcome(stream_id, started, &result);
+        log_live_outcome(stream_id, started, &result, pre_state.as_ref());
         result
     }
 }
@@ -434,16 +738,23 @@ fn stream_fingerprint(stream_id: &str) -> String {
         .collect()
 }
 
-/// C20: one `timeline` outcome — segment/day counts and elapsed ms, or the typed error code.
-fn log_timeline_outcome(stream_id: &str, started: Instant, result: &IpcResult<SdTimeline>) {
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+/// C20/C21: one `timeline` outcome — segment/day counts and elapsed ms, or the typed error
+/// code — preceded by the playback state observed before the request (`pre_*`).
+fn timeline_outcome_line(
+    stream_id: &str,
+    elapsed_ms: u64,
+    result: &IpcResult<SdTimeline>,
+    pre: Option<&EnginePlaybackStatus>,
+) -> String {
     let stream = stream_fingerprint(stream_id);
+    let code = result.as_ref().err().map(diagnostic_code);
+    let mut fields: Vec<(&str, LogField<'_>)> = vec![
+        ("stream", LogField::Text(&stream)),
+        ("elapsed_ms", LogField::Num(elapsed_ms)),
+    ];
     match result {
-        Ok(timeline) => record_event(
-            "sd",
-            "timeline",
-            &[
-                ("stream", LogField::Text(&stream)),
+        Ok(timeline) => {
+            fields.extend([
                 ("accepted", LogField::Bool(true)),
                 (
                     "segments",
@@ -453,92 +764,128 @@ fn log_timeline_outcome(stream_id: &str, started: Instant, result: &IpcResult<Sd
                     "days",
                     LogField::Num(u64::try_from(timeline.days.len()).unwrap_or(u64::MAX)),
                 ),
-                ("elapsed_ms", LogField::Num(elapsed_ms)),
-            ],
-        ),
-        Err(error) => {
-            let code = diagnostic_code(error);
-            record_event(
-                "sd",
-                "timeline",
-                &[
-                    ("stream", LogField::Text(&stream)),
-                    ("accepted", LogField::Bool(false)),
-                    ("code", LogField::Text(&code)),
-                    ("elapsed_ms", LogField::Num(elapsed_ms)),
-                ],
-            );
+            ]);
+        }
+        Err(_) => {
+            fields.extend([
+                ("accepted", LogField::Bool(false)),
+                ("code", LogField::Text(code.as_deref().unwrap_or("-"))),
+            ]);
         }
     }
+    if let Some(pre) = pre {
+        fields.extend(playback_state_fields(pre));
+    }
+    format_event("sd", "timeline", &fields)
 }
 
-/// C20: one `seek` outcome — accepted/reason, in-file offset in seconds and speed.
+fn log_timeline_outcome(
+    stream_id: &str,
+    started: Instant,
+    result: &IpcResult<SdTimeline>,
+    pre: Option<&EnginePlaybackStatus>,
+) {
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    record_body(&timeline_outcome_line(stream_id, elapsed_ms, result, pre));
+}
+
+/// C20/C21: one `seek` outcome — accepted/reason, in-file offset in seconds and speed —
+/// preceded by the playback state observed before the request (`pre_*`).
+fn seek_outcome_line(
+    stream_id: &str,
+    speed: u8,
+    elapsed_ms: u64,
+    result: &IpcResult<SdPlayback>,
+    pre: Option<&EnginePlaybackStatus>,
+) -> String {
+    let stream = stream_fingerprint(stream_id);
+    let code = result.as_ref().err().map(diagnostic_code);
+    let mut fields: Vec<(&str, LogField<'_>)> = vec![
+        ("stream", LogField::Text(&stream)),
+        ("speed", LogField::Num(u64::from(speed))),
+        ("elapsed_ms", LogField::Num(elapsed_ms)),
+    ];
+    match result {
+        Ok(playback) => {
+            fields.extend([
+                ("accepted", LogField::Bool(playback.accepted)),
+                ("reason", LogField::Text("ok")),
+                ("offset_seconds", LogField::Num(playback.offset_ms / 1000)),
+            ]);
+        }
+        Err(_) => {
+            fields.extend([
+                ("accepted", LogField::Bool(false)),
+                ("reason", LogField::Text(code.as_deref().unwrap_or("-"))),
+            ]);
+        }
+    }
+    if let Some(pre) = pre {
+        fields.extend(playback_state_fields(pre));
+    }
+    format_event("sd", "seek", &fields)
+}
+
 fn log_seek_outcome(
     stream_id: &str,
     speed: u8,
     started: Instant,
     result: &IpcResult<SdPlayback>,
+    pre: Option<&EnginePlaybackStatus>,
 ) {
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let stream = stream_fingerprint(stream_id);
-    match result {
-        Ok(playback) => record_event(
-            "sd",
-            "seek",
-            &[
-                ("stream", LogField::Text(&stream)),
-                ("accepted", LogField::Bool(playback.accepted)),
-                ("reason", LogField::Text("ok")),
-                ("offset_seconds", LogField::Num(playback.offset_ms / 1000)),
-                ("speed", LogField::Num(u64::from(speed))),
-                ("elapsed_ms", LogField::Num(elapsed_ms)),
-            ],
-        ),
-        Err(error) => {
-            let code = diagnostic_code(error);
-            record_event(
-                "sd",
-                "seek",
-                &[
-                    ("stream", LogField::Text(&stream)),
-                    ("accepted", LogField::Bool(false)),
-                    ("reason", LogField::Text(&code)),
-                    ("speed", LogField::Num(u64::from(speed))),
-                    ("elapsed_ms", LogField::Num(elapsed_ms)),
-                ],
-            );
-        }
-    }
+    record_body(&seek_outcome_line(stream_id, speed, elapsed_ms, result, pre));
 }
 
-/// C20: one `live` outcome (accepted or the typed error code).
-fn log_live_outcome(stream_id: &str, started: Instant, result: &IpcResult<SdLive>) {
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+/// C20/C21: one `live` outcome (accepted or the typed error code), preceded by the playback
+/// state observed before the request (`pre_*`).
+fn live_outcome_line(
+    stream_id: &str,
+    elapsed_ms: u64,
+    result: &IpcResult<SdLive>,
+    pre: Option<&EnginePlaybackStatus>,
+) -> String {
     let stream = stream_fingerprint(stream_id);
+    let code = result.as_ref().err().map(diagnostic_code);
+    let mut fields: Vec<(&str, LogField<'_>)> = vec![
+        ("stream", LogField::Text(&stream)),
+        ("elapsed_ms", LogField::Num(elapsed_ms)),
+    ];
     match result {
-        Ok(live) => record_event(
-            "sd",
-            "live",
-            &[
-                ("stream", LogField::Text(&stream)),
-                ("accepted", LogField::Bool(live.accepted)),
-                ("elapsed_ms", LogField::Num(elapsed_ms)),
-            ],
-        ),
-        Err(error) => {
-            let code = diagnostic_code(error);
-            record_event(
-                "sd",
-                "live",
-                &[
-                    ("stream", LogField::Text(&stream)),
-                    ("accepted", LogField::Bool(false)),
-                    ("code", LogField::Text(&code)),
-                    ("elapsed_ms", LogField::Num(elapsed_ms)),
-                ],
-            );
+        Ok(live) => {
+            fields.push(("accepted", LogField::Bool(live.accepted)));
+        }
+        Err(_) => {
+            fields.extend([
+                ("accepted", LogField::Bool(false)),
+                ("code", LogField::Text(code.as_deref().unwrap_or("-"))),
+            ]);
         }
     }
+    if let Some(pre) = pre {
+        fields.extend(playback_state_fields(pre));
+    }
+    format_event("sd", "live", &fields)
+}
+
+fn log_live_outcome(
+    stream_id: &str,
+    started: Instant,
+    result: &IpcResult<SdLive>,
+    pre: Option<&EnginePlaybackStatus>,
+) {
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    record_body(&live_outcome_line(stream_id, elapsed_ms, result, pre));
+}
+
+/// C21: records one sampled playback state (`source=sd event=playback`).
+fn record_playback_probe(
+    stream_id: &str,
+    op: &str,
+    delay: Duration,
+    probe: &Result<PlaybackProbe, String>,
+) {
+    record_body(&playback_probe_line(stream_id, op, delay, probe));
 }
 
 fn playback_path(stream_id: &str, channel: SdChannel) -> String {
@@ -652,9 +999,26 @@ struct EngineSegment {
     kind: u8,
 }
 
-#[derive(Deserialize)]
+/// The engine's playback-status document (`GET /api/xiaomi/playback?src=…`).
+///
+/// `active` is the only field the request path depends on. The C21 fields describe what the
+/// camera is really doing and are additive on the engine side, so they default when an
+/// engine omits them. `start_time` and `ts` are absolute recording times and are never
+/// written to a record: only their difference (the in-file position) is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 struct EnginePlaybackStatus {
     active: bool,
+    #[serde(default)]
+    start_time: u64,
+    /// Unix seconds of the current recording position (0 while live or unknown).
+    #[serde(default, rename = "ts")]
+    timestamp: u64,
+    #[serde(default)]
+    speed: u8,
+    #[serde(default)]
+    is_playback: bool,
+    #[serde(default)]
+    seeking: bool,
 }
 
 #[derive(Deserialize)]
@@ -757,6 +1121,31 @@ mod tests {
         /// Ordered `req <line>` / `res <line>` markers for the serialisation proof.
         events: Arc<Mutex<Vec<String>>>,
         hits: Arc<AtomicUsize>,
+        /// C21: what the playback-status document reports (live by default).
+        playback: Arc<Mutex<FixturePlayback>>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct FixturePlayback {
+        active: bool,
+        is_playback: bool,
+        seeking: bool,
+        start_time: u64,
+        ts: u64,
+        speed: u8,
+    }
+
+    impl Default for FixturePlayback {
+        fn default() -> Self {
+            Self {
+                active: true,
+                is_playback: false,
+                seeking: false,
+                start_time: 0,
+                ts: 0,
+                speed: 1,
+            }
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -792,10 +1181,12 @@ mod tests {
             let requests = Arc::new(Mutex::new(Vec::new()));
             let events = Arc::new(Mutex::new(Vec::new()));
             let hits = Arc::new(AtomicUsize::new(0));
+            let playback = Arc::new(Mutex::new(FixturePlayback::default()));
             let server_key = Arc::clone(&key);
             let server_requests = Arc::clone(&requests);
             let server_events = Arc::clone(&events);
             let server_hits = Arc::clone(&hits);
+            let server_playback = Arc::clone(&playback);
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(mut socket) = stream else { break };
@@ -803,6 +1194,7 @@ mod tests {
                     let requests = Arc::clone(&server_requests);
                     let events = Arc::clone(&server_events);
                     let hits = Arc::clone(&server_hits);
+                    let playback = Arc::clone(&server_playback);
                     std::thread::spawn(move || {
                         let request = read_request(&mut socket);
                         let line = request.lines().next().unwrap_or_default().to_string();
@@ -812,7 +1204,7 @@ mod tests {
                             .expect("events lock")
                             .push(format!("req {line}"));
                         requests.lock().expect("requests lock").push(line.clone());
-                        let response = respond(&key, &request, mode);
+                        let response = respond(&key, &request, mode, &playback);
                         let _ = socket.write_all(&response);
                         events
                             .lock()
@@ -827,7 +1219,12 @@ mod tests {
                 requests,
                 events,
                 hits,
+                playback,
             }
+        }
+
+        fn set_playback(&self, playback: FixturePlayback) {
+            *self.playback.lock().expect("playback lock") = playback;
         }
 
         fn engine(&self) -> Arc<dyn EngineControl> {
@@ -838,7 +1235,9 @@ mod tests {
         }
 
         fn service_with(&self, streams: &[StreamRegistration]) -> DesktopSd {
-            let service = DesktopSd::new(self.engine()).expect("sd service");
+            let service = DesktopSd::new(self.engine())
+                .expect("sd service")
+                .without_playback_probes();
             service.set_streams(streams);
             service
         }
@@ -882,7 +1281,12 @@ mod tests {
             .unwrap_or("")
     }
 
-    fn respond(key: &SessionKey, request: &str, mode: FixtureMode) -> Vec<u8> {
+    fn respond(
+        key: &SessionKey,
+        request: &str,
+        mode: FixtureMode,
+        playback: &Mutex<FixturePlayback>,
+    ) -> Vec<u8> {
         let first = request.lines().next().unwrap_or("");
         let method = first.split(' ').next().unwrap_or("");
         let path = first.split(' ').nth(1).unwrap_or("");
@@ -923,10 +1327,16 @@ mod tests {
         }
         if path.contains("/api/xiaomi/playback") {
             if method == "GET" {
-                let active = mode != FixtureMode::NoActive;
+                // The patched engine's document: a device id, the file start, the current
+                // recording position, speed and the three state flags.
+                let state = *playback.lock().expect("playback lock");
+                let active = state.active && mode != FixtureMode::NoActive;
                 return status(
                     200,
-                    &format!(r#"{{"active":{active},"is_playback":false}}"#),
+                    &format!(
+                        r#"{{"did":"synthetic","start_time":{},"ts":{},"speed":{},"active":{active},"is_playback":{},"seeking":{}}}"#,
+                        state.start_time, state.ts, state.speed, state.is_playback, state.seeking
+                    ),
                 );
             }
             // The engine selects the MISS session (and therefore the lens) from the channel
@@ -1024,6 +1434,213 @@ mod tests {
         }
     }
 
+    /// C21: collects deferred probe records until `count` arrived or the deadline passed.
+    fn wait_for_probe_lines(sink: &Arc<Mutex<Vec<String>>>, count: usize) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let lines = sink.lock().expect("probe lines lock").clone();
+            if lines.len() >= count || Instant::now() > deadline {
+                return lines;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    type ProbeLines = Arc<Mutex<Vec<String>>>;
+
+    fn probe_sink() -> (PlaybackProbeSink, ProbeLines) {
+        let lines: ProbeLines = Arc::new(Mutex::new(Vec::new()));
+        let sink: PlaybackProbeSink = {
+            let lines = Arc::clone(&lines);
+            Arc::new(move |stream_id, op, delay, probe| {
+                lines
+                    .lock()
+                    .expect("probe lines lock")
+                    .push(playback_probe_line(stream_id, op, delay, probe));
+            })
+        };
+        (sink, lines)
+    }
+
+    #[test]
+    fn a_seek_the_camera_never_starts_is_evident_from_the_deferred_playback_probe() {
+        // The acknowledgement says the command was written; only a later sample shows the
+        // engine is still waiting for the first recording keyframe (the owner's "跳转失败").
+        let fixture = SdFixture::start(FixtureMode::Healthy);
+        fixture.set_playback(FixturePlayback {
+            is_playback: true,
+            seeking: true,
+            start_time: 1_700_000_000,
+            ts: 1_700_000_012,
+            ..FixturePlayback::default()
+        });
+        let (sink, lines) = probe_sink();
+        let service = DesktopSd::new(fixture.engine())
+            .expect("sd service")
+            .with_playback_probe_delays(ProbeDelays {
+                seek: vec![Duration::from_millis(20), Duration::from_millis(60)],
+                live: Vec::new(),
+            })
+            .with_playback_probe_sink(move |stream_id, op, delay, probe| sink(stream_id, op, delay, probe));
+        service.set_streams(&[register("cam-sd", "cam-sd", "")]);
+
+        let playback = service
+            .seek("cam-sd", 1_700_000_012_000, 1)
+            .expect("acknowledged seek");
+        assert!(playback.accepted);
+
+        let recorded = wait_for_probe_lines(&lines, 2);
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        for line in &recorded {
+            for expected in [
+                "event=playback",
+                "op=seek",
+                "result=ok",
+                "active=true",
+                "playback=true",
+                "seeking=true",
+                "speed=1",
+                "position_offset_s=12",
+            ] {
+                assert!(line.contains(expected), "{expected} missing from {line}");
+            }
+            // Absolute recording times never reach a record: only their difference does.
+            assert!(!line.contains("1700000000"), "{line}");
+            assert!(!line.contains("1700000012"), "{line}");
+            assert!(!line.contains("cam-sd"), "the stream id must be fingerprinted: {line}");
+        }
+        assert!(recorded[0].contains("since_ms=20"), "{recorded:?}");
+        assert!(recorded[1].contains("since_ms=60"), "{recorded:?}");
+    }
+
+    #[test]
+    fn a_probe_of_a_superseded_operation_is_dropped() {
+        // A seek followed at once by "return to live": the pending seek sample describes a
+        // state that no longer applies and must not be recorded; the live sample is.
+        let fixture = SdFixture::start(FixtureMode::Healthy);
+        let (sink, lines) = probe_sink();
+        let service = DesktopSd::new(fixture.engine())
+            .expect("sd service")
+            .with_playback_probe_delays(ProbeDelays {
+                seek: vec![Duration::from_millis(250)],
+                live: vec![Duration::from_millis(20)],
+            })
+            .with_playback_probe_sink(move |stream_id, op, delay, probe| sink(stream_id, op, delay, probe));
+        service.set_streams(&[register("cam-sd", "cam-sd", "")]);
+        service
+            .seek("cam-sd", 1_700_000_012_000, 1)
+            .expect("acknowledged seek");
+        service.live("cam-sd").expect("acknowledged live");
+
+        // Wait past the dropped seek sample's delay, then count what was recorded.
+        std::thread::sleep(Duration::from_millis(500));
+        let recorded = lines.lock().expect("probe lines lock").clone();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert!(recorded[0].contains("op=live"), "{recorded:?}");
+        assert!(recorded[0].contains("playback=false"), "{recorded:?}");
+        assert!(recorded[0].contains("seeking=false"), "{recorded:?}");
+        assert!(recorded[0].contains("position_offset_s=-"), "{recorded:?}");
+    }
+
+    #[test]
+    fn playback_probe_records_are_bounded_names_and_numbers() {
+        // An engine that cannot answer the sample is recorded as a typed code, never text.
+        let line = playback_probe_line(
+            "cam-sd",
+            "seek",
+            Duration::from_millis(1_500),
+            &Err("invalid_argument:no_active_stream".to_string()),
+        );
+        assert!(line.contains("result=error"), "{line}");
+        assert!(line.contains("code=invalid_argument:no_active_stream"), "{line}");
+        assert!(line.contains("since_ms=1500"), "{line}");
+
+        // An older engine that omits the C21 fields still parses (defaults) and reports no
+        // position; a position before the file start is not a position.
+        let minimal = parse_playback_status(br#"{"active":true}"#).expect("minimal document");
+        assert_eq!(minimal, EnginePlaybackStatus { active: true, start_time: 0, timestamp: 0, speed: 0, is_playback: false, seeking: false });
+        assert_eq!(playback_probe(&minimal).position_offset_s, None);
+        let backwards = parse_playback_status(
+            br#"{"active":true,"start_time":1700000100,"ts":1700000000,"speed":1,"is_playback":true,"seeking":false}"#,
+        )
+        .expect("document");
+        assert_eq!(playback_probe(&backwards).position_offset_s, None);
+        let advancing = parse_playback_status(
+            br#"{"active":true,"start_time":1700000000,"ts":1700000059,"speed":4,"is_playback":true,"seeking":false}"#,
+        )
+        .expect("document");
+        assert_eq!(
+            playback_probe(&advancing),
+            PlaybackProbe { active: true, playback: true, seeking: false, speed: 4, position_offset_s: Some(59) }
+        );
+        assert!(parse_playback_status(b"not json").is_err());
+    }
+
+    #[test]
+    fn every_sd_outcome_carries_the_playback_state_observed_before_it() {
+        let before = EnginePlaybackStatus {
+            active: true,
+            start_time: 1_700_000_000,
+            timestamp: 1_700_000_030,
+            speed: 1,
+            is_playback: true,
+            seeking: false,
+        };
+        let live_line = live_outcome_line(
+            "cam-sd",
+            76,
+            &Ok(SdLive {
+                stream_id: "cam-sd".to_string(),
+                accepted: true,
+            }),
+            Some(&before),
+        );
+        for expected in ["event=live", "accepted=true", "elapsed_ms=76", "pre_active=true", "pre_playback=true", "pre_seeking=false", "pre_speed=1"] {
+            assert!(live_line.contains(expected), "{expected} missing from {live_line}");
+        }
+        // The absolute recording position is not part of the record.
+        assert!(!live_line.contains("1700000030"), "{live_line}");
+
+        // A request refused before the state could be read has no pre-state at all.
+        let refused_line = seek_outcome_line(
+            "cam-sd",
+            1,
+            3,
+            &Err(IpcError::invalid("speed", "unsupported")),
+            None,
+        );
+        assert!(refused_line.contains("accepted=false"), "{refused_line}");
+        assert!(refused_line.contains("reason=invalid_argument:unsupported"), "{refused_line}");
+        assert!(!refused_line.contains("pre_"), "{refused_line}");
+        let timeline_line = timeline_outcome_line(
+            "cam-sd",
+            237,
+            &Err(IpcError::invalid("sd", "no_active_stream")),
+            Some(&EnginePlaybackStatus::default()),
+        );
+        assert!(timeline_line.contains("code=invalid_argument:no_active_stream"), "{timeline_line}");
+        assert!(timeline_line.contains("pre_active=false"), "{timeline_line}");
+        // And a seek record that reached the state carries it.
+        let seek_line = seek_outcome_line(
+            "cam-sd",
+            4,
+            9,
+            &Ok(SdPlayback {
+                stream_id: "cam-sd".to_string(),
+                timestamp_ms: 1_700_000_012_000,
+                speed: 4,
+                file_start_ms: 1_700_000_000_000,
+                offset_ms: 12_000,
+                accepted: true,
+            }),
+            Some(&before),
+        );
+        for expected in ["event=seek", "accepted=true", "reason=ok", "offset_seconds=12", "speed=4", "pre_playback=true"] {
+            assert!(seek_line.contains(expected), "{expected} missing from {seek_line}");
+        }
+        assert!(!seek_line.contains("1700000012"), "{seek_line}");
+    }
+
     #[test]
     fn live_account_projection_exposes_only_registered_slots_and_controls_the_exact_lens() {
         use crate::ipc::types::{AppOrigin, DataSource, OriginAllocation};
@@ -1074,7 +1691,11 @@ mod tests {
             Arc::clone(&engine),
             Arc::new(UnintegratedPlayer),
         )
-        .with_sd(Arc::new(DesktopSd::new(engine).expect("SD service")));
+        .with_sd(Arc::new(
+            DesktopSd::new(engine)
+                .expect("SD service")
+                .without_playback_probes(),
+        ));
         let list = state
             .device_list(false)
             .expect("production device projection");

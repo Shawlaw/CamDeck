@@ -70,6 +70,51 @@ Event catalog (values are names/numbers only):
 The stream id is **never** written: `stream=deadbeef` is an 8-character SHA-256 prefix, enough
 to tell two streams apart within a run and not reversible into a device id or source URL.
 
+## 2.1 Main-flow records (C21)
+
+The table above is the playback and engine lifecycle. C21 makes every other step of the main
+flow leave a record in the same file, because a release build has no console and the startup
+facts used to exist only on stderr.
+
+| `source` | `event` | Fields | Meaning |
+|---|---|---|---|
+| shell | `account_restore` | `result` = `restored`/`none`/`error`, `code` | outcome of restoring the stored account at startup |
+| shell | `recording_recovery` | `recovered`, (`code`) | interrupted recordings finalized before any writer opened the directory |
+| shell | `stream_plan` | `result`, `total`, `filtered`, `cameras`, `built`, `skipped`, `cloud_only_cameras`, `unsafe_id`, `unsafe_model`, `non_numeric_uid`, `unsafe_lan_host`, (`code`) | how the device list became engine streams; a plan that fails carries its typed code |
+| shell | `stream_registered` | `stream` (8-hex fingerprint), `model`, `lan` = `true`/`false`/`-` | one per registered stream: the camera's product model and whether it dials a LAN host (`false` is the cloud-relay path); non-Xiaomi sources report `-` |
+| shell | `streams_registered` | `registered`, `refused` | the plan's streams that reached the player, and how many the engine constructor refused |
+| shell | `account_engine` | `step` = `configure`/`register`/`stop`/`start`, `result` = `error`, `code` | a failed step of applying the account to the engine (a successful restart is `engine_running`) |
+| shell | `data_source` | `source` = `live`/`mock`, `channel`, `streams` | which device service the app runs on |
+| ipc | `op` | `op`, `elapsed_ms`, (`device`/`stream` fingerprint), (`pan`/`tilt`/`zoom` in hundredths), (`on`), `result` = `ok`/`error`, (`count`), (`state`), (`bytes`), (`code`) | one record per device or camera operation: `device_list`, `device_reconnect`, `account_switch`, `account_logout`, `account_qr_start`, `engine_start`, `engine_stop`, `ptz_move`, `camera_power_set`, `dual_lens_switch`, `snapshot_take`, `recording_start`, `recording_stop` |
+| player | `video_size` | `tile`, `width`, `height`, `previous_width`, `previous_height`, `transport` | the decoder's natural size changed |
+| player | `replacement` | `tile`, `result` = `swapped`/`failed`/`refused`/`skipped`, `reason`, `replacements`, `transport` | one finished make-before-break session replacement (SD seek or return to live); `reason` is a closed code such as `no_frame`, `start_timeout`, `mint_timeout`, `candidate_error`, `cancelled`, `busy` (another swap in flight), `budget` (MSE exception taken), `no_session` (WebRTC or stopped tile), `recovering`, `closed` |
+| sd | `timeline` | `stream`, `accepted`, `segments`, `days`, `elapsed_ms`, (`code`), `pre_active`, `pre_playback`, `pre_seeking`, `pre_speed` | timeline read; `pre_*` is the engine's playback state observed right before the request |
+| sd | `seek` | `stream`, `speed`, `elapsed_ms`, `accepted`, `reason`, `offset_seconds`, (`pre_*`) | seek acknowledged (`offset_seconds` is the in-file position the engine selected) or its typed code |
+| sd | `live` | `stream`, `elapsed_ms`, `accepted`, (`code`), (`pre_*`) | return to live acknowledged or its typed code |
+| sd | `playback` | `stream`, `op` = `seek`/`live`, `since_ms`, `result` = `ok`/`error`, `active`, `playback`, `seeking`, `speed`, `position_offset_s`, (`code`) | the engine's playback state sampled 1.5 s and 6 s after an acknowledged seek, and 1.5 s after a return to live |
+
+`account_qr_poll` and `issue_capability` repeat every few seconds and playback (`stream_*`),
+SD and statistics commands already write the richer records above, so none of them is repeated
+as an `ipc op` line.
+
+Reading an SD seek that "does not work":
+
+1. `event=seek accepted=true` only proves the command was written to the camera.
+2. `event=playback op=seek since_ms=6000 seeking=true` means the engine is still waiting for
+   its first recording keyframe six seconds later — the camera never started the recording.
+   `seeking=false` with an advancing `position_offset_s` between the two samples means frames
+   are flowing and any remaining problem is in the picture, not the command.
+3. `event=replacement result=failed reason=no_frame` is the tile's own decoder swap giving up;
+   the drawer then shows "跳转已生效，但画面切换失败".
+4. `event=engine_output` lines from the `miss` module (next section) say what the engine saw
+   in the stream itself: which keyframe was accepted or rejected after the seek, and whether
+   the recording's parameter sets differ from the live ones.
+
+Absolute recording times are never recorded: the SD lines carry counts, durations and the
+in-file position only. Device and stream ids are reduced to the same 8-hex fingerprint used by
+the playback records, so `stream_registered` ties a camera's model to every later record
+about that stream.
+
 ## 3. What a stalled stream looks like
 
 - **In the log:** first a normal lifecycle (`stream_open` with the measured codec, then

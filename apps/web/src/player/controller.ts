@@ -288,6 +288,9 @@ export class TileController {
   private replacementInFlight = false;
   private replacements = 0;
   private lastReplacement: SessionReplacementOutcome | null = null;
+  /** C21: attempts so far (swapped or not) and why the last one did not swap. */
+  private replacementSeq = 0;
+  private replacementReason: string | null = null;
   /** The staging `<video>` that receives the replacement session's frames. */
   private replacementVideo: HTMLVideoElement | null = null;
   /** C20-F2: the candidate session of an in-flight replacement (aborted on close/cancel). */
@@ -503,18 +506,39 @@ export class TileController {
    *     picture displayed and report `failed` so the drawer can offer an honest retry.
    */
   async replaceSession(): Promise<SessionReplacementOutcome> {
-    if (this.closed || this.terminated) return "skipped";
-    if (this.replacementInFlight) return "refused";
+    const outcome = await this.replaceSessionAttempt();
+    // C21: every finished attempt (refused or skipped ones included) is reported at once, so
+    // the core records its outcome without waiting for the next statistics tick. A closed
+    // tile reports nothing; its teardown is the record.
+    this.replacementSeq += 1;
+    void this.reportStats();
+    return outcome;
+  }
+
+  private async replaceSessionAttempt(): Promise<SessionReplacementOutcome> {
+    if (this.closed || this.terminated) {
+      this.lastReplacement = "skipped";
+      this.replacementReason = "closed";
+      return "skipped";
+    }
+    if (this.replacementInFlight) {
+      this.lastReplacement = "refused";
+      this.replacementReason = "busy";
+      return "refused";
+    }
     const active = this.mse;
     if (this.transport !== "mse" || !active || !this.mseSlotHeld || !this.mseSlotOrigin) {
       // The decoder replacement applies to live MSE/MISS consumers. See the limits in
       // docs/storage/recording-and-sd.md.
+      this.lastReplacement = "skipped";
+      this.replacementReason = "no_session";
       return "skipped";
     }
     if (this.failedMse === active) return this.replacementFailed("recovering");
     const origin = this.mseSlotOrigin;
     if (!acquireMseReplacementSlot(origin, true)) {
       this.lastReplacement = "refused";
+      this.replacementReason = "budget";
       trace(`replace_refused tile=${this.options.tileIndex}`);
       return "refused";
     }
@@ -599,6 +623,7 @@ export class TileController {
       this.promoteReplacement(staging, candidate);
       keep = true;
       this.lastReplacement = "swapped";
+      this.replacementReason = null;
       this.replacements += 1;
       trace(`replace_swapped tile=${this.options.tileIndex}`);
       return "swapped";
@@ -633,6 +658,7 @@ export class TileController {
 
   /** C20-F2: one failure exit that keeps the old picture and records why. */
   private replacementFailed(reason: string): SessionReplacementOutcome {
+    this.replacementReason = reason;
     if (this.closed || this.terminated) {
       this.lastReplacement = "skipped";
       return "skipped";
@@ -1553,6 +1579,12 @@ export class TileController {
       audioEnergy: rtcStats?.audioEnergy ?? 0,
       capabilityExpiresAtMs: this.capabilityExpiresAtMs,
       fallbackCount: this.fallbackCount,
+      // C21: the replacement outcome and why. The core records the attempt when the
+      // sequence advances, so a swap that never happened is visible in the log.
+      replacements: this.replacements,
+      replacementSeq: this.replacementSeq,
+      replacementResult: this.lastReplacement,
+      replacementReason: this.replacementReason,
     };
     try {
       await this.options.ipc.call("report_player_stats", { stats });

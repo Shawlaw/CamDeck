@@ -128,6 +128,10 @@ Limits (honest):
   frame. An acknowledged `sd_live` clears the recorded position. If the picture swap fails, the
   drawer offers a picture-only retry and can be dismissed so the tile can stop or reconnect.
   Keyboard scrubbing previews while a key is held and sends one seek on release.
+  Every timeline/seek/live call records its outcome and the playback state seen before it,
+  and an acknowledged seek is followed by two deferred state samples (`source=sd
+  event=playback`), so a camera that accepts the command but never delivers a recording is
+  distinguishable from a renderer swap that failed. See `docs/operations/player-diagnostics.md` §2.1.
   Known limits, stated rather than hidden: **WebRTC-fallback tiles are skipped** (the engine's
   in-place switch only feeds the MSE/MISS consumer); the temporary sixth media connection at a
   full 5-MSE wall can transiently starve WebRTC signalling on the engine origin; and the playhead

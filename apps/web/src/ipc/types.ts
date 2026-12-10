@@ -175,6 +175,22 @@ export interface PlayerStats {
   audioEnergy: number;
   capabilityExpiresAtMs: number | null;
   fallbackCount: number;
+  /**
+   * Make-before-break media-session replacements this tile completed (C21, additive): an
+   * accepted SD seek and an acknowledged return to live each restart the decoder.
+   */
+  replacements: number;
+  /**
+   * Increments once per replacement attempt, swapped or not (C21, additive).
+   *
+   * The core records the attempt's outcome when this counter advances, so a seek whose
+   * picture never swapped leaves a record although the tile's phase did not change.
+   */
+  replacementSeq: number;
+  /** Outcome of the most recent replacement attempt, `null` before the first (C21). */
+  replacementResult: "swapped" | "failed" | "refused" | "skipped" | null;
+  /** Closed snake_case reason the most recent attempt did not swap (C21). */
+  replacementReason: string | null;
 }
 
 export interface StatsAccepted {

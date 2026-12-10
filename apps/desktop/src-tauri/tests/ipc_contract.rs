@@ -179,6 +179,11 @@ fn build_fixture() -> Value {
                 audio_energy: 0.0,
                 capability_expires_at_ms: Some(1_765_000_060_000),
                 fallback_count: 1,
+                // C21: a WebRTC-fallback tile never replaced its session.
+                replacements: 0,
+                replacement_seq: 0,
+                replacement_result: None,
+                replacement_reason: None,
             },
             "streamOpened": StreamOpened {
                 stream_id: "demo-cam-01".to_string(),
@@ -334,6 +339,11 @@ fn build_fixture() -> Value {
                 audio_energy: 0.0,
                 capability_expires_at_ms: Some(1_765_000_060_000),
                 fallback_count: 0,
+                // C21: a seek swap that failed once and then succeeded.
+                replacements: 1,
+                replacement_seq: 2,
+                replacement_result: Some("swapped".to_string()),
+                replacement_reason: None,
             },
             // C17: the read side of the player telemetry. The latest sample per tile says
             // the tile is stalled (not "connecting" and not "error"), and the tail shows the
@@ -358,6 +368,10 @@ fn build_fixture() -> Value {
                 audio_energy: 0.0,
                 capability_expires_at_ms: Some(1_765_000_060_000),
                 fallback_count: 0,
+                replacements: 0,
+                replacement_seq: 1,
+                replacement_result: Some("failed".to_string()),
+                replacement_reason: Some("no_frame".to_string()),
             },
             "playerDiagnostics": PlayerDiagnostics {
                 log_file: "player-diagnostics.log".to_string(),
@@ -385,6 +399,10 @@ fn build_fixture() -> Value {
                     audio_energy: 0.0,
                     capability_expires_at_ms: Some(1_765_000_060_000),
                     fallback_count: 0,
+                    replacements: 0,
+                    replacement_seq: 1,
+                    replacement_result: Some("failed".to_string()),
+                    replacement_reason: Some("start_timeout".to_string()),
                 }],
             },
             "accountQrStart": AccountQrStart {

@@ -451,7 +451,10 @@ impl EngineConfig {
             // `origin` is validated as a bare loopback http origin, so quoting is safe.
             yaml.push_str(&format!("\n  origin: \"{origin}\""));
         }
-        yaml.push_str("\nrtsp:\n  listen: \"\"\nwebrtc:\n  listen: \"\"\n  candidates: []\nlog:\n  level: warn\n");
+        // C21: the global level stays `warn`; only the Xiaomi MISS producer's diagnostic
+        // module (dial facts and SD seek keyframes) is raised to `info`, so those lines reach
+        // the captured output without letting every other module's info chatter through.
+        yaml.push_str("\nrtsp:\n  listen: \"\"\nwebrtc:\n  listen: \"\"\n  candidates: []\nlog:\n  level: warn\n  miss: info\n");
         if let Some(ffmpeg) = &self.ffmpeg_bin {
             // YAML double-quoted strings interpret `\` escapes on Windows, so forward
             // slashes are used (accepted by the engine's validator).
@@ -586,6 +589,11 @@ mod tests {
         assert!(yaml.contains("rtsp:\n  listen: \"\""), "{yaml}");
         assert!(yaml.contains("webrtc:\n  listen: \"\""), "{yaml}");
         assert!(yaml.contains("candidates: []"), "{yaml}");
+        // C21: the MISS diagnostics module is raised while every other module stays quiet.
+        assert!(
+            yaml.contains("log:\n  level: warn\n  miss: info\n"),
+            "{yaml}"
+        );
         assert!(!yaml.contains("0.0.0.0"));
         assert!(!yaml.to_ascii_lowercase().contains("stun"));
         assert!(!yaml.to_ascii_lowercase().contains("turn"));
