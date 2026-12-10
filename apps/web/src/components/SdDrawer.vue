@@ -191,9 +191,12 @@ function stopPlayheadTimer(): void {
 
 function syncPlayhead(): void {
   // Playback = an accepted recorded position and the drawer still owns the stream. Outside
-  // playback (before a seek, or once returning to live) the playhead must not advance.
+  // playback (before a seek, after a failed return-to-live swap, or once returning to live) the
+  // playhead must be removed and must not advance — it can never contradict the engine state.
   const active = sd.value.positionMs !== null && sd.value.needsLive && !sd.value.closing;
   if (!active) {
+    playheadAnchor = null;
+    playheadMs.value = null;
     stopPlayheadTimer();
     return;
   }
@@ -350,8 +353,11 @@ const playing = computed(() => sd.value.needsLive || sd.value.seeking || sd.valu
 
 /** The four clear states: live, playing back from HH:MM:SS, seeking, returning to live. */
 const stateLabel = computed(() => {
-  if (sd.value.closing) return store.t("sd.state.returning");
+  // C20-F3: once `sd_live` was acknowledged the stream is live, even while a failed picture
+  // swap is being retried — the status must never contradict the engine.
+  if (sd.value.closing && sd.value.needsLive) return store.t("sd.state.returning");
   if (sd.value.seeking) return store.t("sd.state.seeking");
+  if (sd.value.liveReturned) return store.t("sd.state.live");
   if (sd.value.positionMs !== null) {
     return store.t("sd.state.playing", { time: formatTime(sd.value.positionMs) });
   }
@@ -580,7 +586,17 @@ onBeforeUnmount(() => {
         {{ store.t('sd.seek') }}
       </button>
       <button
-        v-if="playing"
+        v-if="sd.liveReturned"
+        type="button"
+        class="btn btn--small sd-drawer__live"
+        data-testid="sd-retry-swap"
+        :disabled="sd.closing"
+        @click="store.retrySdSwap()"
+      >
+        <Icon name="retry" :size="13" /> {{ store.t('sd.retrySwap') }}
+      </button>
+      <button
+        v-if="playing && !sd.liveReturned"
         type="button"
         class="btn btn--small sd-drawer__live"
         data-testid="sd-live"

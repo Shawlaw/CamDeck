@@ -194,6 +194,12 @@ export interface SdUiState {
   closing: boolean;
   /** C20: the accepted seek's replacement picture is being attached (still "seeking"). */
   replacing: boolean;
+  /**
+   * C20-F3: `sd_live` was acknowledged — the engine stream is live even if the picture swap
+   * that follows has not succeeded yet. The status line and playhead must reflect live from
+   * this moment on; a retry then re-runs only the swap, never another `sd_live`.
+   */
+  liveReturned: boolean;
   error: MessageKey | null;
 }
 
@@ -210,6 +216,7 @@ function emptySd(): SdUiState {
     seeking: false,
     closing: false,
     replacing: false,
+    liveReturned: false,
     error: null,
   };
 }
@@ -400,6 +407,8 @@ export interface AppStore {
   openSd: (slot: number) => Promise<void>;
   /** Close the SD drawer after returning its stream to live. */
   closeSd: () => Promise<boolean>;
+  /** C20-F3: retry only a failed return-to-live picture swap (the stream is already live). */
+  retrySdSwap: () => Promise<boolean>;
   /** Whether the drawer's tile is presenting video and can request an SD seek. */
   sdHasVideo: ComputedRef<boolean>;
   /** Seek the SD timeline to a recorded position. */
@@ -1568,6 +1577,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       } else {
         const actualMs = response.value.fileStartMs + response.value.offsetMs;
         sd.needsLive = true;
+        sd.liveReturned = false;
         if (response.value.streamId === streamId && Number.isSafeInteger(actualMs) && actualMs > 0 && actualMs <= 8_640_000_000_000_000) {
           sd.positionMs = actualMs;
         } else {
@@ -1597,7 +1607,7 @@ export function createAppStore(options: StoreOptions): AppStore {
     const sd = state.sd;
     const { streamId } = sd;
     if (sdClosePending) return sdClosePending;
-    if (!streamId || (!sd.needsLive && !sdSeekPending)) {
+    if (!streamId || (!sd.needsLive && !sdSeekPending && !sd.liveReturned)) {
       resetSd();
       return Promise.resolve(true);
     }
@@ -1613,8 +1623,17 @@ export function createAppStore(options: StoreOptions): AppStore {
           sd.closing = false;
           return false;
         }
-        // C20: returning to live also switches the camera session in place, so the tile gets
-        // the same make-before-break replacement (in reverse) before the drawer closes.
+        // C20-F3: the engine is live now — stop claiming playback immediately. The picture swap
+        // may still be pending or fail; the status line/playhead must never contradict the
+        // acknowledged engine state.
+        sd.needsLive = false;
+        sd.positionMs = null;
+        sd.liveReturned = true;
+      }
+      if (sd.liveReturned) {
+        // C20: returning to live also switched the camera session in place, so the tile gets the
+        // same make-before-break replacement (in reverse) before the drawer closes. A retry after
+        // a failed swap lands here again and re-runs only this swap (never another `sd_live`).
         sd.replacing = true;
         const outcome = await replaceSdSession();
         if (state.sd !== sd) return true;
@@ -1637,6 +1656,17 @@ export function createAppStore(options: StoreOptions): AppStore {
 
   function closeSd(): Promise<boolean> {
     sdOpenRequest += 1;
+    return finishSd();
+  }
+
+  /**
+   * C20-F3: retry **only** the failed return-to-live picture swap.
+   *
+   * The engine is already live (`liveReturned`), so this must never send another `sd_live`; it
+   * re-runs the bounded make-before-break replacement and closes the drawer on success.
+   */
+  function retrySdSwap(): Promise<boolean> {
+    if (!state.sd.liveReturned || state.sd.closing) return Promise.resolve(false);
     return finishSd();
   }
 
@@ -2172,6 +2202,7 @@ export function createAppStore(options: StoreOptions): AppStore {
       sd.phase = "ready";
     },
     closeSd,
+    retrySdSwap,
     sdHasVideo,
     sdSeek: seekSd,
     openCameraControls,
