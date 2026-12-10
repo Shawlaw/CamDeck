@@ -121,6 +121,16 @@ Limits (honest):
   steps, so a tile stopped in between leaves a millisecond-scale window for that fallback.
 * The app's client is proven against a synthetic, capability-verifying fixture server
   built from generated fMP4 segments + JPEG frames (`scripts/integration/c09b_product_probe.py`).
+* **In-place decoder restart (C20).** An accepted `sd_seek`/`sd_live` switches the camera's
+  already-connected session in place, so the tile replaces its MSE session **make-before-break**:
+  a fresh consumer attaches while the old one is still attached, the old picture stays visible
+  until the new one has a frame, and one absolute deadline bounds mint + response head + first
+  frame. Status/playhead follow the acknowledged engine state (an acknowledged `sd_live` clears
+  the recorded position; a failed picture swap is retried without another `sd_live`).
+  Known limits, stated rather than hidden: **WebRTC-fallback tiles are skipped** (the engine's
+  in-place switch only feeds the MSE/MISS consumer); the temporary sixth media connection at a
+  full 5-MSE wall can transiently starve WebRTC signalling on the engine origin; and the playhead
+  is anchored to the seek acknowledgement, so it leads the replacement picture by the swap latency.
 
 ## Verification entry points
 
