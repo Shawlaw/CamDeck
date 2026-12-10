@@ -171,9 +171,14 @@ describe("C20-F2: one absolute deadline bounds the whole replacement", () => {
     mseMock.behaviors.push("hangStart");
     const pending = controller.replaceSession();
     await waitFor(() => controller.isReplacing());
+    // Wait until the candidate session really exists (the staging element is in the DOM), so
+    // close() is exercised against an in-flight *candidate*, not against the pre-mint window.
+    await waitFor(() => document.querySelector(".tile__video--replacement") !== null);
     const started = Date.now();
     await controller.close();
     expect(Date.now() - started).toBeLessThan(1000);
+    // The candidate session itself must be closed (its HTTP reader aborted), not just abandoned.
+    expect(mseMock.sessions.at(-1)?.closed).toBe(true);
     expect(await pending).toBe("skipped");
     expect(mseReplacementSlotsInUse(origin)).toBe(0);
     expect(mseSessionSlotsInUse(origin)).toBe(0);
