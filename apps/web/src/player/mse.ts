@@ -75,6 +75,15 @@ export type MseHooks = {
   onError: (stage: string, status?: number) => void;
   /** A new MediaSource was created; the E2E requires this to stay 1 per live tile. */
   onMediaSourceCreated?: () => void;
+  /**
+   * C22-R05: the exact MIME the media response announced, delivered as soon as its headers are
+   * validated — **before** any SourceBuffer exists or a byte is appended.
+   *
+   * The controller adopts it as the measurement for this attempt. Otherwise a first append that
+   * fails synchronously (or any later error) would be classified from the stale/missing
+   * `stream_open` probe and a real H.265 stream could still take the useless WebRTC fallback.
+   */
+  onMime?: (mime: string) => void;
 };
 
 export type MseStartOptions = {
@@ -259,6 +268,13 @@ export class MseSession {
   private objectUrl: string | null = null;
   /** C22: the exact MIME the media response announced (null until its headers arrive). */
   private sessionMime: string | null = null;
+  /**
+   * C22-R01: `start()` is still running (header wait, or waiting for `sourceopen`).
+   *
+   * During this window the session owns no live SourceBuffer/reader, so a `<video>` rebind must
+   * only retarget the element; `start()` then builds the MediaSource on the new one.
+   */
+  private starting = false;
 
   private readerAbort: AbortController | null = null;
   private readerGeneration = 0;
@@ -274,6 +290,10 @@ export class MseSession {
   private lastTrimAt = 0;
 
   private rebinding = false;
+  /** C22-R01: token of the most recent starting-phase retarget waiting for `sourceopen`. */
+  private rebindWait = 0;
+  /** Cancels the pending starting-phase `sourceopen` fallback timer (session teardown). */
+  private rebindWaitCancel: (() => void) | null = null;
   private pendingRebind: HTMLVideoElement | null = null;
 
   private frameGeneration = 0;
@@ -360,42 +380,54 @@ export class MseSession {
     this.options = options;
     this.startedAt = performance.now();
     this.closed = false;
+    this.starting = true;
     this.attachFrameCallbacks();
-    // C22: fetch first. The engine sends the `/api/stream.mp4` response headers only once the
-    // producer is up, so this response's `Content-Type` is the exact codec of the bytes that
-    // follow — the stream tells the session which SourceBuffer to open, instead of the session
-    // guessing a MIME before the engine has answered (the owner's H.265 reconnect storm).
-    const opened = await this.openReader(true);
-    if (!opened) return;
     try {
-      const mediaSource = new MediaSource();
-      this.mediaSource = mediaSource;
-      this.creations += 1;
-      this.hooks.onMediaSourceCreated?.();
-      trace("media_source_created");
-      this.installMediaSourceHandlers(mediaSource);
-      this.objectUrl = URL.createObjectURL(mediaSource);
-      this.video.src = this.objectUrl;
-      // Do not await play(): with an empty MediaSource the promise stays pending until the
-      // first data is appended, and awaiting it here would delay the reader below.
-      void this.video.play().catch(() => undefined);
-      this.sourceBuffer = await this.openSourceBuffer(mediaSource);
-      trace("source_open");
-    } catch (error) {
-      trace(`startup_fail ${String(error)}`);
-      // The response body was already accepted, so a MediaSource this runtime refuses must not
-      // leave the engine consumer attached to a session that will never append a byte.
-      this.readerAbort?.abort();
-      this.readerAbort = null;
-      // A MIME this MediaSource refuses is not a transient startup failure: reporting it as
-      // `media_source` would let the controller fall back and retry forever (C16g).
-      const message = error instanceof Error ? error.message : "";
-      const stage = message === "mime_not_supported" ? "codec" : "media_source";
-      if (!this.closed) this.hooks.onError(stage);
-      return;
+      // C22: fetch first. The engine sends the `/api/stream.mp4` response headers only once the
+      // producer is up, so this response's `Content-Type` is the exact codec of the bytes that
+      // follow — the stream tells the session which SourceBuffer to open, instead of the session
+      // guessing a MIME before the engine has answered (the owner's H.265 reconnect storm).
+      const opened = await this.openReader(true);
+      // C22-R01: a teardown can land while the headers are being delivered (between
+      // `openReader` validating them and this continuation). Never build a MediaSource or an
+      // object URL for a session that is already closed.
+      if (!opened || this.closed) return;
+      try {
+        const mediaSource = new MediaSource();
+        this.mediaSource = mediaSource;
+        this.creations += 1;
+        this.hooks.onMediaSourceCreated?.();
+        trace("media_source_created");
+        this.installMediaSourceHandlers(mediaSource);
+        this.objectUrl = URL.createObjectURL(mediaSource);
+        this.video.src = this.objectUrl;
+        // Do not await play(): with an empty MediaSource the promise stays pending until the
+        // first data is appended, and awaiting it here would delay the reader below.
+        void this.video.play().catch(() => undefined);
+        this.sourceBuffer = await this.openSourceBuffer(mediaSource);
+        trace("source_open");
+      } catch (error) {
+        trace(`startup_fail ${String(error)}`);
+        // The response body was already accepted, so a MediaSource this runtime refuses must not
+        // leave the engine consumer attached to a session that will never append a byte.
+        this.readerAbort?.abort();
+        this.readerAbort = null;
+        // C22-R01: a close() during `sourceopen`/`addSourceBuffer` must leave no object URL or
+        // `src` behind on a session that will never append. `close()` already released it; this
+        // is the idempotent guarantee for the other orderings.
+        if (this.closed) this.releaseObjectUrl();
+        // A MIME this MediaSource refuses is not a transient startup failure: reporting it as
+        // `media_source` would let the controller fall back and retry forever (C16g).
+        const message = error instanceof Error ? error.message : "";
+        const stage = message === "mime_not_supported" ? "codec" : "media_source";
+        if (!this.closed) this.hooks.onError(stage);
+        return;
+      }
+      if (this.closed) return;
+      this.acceptReader(opened);
+    } finally {
+      this.starting = false;
     }
-    if (this.closed) return;
-    this.acceptReader(opened);
   }
 
   /** Waits for `sourceopen` and adds the session's single SourceBuffer. */
@@ -521,6 +553,15 @@ export class MseSession {
       // Record the announced MIME *before* judging it, so a terminal message can name the
       // codec that actually arrived even when this runtime cannot decode it (C22).
       this.sessionMime = announced;
+      // C22-R05: hand the announcement to the owner now — before the isTypeSupported check and
+      // before any SourceBuffer/append — so every later failure this attempt can produce is
+      // classified from the codec the stream really carries (a synchronous first-append throw
+      // used to be classified from the stale `stream_open` probe and took the WebRTC fallback).
+      try {
+        this.hooks.onMime?.(announced);
+      } catch {
+        /* an owner diagnostic callback must never break the media session */
+      }
       if (!MseSession.supported(announced)) {
         trace(`response_mime_unsupported ${announced}`);
         this.hooks.onError("codec");
@@ -810,13 +851,146 @@ export class MseSession {
   // ------------------------------------------------------------------ element / frames
 
   /**
+   * C22-R01: moves a **starting** session to a replacement `<video>`.
+   *
+   * During the header wait the old element has no media session at all: only the frame callbacks
+   * and `this.video` move, and `start()` creates the MediaSource on the new element.
+   *
+   * Once the response head has arrived the MediaSource exists and `start()` is waiting for
+   * `sourceopen`. Detaching the old element closes that MediaSource and fires `sourceclose`,
+   * which is a deliberate hand-over — exactly like the post-start [`rebind`] — so the
+   * deliberate-rebind guard is held until the new element has the MediaSource open again (with
+   * the [`SOURCE_OPEN_TIMEOUT_MS`] fallback so a failed attach can never leave the guard stuck).
+   * A second retarget while that wait is still pending moves the URL again and keeps the guard
+   * until the final element opens.
+   */
+  private retargetStartingElement(video: HTMLVideoElement): void {
+    const previous = this.video;
+    if (previous === video) return;
+    const mediaSource = this.mediaSource;
+    const previousUrl = this.objectUrl;
+    this.video = video;
+    this.frameGeneration += 1;
+    if (!mediaSource) {
+      // Header wait: the old element never had a src; start() will create the URL on the new one.
+      this.detachElement(previous);
+      this.attachFrameCallbacks();
+      return;
+    }
+    // C22-R01: this is a deliberate MediaSource hand-over while `start()` waits for
+    // `sourceopen`; the `sourceclose` caused by detaching the old element is not a failure.
+    this.rebinding = true;
+    this.objectUrl = null;
+    // Mirror the post-start rebind: detach the old element first, then attach the new one.
+    this.detachElement(previous);
+    if (previousUrl) {
+      try {
+        URL.revokeObjectURL(previousUrl);
+      } catch {
+        /* already revoked */
+      }
+    }
+    let url: string | null = null;
+    try {
+      url = URL.createObjectURL(mediaSource);
+    } catch {
+      url = null;
+    }
+    if (url) {
+      this.objectUrl = url;
+      video.src = url;
+      void video.play().catch(() => undefined);
+    }
+    this.attachFrameCallbacks();
+    this.clearRebindingWhenOpen(mediaSource);
+  }
+
+  /** Pauses and detaches one element without treating the detach as a media error. */
+  private detachElement(element: HTMLVideoElement): void {
+    try {
+      element.pause();
+      element.removeAttribute("src");
+      element.load();
+    } catch {
+      /* detached element */
+    }
+  }
+
+  /**
+   * C22-R01: clears the deliberate-rebind guard once `mediaSource` is attached (open) again.
+   *
+   * A per-wait token makes only the most recent retarget clear the guard (a stale `sourceopen`
+   * from a superseded element must not reopen the session to `sourceclose` errors), and the
+   * [`SOURCE_OPEN_TIMEOUT_MS`] fallback keeps a failed attach from leaving the flag stuck.
+   */
+  private clearRebindingWhenOpen(mediaSource: MediaSource): void {
+    if (mediaSource.readyState === "open") {
+      this.rebinding = false;
+      this.rebindWaitCancel?.();
+      this.rebindWaitCancel = null;
+      return;
+    }
+    // A newer retarget (or this one) supersedes the previous wait.
+    this.rebindWaitCancel?.();
+    this.rebindWaitCancel = null;
+    const wait = (this.rebindWait += 1);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (): void => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (wait === this.rebindWait) this.rebindWaitCancel = null;
+      if (wait !== this.rebindWait || !this.rebinding) return;
+      if (this.mediaSource !== mediaSource) return;
+      this.rebinding = false;
+    };
+    timer = setTimeout(finish, SOURCE_OPEN_TIMEOUT_MS);
+    this.rebindWaitCancel = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    mediaSource.addEventListener("sourceopen", finish, { once: true });
+  }
+
+  /** Releases the session's object URL and the element's `src` (idempotent). */
+  private releaseObjectUrl(): void {
+    if (!this.objectUrl) return;
+    try {
+      URL.revokeObjectURL(this.objectUrl);
+    } catch {
+      /* already revoked */
+    }
+    this.objectUrl = null;
+    try {
+      this.video.removeAttribute("src");
+      this.video.load();
+    } catch {
+      /* detached element */
+    }
+  }
+
+  /**
    * Re-attaches the live session to a replacement `<video>` (grid re-render, fullscreen
    * overlay). The MediaSource survives: the object URL is re-created for the new element and
    * only the SourceBuffer is re-added after the new element fires `sourceopen`. The reader is
    * restarted because the old response's fMP4 timeline cannot continue into an empty buffer.
+   *
+   * C22-R01: before the session actually started (the initial media response's headers are still
+   * pending, or `sourceopen`/`addSourceBuffer` is in flight) there is no reader or append
+   * pipeline to hand over yet: the rebind only retargets the element and `start()` then builds
+   * the MediaSource on it. Dropping such a rebind left the visible tile blank forever, because
+   * `TileController.rebindVideo` had already switched the element and never repeats it.
    */
   async rebind(video: HTMLVideoElement): Promise<void> {
     if (this.closed || this.video === video) return;
+    if (this.starting) {
+      trace("rebind_starting");
+      this.retargetStartingElement(video);
+      return;
+    }
     if (this.rebinding) {
       // A newer element arrived while this rebind was still awaiting `sourceopen`.
       this.pendingRebind = video;
@@ -918,6 +1092,9 @@ export class MseSession {
     this.readerGeneration += 1;
     this.readerAbort?.abort();
     this.readerAbort = null;
+    // C22-R01: no starting-phase rebind fallback timer may outlive the session.
+    this.rebindWaitCancel?.();
+    this.rebindWaitCancel = null;
     this.discardQueue();
     this.frameGeneration += 1;
     try {
@@ -929,14 +1106,7 @@ export class MseSession {
     }
     this.sourceBuffer = null;
     this.mediaSource = null;
-    if (this.objectUrl) {
-      try {
-        URL.revokeObjectURL(this.objectUrl);
-      } catch {
-        /* ignore */
-      }
-      this.objectUrl = null;
-    }
+    this.releaseObjectUrl();
     trace("closed");
   }
 }

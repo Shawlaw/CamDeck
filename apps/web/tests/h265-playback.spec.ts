@@ -595,6 +595,229 @@ describe("codec from the stream response (C22)", () => {
   });
 });
 
+describe("early codec adoption from the response head (C22-R05)", () => {
+  it("a synchronous first-append failure on an unmeasured hvc1 stream stays on MSE", async () => {
+    const harness = makeHarness({
+      streamId: "fixture-cam-r05a",
+      tileIndex: 6,
+      ipc: unmeasuredCodecIpc("fixture-cam-r05a"),
+      contentType: OWNER_H265_MIME,
+    });
+    // A first append that throws synchronously: the error fires before `start()` resolves.
+    const originalAppend = FakeSourceBuffer.prototype.appendBuffer;
+    FakeSourceBuffer.prototype.appendBuffer = function (): void {
+      throw new Error("synthetic first append failure");
+    };
+    try {
+      harness.stream.write(syntheticHevcSegment());
+      await harness.controller.open();
+      await flush();
+    } finally {
+      FakeSourceBuffer.prototype.appendBuffer = originalAppend;
+    }
+
+    // C22-R05: the response's header was already adopted as the measurement, so the failure is
+    // classified as H.265 and takes the bounded reconnect — never the WebRTC fallback.
+    expect(harness.controller.diagnostics().codec).toBe("h265");
+    expect(harness.controller.diagnostics().fallbackCount).toBe(0);
+    expect(harness.patches.some((patch) => patch.transport === "webrtc")).toBe(false);
+    expect(harness.controller.diagnostics().mseFailures).toBe(1);
+    expect(harness.controller.diagnostics().lastError).toBe("mse_append");
+    expect(harness.patches.some((patch) => patch.phase === "reconnecting")).toBe(true);
+    await harness.controller.close();
+  });
+
+  it("a conflicting stream_open measurement does not beat the response announcement", async () => {
+    // The core's probe says H.264 (`probed: true`), but the media response itself announces hvc1.
+    const harness = makeHarness({ streamId: "fixture-cam-r05b", tileIndex: 7 });
+    const stream = controllableStream();
+    let fetches = 0;
+    harness.fetchMock.mockImplementation(async () => {
+      fetches += 1;
+      if (fetches === 1) {
+        return new Response(stream.stream, { headers: { "Content-Type": OWNER_H265_MIME } });
+      }
+      return new Response("engine busy", { status: 503 });
+    });
+    await harness.controller.open();
+    await flush();
+
+    const adopted = harness.controller.diagnostics();
+    expect(adopted.codec).toBe("h265");
+    expect(adopted.codecProbed).toBe(true);
+    expect(adopted.mseMime).toBe(OWNER_H265_MIME);
+
+    // A later `request` failure on this session must stay on MSE (H.265 reconnect).
+    stream.end();
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    await flush();
+    expect(harness.controller.diagnostics().fallbackCount).toBe(0);
+    expect(harness.patches.some((patch) => patch.transport === "webrtc")).toBe(false);
+    expect(harness.controller.diagnostics().mseFailures).toBe(1);
+    expect(harness.patches.some((patch) => patch.phase === "reconnecting")).toBe(true);
+    await harness.controller.close();
+  });
+
+  it("adopts a promoted replacement's codec when it differs from the live session", async () => {
+    const harness = makeHarness({ streamId: "fixture-cam-r05c", tileIndex: 8 });
+    const live = controllableStream();
+    const candidate = controllableStream();
+    let fetches = 0;
+    harness.fetchMock.mockImplementation(async () => {
+      fetches += 1;
+      const stream = fetches === 1 ? live : candidate;
+      return new Response(stream.stream, {
+        headers: { "Content-Type": fetches === 1 ? H264_MIME : OWNER_H265_MIME },
+      });
+    });
+    // Every `<video>` (including the internal replacement staging element) can present a frame.
+    const frameCallbacks = new WeakMap<
+      HTMLVideoElement,
+      (now: number, metadata: { presentedFrames: number }) => void
+    >();
+    const prototype = HTMLVideoElement.prototype as unknown as {
+      requestVideoFrameCallback?: unknown;
+    };
+    const original = prototype.requestVideoFrameCallback;
+    prototype.requestVideoFrameCallback = function (
+      this: HTMLVideoElement,
+      callback: (now: number, metadata: { presentedFrames: number }) => void,
+    ): number {
+      frameCallbacks.set(this, callback);
+      return 1;
+    };
+    try {
+      await harness.controller.open();
+      await flush();
+      expect(harness.controller.diagnostics().codec).toBe("h264");
+      expect(harness.controller.diagnostics().mseMime).toBe(H264_MIME);
+
+      const replacing = harness.controller.replaceSession();
+      await flush(12);
+      const staging = document.querySelector(
+        "video.tile__video--replacement",
+      ) as HTMLVideoElement | null;
+      expect(staging).toBeTruthy();
+      frameCallbacks.get(staging as HTMLVideoElement)?.(0, { presentedFrames: 1 });
+      const outcome = await replacing;
+      await flush();
+      expect(outcome).toBe("swapped");
+      // The promoted session announces hvc1: that is this tile's measurement now.
+      expect(harness.controller.diagnostics().codec).toBe("h265");
+      expect(harness.controller.diagnostics().codecProbed).toBe(true);
+      expect(harness.controller.diagnostics().mseMime).toBe(OWNER_H265_MIME);
+    } finally {
+      prototype.requestVideoFrameCallback = original;
+    }
+    await harness.controller.close();
+  });
+});
+
+describe("watchdog lifecycle per attempt (C22-R04)", () => {
+  it("a later attempt whose headers never arrive times out instead of staying connecting", async () => {
+    vi.useFakeTimers();
+    const harness = makeHarness({
+      streamId: "fixture-cam-e",
+      tileIndex: 3,
+      ipc: h265FixtureIpc(),
+      contentType: OWNER_H265_MIME,
+    });
+    const first = controllableStream();
+    let fetches = 0;
+    harness.fetchMock.mockImplementation((_url: string, init: RequestInit) => {
+      fetches += 1;
+      if (fetches === 1) {
+        return Promise.resolve(
+          new Response(first.stream, { headers: { "Content-Type": OWNER_H265_MIME } }),
+        );
+      }
+      // The later attempt's engine accepts the request and never answers headers.
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init.signal as AbortSignal;
+        signal.addEventListener("abort", () =>
+          reject(new DOMException("aborted", "AbortError")),
+        );
+      });
+    });
+    void harness.controller.open();
+    await flush();
+    presentFrame(document.querySelector("video") as HTMLVideoElement);
+    await flush();
+    expect(harness.controller.diagnostics().firstFrameMs).not.toBeNull();
+
+    // A reconnect starts a fresh attempt whose response head never arrives.
+    void harness.controller.reconnect().catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(700);
+    await flush();
+    expect(harness.controller.isTerminated()).toBe(false);
+    expect(harness.controller.diagnostics().mseFailures).toBe(0);
+
+    // 29 s into the attempt: the per-attempt start budget (30 s) has not expired.
+    await vi.advanceTimersByTimeAsync(29_000);
+    await flush();
+    expect(harness.controller.diagnostics().mseFailures).toBe(0);
+
+    // C22-R04: the tile already saw a frame in its *first* session, but this attempt has not —
+    // the watchdog must still fire and hand the tile back to recovery.
+    await vi.advanceTimersByTimeAsync(1_500);
+    await flush();
+    expect(harness.controller.diagnostics().mseFailures).toBe(1);
+    expect(harness.controller.diagnostics().lastError).toBe("mse_first_frame_timeout");
+    // It went through the bounded reconnect (a new attempt), never stuck `connecting` forever.
+    expect(harness.patches.some((patch) => patch.phase === "reconnecting")).toBe(true);
+    expect(harness.controller.diagnostics().opens).toBeGreaterThanOrEqual(2);
+    expect(harness.controller.isTerminated()).toBe(false);
+    await harness.controller.close();
+  });
+
+  it("close() during the start phase leaves no timer, no stats interval and no error", async () => {
+    vi.useFakeTimers();
+    const harness = makeHarness({ streamId: "fixture-cam-r04b", tileIndex: 1 });
+    harness.fetchMock.mockImplementation(
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init.signal as AbortSignal;
+          signal.addEventListener("abort", () =>
+            reject(new DOMException("aborted", "AbortError")),
+          );
+        }),
+    );
+    const opening = harness.controller.open();
+    await flush(2);
+    expect(harness.controller.diagnostics().phase).toBe("connecting");
+
+    await harness.controller.close();
+    await opening;
+    await flush(2);
+
+    // C22-R04: the start watchdog and the statistics intervals must not outlive the tile.
+    expect(vi.getTimerCount()).toBe(0);
+    expect(harness.terminals).toEqual([]);
+    expect(harness.patches.some((patch) => patch.phase === "error")).toBe(false);
+  });
+
+  it("a terminal during the start phase leaves no timer and no stats interval", async () => {
+    vi.useFakeTimers();
+    // Unmeasured stream whose response announces hvc1 on a runtime without HEVC: the session
+    // reports `codec` while `start()` is still in flight, so the tile terminates mid-start.
+    const harness = makeHarness({
+      streamId: "fixture-cam-r04c",
+      tileIndex: 2,
+      ipc: unmeasuredCodecIpc("fixture-cam-r04c"),
+      contentType: OWNER_H265_MIME,
+      supportedMimes: [H264_MIME],
+    });
+    void harness.controller.open();
+    await flush(4);
+
+    expect(harness.controller.isTerminated()).toBe(true);
+    expect(harness.controller.diagnostics().phase).toBe("unsupported");
+    expect(harness.terminals).toEqual(["codec_unsupported_h265"]);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(harness.ipc.callsFor("stream_close")).toHaveLength(1);
+  });
+});
+
 describe("bounded reconnect (C16g)", () => {
   it("terminates after the budget is spent and schedules nothing afterwards", async () => {
     vi.useFakeTimers();

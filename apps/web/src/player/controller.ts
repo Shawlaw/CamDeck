@@ -458,7 +458,10 @@ export class TileController {
     this.clearFirstFrameWatchdog();
     this.firstFrameTimer = setTimeout(() => {
       this.firstFrameTimer = null;
-      if (this.closed || this.firstFrameMs !== null) return;
+      // C22-R04: the deadline is per **attempt**, not per tile lifetime. The tile keeps
+      // `firstFrameMs` as "ever observed", so deciding from it made every later attempt whose
+      // headers never arrive a silent no-op and left the tile `connecting` forever.
+      if (this.closed || this.terminated || this.sessionSawFrame) return;
       // No decoded frame within the bound for the *active* transport: treat it as a transient
       // media failure so the tile reconnects with a fresh capability instead of waiting
       // forever. Dispatching by transport matters: an MSE watchdog that survived into the
@@ -603,6 +606,7 @@ export class TileController {
       if (cancelled || this.mse !== active) return this.replacementFailed("cancelled");
       const token = minted.value;
       let candidateFailed = false;
+      let candidateMime: string | null = null;
       let settleFirstFrame: ((outcome: "frame" | "error") => void) | null = null;
       const firstFrame = new Promise<"frame" | "error">((resolve) => {
         settleFirstFrame = resolve;
@@ -616,6 +620,12 @@ export class TileController {
             candidateFailed = true;
             settleFirstFrame?.("error");
           }
+        },
+        // C22-R05: capture the candidate's announcement for the promotion step. It must not be
+        // adopted while it is still staging (the old picture is the displayed one), but the
+        // recording/mode it replaces may carry a different codec than the live session.
+        onMime: (mime) => {
+          candidateMime = mime;
         },
         onMediaSourceCreated: () => {
           this.mediaSourceCreations += 1;
@@ -657,7 +667,7 @@ export class TileController {
       if (cancelled || this.mse !== active) return this.replacementFailed("cancelled");
       if (candidateFailed) return this.replacementFailed("candidate_error");
       if (outcome !== "frame") return this.replacementFailed("no_frame");
-      this.promoteReplacement(staging, candidate);
+      this.promoteReplacement(staging, candidate, candidateMime);
       keep = true;
       this.lastReplacement = "swapped";
       this.replacementReason = null;
@@ -810,7 +820,11 @@ export class TileController {
    * accumulate in the stage. The Vue element stays hidden but restorable; `detachPromotedVideo`
    * always restores it. The old session is closed **last**, after the new one has a frame.
    */
-  private promoteReplacement(staging: HTMLVideoElement, session: MseSession): void {
+  private promoteReplacement(
+    staging: HTMLVideoElement,
+    session: MseSession,
+    announcedMime: string | null = null,
+  ): void {
     const previousSession = this.mse;
     const previousPromoted = this.promotedVideo;
     staging.style.opacity = "1";
@@ -831,6 +845,9 @@ export class TileController {
     this.video = staging;
     this.mse = session;
     this.replacementVideo = null;
+    // C22-R05: the promoted session's announced MIME is this tile's measurement now (the
+    // replacement may carry a different codec than the live session it replaces).
+    this.adoptStreamMime(announcedMime ?? session.mime);
     // Restart the stall watch for the new decoder's frame counter. Its first frame has
     // already arrived, so publish recovery if the previous picture was stalled.
     this.resetSessionWatch();
@@ -923,6 +940,8 @@ export class TileController {
       this.fail(error);
       return;
     }
+    // C22-R04: a close()/terminal during the mint must not start a media session.
+    if (this.closed || this.terminated) return;
     let opened: StreamOpened | null = null;
     try {
       opened = await this.options.ipc.call("stream_open", {
@@ -937,6 +956,8 @@ export class TileController {
       this.fail(error);
       return;
     }
+    // C22-R04: a close()/terminal during `stream_open` must not start media playout either.
+    if (this.closed || this.terminated) return;
     // C16g: the core measured this stream's codec from the engine's own `Content-Type`.
     // Negotiate the MIME *before* any MediaSource exists — MSE requires the exact MIME at
     // `addSourceBuffer`, which happens before the first media byte.
@@ -974,6 +995,9 @@ export class TileController {
       this.fail(error);
       return;
     }
+    // C22-R04: an in-flight start that was closed/terminated must not start the statistics
+    // intervals: a terminated/closed tile would keep two timers alive and report forever.
+    if (this.closed || this.terminated) return;
     this.startStats();
   }
 
@@ -1007,6 +1031,9 @@ export class TileController {
     if (this.closed) return;
     const wasTerminated = this.terminated;
     this.closed = true;
+    // C22-R04: the watchdog is a timer like any other — a closed tile must not leave it armed
+    // (it used to keep a `setTimeout` alive after teardown).
+    this.clearFirstFrameWatchdog();
     // C16g: no timer may outlive the tile. Draining here (before any await) means a queued
     // reconnect wake-up can never resurrect a session that this close() already tore down.
     this.timers.dispose();
@@ -1185,6 +1212,25 @@ export class TileController {
   }
 
   /**
+   * C22-R05: adopts a MIME announced by the stream's own media response.
+   *
+   * The announcement is a measurement and wins over a missing (`probed: false`) or stale /
+   * conflicting `stream_open` value: it is the codec of the bytes that actually arrive. Called
+   * as soon as the response head is validated (before the SourceBuffer exists and before any
+   * append, so even a synchronous first-append failure is classified correctly), again after
+   * `start()` as an idempotent fallback, and when a replacement candidate is promoted (the
+   * replacement may carry a different codec than the live session).
+   */
+  private adoptStreamMime(mime: string): void {
+    if (this.closed || this.terminated) return;
+    const observed = streamCodecFromMime(mime);
+    if (!observed) return;
+    this.codec = observed;
+    this.decision = { kind: "open", mime, family: observed.family };
+    this.syncDiagnostics();
+  }
+
+  /**
    * C22: the MIME the core actually **measured** for this stream, or `undefined`.
    *
    * `probed: false` means the core could not ask the engine in time and `mseMime` is the
@@ -1210,6 +1256,8 @@ export class TileController {
         // never drive the tile's state (its close is asynchronous from the decoder's view).
         if (this.closed || this.mse !== session) return;
         this.clearFirstFrameWatchdog();
+        // C22-R04: this attempt has delivered a frame; the watchdog must never fire for it.
+        this.sessionSawFrame = true;
         // C16g: only a decoded frame proves the stream works, so only a decoded frame may
         // refill the reconnect budget.
         this.retry.onDecodedFrame();
@@ -1228,6 +1276,12 @@ export class TileController {
         if (this.closed || this.mse !== session) return;
         void this.onMseError(stage, status);
       },
+      // C22-R05: adopt the stream's announcement as soon as its headers are validated, i.e.
+      // before the SourceBuffer exists and before any append can fail. Otherwise the first
+      // synchronous append error (or any error before `start()` resolves) would still be
+      // classified from the stale/missing `stream_open` probe and take the WebRTC fallback on
+      // an H.265 stream.
+      onMime: (mime) => this.adoptStreamMime(mime),
       onMediaSourceCreated: () => {
         this.mediaSourceCreations += 1;
       },
@@ -1250,30 +1304,22 @@ export class TileController {
       // producer is up), so an unmeasured stream is still opened with its real codec.
       mime: this.measuredMime(),
     });
-    // C22: only a session that is still current, not closed/terminated and not already failed
-    // may publish what it opened with. A failed start owns no tile state (recovery does).
-    if (this.closed || this.terminated || this.mse !== session || this.failedMse === session) {
+    // C22-R04: a closed/terminated controller must not publish `opensOk` or start intervals.
+    if (this.closed || this.terminated) return;
+    // C22: only a session that is still current and not already failed may publish what it
+    // opened with. A failed start owns no tile state (recovery does).
+    if (this.mse !== session || this.failedMse === session) {
       // Still count the attempt exactly like before (a resolved start is an `opensOk`).
       this.opensOk += 1;
       return;
     }
-    // C22: the stream's own announcement is a measurement too. When the core's bounded codec
-    // probe produced nothing (`probed: false`), adopt the announced MIME as the measured codec:
-    // the tile then knows it is H.265, so a later MSE failure takes the existing bounded-reconnect
-    // path instead of spending the one WebRTC fallback, which cannot carry HEVC.
-    if (this.codec?.probed !== true) {
-      const observed = streamCodecFromMime(session.mime);
-      if (observed) this.codec = observed;
-    }
-    // C22: publish what the session actually opened with, so UI/diagnostics never keep
-    // claiming the pre-response default for a stream that announced another codec.
-    if (this.decision?.kind === "open") {
-      this.decision = { ...this.decision, mime: session.mime };
-    }
-    this.syncDiagnostics();
-    // C22: the first-frame clock starts now. The header wait (the engine answers only once its
-    // producer is up; the owner measured ~10 s on a MISS login) must not eat the 20 s budget.
-    if (this.firstFrameMs === null) this.armFirstFrameWatchdog();
+    // C22/C22-R05: the stream's announcement is the measurement of this attempt. It was already
+    // adopted by the `onMime` hook when the response head was validated; this is the idempotent
+    // fallback for a session whose head was delivered through another path.
+    this.adoptStreamMime(session.mime);
+    // C22-R04: the first-frame clock starts now, and it is armed for every attempt that has not
+    // seen a frame (a previous session's frame must not suppress it).
+    if (!this.sessionSawFrame) this.armFirstFrameWatchdog();
     // A successful session start is the only thing that may legitimately create a MediaSource;
     // failed `open()` attempts (origin/mint/stream_open) must never inflate this counter
     // (C08b-R2-01: the invariant is `mediaSourceCreations === opensOk`, not `=== opens`).
@@ -1292,6 +1338,8 @@ export class TileController {
       },
       onTrack: (stream) => {
         this.clearFirstFrameWatchdog();
+        // C22-R04: this attempt delivered media; the per-attempt watchdog must not fire.
+        this.sessionSawFrame = true;
         this.rtcStream = stream;
         this.video.srcObject = stream;
         void this.video.play().catch(() => undefined);
@@ -1300,6 +1348,11 @@ export class TileController {
     });
     this.rtc = rtc;
     await rtc.start(this.originOrFail(), this.options.streamId, token, ["video"]);
+    // C22-R04: a teardown/terminal during the signalling must not publish an open session.
+    if (this.closed || this.terminated) {
+      rtc.close();
+      return;
+    }
     this.opensOk += 1;
   }
 
