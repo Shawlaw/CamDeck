@@ -198,6 +198,7 @@ linux_race_tests = "BLOCKED (no Linux runtime; Docker Hub unreachable from this 
 #     + engine/patches/03-security.patch     token/HMAC/CORS, removed dangerous surface
 #     + engine/patches/04-minimal.patch      only the product modules are compiled
 #     + engine/patches/05-integration.patch  CAMDECK-PIPE/1 stdin bootstrap
+#     + engine/patches/06-diagnostics.patch   SD seek keyframe + dial diagnostics (C21)
 #
 # `scripts/engine/build_engine.py` (layered mode, the default) verifies the order,
 # base commit and SHA-256 of every layer against this file, runs `git apply --check`
@@ -211,7 +212,7 @@ linux_race_tests = "BLOCKED (no Linux runtime; Docker Hub unreachable from this 
 
 [engine.patch.layers]
 schema_version = 1
-applied_in_order = ["01-camdeck", "02-compat", "03-security", "04-minimal", "05-integration"]
+applied_in_order = ["01-camdeck", "02-compat", "03-security", "04-minimal", "05-integration", "06-diagnostics"]
 reference_patch_untouched = "engine_patch/go2rtc_camdeck.patch"
 
 [engine.patch.layers.files."01-camdeck"]
@@ -244,6 +245,12 @@ sha256 = "489a9e6f5b524200fc95db3014a80a3ff4414f79e1ae96038bbd8e3783a6d03c"
 bytes = 19438
 concern = "CAMDECK-PIPE/1 stdin bootstrap (session key + in-memory YAML, EOF-required, digest-checked); no config file/path/flag; handshake tests"
 
+[engine.patch.layers.files."06-diagnostics"]
+path = "engine/patches/06-diagnostics.patch"
+sha256 = "c04da8c45e10ef527d7613c04a48576e5fdee60a98cf7cf21fffd08ce0bcdb91"
+bytes = 76521
+concern = "C21 pure additions: the Xiaomi MISS producer logs one dial line (model, channel, protocol, hostless, quality) and one line per SD seek/live-switch keyframe (accepted with its distance from the target and the in-band versus cached VPS/SPS/PPS geometry, or rejected with a reason, once per seek); the config validator allows exactly log.miss: info and still refuses every other module key and level; no device id, URL, host, IP, token or absolute timestamp is ever emitted"
+
 [build.minimal]
 builder = "scripts/engine/build_engine.py (layered mode, default)"
 toolchain = "go1.27.4"
@@ -266,12 +273,12 @@ c10b_evidence = ".agent-local/evidence/C10b/ (gitignored; build/negative/media/v
 [build.minimal.targets."windows/amd64"]
 goos = "windows"
 goarch = "amd64"
-size_bytes = 13954048
-sha256 = "424e5291b93dcb94ea4c9d3f8d778052017d3318775a6df541169f91dff04b16"
-size_delta_bytes = -7452672
-size_delta_percent = -34.81
+size_bytes = 13980160
+sha256 = "29e5d13056ee821d3b5e6734086fd92246f3667f7dbc7186e52c22d063aba494"
+size_delta_bytes = -7426560
+size_delta_percent = -34.69
 runtime_verified = true
-runtime_note = "C10c repair r1 re-ran the negative matrix (with the consumer-cap cases), the 9/9 media matrix, the multi-consumer probe (12 MSE + 4 WebRTC consumers on the same camera) and the deterministic fan-out regression on this build (loopback only)"
+runtime_note = "C21 (layer 06-diagnostics): media matrix 9/9 and multi-consumer 23/23 re-run on this build; negative matrix 111/112 on the stock harness for an environment reason that also affects the pinned C10c binary (see [c21.diagnostics]); real-engine handshake + synthetic MISS camera shows the miss: dial / seek keyframe lines on the captured output"
 
 [test.minimal]
 test_command = "CGO_ENABLED=0 GOTOOLCHAIN=local go test -count=1 ./internal/camdeck/... ./internal/api/... ./internal/streams/... ./internal/mp4/... ./internal/mjpeg/... ./internal/webrtc/... ./internal/ffmpeg/... ./internal/rtsp/... ./internal/xiaomi/... ./internal/app/... ./pkg/core/... ./pkg/webrtc/... ./pkg/tcp/... ./pkg/rtsp/..."
@@ -347,3 +354,29 @@ patch_bytes = 115362
 binary_size_bytes = 13954048
 binary_sha256 = "424e5291b93dcb94ea4c9d3f8d778052017d3318775a6df541169f91dff04b16"
 verification = "multi_consumer.py 23/23, negative_matrix.py 112/112, media_matrix.py 9/9 (G.711 x MSE UNSUPPORTED), go test exit 0 (incl. ./pkg/core/...), go vet same 8 pre-existing findings, three clean trees identical (605 files), --reference-patch still 9baef1a3; evidence .agent-local/evidence/C10c-r1/"
+
+[c21.diagnostics]
+task = "C21 main-flow diagnostics: sixth patch layer so an SD seek is diagnosable from the engine's own stream view"
+recorded_at = "2026-12-10T11:30:00Z"
+why = "The owner's real-camera run showed a seek acknowledged in 7 ms that never produced a recording and a recording whose picture looked enlarged at an unchanged decoder size. Neither the camera's behaviour nor the difference between the live and recorded parameter sets was visible in any record."
+layer = "engine/patches/06-diagnostics.patch (pure additions, 2046 lines, no existing media-path line changed)"
+patch_sha256 = "c04da8c45e10ef527d7613c04a48576e5fdee60a98cf7cf21fffd08ce0bcdb91"
+patch_bytes = 76521
+binary_size_bytes = 13980160
+binary_sha256 = "29e5d13056ee821d3b5e6734086fd92246f3667f7dbc7186e52c22d063aba494"
+superseded_binary_sha256 = "424e5291b93dcb94ea4c9d3f8d778052017d3318775a6df541169f91dff04b16"
+lines = [
+  "INF miss: dial channel=- hostless=false model=<model> protocol=cs2+tcp quality=sd",
+  "INF miss: seek keyframe cached_crop=0/0/0/6 cached_h=1088 cached_w=1920 codec=h265 frame_crop=0/0/0/8 frame_h=1088 frame_ps=present frame_w=1920 mode=playback ps_changed=true ts_delta=25",
+  "WRN miss: seek keyframe rejected mode=playback reason=playback_ts_not_epoch ts_delta=-10000000",
+]
+log_config = "the supervisor renders log: {level: warn, miss: info}; the validator admits exactly that module key at that level (miss: debug|trace|warn, any other module key, format and output stay refused with the same error shape); pkg/xiaomi/miss had no logger before this layer, so module miss carries only these lines; they appear on the engine's stdout (go2rtc default), which the supervisor captures and tags"
+privacy = "fields are numbers, booleans, short codes and the camera model; ts_delta is a clamped difference, never an absolute time; diagCode turns any value containing : / @ % whitespace or an IPv4 shape into - ; did-sentinel tests cover every line"
+verification = [
+  "go test -count=1 ./pkg/xiaomi/miss/... ./internal/... ./pkg/... exit 0 (14 new tests, 32 sub-tests: hand-computed chroma-scaled SPS crops for H.265 and H.264, real x265/x264 vectors, malformed input never panics, every line, once-per-seek rate limit, did sentinel)",
+  "go vet ./pkg/xiaomi/miss/... exit 0; go vet ./... exit 1 with the same 8 pre-existing upstream findings as the 5-layer baseline",
+  "media_matrix.py 9/9 exit 0; multi_consumer.py 23/23 exit 0; negative_matrix.py 111/112 on the stock harness - the single sockets.idle-loopback failure is a host change in Get-NetTCPConnection (State=2 rows) that the unmodified pinned C10c binary fails identically; a scratch harness copy that classifies State=2 as a listener gives 112/112 (repo harness unchanged)",
+  "end to end 28/28: real binary through the CAMDECK-PIPE handshake with log: {level: warn, miss: info} and a scratch-only synthetic loopback MISS/CS2 camera -> all seven miss: lines on stdout; level: warn alone -> only the three Warn lines; miss: debug, xiaomi: info and format: json refused with exit 2",
+  "built three times from two fresh trees by the patch author and twice more by the lead through scripts/engine/build_engine.py: identical 29e5d130...",
+]
+evidence = ".agent-local/evidence/C21-engine/ (gitignored; REPORT.md, commands.log, 99_manifest.json, 30_e2e_diag/, 20_*, 21_media/, 22_multi/)"

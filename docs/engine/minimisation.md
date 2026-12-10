@@ -50,7 +50,7 @@ remains reproducible (`build_engine.py --reference-patch`).
 
 ## 1. Layered patches
 
-The engine source is produced by applying five reviewable diffs to a pristine checkout of
+The engine source is produced by applying six reviewable diffs to a pristine checkout of
 the pinned base commit, in this order. Each patch is verified against
 `engine/upstream.lock.toml` before `git apply --check`, and the check must pass before
 `git apply` is run. There is no fuzzy application.
@@ -62,6 +62,7 @@ the pinned base commit, in this order. Each patch is verified against
 | 3 | `03-security.patch` | `c7dae8bc73ed96c8f5a1bd5d80ce2f4220d46a8037d007b4258d546cb4bdd3d3` | 194,437 | New: `internal/camdeck` (HMAC, capability tokens, control API, exact-origin CORS, loopback config validator), endpoint enforcement, removal of config-write/CRUD/exec/URL/RTSP-default/verbose-diagnostics surfaces, pion mDNS wildcard fix, C10b: loopback checks run before the CORS preflight 204, `rtsps:`/`rtspx:` sources and the insecure TLS dial branch removed; repair r1: non-tcp/udp RTSP `#transport=` fragments and the upstream `httpx:`/https-IP insecure HTTP client removed. |
 | 4 | `04-minimal.patch` | `b5a4deed43875578d183be4c05bd24d1a8f9be2bbf9b1fc243591f2785a00b6c` | 115,362 | Build only the product modules (app/api/streams/rtsp/webrtc/mp4/mjpeg/xiaomi/ffmpeg); drop HLS, WebSocket API, hardware/device capture, third-party camera modules, tunnels; trim ffmpeg to a snapshot helper and MJPEG to `/api/frame.jpeg`. C10c adds element-copy child snapshots in `pkg/core` (with the deterministic `RemoveChild`-during-`Input` regression test), the per-stream consumer cap (16) with explicit 503/RTSP refusal, and concurrent-attach tests. |
 | 5 | `05-integration.patch` | `489a9e6f5b524200fc95db3014a80a3ff4414f79e1ae96038bbd8e3783a6d03c` | 19,438 | `CAMDECK-PIPE/1` stdin bootstrap: session key + in-memory YAML, EOF-required, digest-checked; no config file, path or flag; handshake tests. |
+| 6 | `06-diagnostics.patch` | `c04da8c45e10ef527d7613c04a48576e5fdee60a98cf7cf21fffd08ce0bcdb91` | 76,521 | C21, pure additions (§12): the MISS producer's dial and SD-seek keyframe lines (module `miss`), and the config validator admits exactly `log.miss: info`. No existing media-path line changes. |
 
 Order, base SHA and per-patch hashes are pinned in `engine/upstream.lock.toml`
 (`[engine.patch.layers]`). `scripts/engine/build_engine.py` applies the layers by default
@@ -76,7 +77,9 @@ Evidence that the patch set is complete and reproducible:
   trees built by the builder produce the **same** binary, `windows/amd64` 13,954,048 B,
   SHA-256 `424e5291b93dcb94ea4c9d3f8d778052017d3318775a6df541169f91dff04b16`
   (C10b's build was 13,947,904 B / `6542d25b…`; the hash changes because layer 04 now
-  carries the C10c fan-out fix and cap);
+  carries the C10c fan-out fix and cap). **Since C21 (§12) the shipped binary is the
+  six-layer build: 13,980,160 B / `29e5d13056ee821d3b5e6734086fd92246f3667f7dbc7186e52c22d063aba494`;**
+  every earlier hash in this document is the historical record of its own step;
 - with only layers 01+02 applied the build still reproduces the C02 reference binary
   21,406,720 B / SHA-256 `9baef1a3…` exactly.
 
@@ -454,5 +457,58 @@ out-of-scope items as done.
 | `-race` Go tests | `-race` needs cgo; `CGO_ENABLED=0` on this host. Run `go test -race` for the touched packages in Linux CI. |
 | darwin/arm64 runtime verification | No macOS hardware in this environment; C10 only builds windows/amd64 (cross-compile not claimed). |
 | C08 E2E | C08 was not merged when C10 started (recorded DAG deviation); C08 must re-run against this engine (§9.3). |
+
+---
+
+## 12. C21 — the diagnostics layer (`06-diagnostics.patch`)
+
+- Date: 2026-12-10
+- Why: on the owner's cameras an SD seek was acknowledged in 7 ms and never produced a
+  recording, and another camera's recording looked enlarged at an unchanged decoder size.
+  The engine is the only place that sees the recording's keyframes and parameter sets, and
+  it logged nothing about them.
+- What the layer adds (pure additions, no existing media-path line changed):
+  - `INF miss: dial` once per successful `miss.Dial`: the camera `model`, `channel`,
+    `protocol`, `hostless` (cloud-relay source) and `quality` that were requested;
+  - `INF miss: seek keyframe` exactly once per seek / live switch, for the keyframe that
+    passed every filter: `mode`, `codec`, `ts_delta` (distance from the seek target, or
+    from the wall clock for live), the **cached** geometry the fMP4 init segment is built
+    from versus the geometry the keyframe carries **in-band** (`cached_*` / `frame_*`:
+    coded size and the conformance window or frame crop in pixels), `frame_ps`, and
+    `ps_changed` when any in-band VPS/SPS/PPS differs from its cached counterpart;
+  - `WRN miss: seek keyframe rejected` at most once per seek per reason
+    (`playback_ts_not_epoch`, `stale_playback_tail`, `live_ts_drift`);
+  - the config validator admits exactly `log.miss: info`; every other module key, every
+    other value for `miss`, `format`, `output` and `level: trace|debug` stay refused with
+    the same error shape and without echoing the value.
+- Supervisor side: `crates/engine/src/config.rs` renders `log: {level: warn, miss: info}`;
+  `pkg/xiaomi/miss` had no logger before, so module `miss` carries only these lines. They
+  appear on the engine's **stdout** (go2rtc's default output), which the supervisor
+  captures, redacts and tags like stderr.
+- Privacy: fields are numbers, booleans, short codes and the camera model. `ts_delta` is a
+  clamped difference; a device id, URL, host, IP, user id, token or absolute Unix timestamp
+  is never emitted (did-sentinel tests for all three lines; free-form values pass
+  `diagCode`, which discards anything containing `: / @ %`, whitespace, a long purely
+  numeric value or an IPv4 shape).
+- Pin: `windows/amd64` 13,980,160 B / SHA-256
+  `29e5d13056ee821d3b5e6734086fd92246f3667f7dbc7186e52c22d063aba494` (+26,112 B vs C10c);
+  369 module dependencies, unchanged.
+- Verification (`.agent-local/evidence/C21-engine/`, gitignored): `go test` exit 0 for the
+  lock package set (14 new tests / 32 sub-tests: hand-computed chroma-scaled SPS crops for
+  H.265 and H.264, real x265/x264 vectors, malformed input never panics, every line,
+  once-per-seek rate limit, did sentinel); `go vet ./pkg/xiaomi/miss/...` exit 0 and
+  `go vet ./...` the same 8 pre-existing upstream findings; `media_matrix.py` 9/9 and
+  `multi_consumer.py` 23/23 on this build; `negative_matrix.py` 111/112 on the stock harness
+  because this host's `Get-NetTCPConnection` now reports the listener row with `State=2` —
+  the unmodified pinned C10c binary fails the same single check, and a scratch harness copy
+  that classifies `State=2` as a listener gives 112/112 (the repository harness is
+  unchanged; its socket classification is a follow-up); end to end 28/28 with the real
+  binary through the CAMDECK-PIPE handshake and a scratch-only synthetic loopback MISS/CS2
+  camera: all seven `miss:` lines with `miss: info`, only the Warn lines with `level: warn`
+  alone, and `miss: debug`, `xiaomi: info`, `format: json` refused with exit 2. Five
+  builds from independent clean trees (three by the patch author, two through
+  `scripts/engine/build_engine.py`) are byte-identical.
+- Not proven: anything on a real camera. The synthetic camera reproduces the protocol and
+  scripted timestamps/parameter sets only.
 | Full real-time browser decode | Out of C10 scope (C03/C08); the matrix is signalling + fMP4 container + socket evidence, as C02. |
 

@@ -337,6 +337,13 @@ failing to return to live.
 requested versus reported timestamps, and the speed label. Do not send timestamps that identify
 your home, camera names, or any frame from the recording.
 
+The diagnostics file already holds the de-identified record of a seek: Settings → 播放诊断 →
+复制诊断 copies its last 200 lines. For each seek that misbehaved, keep the `source=sd
+event=seek` line, the two `event=playback` lines that follow it (the engine's playback state
+1.5 s and 6 s later), the tile's `event=replacement` line and the `source=engine` lines in
+between. They carry counts, durations, the in-file position and the camera's model, never an
+absolute recording time or a device id (`docs/operations/player-diagnostics.md` §2.1).
+
 ## 6. What this build can and cannot do (set expectations)
 
 Can:

@@ -1,0 +1,2134 @@
+diff --git a/internal/camdeck/config.go b/internal/camdeck/config.go
+index f59bd389..91b7de30 100644
+--- a/internal/camdeck/config.go
++++ b/internal/camdeck/config.go
+@@ -360,6 +360,20 @@ func ValidateEngineConfig(data []byte) error {
+ 	}
+ 	if logSection != nil {
+ 		for key, value := range logSection {
++			if key == "miss" {
++				// C21: the ONE per-module level the supervisor may raise. It is fixed to
++				// `info` because the `miss:` diagnostics lines carry only numbers, short
++				// codes and the camera model; any other value (debug, trace) would re-open
++				// the leak paths closed in C01 D9. No value is echoed in the error.
++				level, ok := value.(string)
++				if !ok {
++					return errors.New("camdeck: log.miss must be a string")
++				}
++				if !strings.EqualFold(level, "info") {
++					return errors.New(`camdeck: log.miss must be "info"`)
++				}
++				continue
++			}
+ 			if key != "level" {
+ 				return fmt.Errorf("camdeck: log.%s is not supported by the minimal engine", key)
+ 			}
+diff --git a/internal/camdeck/config_test.go b/internal/camdeck/config_test.go
+index cdf84e6d..fda40f42 100644
+--- a/internal/camdeck/config_test.go
++++ b/internal/camdeck/config_test.go
+@@ -142,4 +142,60 @@ func TestValidateEngineConfigErrorsDoNotLeakSecrets(t *testing.T) {
+ 	}
+ }
+ 
++// C21: `log.miss: info` is the ONE per-module level the supervisor may render
++// (EngineConfig::render_yaml emits `log: {level: warn, miss: info}`). It is fixed to
++// info: the miss diagnostics are numbers, booleans and short codes without device
++// ids, URLs or tokens. Every other module key, every other miss value and unknown
++// keys stay rejected with the same error text shape.
++func TestValidateEngineConfigLogMissKey(t *testing.T) {
++	base := "api:\n  listen: \"127.0.0.1:4711\"\n"
++
++	accepted := []string{
++		"log:\n  level: warn\n  miss: info\n",
++		"log:\n  level: info\n  miss: INFO\n", // case-insensitive
++		"log:\n  level: warn\n  miss: \"Info\"\n",
++		"log:\n  miss: info\n", // level is optional
++	}
++	for _, section := range accepted {
++		if err := ValidateEngineConfig([]byte(base + section)); err != nil {
++			t.Fatalf("valid log section rejected: %v\n%s", err, section)
++		}
++	}
++
++	rejected := map[string]string{
++		"miss-debug":     "log:\n  level: warn\n  miss: debug\n",
++		"miss-trace":     "log:\n  level: warn\n  miss: trace\n",
++		"miss-warn":      "log:\n  level: warn\n  miss: warn\n",
++		"miss-error":     "log:\n  level: warn\n  miss: error\n",
++		"miss-disabled":  "log:\n  level: warn\n  miss: disabled\n",
++		"miss-int":       "log:\n  level: warn\n  miss: 1\n",
++		"miss-bool":      "log:\n  level: warn\n  miss: true\n",
++		"miss-empty":     "log:\n  level: warn\n  miss: \"\"\n",
++		"miss-list":      "log:\n  level: warn\n  miss: [info]\n",
++		"miss-upper-key": "log:\n  level: warn\n  Miss: info\n",
++		"module-xiaomi":  "log:\n  level: warn\n  miss: info\n  xiaomi: info\n",
++		"module-mp4":     "log:\n  level: warn\n  mp4: info\n",
++		"format-json":    "log:\n  level: warn\n  miss: info\n  format: json\n",
++		"output-stderr":  "log:\n  level: warn\n  miss: info\n  output: stderr\n",
++		"level-trace":    "log:\n  level: trace\n  miss: info\n",
++		"level-debug":    "log:\n  level: debug\n",
++		"level-disabled": "log:\n  level: disabled\n",
++	}
++	for name, section := range rejected {
++		err := ValidateEngineConfig([]byte(base + section))
++		if err == nil {
++			t.Fatalf("%s: log config accepted:\n%s", name, section)
++		}
++		if !strings.HasPrefix(err.Error(), "camdeck: log.") {
++			t.Fatalf("%s: unexpected error shape: %v", name, err)
++		}
++	}
++
++	// the miss value is never echoed in an error
++	err := ValidateEngineConfig([]byte(base + "log:\n  level: warn\n  miss: not-a-level\n"))
++	if err == nil || strings.Contains(err.Error(), "not-a-level") {
++		t.Fatalf("invalid miss value: err=%v", err)
++	}
++}
++
+ const closingBraceOnly = "}"
+diff --git a/pkg/xiaomi/miss/producer.go b/pkg/xiaomi/miss/producer.go
+index 58c75ef9..5d861a70 100644
+--- a/pkg/xiaomi/miss/producer.go
++++ b/pkg/xiaomi/miss/producer.go
+@@ -35,6 +35,7 @@ type Producer struct {
+ 	prevPlaybackTS atomic.Uint32
+ 	liveSwitchWall atomic.Int64
+ 	seeking        atomic.Bool
++	diagRejected   atomic.Uint32 // diagnostics only (C21): reject reasons already logged for the current seek
+ 	ctrlMu         sync.Mutex
+ 
+ 	initPkts []*Packet
+@@ -352,6 +353,7 @@ func (p *Producer) SeekPlayback(targetTS, speed int) (int, int, error) {
+ 	prevStart := p.startTime.Load()
+ 	prevTS := p.currentTS.Load()
+ 
++	p.diagSeekStart()
+ 	p.seeking.Store(true)
+ 	p.isPlayback.Store(true)
+ 	p.speed.Store(int32(speed))
+@@ -392,6 +394,7 @@ func (p *Producer) SwitchToLive() error {
+ 	prevStart := p.startTime.Load()
+ 	prevTS := p.currentTS.Load()
+ 
++	p.diagSeekStart()
+ 	p.seeking.Store(true)
+ 	p.isPlayback.Store(false)
+ 	p.speed.Store(1)
+@@ -556,6 +559,7 @@ func Dial(rawURL string) (core.Producer, error) {
+ 		activeSessions[key] = p
+ 		sessionMu.Unlock()
+ 	}
++	diagDial(rawURL, client, channel, quality)
+ 	return p, nil
+ }
+ 
+@@ -922,6 +926,7 @@ func (p *Producer) dispatchPacket(pkt *Packet, audioTS *uint32) {
+ 			}
+ 			// If we switched into playback, ensure this keyframe belongs to playback (Unix epoch > 1e9)
+ 			if isPB && pkt.TimestampS > 0 && pkt.TimestampS < 1_000_000_000 {
++				p.diagSeekRejected(diagRejectPlaybackTS, isPB, pkt.TimestampS, now)
+ 				return
+ 			}
+ 			// Live video can use either camera uptime or Unix seconds, and camera RTCs can drift
+@@ -935,16 +940,21 @@ func (p *Producer) dispatchPacket(pkt *Packet, audioTS *uint32) {
+ 						ts := int64(pkt.TimestampS)
+ 						pb := int64(prevPB)
+ 						if ts >= pb-5 && ts <= pb+120 {
++							p.diagSeekRejected(diagRejectStaleTail, isPB, pkt.TimestampS, now)
+ 							return
+ 						}
+ 					} else {
+ 						delta := now.Unix() - int64(pkt.TimestampS)
+ 						if delta > 300 || delta < -300 {
++							p.diagSeekRejected(diagRejectLiveDrift, isPB, pkt.TimestampS, now)
+ 							return
+ 						}
+ 					}
+ 				}
+ 			}
++			// Diagnostics only (C21): the keyframe passed every filter; log it while the
++			// seek is still marked active, right before the state below is cleared.
++			p.diagSeekKeyframe(name, isPB, pkt.TimestampS, now, avcc)
+ 			p.prevPlaybackTS.Store(0)
+ 			p.liveSwitchWall.Store(0)
+ 			p.seeking.Store(false)
+diff --git a/pkg/xiaomi/miss/producer_diag.go b/pkg/xiaomi/miss/producer_diag.go
+new file mode 100644
+index 00000000..327fc111
+--- /dev/null
++++ b/pkg/xiaomi/miss/producer_diag.go
+@@ -0,0 +1,726 @@
++package miss
++
++// Seek / live-switch diagnostics (C21).
++//
++// Everything here is observational. The functions are called from producer.go at
++// fixed points - a successful Dial, every keyframe rejected while seeking, and the
++// keyframe that ends a seek - and they never change control flow, never talk to the
++// camera and never touch the media path anywhere else. Keyframe diagnostics run only
++// while `seeking` is true, i.e. once per seek or live switch.
++//
++// The lines are written for the supervisor's redacted engine log, module `miss`:
++//
++//	INF miss: dial model=... channel=... protocol=... hostless=... quality=...
++//	INF miss: seek keyframe mode=... codec=... ts_delta=... cached_w=... cached_h=...
++//	    cached_crop=... frame_ps=... frame_w=... frame_h=... frame_crop=... ps_changed=...
++//	WRN miss: seek keyframe rejected reason=... mode=... ts_delta=...
++//
++// Levels: Info for normal events, Warn for rejected keyframes. Fields are numbers,
++// booleans and short codes plus the camera model. A line never contains a device id,
++// URL, host, IP, user id, token or absolute Unix timestamp (ts_delta is a clamped
++// difference).
++
++import (
++	"bytes"
++	"net/url"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/internal/app"
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/h264"
++	"github.com/AlexxIT/go2rtc/pkg/h264/annexb"
++	"github.com/AlexxIT/go2rtc/pkg/h265"
++	"github.com/rs/zerolog"
++)
++
++// Stable message texts. The supervisor greps the `miss:` prefix.
++const (
++	msgDial         = "miss: dial"
++	msgSeekKeyframe = "miss: seek keyframe"
++	msgSeekRejected = "miss: seek keyframe rejected"
++)
++
++// log is the package-level "miss" logger. `log: {level: warn, miss: info}` in the
++// engine YAML raises only this module to info.
++//
++// Unlike the internal/* modules, package miss has no Init() hook that runs after
++// app.Init(), so the logger cannot be created at package-init time: app.Logger is
++// still the unconfigured zero value then (no writer, every line dropped). It is
++// resolved on first use instead - the first Dial always happens after app.Init().
++var (
++	logOnce sync.Once
++	log     zerolog.Logger
++)
++
++func logger() *zerolog.Logger {
++	logOnce.Do(func() { log = app.GetLogger("miss") })
++	return &log
++}
++
++// diagReject identifies why a keyframe was dropped while seeking. The value indexes
++// diagRejectReasons and is also the bit used for the per-seek rate limit.
++type diagReject int
++
++const (
++	diagRejectPlaybackTS diagReject = iota // playback seek, ts is not a Unix epoch second
++	diagRejectStaleTail                    // live switch, ts is inside the previous playback window
++	diagRejectLiveDrift                    // live switch, ts is more than 300 s from the wall clock
++)
++
++var diagRejectReasons = [...]string{"playback_ts_not_epoch", "stale_playback_tail", "live_ts_drift"}
++
++// diagTSDeltaMax bounds ts_delta so the field stays a difference and can never be
++// mistaken for (or used as) an absolute timestamp.
++const diagTSDeltaMax = 10_000_000
++
++// diagSeekStart clears the per-seek reject rate limit. It runs before the new seek
++// becomes visible to the packet goroutine (p.seeking.Store(true)).
++func (p *Producer) diagSeekStart() {
++	p.diagRejected.Store(0)
++}
++
++// diagSeekRejected logs a keyframe dropped by one of the seek filters: at most ONE
++// line per seek per reason, whatever the camera sends.
++func (p *Producer) diagSeekRejected(why diagReject, isPB bool, ts uint32, now time.Time) {
++	evt := logger().Warn()
++	if !evt.Enabled() {
++		return
++	}
++
++	bit := uint32(1) << why
++	for {
++		mask := p.diagRejected.Load()
++		if mask&bit != 0 {
++			return
++		}
++		if p.diagRejected.CompareAndSwap(mask, mask|bit) {
++			break
++		}
++	}
++
++	evt.Str("reason", diagRejectReasons[why]).
++		Str("mode", diagMode(isPB)).
++		Int64("ts_delta", diagTSDelta(isPB, ts, p.startTime.Load(), now.Unix())).
++		Msg(msgSeekRejected)
++}
++
++// diagSeekKeyframe logs the keyframe that ended a seek or live switch, at the point
++// where `seeking` is cleared: where its timestamp sits relative to the seek target
++// (playback) or the host clock (live), and how the VPS/SPS/PPS it carries in-band
++// compare with the cached parameter sets the fMP4 init segment is built from.
++func (p *Producer) diagSeekKeyframe(codecName string, isPB bool, ts uint32, now time.Time, avcc []byte) {
++	evt := logger().Info()
++	if !evt.Enabled() {
++		return // level disabled: no parameter-set parsing at all
++	}
++
++	cached := cachedParamSets(p.videoCodec(codecName))
++	frame := frameParamSets(codecName, avcc)
++
++	evt.Str("mode", diagMode(isPB)).
++		Str("codec", diagCodec(codecName)).
++		Int64("ts_delta", diagTSDelta(isPB, ts, p.startTime.Load(), now.Unix())).
++		Int("cached_w", cached.geom.width).
++		Int("cached_h", cached.geom.height).
++		Str("cached_crop", cached.geom.cropCode()).
++		Str("frame_ps", frame.psCode()).
++		Int("frame_w", frame.geom.width).
++		Int("frame_h", frame.geom.height).
++		Str("frame_crop", frame.geom.cropCode()).
++		Bool("ps_changed", cached.changedFrom(frame)).
++		Msg(msgSeekKeyframe)
++}
++
++// diagDial logs one line per successful Dial: the camera model, quality and channel
++// that were requested, the transport that came up, and whether the source URL had a
++// host at all (false only for host-less sources such as cloud relays).
++func diagDial(rawURL string, client *Client, channel, quality string) {
++	evt := logger().Info()
++	if !evt.Enabled() {
++		return
++	}
++
++	hostless := true
++	if u, err := url.Parse(rawURL); err == nil {
++		hostless = u.Host == ""
++	}
++
++	var model, protocol string
++	if client != nil {
++		model = client.model
++		protocol = client.Protocol()
++	}
++
++	evt.Str("model", diagCode(model, 40)).
++		Str("channel", diagCode(channel, 8)).
++		Str("protocol", diagCode(protocol, 16)).
++		Bool("hostless", hostless).
++		Str("quality", diagCode(quality, 8)).
++		Msg(msgDial)
++}
++
++// videoCodec returns the producer's video codec. Its fmtp line carries the cached
++// sprop-* parameter sets that pkg/mp4 reads to build the init segment. Medias is
++// immutable after Dial.
++func (p *Producer) videoCodec(name string) *core.Codec {
++	for _, media := range p.Medias {
++		if media.Kind != core.KindVideo {
++			continue
++		}
++		for _, codec := range media.Codecs {
++			if codec != nil && codec.Name == name {
++				return codec
++			}
++		}
++	}
++	return nil
++}
++
++// diagParamSets is one side of the parameter-set comparison: the VPS/SPS/PPS NAL
++// units and the picture geometry decoded from the SPS.
++type diagParamSets struct {
++	vps, sps, pps []byte
++	geom          spsGeom
++}
++
++func (s *diagParamSets) present() bool {
++	return len(s.vps) > 0 || len(s.sps) > 0 || len(s.pps) > 0
++}
++
++func (s *diagParamSets) psCode() string {
++	if s.present() {
++		return "present"
++	}
++	return "absent"
++}
++
++// changedFrom reports whether any parameter set carried in-band by the keyframe
++// differs from its cached counterpart; a missing cached set counts as different.
++func (c *diagParamSets) changedFrom(frame diagParamSets) bool {
++	return !sameNALU(c.vps, frame.vps) || !sameNALU(c.sps, frame.sps) || !sameNALU(c.pps, frame.pps)
++}
++
++// sameNALU compares two NAL units. Nothing carried in-band means nothing to compare.
++func sameNALU(cached, inBand []byte) bool {
++	if len(inBand) == 0 {
++		return true
++	}
++	return bytes.Equal(cached, inBand)
++}
++
++// cachedParamSets extracts the sprop-* sets from the codec's fmtp line - the same
++// lookup pkg/mp4 performs for the init segment.
++func cachedParamSets(codec *core.Codec) diagParamSets {
++	var ps diagParamSets
++	if codec == nil {
++		return ps
++	}
++
++	switch codec.Name {
++	case core.CodecH264:
++		ps.sps, ps.pps = h264.GetParameterSet(codec.FmtpLine)
++	case core.CodecH265:
++		ps.vps, ps.sps, ps.pps = h265.GetParameterSet(codec.FmtpLine)
++	default:
++		return ps
++	}
++
++	// some cameras put an Annex B start code before each parameter set
++	ps.vps, ps.sps, ps.pps = trimStartCode(ps.vps), trimStartCode(ps.sps), trimStartCode(ps.pps)
++	ps.geom = spsGeometry(codec.Name, ps.sps)
++	return ps
++}
++
++// frameParamSets extracts the first VPS/SPS/PPS carried in-band by a keyframe in
++// AVCC format. The slices alias avcc and are only valid during the call.
++func frameParamSets(codecName string, avcc []byte) diagParamSets {
++	var ps diagParamSets
++
++	var spsType, ppsType byte
++	switch codecName {
++	case core.CodecH264:
++		spsType, ppsType = h264.NALUTypeSPS, h264.NALUTypePPS
++	case core.CodecH265:
++		spsType, ppsType = h265.NALUTypeSPS, h265.NALUTypePPS
++	default:
++		return ps
++	}
++
++	for len(avcc) > 0 {
++		size := annexb.AVCCNALUSize(avcc)
++		if size == 0 {
++			break
++		}
++
++		nalu := avcc[4:size]
++		switch typ := diagNALUType(codecName, nalu); {
++		case typ == spsType && ps.sps == nil:
++			ps.sps = nalu
++		case typ == ppsType && ps.pps == nil:
++			ps.pps = nalu
++		case codecName == core.CodecH265 && typ == h265.NALUTypeVPS && ps.vps == nil:
++			ps.vps = nalu
++		}
++
++		avcc = avcc[size:]
++	}
++
++	ps.geom = spsGeometry(codecName, ps.sps)
++	return ps
++}
++
++// diagNALUType is the NAL unit type of a non-empty AVCC NAL unit, 0xFF when it has
++// no complete header: 5 bits after a 1-byte header for H.264, 6 bits after a 2-byte
++// header for H.265.
++func diagNALUType(codecName string, nalu []byte) byte {
++	if codecName == core.CodecH264 {
++		if len(nalu) < 1 {
++			return 0xFF
++		}
++		return nalu[0] & 0x1F
++	}
++	if len(nalu) < 2 {
++		return 0xFF
++	}
++	return (nalu[0] >> 1) & 0x3F
++}
++
++func trimStartCode(b []byte) []byte {
++	for len(b) >= 4 && b[0] == 0 && b[1] == 0 {
++		if b[2] == 1 {
++			b = b[3:]
++		} else if b[2] == 0 && b[3] == 1 {
++			b = b[4:]
++		} else {
++			break
++		}
++	}
++	return b
++}
++
++func diagMode(isPB bool) string {
++	if isPB {
++		return "playback"
++	}
++	return "live"
++}
++
++func diagCodec(codecName string) string {
++	switch codecName {
++	case core.CodecH264:
++		return "h264"
++	case core.CodecH265:
++		return "h265"
++	}
++	return "unknown"
++}
++
++// diagTSDelta is the keyframe's distance from the seek target (playback) or from the
++// host wall clock (live), in seconds, clamped to +/- diagTSDeltaMax.
++func diagTSDelta(isPB bool, ts uint32, startTime, nowUnix int64) int64 {
++	var d int64
++	if isPB {
++		d = int64(ts) - startTime
++	} else {
++		d = int64(ts) - nowUnix
++	}
++	if d > diagTSDeltaMax {
++		return diagTSDeltaMax
++	}
++	if d < -diagTSDeltaMax {
++		return -diagTSDeltaMax
++	}
++	return d
++}
++
++// diagCode reduces a free-form value to a short ASCII code. A value is emitted (at
++// most `max` bytes) only when it consists entirely of [A-Za-z0-9._+-]; any other
++// byte (":", "/", "@", "%", whitespace, non-ASCII...) turns the WHOLE value into
++// "-", so no fragment of a URL, host or id can pass through. Purely numeric values
++// longer than 4 digits (a device/account id is a long number; a channel or quality
++// is not) and IPv4-shaped values become "-" as well.
++func diagCode(s string, max int) string {
++	if len(s) > max {
++		s = s[:max]
++	}
++
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-' || c == '+') {
++			return "-"
++		}
++	}
++
++	if s == "" || (strings.Trim(s, "0123456789") == "" && len(s) > 4) {
++		return "-"
++	}
++	// dotted-quad guard: three or more all-numeric labels is an address, not a code
++	parts := strings.Split(s, ".")
++	if len(parts) >= 3 {
++		numeric := true
++		for _, part := range parts {
++			if part == "" || strings.Trim(part, "0123456789") != "" {
++				numeric = false
++				break
++			}
++		}
++		if numeric {
++			return "-"
++		}
++	}
++	return s
++}
++
++// ----------------------------------------------------------------- SPS geometry
++
++// spsGeom is the picture geometry one SPS declares: the coded size and the
++// conformance-window (H.265) or frame-cropping (H.264) offsets in pixels.
++type spsGeom struct {
++	ok     bool
++	width  int
++	height int
++	cropL  int
++	cropR  int
++	cropT  int
++	cropB  int
++}
++
++// cropCode is "left/right/top/bottom" in pixels, or "none" without a window.
++func (g spsGeom) cropCode() string {
++	if g.cropL == 0 && g.cropR == 0 && g.cropT == 0 && g.cropB == 0 {
++		return "none"
++	}
++	return strconv.Itoa(g.cropL) + "/" + strconv.Itoa(g.cropR) + "/" + strconv.Itoa(g.cropT) + "/" + strconv.Itoa(g.cropB)
++}
++
++// spsGeometry decodes the geometry of an H.264 or H.265 SPS NAL unit (header
++// included). A malformed or unsupported SPS returns ok=false. It is independent of
++// the shared h264/h265.DecodeSPS used by the MP4 muxer, which it never changes.
++func spsGeometry(codecName string, nalu []byte) spsGeom {
++	switch codecName {
++	case core.CodecH264:
++		return spsGeometryH264(nalu)
++	case core.CodecH265:
++		return spsGeometryH265(nalu)
++	}
++	return spsGeom{}
++}
++
++// spsGeometryH265 decodes pic_width_in_luma_samples, pic_height_in_luma_samples and
++// the conformance window of an H.265 SPS. The conf_win_* offsets are in chroma
++// units and are scaled by SubWidthC/SubHeightC of the chroma format (ITU-T H.265,
++// Table 6-1). Never panics: any malformed input returns ok=false.
++func spsGeometryH265(nalu []byte) spsGeom {
++	var g spsGeom
++
++	// forbidden_zero_bit(1) nal_unit_type(6) nuh_layer_id(6) nuh_temporal_id_plus1(3)
++	if len(nalu) < 3 || nalu[0]&0x80 != 0 || (nalu[0]>>1)&0x3F != h265.NALUTypeSPS || nalu[1]&0x07 == 0 {
++		return g
++	}
++
++	b := newDiagBits(diagRBSP(nalu[2:]))
++
++	b.bits(4) // sps_video_parameter_set_id
++	maxSubLayersMinus1 := b.bits(3)
++	b.bit() // sps_temporal_id_nesting_flag
++
++	// profile_tier_level(1, sps_max_sub_layers_minus1): 12 bytes of general
++	// profile/level data followed by the optional sub-layer entries.
++	b.skip(2 + 1 + 5 + 32 + 48 + 8)
++	if maxSubLayersMinus1 > 0 {
++		var subProfile, subLevel [8]bool
++		for i := uint64(0); i < maxSubLayersMinus1; i++ {
++			subProfile[i] = b.bit() == 1
++			subLevel[i] = b.bit() == 1
++		}
++		b.skip(int(8-maxSubLayersMinus1) * 2) // reserved_zero_2bits
++		for i := uint64(0); i < maxSubLayersMinus1; i++ {
++			if subProfile[i] {
++				b.skip(2 + 1 + 5 + 32 + 48)
++			}
++			if subLevel[i] {
++				b.skip(8)
++			}
++		}
++	}
++
++	b.ue() // sps_seq_parameter_set_id
++	chromaFormatIDC := b.ue()
++	if chromaFormatIDC > 3 {
++		return g
++	}
++	separateColourPlaneFlag := uint32(0)
++	if chromaFormatIDC == 3 {
++		separateColourPlaneFlag = b.bit()
++	}
++	width := b.ue()  // pic_width_in_luma_samples
++	height := b.ue() // pic_height_in_luma_samples
++
++	var l, r, t, bottom uint32
++	if b.bit() == 1 { // conformance_window_flag
++		l, r, t, bottom = b.ue(), b.ue(), b.ue(), b.ue()
++	}
++	if !b.ok {
++		return g
++	}
++
++	// ChromaArrayType is 0 when the colour planes are coded separately.
++	if separateColourPlaneFlag == 1 {
++		chromaFormatIDC = 0
++	}
++	subW, subH, ok := chromaSubsampling(chromaFormatIDC)
++	if !ok {
++		return g
++	}
++	return newGeometry(uint64(width), uint64(height),
++		uint64(l)*subW, uint64(r)*subW, uint64(t)*subH, uint64(bottom)*subH)
++}
++
++// spsGeometryH264 decodes pic_width_in_mbs_minus1, pic_height_in_map_units_minus1
++// and the frame cropping of an H.264 SPS. The frame_crop_* offsets are in cropping
++// units that depend on the chroma format, and the vertical unit doubles for
++// frame/adaptive field coding (ITU-T H.264 7.4.2.1.1). Never panics.
++func spsGeometryH264(nalu []byte) spsGeom {
++	var g spsGeom
++
++	// forbidden_zero_bit(1) nal_ref_idc(2) nal_unit_type(5)
++	if len(nalu) < 4 || nalu[0]&0x80 != 0 || nalu[0]&0x1F != h264.NALUTypeSPS {
++		return g
++	}
++
++	b := newDiagBits(diagRBSP(nalu[1:]))
++
++	profileIDC := b.bits(8)
++	b.skip(8) // constraint_set flags + reserved_zero_2bits
++	b.skip(8) // level_idc
++	b.ue()    // seq_parameter_set_id
++
++	chromaFormatIDC := uint32(1) // inferred 4:2:0 when the chroma syntax is absent
++	separateColourPlaneFlag := uint32(0)
++	switch profileIDC {
++	case 100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135:
++		chromaFormatIDC = b.ue()
++		if chromaFormatIDC > 3 {
++			return g
++		}
++		if chromaFormatIDC == 3 {
++			separateColourPlaneFlag = b.bit()
++		}
++		b.ue()            // bit_depth_luma_minus8
++		b.ue()            // bit_depth_chroma_minus8
++		b.bit()           // qpprime_y_zero_transform_bypass_flag
++		if b.bit() == 1 { // seq_scaling_matrix_present_flag
++			n := 8
++			if chromaFormatIDC == 3 {
++				n = 12
++			}
++			for i := 0; i < n; i++ {
++				if b.bit() == 1 { // seq_scaling_list_present_flag[i]
++					size := 16
++					if i >= 6 {
++						size = 64
++					}
++					b.skipScalingList(size)
++				}
++			}
++		}
++	}
++
++	b.ue()          // log2_max_frame_num_minus4
++	switch b.ue() { // pic_order_cnt_type
++	case 0:
++		b.ue() // log2_max_pic_order_cnt_lsb_minus4
++	case 1:
++		b.bit() // delta_pic_order_always_zero_flag
++		b.se()  // offset_for_non_ref_pic
++		b.se()  // offset_for_top_to_bottom_field
++		cycle := b.ue()
++		if cycle > 255 { // num_ref_frames_in_pic_order_cnt_cycle is 0..255
++			return g
++		}
++		for i := uint32(0); i < cycle; i++ {
++			b.se() // offset_for_ref_frame[i]
++		}
++	}
++
++	b.ue()                   // max_num_ref_frames
++	b.bit()                  // gaps_in_frame_num_value_allowed_flag
++	widthMBs := b.ue()       // pic_width_in_mbs_minus1
++	heightMapUnits := b.ue() // pic_height_in_map_units_minus1
++	frameMbsOnlyFlag := b.bit()
++	if frameMbsOnlyFlag == 0 {
++		b.bit() // mb_adaptive_frame_field_flag
++	}
++	b.bit() // direct_8x8_inference_flag
++
++	var l, r, t, bottom uint32
++	if b.bit() == 1 { // frame_cropping_flag
++		l, r, t, bottom = b.ue(), b.ue(), b.ue(), b.ue()
++	}
++	if !b.ok {
++		return g
++	}
++
++	frameMBs := uint64(2 - frameMbsOnlyFlag) // FrameMbsOnlyFlag is 0 or 1
++	unitX, unitY := uint64(1), frameMBs      // ChromaArrayType == 0
++	if separateColourPlaneFlag != 1 {
++		subW, subH, ok := chromaSubsampling(chromaFormatIDC)
++		if !ok {
++			return g
++		}
++		unitX, unitY = subW, subH*frameMBs
++	}
++	return newGeometry((uint64(widthMBs)+1)*16, frameMBs*(uint64(heightMapUnits)+1)*16,
++		uint64(l)*unitX, uint64(r)*unitX, uint64(t)*unitY, uint64(bottom)*unitY)
++}
++
++// chromaSubsampling is SubWidthC/SubHeightC per chroma_format_idc (H.265 Table 6-1,
++// identical for H.264): 4:2:0 halves both axes, 4:2:2 only the horizontal one.
++func chromaSubsampling(chromaFormatIDC uint32) (subW, subH uint64, ok bool) {
++	switch chromaFormatIDC {
++	case 0: // monochrome
++		return 1, 1, true
++	case 1: // 4:2:0
++		return 2, 2, true
++	case 2: // 4:2:2
++		return 2, 1, true
++	case 3: // 4:4:4
++		return 1, 1, true
++	}
++	return 0, 0, false
++}
++
++// diagMaxDimension bounds every geometry field: nothing above it is a real picture.
++const diagMaxDimension = 1 << 20
++
++// newGeometry validates the decoded numbers. A zero, oversized or fully cropped-away
++// picture is malformed and returns ok=false.
++func newGeometry(width, height, cropL, cropR, cropT, cropB uint64) spsGeom {
++	if width == 0 || height == 0 || width > diagMaxDimension || height > diagMaxDimension {
++		return spsGeom{}
++	}
++	if cropL+cropR >= width || cropT+cropB >= height {
++		return spsGeom{}
++	}
++	return spsGeom{
++		ok:     true,
++		width:  int(width),
++		height: int(height),
++		cropL:  int(cropL),
++		cropR:  int(cropR),
++		cropT:  int(cropT),
++		cropB:  int(cropB),
++	}
++}
++
++// diagBits is a bounds-checked MSB-first bit reader over an RBSP. A read past the end
++// clears ok and returns zero, so a truncated SPS can neither panic nor loop.
++type diagBits struct {
++	buf []byte
++	pos int // bit position
++	ok  bool
++}
++
++func newDiagBits(rbsp []byte) *diagBits {
++	return &diagBits{buf: rbsp, ok: true}
++}
++
++func (b *diagBits) bit() uint32 {
++	if !b.ok {
++		return 0
++	}
++	if b.pos >= len(b.buf)*8 {
++		b.ok = false
++		return 0
++	}
++	v := uint32(b.buf[b.pos>>3]>>(7-uint(b.pos&7))) & 1
++	b.pos++
++	return v
++}
++
++// bits reads up to 64 bits.
++func (b *diagBits) bits(n int) uint64 {
++	if n < 0 || n > 64 {
++		b.ok = false
++		return 0
++	}
++	var v uint64
++	for i := 0; i < n; i++ {
++		v = v<<1 | uint64(b.bit())
++	}
++	return v
++}
++
++func (b *diagBits) skip(n int) {
++	if n < 0 || b.pos+n > len(b.buf)*8 {
++		b.ok = false
++		return
++	}
++	b.pos += n
++}
++
++// ue reads an unsigned Exp-Golomb code. More than 31 leading zeros does not fit a
++// 32-bit syntax element and is malformed.
++func (b *diagBits) ue() uint32 {
++	zeros := 0
++	for {
++		bit := b.bit()
++		if !b.ok {
++			return 0
++		}
++		if bit == 1 {
++			break
++		}
++		if zeros++; zeros > 31 {
++			b.ok = false
++			return 0
++		}
++	}
++	return uint32((uint64(1)<<zeros - 1) + b.bits(zeros))
++}
++
++// se reads a signed Exp-Golomb code.
++func (b *diagBits) se() int32 {
++	k := b.ue()
++	if k%2 == 0 {
++		return -int32(k / 2)
++	}
++	return int32((k + 1) / 2)
++}
++
++// skipScalingList consumes one scaling_list() structure: a delta_scale per element
++// while nextScale stays non-zero (ITU-T H.264 7.3.2.1.1.1).
++func (b *diagBits) skipScalingList(size int) {
++	lastScale, nextScale := int32(8), int32(8)
++	for j := 0; j < size; j++ {
++		if nextScale != 0 {
++			nextScale = (lastScale + b.se() + 256) & 255
++		}
++		if nextScale != 0 {
++			lastScale = nextScale
++		}
++	}
++}
++
++// diagRBSP removes the emulation prevention bytes (00 00 03 -> 00 00) of a NAL unit.
++func diagRBSP(nalu []byte) []byte {
++	out := make([]byte, 0, len(nalu))
++	zeros := 0
++	for i := 0; i < len(nalu); i++ {
++		c := nalu[i]
++		if zeros == 2 && c == 0x03 {
++			zeros = 0
++			continue
++		}
++		out = append(out, c)
++		if c == 0 {
++			zeros++
++		} else {
++			zeros = 0
++		}
++	}
++	return out
++}
+diff --git a/pkg/xiaomi/miss/producer_diag_test.go b/pkg/xiaomi/miss/producer_diag_test.go
+new file mode 100644
+index 00000000..66fcd0e0
+--- /dev/null
++++ b/pkg/xiaomi/miss/producer_diag_test.go
+@@ -0,0 +1,1240 @@
++package miss
++
++import (
++	"bytes"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	mathbits "math/bits"
++	"math/rand"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/h264"
++	"github.com/AlexxIT/go2rtc/pkg/h264/annexb"
++	"github.com/AlexxIT/go2rtc/pkg/h265"
++	"github.com/rs/zerolog"
++)
++
++// --------------------------------------------------------------- log capture
++
++// captureDiagLog routes the package "miss" logger into a buffer for one test.
++func captureDiagLog(t *testing.T, level zerolog.Level) *bytes.Buffer {
++	t.Helper()
++	logger() // resolve the real logger once, so logOnce never overwrites the capture
++
++	var buf bytes.Buffer
++	prev := log
++	log = zerolog.New(&buf).Level(level)
++	t.Cleanup(func() { log = prev })
++	return &buf
++}
++
++// diagLines parses the captured zerolog JSON lines.
++func diagLines(t *testing.T, buf *bytes.Buffer) []map[string]any {
++	t.Helper()
++	var out []map[string]any
++	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
++		if line == "" {
++			continue
++		}
++		var m map[string]any
++		if err := json.Unmarshal([]byte(line), &m); err != nil {
++			t.Fatalf("bad log line %q: %v", line, err)
++		}
++		out = append(out, m)
++	}
++	return out
++}
++
++func diagMessages(lines []map[string]any) []string {
++	var out []string
++	for _, m := range lines {
++		out = append(out, m["message"].(string))
++	}
++	return out
++}
++
++// diagCount counts the lines with this message and (optional) reject reason.
++func diagCount(lines []map[string]any, msg, reason string) int {
++	n := 0
++	for _, m := range lines {
++		if m["message"] == msg && (reason == "" || m["reason"] == reason) {
++			n++
++		}
++	}
++	return n
++}
++
++// diagField returns a field in its log representation.
++func diagField(t *testing.T, m map[string]any, key string) string {
++	t.Helper()
++	v, ok := m[key]
++	if !ok {
++		t.Fatalf("line %v has no field %q", m, key)
++	}
++	switch v := v.(type) {
++	case string:
++		return v
++	case float64:
++		return strconv.FormatInt(int64(v), 10)
++	case bool:
++		return strconv.FormatBool(v)
++	}
++	t.Fatalf("field %q has unexpected type %T", key, m[key])
++	return ""
++}
++
++// diagWantLine finds the first line with this message whose fields all match.
++func diagWantLine(t *testing.T, lines []map[string]any, msg string, want map[string]string) map[string]any {
++	t.Helper()
++	for _, m := range lines {
++		if m["message"] != msg {
++			continue
++		}
++		ok := true
++		for key, value := range want {
++			if diagField(t, m, key) != value {
++				ok = false
++				break
++			}
++		}
++		if ok {
++			return m
++		}
++	}
++	t.Fatalf("no %q line with fields %v in %v", msg, want, diagMessages(lines))
++	return nil
++}
++
++// ------------------------------------------------------------ synthetic SPS
++
++// diagBitWriter builds the RBSP of the synthetic SPS test vectors.
++type diagBitWriter struct {
++	buf  []byte
++	used int // bits written to the current byte
++}
++
++func (w *diagBitWriter) bit(v uint32) {
++	if w.used == 0 {
++		w.buf = append(w.buf, 0)
++	}
++	if v != 0 {
++		w.buf[len(w.buf)-1] |= 1 << (7 - w.used)
++	}
++	w.used = (w.used + 1) % 8
++}
++
++func (w *diagBitWriter) bits(v uint64, n int) {
++	for i := n - 1; i >= 0; i-- {
++		w.bit(uint32(v >> uint(i) & 1))
++	}
++}
++
++// ue writes an unsigned Exp-Golomb code.
++func (w *diagBitWriter) ue(v uint32) {
++	k := 31 - mathbits.LeadingZeros32(v+1) // bit length of (v+1) minus one
++	w.bits(0, k)
++	w.bits(uint64(v+1), k+1)
++}
++
++// se writes a signed Exp-Golomb code.
++func (w *diagBitWriter) se(v int32) {
++	if v > 0 {
++		w.ue(uint32(2*v - 1))
++		return
++	}
++	w.ue(uint32(-2 * v))
++}
++
++func (w *diagBitWriter) trailing() {
++	w.bit(1)
++	for w.used != 0 {
++		w.bit(0)
++	}
++}
++
++// diagEscape inserts the emulation prevention bytes (00 00 03) a real encoder adds.
++func diagEscape(rbsp []byte) []byte {
++	var out []byte
++	zeros := 0
++	for _, c := range rbsp {
++		if zeros == 2 && c <= 3 {
++			out = append(out, 3)
++			zeros = 0
++		}
++		out = append(out, c)
++		if c == 0 {
++			zeros++
++		} else {
++			zeros = 0
++		}
++	}
++	return out
++}
++
++type diagH265SPS struct {
++	chroma    uint32    // chroma_format_idc
++	separate  uint32    // separate_colour_plane_flag (chroma == 3 only)
++	subLayers uint32    // sps_max_sub_layers_minus1
++	width     uint32    // pic_width_in_luma_samples
++	height    uint32    // pic_height_in_luma_samples
++	crop      [4]uint32 // conf_win_{left,right,top,bottom}_offset, chroma units
++	badChroma bool      // write chroma_format_idc = 4 (invalid)
++}
++
++func buildH265SPS(s diagH265SPS) []byte {
++	var w diagBitWriter
++	w.bits(0, 4) // sps_video_parameter_set_id
++	w.bits(uint64(s.subLayers), 3)
++	w.bit(1) // sps_temporal_id_nesting_flag
++
++	// profile_tier_level(1, sps_max_sub_layers_minus1), general profile 1 (Main)
++	w.bits(0, 2) // general_profile_space
++	w.bit(0)     // general_tier_flag
++	w.bits(1, 5) // general_profile_idc
++	w.bits(1<<1, 32)
++	w.bit(1) // general_progressive_source_flag
++	w.bit(0) // general_interlaced_source_flag
++	w.bit(1) // general_non_packed_constraint_flag
++	w.bit(1) // general_frame_only_constraint_flag
++	w.bits(0, 43)
++	w.bit(0)      // general_reserved_zero_bit
++	w.bits(93, 8) // general_level_idc = 3.1
++
++	for i := uint32(0); i < s.subLayers; i++ {
++		w.bit(i % 2)   // sub_layer_profile_present_flag[i]
++		w.bit(1 - i%2) // sub_layer_level_present_flag[i]
++	}
++	for i := s.subLayers; 0 < s.subLayers && i < 8; i++ {
++		w.bits(0, 2) // reserved_zero_2bits (only when sps_max_sub_layers_minus1 > 0)
++	}
++	for i := uint32(0); i < s.subLayers; i++ {
++		if i%2 == 1 { // sub_layer_profile_present_flag[i] = 1: same 88-bit layout as the general profile
++			w.bits(0, 2)
++			w.bit(0)
++			w.bits(1, 5)
++			w.bits(1<<1, 32)
++			w.bit(1)
++			w.bit(0)
++			w.bit(1)
++			w.bit(1)
++			w.bits(0, 43)
++			w.bit(0)
++		}
++		if i%2 == 0 { // sub_layer_level_present_flag[i] = 1
++			w.bits(93, 8)
++		}
++	}
++
++	w.ue(0) // sps_seq_parameter_set_id
++	if s.badChroma {
++		w.ue(4)
++	} else {
++		w.ue(s.chroma)
++	}
++	if s.chroma == 3 && !s.badChroma {
++		w.bit(s.separate)
++	}
++	w.ue(s.width)  // pic_width_in_luma_samples
++	w.ue(s.height) // pic_height_in_luma_samples
++	if s.crop != [4]uint32{} {
++		w.bit(1) // conformance_window_flag
++		for _, v := range s.crop {
++			w.ue(v)
++		}
++	} else {
++		w.bit(0)
++	}
++
++	// sps_sub_layer_ordering_info_present_flag + the ordering entry of layer 0
++	w.bit(1)
++	w.ue(0) // sps_max_dec_pic_buffering_minus1[0]
++	w.ue(0) // sps_max_num_reorder_pics[0]
++	w.ue(0) // sps_max_latency_increase_plus1[0]
++	w.trailing()
++
++	return append([]byte{h265.NALUTypeSPS << 1, 1}, diagEscape(w.buf)...)
++}
++
++type diagH264SPS struct {
++	profile      uint32    // profile_idc: 66 has no chroma syntax (4:2:0 inferred), 100 has
++	chroma       uint32    // chroma_format_idc (profile 100 only)
++	separate     uint32    // separate_colour_plane_flag (chroma == 3 only)
++	scaling      bool      // seq_scaling_matrix_present_flag
++	pocType      uint32    // pic_order_cnt_type
++	cycle        uint32    // num_ref_frames_in_pic_order_cnt_cycle (pocType == 1)
++	frameMbsOnly uint32    // frame_mbs_only_flag
++	widthMBs     uint32    // pic_width_in_mbs_minus1
++	heightMap    uint32    // pic_height_in_map_units_minus1
++	crop         [4]uint32 // frame_crop_{left,right,top,bottom}_offset, cropping units
++	badChroma    bool      // write chroma_format_idc = 4 (invalid)
++	nal          byte      // NAL header byte override (0 = 0x67)
++}
++
++func buildH264SPS(s diagH264SPS) []byte {
++	var w diagBitWriter
++	w.bits(uint64(s.profile), 8) // profile_idc
++	w.bits(0, 8)                 // constraint_set flags + reserved_zero_2bits
++	w.bits(30, 8)                // level_idc 3.0
++	w.ue(0)                      // seq_parameter_set_id
++
++	if s.profile == 100 {
++		if s.badChroma {
++			w.ue(4)
++		} else {
++			w.ue(s.chroma)
++		}
++		if s.chroma == 3 && !s.badChroma {
++			w.bit(s.separate)
++		}
++		w.ue(0)  // bit_depth_luma_minus8
++		w.ue(0)  // bit_depth_chroma_minus8
++		w.bit(0) // qpprime_y_zero_transform_bypass_flag
++		if s.scaling {
++			w.bit(1) // seq_scaling_matrix_present_flag
++			n := 8
++			if s.chroma == 3 {
++				n = 12
++			}
++			for i := 0; i < n; i++ {
++				switch i {
++				case 0:
++					w.bit(1)
++					diagWriteScalingList(&w, 16)
++				case 6:
++					w.bit(1)
++					diagWriteScalingList(&w, 64)
++				default:
++					w.bit(0)
++				}
++			}
++		} else {
++			w.bit(0)
++		}
++	}
++
++	w.ue(0) // log2_max_frame_num_minus4
++	w.ue(s.pocType)
++	switch s.pocType {
++	case 0:
++		w.ue(0) // log2_max_pic_order_cnt_lsb_minus4
++	case 1:
++		w.bit(0) // delta_pic_order_always_zero_flag
++		w.se(1)  // offset_for_non_ref_pic
++		w.se(-1) // offset_for_top_to_bottom_field
++		w.ue(s.cycle)
++		for i := uint32(0); i < s.cycle; i++ {
++			w.se(int32(i + 1)) // offset_for_ref_frame[i]
++		}
++	}
++
++	w.ue(1)  // max_num_ref_frames
++	w.bit(0) // gaps_in_frame_num_value_allowed_flag
++	w.ue(s.widthMBs)
++	w.ue(s.heightMap)
++	w.bit(s.frameMbsOnly)
++	if s.frameMbsOnly == 0 {
++		w.bit(0) // mb_adaptive_frame_field_flag
++	}
++	w.bit(1) // direct_8x8_inference_flag
++	if s.crop != [4]uint32{} {
++		w.bit(1) // frame_cropping_flag
++		for _, v := range s.crop {
++			w.ue(v)
++		}
++	} else {
++		w.bit(0)
++	}
++	w.bit(0) // vui_parameters_present_flag
++	w.trailing()
++
++	header := s.nal
++	if header == 0 {
++		header = 0x67
++	}
++	return append([]byte{header}, diagEscape(w.buf)...)
++}
++
++// diagWriteScalingList mirrors scaling_list(): a delta_scale only while nextScale != 0.
++func diagWriteScalingList(w *diagBitWriter, size int) {
++	lastScale, nextScale := int32(8), int32(8)
++	for j := 0; j < size; j++ {
++		if nextScale != 0 {
++			var delta int32
++			switch j {
++			case 0:
++				delta = 1 // nextScale = 9
++			case 1:
++				delta = -1 // nextScale = 8
++			default:
++				delta = -8 // nextScale = 0: no delta_scale for the remaining elements
++			}
++			w.se(delta)
++			nextScale = (lastScale + delta + 256) & 255
++		}
++		if nextScale != 0 {
++			lastScale = nextScale
++		}
++	}
++}
++
++// annexbNALUs joins NAL units with 4-byte Annex B start codes (the MISS payload format).
++func annexbNALUs(nalus ...[]byte) []byte {
++	var out []byte
++	for _, nalu := range nalus {
++		out = append(out, 0, 0, 0, 1)
++		out = append(out, nalu...)
++	}
++	return out
++}
++
++const (
++	diagTestVPS = "\x40\x01\x0c\x01\xff\xff\x01\x40" // nal_unit_type 32
++	diagTestPPS = "\x44\x01\xc0\x73\xc0\x4c\x90"     // nal_unit_type 34
++	diagTestIDR = "\x26\x01\xaf\xe5\x9a\xe2"         // IDR_W_RADL, nal_unit_type 19
++	diagTestPFM = "\x02\x01\xaf\xe5\x9a\xe2"         // TRAIL_N picture
++)
++
++func h265Keyframe(sps []byte) []byte {
++	return annexbNALUs([]byte(diagTestVPS), sps, []byte(diagTestPPS), []byte(diagTestIDR))
++}
++
++// Real encoder vectors: ffmpeg (libx265 / libx264, ultrafast) encoding a 1920x1082 or
++// 1922x1082 testsrc2 still; SPS taken from the raw Annex B stream and its geometry
++// verified independently with `ffmpeg -bsf:v trace_headers`.
++const (
++	// hevc420: 1920x1082 yuv420p → coded 1920x1088, conf_win_bottom_offset = 3
++	diagRealH265SPS420 = "420101016000000300900000030000030078a003c0801107c9965654a4c2f016808000000300800000030084"
++	// hevc444: 1922x1082 yuv444p, general_profile_idc = 4 → coded 1936x1088,
++	// conf_win_right_offset = 14, conf_win_bottom_offset = 6
++	diagRealH265SPS444 = "4201010408000003009e08000003000078900079100220e3e7cb2b2a5261780b404000000300400000030042"
++	// h264: 1920x1082 yuv420p → coded 1920x1088, frame_crop_bottom_offset = 3
++	diagRealH264SPS = "6742c028da01e0089f93011000000300100000030028f1832a"
++)
++
++func mustHex(t *testing.T, s string) []byte {
++	t.Helper()
++	b, err := hex.DecodeString(s)
++	if err != nil {
++		t.Fatalf("bad hex vector: %v", err)
++	}
++	return b
++}
++
++// --------------------------------------------------------------- SPS geometry
++
++// The expected crops are literal values computed by hand from the offsets and the
++// chroma subsampling of each case (SubWidthC x left/right, SubHeightC x top/bottom),
++// independently of the implementation.
++func TestSPSGeometryH265ConformanceWindow(t *testing.T) {
++	cases := []struct {
++		name     string
++		sps      diagH265SPS
++		wantW    int
++		wantH    int
++		wantCrop string
++	}{
++		{"420_no_window", diagH265SPS{chroma: 1, width: 1920, height: 1080}, 1920, 1080, "none"},
++		// 4:2:0: SubWidthC = SubHeightC = 2 → l 2x2=4, r 2x2=4, t 0, b 4x2=8
++		{"420_window", diagH265SPS{chroma: 1, width: 2304, height: 1296, crop: [4]uint32{2, 2, 0, 4}}, 2304, 1296, "4/4/0/8"},
++		// 4:2:2: SubWidthC = 2, SubHeightC = 1 → 4, 4, 0, 4
++		{"422_window", diagH265SPS{chroma: 2, width: 2304, height: 1296, crop: [4]uint32{2, 2, 0, 4}}, 2304, 1296, "4/4/0/4"},
++		// 4:4:4: SubWidthC = SubHeightC = 1 → 2, 2, 0, 4
++		{"444_window", diagH265SPS{chroma: 3, width: 2304, height: 1296, crop: [4]uint32{2, 2, 0, 4}}, 2304, 1296, "2/2/0/4"},
++		// separate colour planes: ChromaArrayType = 0 → units 1x1
++		{"444_separate_planes", diagH265SPS{chroma: 3, separate: 1, width: 2304, height: 1296, crop: [4]uint32{2, 2, 0, 4}}, 2304, 1296, "2/2/0/4"},
++		// monochrome: units 1x1
++		{"monochrome_window", diagH265SPS{chroma: 0, width: 2304, height: 1296, crop: [4]uint32{2, 2, 0, 4}}, 2304, 1296, "2/2/0/4"},
++		// sub-layer syntax between profile/level and the sizes must be skipped exactly
++		{"420_sublayers_window", diagH265SPS{chroma: 1, subLayers: 2, width: 3840, height: 2160, crop: [4]uint32{1, 0, 2, 1}}, 3840, 2160, "2/0/4/2"},
++		{"420_all_sublayers", diagH265SPS{chroma: 1, subLayers: 7, width: 1280, height: 720}, 1280, 720, "none"},
++		{"422_no_window", diagH265SPS{chroma: 2, width: 640, height: 480}, 640, 480, "none"},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			nalu := buildH265SPS(tc.sps)
++			if !bytes.Contains(nalu, []byte{0, 0, 3}) {
++				t.Fatal("synthetic SPS carries no emulation prevention byte; the test no longer covers their removal")
++			}
++
++			g := spsGeometry(core.CodecH265, nalu)
++			if !g.ok || g.width != tc.wantW || g.height != tc.wantH || g.cropCode() != tc.wantCrop {
++				t.Fatalf("got ok=%v %dx%d crop=%s, want %dx%d crop=%s", g.ok, g.width, g.height, g.cropCode(), tc.wantW, tc.wantH, tc.wantCrop)
++			}
++
++			// The un-escaped NAL yields the same geometry (emulation prevention removal).
++			raw := append([]byte{h265.NALUTypeSPS << 1, 1}, diagRBSP(nalu[2:])...)
++			if raw2 := spsGeometry(core.CodecH265, raw); raw2 != g {
++				t.Fatalf("escaped and raw SPS decode differently: %+v vs %+v", g, raw2)
++			}
++
++			// The shared decoder used by the MP4 muxer agrees on the coded size.
++			s := h265.DecodeSPS(nalu)
++			if s == nil || int(s.Width()) != tc.wantW || int(s.Height()) != tc.wantH {
++				t.Fatalf("shared h265.DecodeSPS disagrees: %+v (want %dx%d)", s, tc.wantW, tc.wantH)
++			}
++		})
++	}
++}
++
++func TestSPSGeometryH264FrameCropping(t *testing.T) {
++	cases := []struct {
++		name     string
++		sps      diagH264SPS
++		wantW    int
++		wantH    int
++		wantCrop string
++		shared   bool // the shared decoder assumes 4:2:0 and frame-only pictures
++	}{
++		{"main_no_crop", diagH264SPS{profile: 66, frameMbsOnly: 1, widthMBs: 79, heightMap: 44}, 1280, 720, "none", true},
++		// 4:2:0: CropUnitX = 2, CropUnitY = SubHeightC(2) x (2 - 1) = 2 → 4, 4, 0, 8
++		{"high_420_crop", diagH264SPS{profile: 100, chroma: 1, frameMbsOnly: 1, widthMBs: 143, heightMap: 67, crop: [4]uint32{2, 2, 0, 4}}, 2304, 1088, "4/4/0/8", true},
++		// 4:2:2: CropUnitX = 2, CropUnitY = 1 x 1 = 1 → 4, 4, 0, 4
++		{"high_422_crop", diagH264SPS{profile: 100, chroma: 2, frameMbsOnly: 1, widthMBs: 143, heightMap: 67, crop: [4]uint32{2, 2, 0, 4}}, 2304, 1088, "4/4/0/4", false},
++		// 4:4:4: CropUnitX = CropUnitY = 1 → 2, 2, 0, 4
++		{"high_444_crop", diagH264SPS{profile: 100, chroma: 3, frameMbsOnly: 1, widthMBs: 143, heightMap: 67, crop: [4]uint32{2, 2, 0, 4}}, 2304, 1088, "2/2/0/4", false},
++		// separate colour planes: ChromaArrayType = 0 → CropUnitX = 1, CropUnitY = 2 - 1 = 1
++		{"high_444_separate_planes", diagH264SPS{profile: 100, chroma: 3, separate: 1, frameMbsOnly: 1, widthMBs: 143, heightMap: 67, crop: [4]uint32{2, 2, 0, 4}}, 2304, 1088, "2/2/0/4", false},
++		// frame/adaptive field coding doubles the height and CropUnitY: 2 x (2 - 0) = 4
++		{"high_420_interlaced_crop", diagH264SPS{profile: 100, chroma: 1, frameMbsOnly: 0, widthMBs: 44, heightMap: 17, crop: [4]uint32{0, 0, 2, 2}}, 720, 576, "0/0/8/8", false},
++		{"high_444_interlaced_crop", diagH264SPS{profile: 100, chroma: 3, frameMbsOnly: 0, widthMBs: 44, heightMap: 17, crop: [4]uint32{1, 1, 1, 1}}, 720, 576, "1/1/2/2", false},
++		// scaling lists and a pic_order_cnt_type 1 cycle must be skipped exactly
++		{"high_scaling_poc1_444", diagH264SPS{profile: 100, chroma: 3, scaling: true, pocType: 1, cycle: 3, frameMbsOnly: 1, widthMBs: 143, heightMap: 67, crop: [4]uint32{2, 2, 0, 4}}, 2304, 1088, "2/2/0/4", false},
++		{"high_scaling_poc1_420", diagH264SPS{profile: 100, chroma: 1, scaling: true, pocType: 1, cycle: 1, frameMbsOnly: 1, widthMBs: 143, heightMap: 67, crop: [4]uint32{2, 2, 0, 4}}, 2304, 1088, "4/4/0/8", true},
++		{"high_poc0_no_crop", diagH264SPS{profile: 100, chroma: 1, frameMbsOnly: 1, widthMBs: 119, heightMap: 67}, 1920, 1088, "none", true},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			nalu := buildH264SPS(tc.sps)
++
++			g := spsGeometry(core.CodecH264, nalu)
++			if !g.ok || g.width != tc.wantW || g.height != tc.wantH || g.cropCode() != tc.wantCrop {
++				t.Fatalf("got ok=%v %dx%d crop=%s, want %dx%d crop=%s", g.ok, g.width, g.height, g.cropCode(), tc.wantW, tc.wantH, tc.wantCrop)
++			}
++
++			// The shared decoder used by the MP4 muxer must still parse the vector.
++			s := h264.DecodeSPS(nalu)
++			if s == nil {
++				t.Fatal("shared h264.DecodeSPS rejects the vector")
++			}
++			if tc.shared {
++				// 4:2:0 frame-only is the only layout its crop units are defined for.
++				wantW, wantH := tc.wantW-g.cropL-g.cropR, tc.wantH-g.cropT-g.cropB
++				if int(s.Width()) != wantW || int(s.Height()) != wantH {
++					t.Fatalf("shared decoder %dx%d, want %dx%d", s.Width(), s.Height(), wantW, wantH)
++				}
++			}
++		})
++	}
++}
++
++func TestSPSGeometryRealEncoderVectors(t *testing.T) {
++	cases := []struct {
++		name     string
++		codec    string
++		nalu     []byte
++		wantW    int
++		wantH    int
++		wantCrop string
++	}{
++		{"x265_420", core.CodecH265, mustHex(t, diagRealH265SPS420), 1920, 1088, "0/0/0/6"},
++		// profile 4: outside what the shared h265.DecodeSPS supports
++		{"x265_444_profile4", core.CodecH265, mustHex(t, diagRealH265SPS444), 1936, 1088, "0/14/0/6"},
++		{"x264_420", core.CodecH264, mustHex(t, diagRealH264SPS), 1920, 1088, "0/0/0/6"},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			g := spsGeometry(tc.codec, tc.nalu)
++			if !g.ok || g.width != tc.wantW || g.height != tc.wantH || g.cropCode() != tc.wantCrop {
++				t.Fatalf("got ok=%v %dx%d crop=%s, want %dx%d crop=%s", g.ok, g.width, g.height, g.cropCode(), tc.wantW, tc.wantH, tc.wantCrop)
++			}
++		})
++	}
++
++	// The go2rtc H.265 test fmtp line (pkg/h265/rtp_test.go): 1920x1080, no window.
++	_, sps, _ := h265.GetParameterSet("profile-id=1;sprop-vps=QAEMAf//IUAAAAMAkAAAAwAAAwCWJQJA;sprop-sps=QgEBIUAAAAMAkAAAAwAAAwCWoAPAgBDlnruRKFzUBAQEEAAAAwAQAAADAUCA;sprop-pps=RAHA88Dm2Q==")
++	g := spsGeometry(core.CodecH265, sps)
++	if !g.ok || g.width != 1920 || g.height != 1080 || g.cropCode() != "none" {
++		t.Fatalf("go2rtc vector: got ok=%v %dx%d crop=%s", g.ok, g.width, g.height, g.cropCode())
++	}
++	if s := h265.DecodeSPS(sps); s == nil || int(s.Width()) != g.width || int(s.Height()) != g.height {
++		t.Fatalf("shared decoder disagrees on the go2rtc vector: %+v", s)
++	}
++}
++
++func TestSPSGeometryMalformedNeverPanics(t *testing.T) {
++	valid := [][]byte{
++		buildH265SPS(diagH265SPS{chroma: 1, width: 1920, height: 1088, crop: [4]uint32{0, 0, 0, 4}}),
++		buildH265SPS(diagH265SPS{chroma: 3, subLayers: 3, width: 640, height: 480}),
++		buildH264SPS(diagH264SPS{profile: 100, chroma: 1, scaling: true, pocType: 1, cycle: 2, frameMbsOnly: 1, widthMBs: 79, heightMap: 44, crop: [4]uint32{1, 2, 3, 4}}),
++		mustHex(t, diagRealH265SPS420),
++		mustHex(t, diagRealH264SPS),
++	}
++	codecs := []string{core.CodecH264, core.CodecH265, "", "H266"}
++
++	// every truncation of a valid SPS: no panic, and nothing shorter than 8 bytes parses
++	for _, nalu := range valid {
++		for n := 0; n <= len(nalu); n++ {
++			for _, codec := range codecs {
++				g := spsGeometry(codec, nalu[:n])
++				if n < 8 && g.ok {
++					t.Fatalf("%d-byte SPS parsed as ok for %q", n, codec)
++				}
++			}
++		}
++	}
++
++	// explicit invalid vectors
++	sps64 := buildH265SPS(diagH265SPS{chroma: 1, width: 64, height: 64})
++	invalid := []struct {
++		name  string
++		codec string
++		nalu  []byte
++	}{
++		{"h265_empty", core.CodecH265, nil},
++		{"h265_header_only", core.CodecH265, []byte{0x42, 1}},
++		{"h265_forbidden_bit", core.CodecH265, []byte{0xC2, 1, 1, 1}},
++		{"h265_vps_type", core.CodecH265, append([]byte{0x40, 1}, sps64[2:]...)},
++		{"h265_temporal_id_zero", core.CodecH265, []byte{0x42, 0, 1, 1}},
++		{"h265_chroma_4", core.CodecH265, buildH265SPS(diagH265SPS{badChroma: true, width: 64, height: 64})},
++		{"h265_width_zero", core.CodecH265, buildH265SPS(diagH265SPS{chroma: 1, height: 64})},
++		{"h265_crop_covers_picture", core.CodecH265, buildH265SPS(diagH265SPS{chroma: 1, width: 64, height: 64, crop: [4]uint32{100}})},
++		{"h265_oversized", core.CodecH265, buildH265SPS(diagH265SPS{chroma: 1, width: 1 << 21, height: 64})},
++		{"h264_empty", core.CodecH264, nil},
++		{"h264_pps_type", core.CodecH264, buildH264SPS(diagH264SPS{profile: 66, frameMbsOnly: 1, widthMBs: 3, heightMap: 3, nal: 0x68})},
++		{"h264_forbidden_bit", core.CodecH264, []byte{0xE7, 0x42, 1}},
++		{"h264_chroma_4", core.CodecH264, buildH264SPS(diagH264SPS{profile: 100, badChroma: true, frameMbsOnly: 1, widthMBs: 3, heightMap: 3})},
++		{"h264_poc_cycle_256", core.CodecH264, buildH264SPS(diagH264SPS{profile: 66, pocType: 1, cycle: 256, frameMbsOnly: 1, widthMBs: 3, heightMap: 3})},
++		{"h264_crop_covers_picture", core.CodecH264, buildH264SPS(diagH264SPS{profile: 66, frameMbsOnly: 1, widthMBs: 3, heightMap: 3, crop: [4]uint32{0, 33}})},
++	}
++	for _, tc := range invalid {
++		if g := spsGeometry(tc.codec, tc.nalu); g.ok {
++			t.Errorf("%s: malformed SPS parsed as ok: %+v", tc.name, g)
++		}
++	}
++
++	// random garbage behind a valid SPS header, so the parsers run deep into the data
++	rng := rand.New(rand.NewSource(20251210))
++	for i := 0; i < 20000; i++ {
++		buf := make([]byte, rng.Intn(96))
++		rng.Read(buf)
++		codec := core.CodecH265
++		if len(buf) >= 2 {
++			buf[0], buf[1] = h265.NALUTypeSPS<<1, 1
++		}
++		if i%2 == 0 {
++			codec = core.CodecH264
++			if len(buf) >= 1 {
++				buf[0] = 0x67
++			}
++		}
++		g := spsGeometry(codec, buf)
++		if g.ok {
++			if g.width <= 0 || g.height <= 0 || g.width > diagMaxDimension || g.height > diagMaxDimension ||
++				g.cropL+g.cropR >= g.width || g.cropT+g.cropB >= g.height {
++				t.Fatalf("inconsistent geometry from random input %x: %+v", buf, g)
++			}
++		}
++	}
++}
++
++// ------------------------------------------------------------ parameter sets
++
++func TestParamSetsCachedVersusInBand(t *testing.T) {
++	live := buildH265SPS(diagH265SPS{chroma: 1, width: 1920, height: 1080})
++	recorded := buildH265SPS(diagH265SPS{chroma: 1, width: 1920, height: 1088, crop: [4]uint32{0, 0, 0, 4}})
++
++	// cached = exactly what Dial stores from the probed keyframe
++	avcc := h264.JoinNALU([]byte(diagTestVPS), live, []byte(diagTestPPS), []byte(diagTestIDR))
++	cached := cachedParamSets(h265.AVCCToCodec(avcc))
++	if g := cached.geom; !g.ok || g.width != 1920 || g.height != 1080 || g.cropCode() != "none" {
++		t.Fatalf("cached geometry: %+v", g)
++	}
++
++	same := frameParamSets(core.CodecH265, annexb.EncodeToAVCC(h265Keyframe(live)))
++	if !same.present() || same.psCode() != "present" || !same.geom.ok {
++		t.Fatalf("in-band sets not found: %+v", same)
++	}
++	if cached.changedFrom(same) {
++		t.Fatal("identical parameter sets reported as changed")
++	}
++
++	different := frameParamSets(core.CodecH265, annexb.EncodeToAVCC(h265Keyframe(recorded)))
++	if g := different.geom; !g.ok || g.width != 1920 || g.height != 1088 || g.cropCode() != "0/0/0/8" {
++		t.Fatalf("in-band geometry: %+v", g)
++	}
++	if !cached.changedFrom(different) {
++		t.Fatal("a different in-band SPS was not reported as changed")
++	}
++
++	// a keyframe without parameter sets: nothing to compare
++	idrOnly := frameParamSets(core.CodecH265, annexb.EncodeToAVCC(annexbNALUs([]byte(diagTestIDR))))
++	if idrOnly.present() || idrOnly.psCode() != "absent" || idrOnly.geom.ok || cached.changedFrom(idrOnly) {
++		t.Fatalf("IDR-only frame: %+v changed=%v", idrOnly, cached.changedFrom(idrOnly))
++	}
++
++	// a changed PPS alone is enough
++	pps := frameParamSets(core.CodecH265, annexb.EncodeToAVCC(annexbNALUs([]byte(diagTestVPS), live, []byte("\x44\x01\xc0\x00"))))
++	if !cached.changedFrom(pps) {
++		t.Fatal("a different in-band PPS was not reported as changed")
++	}
++
++	// no cached sets at all, but in-band ones: changed
++	empty := cachedParamSets(&core.Codec{Name: core.CodecH265})
++	if !empty.changedFrom(same) || empty.changedFrom(idrOnly) || empty.present() {
++		t.Fatalf("empty cached side: %+v", empty)
++	}
++	nilCodec := cachedParamSets(nil)
++	if nilCodec.present() {
++		t.Fatal("nil codec has parameter sets")
++	}
++
++	// an Annex B start code in the cached sprop must not count as a difference
++	trimmed := cachedParamSets(&core.Codec{
++		Name: core.CodecH265,
++		FmtpLine: "profile-id=1;sprop-sps=" + base64.StdEncoding.EncodeToString(append([]byte{0, 0, 0, 1}, live...)) +
++			";sprop-vps=" + base64.StdEncoding.EncodeToString([]byte(diagTestVPS)) +
++			";sprop-pps=" + base64.StdEncoding.EncodeToString([]byte(diagTestPPS)),
++	})
++	if trimmed.changedFrom(same) || trimmed.geom.width != 1920 {
++		t.Fatalf("start-code prefixed cached sets: %+v changed=%v", trimmed.geom, trimmed.changedFrom(same))
++	}
++
++	// H.264: the same comparison over SPS/PPS
++	h264Live := buildH264SPS(diagH264SPS{profile: 66, frameMbsOnly: 1, widthMBs: 79, heightMap: 44})
++	h264Rec := buildH264SPS(diagH264SPS{profile: 66, frameMbsOnly: 1, widthMBs: 79, heightMap: 44, crop: [4]uint32{0, 0, 0, 2}})
++	h264IDR := []byte{0x65, 0x88, 0x84, 0x00}
++	h264PPS := []byte{0x68, 0xCE, 0x38, 0x80}
++	cached264 := cachedParamSets(h264.AVCCToCodec(h264.JoinNALU(h264Live, h264PPS, h264IDR)))
++	same264 := frameParamSets(core.CodecH264, annexb.EncodeToAVCC(annexbNALUs(h264Live, h264PPS, h264IDR)))
++	other264 := frameParamSets(core.CodecH264, annexb.EncodeToAVCC(annexbNALUs(h264Rec, h264PPS, h264IDR)))
++	if cached264.changedFrom(same264) || !cached264.changedFrom(other264) {
++		t.Fatalf("h264 comparison: same=%v other=%v", cached264.changedFrom(same264), cached264.changedFrom(other264))
++	}
++	if g := other264.geom; g.cropCode() != "0/0/0/4" || g.height != 720 {
++		t.Fatalf("h264 in-band geometry: %+v", g)
++	}
++	// the VPS of an H.265 frame is never taken for an H.264 parameter set
++	if ps := frameParamSets(core.CodecH264, annexb.EncodeToAVCC(h265Keyframe(live))); ps.present() {
++		t.Fatalf("H.264 frame reported parameter sets: %+v", ps)
++	}
++	if ps := frameParamSets("H266", h265Keyframe(live)); ps.present() {
++		t.Fatalf("unknown codec reported parameter sets: %+v", ps)
++	}
++}
++
++func TestDiagCodeAndTSDelta(t *testing.T) {
++	cases := map[string]string{
++		"":                      "-",
++		"sd":                    "sd",
++		"hd":                    "hd",
++		"2":                     "2",
++		"cs2+tcp":               "cs2+tcp",
++		"chuangmi.camera.038a2": "chuangmi.camera.038a2",
++		"12345":                 "-", // did/account-shaped number
++		"1234":                  "1234",
++		"xiaomi://1.2.3.4/x":    "-", // any unusable byte discards the whole value
++		"rtsp:user@10.0.0.1":    "-",
++		"192.168.1.50:54321":    "-", // no fragment of an address either
++		"::1":                   "-",
++		"ups.user@mi":           "-",
++		"10.0.0.1":              "-", // dotted quad: an address is never a code
++		"1.2.3.4":               "-",
++		"1.2.x.4":               "1.2.x.4", // not all-numeric labels: a version-like code
++		"sd hd":                 "-",       // whitespace
++		"user%40id":             "-",
++		"例え":                    "-",
++		strings.Repeat("a", 60): strings.Repeat("a", 40),
++	}
++	for in, want := range cases {
++		if got := diagCode(in, 40); got != want {
++			t.Errorf("diagCode(%q) = %q, want %q", in, got, want)
++		}
++	}
++	if got := diagCode("a-b.c_d+e", 4); got != "a-b." {
++		t.Errorf("diagCode truncation = %q", got)
++	}
++
++	delta := []struct {
++		isPB       bool
++		ts         uint32
++		start, now int64
++		want       int64
++	}{
++		{true, 1_700_000_025, 1_700_000_000, 0, 25},
++		{true, 1_700_000_000, 1_700_000_040, 0, -40},
++		{true, 1_700_000_000, 0, 0, 10_000_000}, // clamped
++		{true, 123456, 1_700_000_000, 0, -10_000_000},
++		{false, 1_700_000_100, 0, 1_700_000_000, 100},
++		{false, 5000, 0, 1_700_000_000, -10_000_000},
++		{false, 0, 0, 0, 0},
++		{false, 0xFFFFFFFF, 0, 1, 10_000_000},
++	}
++	for _, tc := range delta {
++		if got := diagTSDelta(tc.isPB, tc.ts, tc.start, tc.now); got != tc.want {
++			t.Errorf("diagTSDelta(%v, %d, %d, %d) = %d, want %d", tc.isPB, tc.ts, tc.start, tc.now, got, tc.want)
++		}
++	}
++}
++
++// -------------------------------------------------------------- event lines
++
++func TestDiagSeekKeyframeAcceptedLine(t *testing.T) {
++	live := buildH265SPS(diagH265SPS{chroma: 1, width: 1920, height: 1080})
++	recorded := buildH265SPS(diagH265SPS{chroma: 1, width: 1920, height: 1088, crop: [4]uint32{0, 0, 0, 4}})
++	h264SPS := buildH264SPS(diagH264SPS{profile: 66, frameMbsOnly: 1, widthMBs: 79, heightMap: 44})
++	h264Keyframe := annexbNALUs(h264SPS, []byte{0x68, 0xCE, 0x38, 0x80}, []byte{0x65, 0x88, 0x84, 0x00})
++
++	newProducer := func(codec *core.Codec) *Producer {
++		p := &Producer{Connection: core.Connection{
++			Medias: []*core.Media{{Kind: core.KindVideo, Codecs: []*core.Codec{codec}}},
++		}}
++		p.speed.Store(1)
++		return p
++	}
++	// cached = what Dial stores from the probed keyframe
++	h265Codec := h265.AVCCToCodec(h264.JoinNALU([]byte(diagTestVPS), live, []byte(diagTestPPS), []byte(diagTestIDR)))
++	h264Codec := h264.AVCCToCodec(h264.JoinNALU(h264SPS, []byte{0x68, 0xCE, 0x38, 0x80}, []byte{0x65, 0x88, 0x84, 0x00}))
++	noSets := &core.Codec{Name: core.CodecH265, ClockRate: 90000}
++
++	const start = int64(1_700_000_000)
++	nowTS := uint32(time.Now().Unix() + 120)
++
++	cases := []struct {
++		name    string
++		p       *Producer
++		isPB    bool
++		ts      uint32
++		codec   uint32
++		payload []byte
++		want    map[string]string
++		slack   bool // ts_delta is measured against the wall clock inside dispatchPacket
++	}{
++		{"playback_same_sets", newProducer(h265Codec), true, uint32(start + 25), codecH265, h265Keyframe(live), map[string]string{
++			"mode": "playback", "codec": "h265", "ts_delta": "25",
++			"cached_w": "1920", "cached_h": "1080", "cached_crop": "none",
++			"frame_ps": "present", "frame_w": "1920", "frame_h": "1080", "frame_crop": "none", "ps_changed": "false",
++		}, false},
++		// the "enlarged picture" incident: same coded width, but the recording carries a
++		// conformance window the cached (live) parameter sets do not have
++		{"playback_changed_sets", newProducer(h265Codec), true, uint32(start + 25), codecH265, h265Keyframe(recorded), map[string]string{
++			"mode": "playback", "codec": "h265", "ts_delta": "25",
++			"cached_w": "1920", "cached_h": "1080", "cached_crop": "none",
++			"frame_ps": "present", "frame_w": "1920", "frame_h": "1088", "frame_crop": "0/0/0/8", "ps_changed": "true",
++		}, false},
++		{"playback_no_in_band_sets", newProducer(h265Codec), true, uint32(start - 3), codecH265, annexbNALUs([]byte(diagTestIDR)), map[string]string{
++			"mode": "playback", "codec": "h265", "ts_delta": "-3",
++			"cached_w": "1920", "cached_h": "1080", "cached_crop": "none",
++			"frame_ps": "absent", "frame_w": "0", "frame_h": "0", "frame_crop": "none", "ps_changed": "false",
++		}, false},
++		{"playback_h264", newProducer(h264Codec), true, uint32(start + 2), codecH264, h264Keyframe, map[string]string{
++			"mode": "playback", "codec": "h264", "ts_delta": "2",
++			"cached_w": "1280", "cached_h": "720", "cached_crop": "none",
++			"frame_ps": "present", "frame_w": "1280", "frame_h": "720", "frame_crop": "none", "ps_changed": "false",
++		}, false},
++		{"no_cached_sets", newProducer(noSets), true, uint32(start + 9), codecH265, h265Keyframe(live), map[string]string{
++			"mode": "playback", "codec": "h265", "ts_delta": "9",
++			"cached_w": "0", "cached_h": "0", "cached_crop": "none",
++			"frame_ps": "present", "frame_w": "1920", "frame_h": "1080", "frame_crop": "none", "ps_changed": "true",
++		}, false},
++		{"live_wall_clock", newProducer(h265Codec), false, nowTS, codecH265, h265Keyframe(live), map[string]string{
++			"mode": "live", "codec": "h265", "ts_delta": "120",
++		}, true},
++		{"live_uptime_clamped", newProducer(h265Codec), false, 5000, codecH265, h265Keyframe(live), map[string]string{
++			"mode": "live", "codec": "h265", "ts_delta": "-10000000",
++		}, false},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			buf := captureDiagLog(t, zerolog.TraceLevel)
++			p := tc.p
++			p.seeking.Store(true)
++			p.isPlayback.Store(tc.isPB)
++			if tc.isPB {
++				p.startTime.Store(start)
++			} else {
++				// outside the 600 ms grace window a live keyframe is always accepted
++				p.liveSwitchWall.Store(time.Now().Add(-time.Second).UnixNano())
++			}
++
++			var audioTS uint32
++			p.dispatchPacket(&Packet{CodecID: tc.codec, TimestampS: tc.ts, Timestamp: 1000, Payload: tc.payload}, &audioTS)
++
++			if p.seeking.Load() || p.videoSeq != 1 {
++				t.Fatalf("keyframe was not dispatched: seeking=%v videoSeq=%d", p.seeking.Load(), p.videoSeq)
++			}
++			lines := diagLines(t, buf)
++			if len(lines) != 1 || lines[0]["message"] != msgSeekKeyframe || lines[0]["level"] != "info" {
++				t.Fatalf("want exactly one info keyframe line, got %v", diagMessages(lines))
++			}
++			if tc.slack {
++				d, _ := strconv.Atoi(diagField(t, lines[0], "ts_delta"))
++				if d < 119 || d > 121 {
++					t.Fatalf("live ts_delta=%d, want ~120", d)
++				}
++				delete(tc.want, "ts_delta")
++			}
++			diagWantLine(t, lines, msgSeekKeyframe, tc.want)
++		})
++	}
++}
++
++func TestDiagSeekKeyframeRejectedOncePerReasonPerSeek(t *testing.T) {
++	idr := annexbNALUs([]byte(diagTestIDR))
++	now := time.Now().Unix()
++	prevPB := uint32(now - 3600)
++
++	cases := []struct {
++		name   string
++		reason string
++		ts     uint32
++		setup  func(p *Producer)
++		want   map[string]string
++		slack  bool // ts_delta is measured against the wall clock inside dispatchPacket
++	}{
++		{
++			"playback_ts_not_epoch",
++			"playback_ts_not_epoch",
++			123456,
++			func(p *Producer) {
++				p.isPlayback.Store(true)
++				p.startTime.Store(1_700_000_000)
++			},
++			map[string]string{"reason": "playback_ts_not_epoch", "mode": "playback", "ts_delta": "-10000000"},
++			false,
++		},
++		{
++			"stale_playback_tail",
++			"stale_playback_tail",
++			prevPB + 2,
++			func(p *Producer) {
++				p.isPlayback.Store(false)
++				p.prevPlaybackTS.Store(prevPB)
++				p.liveSwitchWall.Store(time.Now().UnixNano())
++			},
++			map[string]string{"reason": "stale_playback_tail", "mode": "live", "ts_delta": "-3598"},
++			true,
++		},
++		{
++			"live_ts_drift",
++			"live_ts_drift",
++			uint32(now - 3600),
++			func(p *Producer) {
++				p.isPlayback.Store(false)
++				p.liveSwitchWall.Store(time.Now().UnixNano())
++			},
++			map[string]string{"reason": "live_ts_drift", "mode": "live", "ts_delta": "-3600"},
++			true,
++		},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			buf := captureDiagLog(t, zerolog.TraceLevel)
++			p := &Producer{}
++			p.speed.Store(1)
++			p.seeking.Store(true)
++			tc.setup(p)
++			p.diagSeekStart()
++
++			var audioTS uint32
++			for i := 0; i < 5; i++ {
++				p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: tc.ts, Timestamp: 1000, Payload: idr}, &audioTS)
++			}
++			// P-frames dropped during the seek are not keyframes: never logged
++			p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: tc.ts, Timestamp: 1040, Payload: annexbNALUs([]byte(diagTestPFM))}, &audioTS)
++
++			if !p.seeking.Load() || p.videoSeq != 0 {
++				t.Fatalf("rejected keyframes must not end the seek: seeking=%v videoSeq=%d", p.seeking.Load(), p.videoSeq)
++			}
++			lines := diagLines(t, buf)
++			if len(lines) != 1 {
++				t.Fatalf("want exactly one line for five identical rejections, got %v", diagMessages(lines))
++			}
++			m := lines[0]
++			if m["message"] != msgSeekRejected || m["level"] != "warn" || m["reason"] != tc.reason {
++				t.Fatalf("unexpected line %v", m)
++			}
++			if tc.slack {
++				d, _ := strconv.Atoi(diagField(t, m, "ts_delta"))
++				want, _ := strconv.Atoi(tc.want["ts_delta"])
++				if d < want-1 || d > want+1 {
++					t.Fatalf("ts_delta=%d, want ~%d", d, want)
++				}
++				delete(tc.want, "ts_delta")
++			}
++			diagWantLine(t, lines, msgSeekRejected, tc.want)
++
++			// the first keyframe that passes every filter still ends the seek, once
++			acceptTS := uint32(1_700_000_000)
++			if tc.reason != "playback_ts_not_epoch" {
++				acceptTS = uint32(time.Now().Unix())
++			}
++			p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: acceptTS, Timestamp: 2000, Payload: idr}, &audioTS)
++			if p.seeking.Load() || p.videoSeq != 1 {
++				t.Fatal("valid keyframe did not end the seek")
++			}
++			lines = diagLines(t, buf)
++			if len(lines) != 2 || lines[1]["message"] != msgSeekKeyframe {
++				t.Fatalf("want one reject + one accepted line, got %v", diagMessages(lines))
++			}
++		})
++	}
++}
++
++func TestDiagSeekRejectLimitResetsPerSeek(t *testing.T) {
++	buf := captureDiagLog(t, zerolog.TraceLevel)
++
++	key := make([]byte, 32)
++	for i := range key {
++		key[i] = byte(i + 5)
++	}
++	client := &Client{Conn: &captureCmdConn{}, key: key, model: "chuangmi.camera.038a2"}
++
++	const did = "123456789012" // did-looking sentinel: must never reach a line
++	CacheSDTimeline(did, []SDRecordSegment{{Start: 1_700_000_000, Duration: 60}})
++
++	p := &Producer{client: client, did: did, channel: "", quality: "sd"}
++	p.speed.Store(1)
++	var audioTS uint32
++	idr := annexbNALUs([]byte(diagTestIDR))
++
++	rejectPlayback := func() {
++		p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: 77, Timestamp: 1000, Payload: idr}, &audioTS)
++	}
++	rejectStaleTail := func() {
++		p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: p.prevPlaybackTS.Load() + 2, Timestamp: 1000, Payload: idr}, &audioTS)
++	}
++
++	// --- seek 1: SeekPlayback() starts a new seek and clears the limit
++	if _, _, err := p.SeekPlayback(1_700_000_030, 1); err != nil {
++		t.Fatalf("SeekPlayback: %v", err)
++	}
++	if !p.seeking.Load() || !p.isPlayback.Load() {
++		t.Fatal("SeekPlayback did not enter the seeking state")
++	}
++	rejectPlayback()
++	rejectPlayback()
++	if got := diagCount(diagLines(t, buf), msgSeekRejected, "playback_ts_not_epoch"); got != 1 {
++		t.Fatalf("seek 1: %d reject lines, want 1", got)
++	}
++	p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: 1_700_000_040, Timestamp: 2000, Payload: idr}, &audioTS)
++	if p.seeking.Load() {
++		t.Fatal("seek 1: keyframe did not end the seek")
++	}
++	diagWantLine(t, diagLines(t, buf), msgSeekKeyframe, map[string]string{"mode": "playback", "ts_delta": "10"})
++
++	// --- seek 2: the same reason is logged again, once, for the new seek
++	if _, _, err := p.SeekPlayback(1_700_000_045, 1); err != nil {
++		t.Fatalf("SeekPlayback 2: %v", err)
++	}
++	rejectPlayback()
++	rejectPlayback()
++	if got := diagCount(diagLines(t, buf), msgSeekRejected, "playback_ts_not_epoch"); got != 2 {
++		t.Fatalf("seek 2: %d reject lines in total, want 2 (one per seek)", got)
++	}
++	p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: 1_700_000_050, Timestamp: 3000, Payload: idr}, &audioTS)
++	if p.seeking.Load() {
++		t.Fatal("seek 2: keyframe did not end the seek")
++	}
++
++	// --- live switch: SwitchToLive() clears the limit again, for every reason
++	p.currentTS.Store(1_700_000_050)
++	if err := p.SwitchToLive(); err != nil {
++		t.Fatalf("SwitchToLive: %v", err)
++	}
++	if !p.seeking.Load() || p.isPlayback.Load() {
++		t.Fatal("SwitchToLive did not enter the seeking state")
++	}
++	rejectStaleTail()
++	rejectStaleTail()
++	if got := diagCount(diagLines(t, buf), msgSeekRejected, "stale_playback_tail"); got != 1 {
++		t.Fatalf("live switch: %d stale-tail lines, want 1", got)
++	}
++	p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: uint32(time.Now().Unix()), Timestamp: 4000, Payload: idr}, &audioTS)
++	if p.seeking.Load() {
++		t.Fatal("live switch: keyframe did not end the seek")
++	}
++
++	lines := diagLines(t, buf)
++	if got := diagCount(lines, msgSeekRejected, ""); got != 3 || diagCount(lines, msgSeekKeyframe, "") != 3 {
++		t.Fatalf("want 3 rejected + 3 accepted lines, got %v", diagMessages(lines))
++	}
++
++	// every line stays free of the device id
++	for _, line := range lines {
++		if b, _ := json.Marshal(line); strings.Contains(string(b), did) {
++			t.Fatalf("line contains the device id: %s", b)
++		}
++	}
++}
++
++func TestDiagDialLine(t *testing.T) {
++	buf := captureDiagLog(t, zerolog.TraceLevel)
++
++	const sentinel = "123456789012"
++	private := strings.Repeat("ab", 32)
++	rawURL := "xiaomi://" + sentinel + ":u5er-s3cr3t-x@10.1.2.3:54321?vendor=cs2&transport=tcp&did=" + sentinel +
++		"&model=chuangmi.camera.038a2&subtype=sd&client_private=" + private
++	diagDial(rawURL, &Client{Conn: &fakeConn{}, model: "chuangmi.camera.038a2"}, "", "sd")
++	diagDial("xiaomi://?did="+sentinel+"&model=chuangmi.camera.079ac1", &Client{Conn: &fakeConn{}, model: "chuangmi.camera.079ac1"}, "2", "hd")
++	diagDial("xiaomi://"+sentinel+"?model=", &Client{Conn: &fakeConn{}, model: ""}, sentinel, sentinel+"://10.0.0.1")
++	diagDial("xiaomi://x", nil, "", "")
++
++	lines := diagLines(t, buf)
++	if len(lines) != 4 {
++		t.Fatalf("want 4 dial lines, got %v", diagMessages(lines))
++	}
++	diagWantLine(t, lines, msgDial, map[string]string{
++		"model": "chuangmi.camera.038a2", "channel": "-", "protocol": "fake", "hostless": "false", "quality": "sd",
++	})
++	diagWantLine(t, lines, msgDial, map[string]string{
++		"model": "chuangmi.camera.079ac1", "channel": "2", "protocol": "fake", "hostless": "true", "quality": "hd",
++	})
++	// hostile values collapse to "-": the did-shaped channel and the URL-shaped quality
++	diagWantLine(t, lines, msgDial, map[string]string{
++		"model": "-", "channel": "-", "protocol": "fake", "hostless": "false", "quality": "-",
++	})
++	diagWantLine(t, lines, msgDial, map[string]string{
++		"model": "-", "channel": "-", "protocol": "-", "hostless": "false", "quality": "-",
++	})
++
++	for _, m := range lines {
++		if m["level"] != "info" {
++			t.Fatalf("dial line level %v, want info", m["level"])
++		}
++	}
++	out := buf.String()
++	for _, secret := range []string{sentinel, "u5er-s3cr3t-x", "10.1.2.3", "xiaomi://", private, "10.0.0.1", "@"} {
++		if strings.Contains(out, secret) {
++			t.Fatalf("dial lines leak %q:\n%s", secret, out)
++		}
++	}
++}
++
++// Every diagnostic line of a producer with a did must stay free of it.
++func TestDiagLinesNeverContainDID(t *testing.T) {
++	buf := captureDiagLog(t, zerolog.TraceLevel)
++
++	const did = "987654321098" // did-looking sentinel
++	live := buildH265SPS(diagH265SPS{chroma: 1, width: 1920, height: 1080})
++	codec := h265.AVCCToCodec(h264.JoinNALU([]byte(diagTestVPS), live, []byte(diagTestPPS), []byte(diagTestIDR)))
++
++	key := make([]byte, 32)
++	for i := range key {
++		key[i] = byte(i + 9)
++	}
++	p := &Producer{
++		Connection: core.Connection{Medias: []*core.Media{{Kind: core.KindVideo, Codecs: []*core.Codec{codec}}}},
++		client:     &Client{Conn: &captureCmdConn{}, key: key, model: "chuangmi.camera.038a2"},
++		did:        did,
++	}
++	p.speed.Store(1)
++
++	diagDial("xiaomi://"+did+":u5er-s3cr3t-x@192.168.1.50?did="+did+"&vendor=cs2", p.client, "", "hd")
++
++	var audioTS uint32
++	p.seeking.Store(true)
++	p.isPlayback.Store(true)
++	p.startTime.Store(1_700_000_000)
++	p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: 5, Timestamp: 1000, Payload: h265Keyframe(live)}, &audioTS)
++	p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: 1_700_000_006, Timestamp: 2000, Payload: h265Keyframe(live)}, &audioTS)
++
++	p.seeking.Store(true)
++	p.isPlayback.Store(false)
++	p.liveSwitchWall.Store(time.Now().UnixNano())
++	p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: uint32(time.Now().Unix() - 3600), Timestamp: 3000, Payload: h265Keyframe(live)}, &audioTS)
++	p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: uint32(time.Now().Unix()), Timestamp: 4000, Payload: h265Keyframe(live)}, &audioTS)
++
++	lines := diagLines(t, buf)
++	msgs := diagMessages(lines)
++	if len(msgs) != 5 || msgs[0] != msgDial || msgs[1] != msgSeekRejected || msgs[2] != msgSeekKeyframe || msgs[3] != msgSeekRejected || msgs[4] != msgSeekKeyframe {
++		t.Fatalf("unexpected lines %v", msgs)
++	}
++	if lines[1]["reason"] != "playback_ts_not_epoch" || lines[3]["reason"] != "live_ts_drift" {
++		t.Fatalf("unexpected reasons %v / %v", lines[1]["reason"], lines[3]["reason"])
++	}
++	out := buf.String()
++	for _, secret := range []string{did, "192.168.1.50", "u5er-s3cr3t-x", "xiaomi://", "54321"} {
++		if strings.Contains(out, secret) {
++			t.Fatalf("diagnostics leak %q:\n%s", secret, out)
++		}
++	}
++	// only numbers, booleans and short codes are emitted: no field may carry URL or
++	// userinfo syntax (message and level are the fixed zerolog texts), and the model
++	// is the only free-form text
++	for _, m := range lines {
++		for key, v := range m {
++			s, ok := v.(string)
++			if !ok || key == "message" || key == "level" {
++				continue
++			}
++			if len(s) > 40 || strings.ContainsAny(s, ":@/?=") {
++				t.Fatalf("unexpected string field %s=%q in %v", key, s, m)
++			}
++		}
++		if model, _ := m["model"].(string); model != "" && model != "chuangmi.camera.038a2" {
++			t.Fatalf("unexpected model %q", model)
++		}
++	}
++}
++
++func TestDiagSilentOutsideSeekAndWhenDisabled(t *testing.T) {
++	live := buildH265SPS(diagH265SPS{chroma: 1, width: 1920, height: 1080})
++	codec := h265.AVCCToCodec(h264.JoinNALU([]byte(diagTestVPS), live, []byte(diagTestPPS), []byte(diagTestIDR)))
++	p := &Producer{Connection: core.Connection{Medias: []*core.Media{{Kind: core.KindVideo, Codecs: []*core.Codec{codec}}}}}
++	p.speed.Store(1)
++	p.isPlayback.Store(true)
++	p.startTime.Store(1_700_000_000)
++	var audioTS uint32
++
++	// steady state: keyframes are never inspected
++	buf := captureDiagLog(t, zerolog.TraceLevel)
++	for i := 0; i < 3; i++ {
++		p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: uint32(1_700_000_000 + i), Timestamp: uint64(1000 + i), Payload: h265Keyframe(live)}, &audioTS)
++	}
++	if buf.Len() != 0 {
++		t.Fatalf("keyframes outside a seek were logged:\n%s", buf.String())
++	}
++
++	// once per seek: the following keyframes of the same stream are normal frames
++	p.seeking.Store(true)
++	for i := 3; i < 6; i++ {
++		p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: uint32(1_700_000_000 + i), Timestamp: uint64(1000 + i), Payload: h265Keyframe(live)}, &audioTS)
++	}
++	if n := diagCount(diagLines(t, buf), msgSeekKeyframe, ""); n != 1 {
++		t.Fatalf("%d keyframe lines for one seek, want 1", n)
++	}
++
++	// info disabled: no keyframe line (and no parameter-set parsing), media flows
++	quiet := captureDiagLog(t, zerolog.WarnLevel)
++	p.seeking.Store(true)
++	p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: 1_700_000_010, Timestamp: 2000, Payload: h265Keyframe(live)}, &audioTS)
++	if p.seeking.Load() || p.videoSeq != 7 {
++		t.Fatalf("media path changed with info disabled: seeking=%v videoSeq=%d", p.seeking.Load(), p.videoSeq)
++	}
++	if n := diagCount(diagLines(t, quiet), msgSeekKeyframe, ""); n != 0 {
++		t.Fatalf("%d info lines at warn level, want 0", n)
++	}
++
++	// warn disabled: no reject line either, and the seek still rejects
++	mute := captureDiagLog(t, zerolog.ErrorLevel)
++	p.seeking.Store(true)
++	p.dispatchPacket(&Packet{CodecID: codecH265, TimestampS: 5, Timestamp: 3000, Payload: h265Keyframe(live)}, &audioTS)
++	if !p.seeking.Load() || p.videoSeq != 7 || mute.Len() != 0 {
++		t.Fatalf("rejection changed with diagnostics disabled: seeking=%v videoSeq=%d log=%q", p.seeking.Load(), p.videoSeq, mute.String())
++	}
++}
++
++func TestDiagLoggerIsTheMissModule(t *testing.T) {
++	// the package-level logger is app.GetLogger("miss"), resolved once
++	l := logger()
++	if l == nil || logger() != l {
++		t.Fatal("logger() is not the cached package-level logger")
++	}
++}
