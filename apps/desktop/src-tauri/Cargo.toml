@@ -52,6 +52,8 @@ tokio = { version = "1.48", features = ["rt-multi-thread", "time", "net", "io-ut
 rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"] }
 
 [dev-dependencies]
+# Synthetic account projection tests use the in-memory vault.
+camdeck-security = { path = "../../../crates/security", features = ["test-support"] }
 urlpattern = "0.6"
 tempfile = "3"
 # QR decoder used to prove the same-origin route serves a scannable code (MIT OR Apache-2.0).

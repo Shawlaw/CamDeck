@@ -45,6 +45,7 @@ struct AppStateInner {
     lifecycle: Arc<dyn PlayerLifecycle>,
     recording: Arc<dyn RecordingControl>,
     sd: Arc<dyn SdControl>,
+    account_engine_sync: Mutex<()>,
     settings: JsonStore<Settings>,
     layout: JsonStore<Layout>,
     picked_dirs: Mutex<BTreeSet<PathBuf>>,
@@ -91,6 +92,7 @@ impl AppState {
                 lifecycle: Arc::new(UnintegratedPlayer),
                 recording: Arc::new(UnavailableRecording),
                 sd: Arc::new(UnavailableSd),
+                account_engine_sync: Mutex::new(()),
                 settings,
                 layout,
                 picked_dirs: Mutex::new(picked),
@@ -126,6 +128,7 @@ impl AppState {
 
     /// Installs the C09b SD playback service (real engine wiring).
     pub fn with_sd(mut self, sd: Arc<dyn SdControl>) -> Self {
+        sd.set_streams(&[]);
         Arc::get_mut(&mut self.inner)
             .expect("state is not shared while it is being configured")
             .sd = sd;
@@ -253,6 +256,8 @@ impl AppState {
     /// with a failed engine start) must still let the owner sign in and see the device
     /// list. Invalid stream registrations are a programming error and are returned.
     fn sync_account_engine(&self) {
+        let _sync = self.inner.account_engine_sync.lock().expect("account engine sync");
+        self.inner.sd.set_streams(&[]);
         let plan = match self.inner.devices.engine_plan() {
             Ok(plan) => plan,
             Err(error) => {
@@ -311,7 +316,7 @@ impl AppState {
                 )
             }
         };
-        if let Err(error) = self.inner.engine.configure_account(account, streams) {
+        if let Err(error) = self.inner.engine.configure_account(account, streams.clone()) {
             eprintln!("camdeck-desktop: engine account configuration failed: {error:?}");
             return;
         }
@@ -321,7 +326,8 @@ impl AppState {
         // The in-memory YAML is delivered at spawn, so the engine must be restarted for a
         // login/logout to take effect. Both calls are bounded; a failure keeps the app
         // usable (the engine banner reports it).
-        if let Err(error) = self.inner.engine.stop() {
+        let stopped = self.inner.engine.stop();
+        if let Err(error) = &stopped {
             eprintln!("camdeck-desktop: engine stop after account change: {error:?}");
         }
         match self.inner.engine.start() {
@@ -329,6 +335,10 @@ impl AppState {
             Err(error) => {
                 eprintln!("camdeck-desktop: engine restart after account change failed: {error:?}")
             }
+        }
+        // An old engine that failed to stop may still use the previous channel map.
+        if stopped.is_ok() {
+            self.inner.sd.set_streams(&streams);
         }
     }
 
@@ -660,20 +670,37 @@ impl AppState {
         )
     }
 
+    fn check_sd_account(&self, stream_id: &str) -> IpcResult<()> {
+        use crate::ipc::types::{AuthState, CloudFailure};
+        crate::ipc::types::validate_id("streamId", stream_id)?;
+        if self.data_source() == DataSource::Live {
+            let session = self.account_session_status()?;
+            if session.account.is_some_and(|account| account.auth_state == AuthState::Expired) {
+                return Err(IpcError::cloud(CloudFailure::AuthExpired));
+            }
+            if !session.signed_in {
+                return Err(IpcError::cloud(CloudFailure::AuthRequired));
+            }
+        }
+        Ok(())
+    }
+
     /// SD recorded-run timeline for one stream (C09b). Never takes a URL or device id.
     pub fn sd_timeline(&self, stream_id: &str) -> IpcResult<SdTimeline> {
-        crate::ipc::types::validate_id("streamId", stream_id)?;
+        self.check_sd_account(stream_id)?;
         self.inner.sd.timeline(stream_id)
     }
 
     /// Seeks SD playback to a recorded position at a supported speed (C09b).
     pub fn sd_seek(&self, stream_id: &str, timestamp_ms: u64, speed: u8) -> IpcResult<SdPlayback> {
-        crate::ipc::types::validate_id("streamId", stream_id)?;
+        self.check_sd_account(stream_id)?;
         self.inner.sd.seek(stream_id, timestamp_ms, speed)
     }
 
     /// Leaves SD playback and returns to live (C09b).
     pub fn sd_live(&self, stream_id: &str) -> IpcResult<SdLive> {
+        // Returning an existing producer to live needs only the still-valid engine
+        // registration and scoped capability, even if the cloud session has expired.
         crate::ipc::types::validate_id("streamId", stream_id)?;
         self.inner.sd.live(stream_id)
     }
@@ -1198,6 +1225,190 @@ mod tests {
                 }),
             }))
         }
+    }
+
+    /// SD seam double: records what reached the core and every registration refresh.
+    #[derive(Default)]
+    struct RecordingSd {
+        calls: Mutex<Vec<&'static str>>,
+        stream_sets: Mutex<Vec<usize>>,
+    }
+
+    impl RecordingSd {
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().expect("calls lock").clone()
+        }
+
+        fn stream_sets(&self) -> Vec<usize> {
+            self.stream_sets.lock().expect("stream sets lock").clone()
+        }
+    }
+
+    impl SdControl for RecordingSd {
+        fn set_streams(&self, streams: &[camdeck_engine::StreamRegistration]) {
+            self.stream_sets
+                .lock()
+                .expect("stream sets lock")
+                .push(streams.len());
+        }
+
+        fn timeline(&self, stream_id: &str) -> IpcResult<SdTimeline> {
+            self.calls.lock().expect("calls lock").push("timeline");
+            Ok(SdTimeline {
+                stream_id: stream_id.to_string(),
+                segments: Vec::new(),
+                days: Vec::new(),
+            })
+        }
+
+        fn seek(&self, stream_id: &str, timestamp_ms: u64, speed: u8) -> IpcResult<SdPlayback> {
+            self.calls.lock().expect("calls lock").push("seek");
+            Ok(SdPlayback {
+                stream_id: stream_id.to_string(),
+                timestamp_ms,
+                speed,
+                file_start_ms: timestamp_ms,
+                offset_ms: 0,
+                accepted: true,
+            })
+        }
+
+        fn live(&self, stream_id: &str) -> IpcResult<SdLive> {
+            self.calls.lock().expect("calls lock").push("live");
+            Ok(SdLive {
+                stream_id: stream_id.to_string(),
+                accepted: true,
+            })
+        }
+    }
+
+    /// Live account service double with a scripted login state (no cloud, no token).
+    struct ScriptedSessionDevices {
+        status: AccountSessionStatus,
+    }
+
+    impl DeviceService for ScriptedSessionDevices {
+        fn source(&self) -> DataSource {
+            DataSource::Live
+        }
+
+        fn list(&self, _refresh: bool) -> IpcResult<DeviceList> {
+            Ok(DeviceList {
+                devices: Vec::new(),
+                account: crate::services::device::demo_account(crate::ipc::types::AuthState::Valid),
+                fetched_at_ms: 1,
+                source: DataSource::Live,
+            })
+        }
+
+        fn reconnect(&self, device_id: &str) -> IpcResult<Device> {
+            crate::ipc::types::validate_id("deviceId", device_id)?;
+            Err(IpcError::unavailable(
+                Component::DeviceService,
+                UnavailableReason::NotIntegrated,
+            ))
+        }
+
+        fn switch_account(&self, account_id: &str) -> IpcResult<Account> {
+            crate::ipc::types::validate_id("accountId", account_id)?;
+            Ok(crate::services::device::demo_account(
+                crate::ipc::types::AuthState::Valid,
+            ))
+        }
+
+        fn logout(&self) -> IpcResult<Account> {
+            Ok(Account {
+                account_id: "signed-out".to_string(),
+                display_name: String::new(),
+                region: crate::ipc::types::Region::Cn,
+                shared_device_count: 0,
+                auth_state: crate::ipc::types::AuthState::SignedOut,
+            })
+        }
+
+        fn session_status(&self) -> IpcResult<AccountSessionStatus> {
+            Ok(self.status.clone())
+        }
+    }
+
+    fn scripted_status(signed_in: bool, auth: crate::ipc::types::AuthState) -> AccountSessionStatus {
+        let account = if signed_in {
+            let mut account = crate::services::device::demo_account(auth);
+            account.auth_state = auth;
+            Some(account)
+        } else {
+            None
+        };
+        AccountSessionStatus {
+            signed_in,
+            account,
+            region: Some(crate::ipc::types::Region::Cn),
+        }
+    }
+
+    #[test]
+    fn sd_queries_are_blocked_with_typed_codes_when_the_live_account_is_not_valid() {
+        use crate::ipc::types::{AuthState, CloudFailure};
+        let cases = [
+            (
+                scripted_status(true, AuthState::Expired),
+                IpcError::cloud(CloudFailure::AuthExpired),
+            ),
+            (
+                scripted_status(false, AuthState::SignedOut),
+                IpcError::cloud(CloudFailure::AuthRequired),
+            ),
+        ];
+        for (status, expected) in cases {
+            let sd = Arc::new(RecordingSd::default());
+            let state = state(Arc::new(ScriptedSessionDevices { status }))
+                .with_sd(Arc::clone(&sd) as Arc<dyn SdControl>);
+            assert_eq!(state.sd_timeline("cam_synthetic"), Err(expected.clone()));
+            assert_eq!(
+                state.sd_seek("cam_synthetic", 1_700_000_000_000, 1),
+                Err(expected)
+            );
+            assert!(
+                sd.calls().is_empty(),
+                "an invalid live account must not reach the engine seam"
+            );
+            // Returning a *still registered* producer to live does not need the cloud
+            // session: cleanup must remain possible while the login is being repaired.
+            state
+                .sd_live("cam_synthetic")
+                .expect("live cleanup is not account-gated");
+            assert_eq!(sd.calls(), vec!["live"]);
+        }
+    }
+
+    #[test]
+    fn sd_queries_are_forwarded_for_a_valid_live_account() {
+        use crate::ipc::types::AuthState;
+        let sd = Arc::new(RecordingSd::default());
+        let state = state(Arc::new(ScriptedSessionDevices {
+            status: scripted_status(true, AuthState::Valid),
+        }))
+        .with_sd(Arc::clone(&sd) as Arc<dyn SdControl>);
+        state.sd_timeline("cam_synthetic").expect("timeline");
+        state
+            .sd_seek("cam_synthetic", 1_700_000_000_000, 1)
+            .expect("seek");
+        state.sd_live("cam_synthetic").expect("live");
+        assert_eq!(sd.calls(), vec!["timeline", "seek", "live"]);
+    }
+
+    #[test]
+    fn account_sync_clears_the_sd_registration_state() {
+        // Logout/account switch/engine restart must drop the SD targets before the engine is
+        // reconfigured; a late request for an old account's stream is then refused.
+        let sd = Arc::new(RecordingSd::default());
+        let state = state(Arc::new(StubDevices::default()))
+            .with_sd(Arc::clone(&sd) as Arc<dyn SdControl>);
+        assert_eq!(sd.stream_sets(), vec![0], "installing the seam starts empty");
+        state.account_logout().expect("logout");
+        let sets = sd.stream_sets();
+        assert!(sets.len() >= 2, "account sync must refresh the stream set");
+        assert_eq!(sets.last().copied(), Some(0), "signed out means no SD targets");
     }
 
     /// C16f release gate: a **release** build that registers at least one stream when a
