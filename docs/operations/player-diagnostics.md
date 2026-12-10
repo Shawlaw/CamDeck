@@ -85,7 +85,7 @@ facts used to exist only on stderr.
 | shell | `streams_registered` | `registered`, `refused` | the plan's streams that reached the player, and how many the engine constructor refused |
 | shell | `account_engine` | `step` = `configure`/`register`/`stop`/`start`, `result` = `error`, `code` | a failed step of applying the account to the engine (a successful restart is `engine_running`) |
 | shell | `data_source` | `source` = `live`/`mock`, `channel`, `streams` | which device service the app runs on |
-| ipc | `op` | `op`, `elapsed_ms`, (`device`/`stream` fingerprint), (`pan`/`tilt`/`zoom` in hundredths), (`on`), `result` = `ok`/`error`, (`count`), (`state`), (`bytes`), (`code`) | one record per device or camera operation: `device_list`, `device_reconnect`, `account_switch`, `account_logout`, `account_qr_start`, `engine_start`, `engine_stop`, `ptz_move`, `camera_power_set`, `dual_lens_switch`, `snapshot_take`, `recording_start`, `recording_stop`; an `sd_*` command refused before it reaches the SD service (expired session, unknown id, no SD integration) is recorded here too |
+| ipc | `op` | `op`, `elapsed_ms`, (`device`/`stream` fingerprint), (`pan`/`tilt`/`zoom` in hundredths), (`on`), `result` = `ok`/`error`, (`count`), (`state`), (`bytes`), (`code`) | one record per device or camera operation: `device_list`, `device_reconnect`, `account_switch`, `account_logout`, `account_qr_start`, `engine_start`, `engine_stop`, `ptz_move`, `camera_power_set`, `dual_lens_switch`, `snapshot_take`, `recording_start`, `recording_stop`; **any refused `sd_*` command** also leaves this record (for a service-level refusal, in addition to the richer `sd` line) |
 | player | `video_size` | `tile`, `width`, `height`, `previous_width`, `previous_height`, `transport` | the decoder's natural size changed |
 | player | `replacement` | `tile`, `seq`, `result` = `swapped`/`failed`/`refused`/`skipped`, `reason`, `replacements`, `transport` | one finished make-before-break session replacement (SD seek or return to live); `seq` is the tile's attempt counter; `reason` is a closed code such as `no_frame`, `start_timeout`, `mint_timeout`, `candidate_error`, `cancelled`, `busy` (another swap in flight), `budget` (MSE exception taken), `no_session` (WebRTC or stopped tile), `recovering`, `closed` |
 | sd | `timeline` | `stream`, `accepted`, `segments`, `days`, `elapsed_ms`, (`code`), `pre_active`, `pre_playback`, `pre_seeking`, `pre_speed` | timeline read; `pre_*` is the engine's playback state observed right before the request |
@@ -95,7 +95,11 @@ facts used to exist only on stderr.
 
 `account_qr_poll` and `issue_capability` repeat every few seconds and playback (`stream_*`),
 SD and statistics commands already write the richer records above, so none of them is repeated
-as an `ipc op` line on success.
+as an `ipc op` line on success. **Any refused `sd_*` command leaves an `ipc op` line** — for a
+refusal before the SD service (expired session, unknown id, no SD integration) it is the only
+record; for a service-level refusal it accompanies the richer `sd` line, so that one failure
+intentionally appears as two records (C21-R13). An accepted seek whose follow-up request is
+refused also supersedes the pending playback samples of the previous seek.
 
 Reading an SD seek that "does not work":
 
