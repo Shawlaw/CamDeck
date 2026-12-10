@@ -320,7 +320,11 @@ impl AppState {
     /// with a failed engine start) must still let the owner sign in and see the device
     /// list. Invalid stream registrations are a programming error and are returned.
     fn sync_account_engine(&self, camera_streams: &mut BTreeSet<String>) {
-        let _sync = self.inner.account_engine_sync.lock().expect("account engine sync");
+        let _sync = self
+            .inner
+            .account_engine_sync
+            .lock()
+            .expect("account engine sync");
         camera_streams.clear();
         self.inner.sd.set_streams(&[]);
         let plan = match self.inner.devices.engine_plan() {
@@ -382,7 +386,11 @@ impl AppState {
             }
         };
         let has_account = account.is_some();
-        if let Err(error) = self.inner.engine.configure_account(account, streams.clone()) {
+        if let Err(error) = self
+            .inner
+            .engine
+            .configure_account(account, streams.clone())
+        {
             eprintln!("camdeck-desktop: engine account configuration failed: {error:?}");
             return;
         }
@@ -400,7 +408,9 @@ impl AppState {
             Ok(status) => {
                 // Borrow `stopped`: the SD channel-map update below still needs it.
                 if has_account
-                    && stopped.as_ref().is_ok_and(|status| status.state == EngineState::Stopped)
+                    && stopped
+                        .as_ref()
+                        .is_ok_and(|status| status.state == EngineState::Stopped)
                     && status.state == EngineState::Ready
                 {
                     camera_streams.extend(ids);
@@ -754,7 +764,10 @@ impl AppState {
         crate::ipc::types::validate_id("streamId", stream_id)?;
         if self.data_source() == DataSource::Live {
             let session = self.account_session_status()?;
-            if session.account.is_some_and(|account| account.auth_state == AuthState::Expired) {
+            if session
+                .account
+                .is_some_and(|account| account.auth_state == AuthState::Expired)
+            {
                 return Err(IpcError::cloud(CloudFailure::AuthExpired));
             }
             if !session.signed_in {
@@ -1161,7 +1174,10 @@ mod tests {
             .join()
             .expect("control thread")
             .expect("initial control completes");
-        transition.join().expect("transition thread").expect("switch");
+        transition
+            .join()
+            .expect("transition thread")
+            .expect("switch");
         // After the transition the guard is free again (the stub accepts controls).
         state
             .ptz_move("cam_demo", 0.0, 1.0, 0.0)
@@ -1610,7 +1626,10 @@ mod tests {
         }
     }
 
-    fn scripted_status(signed_in: bool, auth: crate::ipc::types::AuthState) -> AccountSessionStatus {
+    fn scripted_status(
+        signed_in: bool,
+        auth: crate::ipc::types::AuthState,
+    ) -> AccountSessionStatus {
         let account = if signed_in {
             let mut account = crate::services::device::demo_account(auth);
             account.auth_state = auth;
@@ -1681,13 +1700,21 @@ mod tests {
         // Logout/account switch/engine restart must drop the SD targets before the engine is
         // reconfigured; a late request for an old account's stream is then refused.
         let sd = Arc::new(RecordingSd::default());
-        let state = state(Arc::new(StubDevices::default()))
-            .with_sd(Arc::clone(&sd) as Arc<dyn SdControl>);
-        assert_eq!(sd.stream_sets(), vec![0], "installing the seam starts empty");
+        let state =
+            state(Arc::new(StubDevices::default())).with_sd(Arc::clone(&sd) as Arc<dyn SdControl>);
+        assert_eq!(
+            sd.stream_sets(),
+            vec![0],
+            "installing the seam starts empty"
+        );
         state.account_logout().expect("logout");
         let sets = sd.stream_sets();
         assert!(sets.len() >= 2, "account sync must refresh the stream set");
-        assert_eq!(sets.last().copied(), Some(0), "signed out means no SD targets");
+        assert_eq!(
+            sets.last().copied(),
+            Some(0),
+            "signed out means no SD targets"
+        );
     }
 
     /// C16f release gate: a **release** build that registers at least one stream when a

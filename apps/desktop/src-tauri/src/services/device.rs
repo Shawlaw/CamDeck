@@ -203,7 +203,9 @@ impl MockState {
         if self.account.auth_state != AuthState::Valid {
             return Err(IpcError::cloud(CloudFailure::AuthExpired));
         }
-        self.devices.iter().find(|device| self.control_id(device).as_deref() == Some(id))
+        self.devices
+            .iter()
+            .find(|device| self.control_id(device).as_deref() == Some(id))
             .ok_or_else(|| IpcError::invalid(field, "unknown_control_target"))
     }
 }
@@ -263,7 +265,11 @@ impl DeviceService for MockDeviceService {
             return Err(IpcError::cloud(CloudFailure::AuthRequired));
         }
         Ok(DeviceList {
-            devices: state.devices.iter().map(|device| state.project(device)).collect(),
+            devices: state
+                .devices
+                .iter()
+                .map(|device| state.project(device))
+                .collect(),
             account: state.account.clone(),
             fetched_at_ms: 1_765_000_000_000,
             source: DataSource::Mock,
@@ -291,7 +297,12 @@ impl DeviceService for MockDeviceService {
         Ok(state.project(&device))
     }
 
-    fn camera_ptz(&self, id: &str, _direction: PtzDirection, _local: Option<LocalPtz<'_>>) -> IpcResult<()> {
+    fn camera_ptz(
+        &self,
+        id: &str,
+        _direction: PtzDirection,
+        _local: Option<LocalPtz<'_>>,
+    ) -> IpcResult<()> {
         if !self.lock().control_device("streamId", id)?.capabilities.ptz {
             return Err(IpcError::invalid("streamId", "unsupported_control"));
         }

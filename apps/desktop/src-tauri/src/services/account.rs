@@ -179,9 +179,11 @@ impl CloudAccountService {
         let Ok(Some(plan)) = self.session.stream_plan() else {
             return BTreeMap::new();
         };
-        let registrations = plan.streams.into_iter().filter_map(|stream| {
-            StreamRegistration::xiaomi(stream.stream_id, stream.source).ok()
-        }).collect::<Vec<_>>();
+        let registrations = plan
+            .streams
+            .into_iter()
+            .filter_map(|stream| StreamRegistration::xiaomi(stream.stream_id, stream.source).ok())
+            .collect::<Vec<_>>();
         registered_sd_channels(&registrations)
     }
 
@@ -445,7 +447,11 @@ impl DeviceService for CloudAccountService {
         account_dto.shared_device_count = u32::try_from(shared).unwrap_or(u32::MAX);
         let sd_channels = self.sd_channels();
         Ok(DeviceList {
-            devices: snapshot.slots.iter().map(|slot| map_slot(slot, &sd_channels)).collect(),
+            devices: snapshot
+                .slots
+                .iter()
+                .map(|slot| map_slot(slot, &sd_channels))
+                .collect(),
             account: account_dto,
             fetched_at_ms: u64::try_from(snapshot.fetched_at_ms).unwrap_or(0),
             source: DataSource::Live,
@@ -459,7 +465,12 @@ impl DeviceService for CloudAccountService {
         Ok(map_slot(&slot, &self.sd_channels()))
     }
 
-    fn camera_ptz(&self, id: &str, direction: PtzDirection, local: Option<LocalPtz<'_>>) -> IpcResult<()> {
+    fn camera_ptz(
+        &self,
+        id: &str,
+        direction: PtzDirection,
+        local: Option<LocalPtz<'_>>,
+    ) -> IpcResult<()> {
         self.block_on(async {
             let (target, _permit) = self.permit_camera_control(id, true).await?;
             if let Some(local) = local {
@@ -467,14 +478,20 @@ impl DeviceService for CloudAccountService {
                     return Ok(());
                 }
             }
-            target.ptz_step(direction).await.map_err(camera_controls::from_cloud)
+            target
+                .ptz_step(direction)
+                .await
+                .map_err(camera_controls::from_cloud)
         })
     }
 
     fn camera_power(&self, id: &str, on: bool) -> IpcResult<()> {
         self.block_on(async {
             let (target, _permit) = self.permit_camera_control(id, false).await?;
-            target.set_power(on).await.map_err(camera_controls::from_cloud)
+            target
+                .set_power(on)
+                .await
+                .map_err(camera_controls::from_cloud)
         })
     }
 

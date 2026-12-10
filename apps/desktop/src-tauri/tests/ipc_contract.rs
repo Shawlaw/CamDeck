@@ -58,7 +58,9 @@ fn sample_device() -> Device {
         id: "demo-cam-01".to_string(),
         // Camera-controls #36: an opaque, session-scoped target (a MAC over the device id,
         // never the device id itself). Present only for owned primary slots.
-        control_id: Some("9f6c1d7a3b4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8".to_string()),
+        control_id: Some(
+            "9f6c1d7a3b4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8".to_string(),
+        ),
         name: "Demo camera A".to_string(),
         model: "demo.camera.h264".to_string(),
         state: CameraState::Online,

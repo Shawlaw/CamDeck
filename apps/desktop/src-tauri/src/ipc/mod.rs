@@ -19,11 +19,10 @@ use serde_json::{json, Value};
 use crate::ipc::types::{
     expect_closed_object, expect_no_args, optional_bool, required_str, required_typed, AboutInfo,
     Account, AppOrigin, CameraPowerSet, CapabilityGrant, CapabilityScope, Device, DeviceList,
-    DualLensSwitched,
-    EngineStatus, EventsPoll, Layout, PickKind, PickedDir, PlaybackTransport, PlayerDiagnostics,
-    PlayerStatsDto, PtzMoved, RecordingResult, RecordingStarted, RecordingStatus, SdLive,
-    SdPlayback, SdTimeline, Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed,
-    StreamOpened, StreamReconnect, WindowState,
+    DualLensSwitched, EngineStatus, EventsPoll, Layout, PickKind, PickedDir, PlaybackTransport,
+    PlayerDiagnostics, PlayerStatsDto, PtzMoved, RecordingResult, RecordingStarted,
+    RecordingStatus, SdLive, SdPlayback, SdTimeline, Settings, ShutdownState, SnapshotTaken,
+    StatsAccepted, StreamClosed, StreamOpened, StreamReconnect, WindowState,
 };
 pub use crate::ipc::types::{IpcError, IpcResult};
 use crate::state::AppState;
@@ -624,7 +623,11 @@ mod tests {
 
         // Power: a strict boolean, a closed payload and a required opaque target.
         for (payload, field, reason) in [
-            (json!({"deviceId": "opaque", "on": "true"}), "on", "invalid_type"),
+            (
+                json!({"deviceId": "opaque", "on": "true"}),
+                "on",
+                "invalid_type",
+            ),
             (json!({"deviceId": "opaque", "on": 1}), "on", "invalid_type"),
             (json!({"deviceId": "opaque"}), "on", "missing"),
             (

@@ -28,9 +28,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use camdeck_engine::{HttpClient, HttpClientError, HttpTimeouts, LoopbackEndpoint};
-use camdeck_micloud::{
-    CameraControlDenied, CameraControlTarget, CloudError, ErrorClass, PtzDirection,
-};
+use camdeck_micloud::{CameraControlDenied, CameraControlTarget, CloudError, ErrorClass, PtzDirection};
 use camdeck_security::token::{self, CapabilityOps};
 use serde::Deserialize;
 
@@ -227,12 +225,9 @@ impl LocalPtz<'_> {
         target: &CameraControlTarget<'_>,
         direction: PtzDirection,
     ) -> IpcResult<bool> {
-        self.step_authorized(
-            target.stream_id(),
-            target.did(),
-            direction,
-            &|| target.confirm_local_ptz(),
-        )
+        self.step_authorized(target.stream_id(), target.did(), direction, &|| {
+            target.confirm_local_ptz()
+        })
         .await
     }
 
@@ -315,7 +310,10 @@ mod tests {
 
     #[test]
     fn only_finite_single_axis_input_maps_to_a_direction() {
-        assert_eq!(direction(1.0, 0.0, 0.0).expect("right"), PtzDirection::Right);
+        assert_eq!(
+            direction(1.0, 0.0, 0.0).expect("right"),
+            PtzDirection::Right
+        );
         assert_eq!(direction(-1.0, 0.0, 0.0).expect("left"), PtzDirection::Left);
         assert_eq!(direction(0.0, 1.0, 0.0).expect("up"), PtzDirection::Up);
         assert_eq!(direction(0.0, -1.0, 0.0).expect("down"), PtzDirection::Down);
@@ -660,7 +658,9 @@ mod tests {
         assert_eq!(fixture.hits.load(Ordering::SeqCst), 2);
         // The capability travelled as a header, never in the URL.
         let requests = fixture.requests.lock().expect("requests");
-        assert!(requests.iter().all(|request| request.contains("Bearer c1.")));
+        assert!(requests
+            .iter()
+            .all(|request| request.contains("Bearer c1.")));
         assert!(!requests[0].lines().next().unwrap_or("").contains("c1."));
     }
 
