@@ -57,7 +57,7 @@
 //! a per-reason breakdown ([`StreamPlanDiagnostics`]) instead of swallowing the failure.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -525,6 +525,13 @@ struct QrRecord {
     /// Only the allowlisted SSO image URL; never rendered in a response.
     image_url: String,
     expires_at_ms: u64,
+    /// The login attempt this QR session belongs to. Every new QR session, logout and
+    /// account switch advances the session's epoch, so a confirmation produced under an
+    /// older attempt can never be installed by [`AccountSession::finish_qr_login`].
+    attempt: usize,
+    /// Set once [`AccountSession::poll_qr_begin`] saw the cloud confirm the scan. Only a
+    /// confirmed record can be installed; a plain poll never installs anything by itself.
+    confirmed: bool,
 }
 
 struct DeviceCache {
@@ -552,6 +559,12 @@ pub struct AccountSession {
     qr: tokio::sync::Mutex<Option<QrLoginSession>>,
     qr_record: Mutex<Option<QrRecord>>,
     qr_png: Mutex<Option<(String, Vec<u8>)>>,
+    /// Monotonic id of the current QR login attempt.
+    ///
+    /// `start_qr`, `logout` and `switch_account` advance it and clear the pending record, so
+    /// a confirmation held between `poll_qr_begin` and `finish_qr_login` is bound to the
+    /// attempt that produced it and becomes non-installable as soon as that attempt ends.
+    qr_epoch: AtomicUsize,
     qr_lifetime: Duration,
 }
 
@@ -588,6 +601,7 @@ impl AccountSession {
             qr: tokio::sync::Mutex::new(None),
             qr_record: Mutex::new(None),
             qr_png: Mutex::new(None),
+            qr_epoch: AtomicUsize::new(0),
             qr_lifetime: QR_SESSION_LIFETIME,
         }
     }
@@ -773,7 +787,14 @@ impl AccountSession {
     }
 
     /// Creates a QR login session. Replaces any pending session.
+    ///
+    /// Starting a new QR session ends the previous login attempt first: any confirmation
+    /// that a caller is still holding for the old attempt becomes non-installable.
     pub async fn start_qr(&self) -> Result<QrLoginStart, CloudError> {
+        self.invalidate_qr_attempt();
+        // Bind this attempt now, before the network call: a logout/switch that completes
+        // while `session.start()` waits must leave the record bound to an older epoch.
+        let attempt = self.qr_epoch.load(Ordering::SeqCst);
         let mut session = QrLoginSession::new(self.sso_context())?
             .with_diagnostics(Arc::clone(&self.login_diagnostics));
         let start = session.start().await?;
@@ -792,6 +813,8 @@ impl AccountSession {
                 session_id: start.id.clone(),
                 image_url: start.qr_url.clone(),
                 expires_at_ms,
+                attempt,
+                confirmed: false,
             });
         }
         *self
@@ -859,6 +882,14 @@ impl AccountSession {
             ));
         }
         let outcome = session.poll_once().await;
+        // A logout, an account switch or a new QR session may have completed while this
+        // poll was on the network. That attempt is over: nothing the poll saw may be
+        // reported as confirmable (and `finish_qr_login` will refuse it anyway).
+        if !self.qr_matches(session_id) {
+            return Ok(QrPollStep::Poll(
+                self.session_ended_poll("the QR login attempt ended"),
+            ));
+        }
         match outcome {
             Ok(QrPollOutcome::Waiting) => {
                 // A long-poll can outlive the session deadline; report expiry, not pending.
@@ -889,8 +920,34 @@ impl AccountSession {
                 }))
             }
             // Credentials stay in the pending session; the caller installs them under its
-            // account-transition lock through `finish_qr_login`.
-            Ok(QrPollOutcome::Success) => Ok(QrPollStep::Confirmed),
+            // account-transition lock through `finish_qr_login`. The confirmation is bound
+            // to the attempt that produced it, so the record must still be the current
+            // one (a concurrent logout/switch/QR start is refused here, not installed).
+            Ok(QrPollOutcome::Success) => {
+                let bound = {
+                    let mut record = self
+                        .qr_record
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match record.as_mut() {
+                        Some(record)
+                            if record.session_id == session_id
+                                && record.attempt == self.qr_epoch.load(Ordering::SeqCst) =>
+                        {
+                            record.confirmed = true;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if bound {
+                    Ok(QrPollStep::Confirmed)
+                } else {
+                    Ok(QrPollStep::Poll(
+                        self.session_ended_poll("the QR login attempt ended"),
+                    ))
+                }
+            }
             Err(error)
                 if matches!(
                     &error,
@@ -933,22 +990,61 @@ impl AccountSession {
 
     /// Installs the login confirmed by [`Self::poll_qr_begin`] and reports it.
     ///
+    /// # Attempt binding
+    ///
+    /// The confirmation is bound to the login attempt that produced it (the epoch recorded
+    /// when [`Self::start_qr`] created the session). A logout, an account switch or a new
+    /// QR session ends that attempt and invalidates the pending confirmation: this method
+    /// then installs nothing, writes nothing to the secret store and returns the existing
+    /// "attempt ended" wire answer (`expired` + `timeout`, the same vocabulary a poll uses
+    /// for an ended session). A second finish after a successful install is likewise a
+    /// typed "already finished" answer, not a protocol error.
+    ///
     /// The secret-store write, the active-account marker and the in-memory install happen
     /// here, so the caller can exclude camera controls for the transition. A persistence
     /// failure still fails closed: no in-memory token survives it.
     pub async fn finish_qr_login(&self) -> Result<QrLoginPoll, CloudError> {
+        // The pending confirmation is only installable while the record that produced it is
+        // still the current attempt's confirmed record.
+        let pending = {
+            let record = self
+                .qr_record
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match record.as_ref() {
+                Some(record)
+                    if record.confirmed
+                        && record.attempt == self.qr_epoch.load(Ordering::SeqCst) =>
+                {
+                    Some(record.session_id.clone())
+                }
+                _ => None,
+            }
+        };
+        let Some(session_id) = pending else {
+            // The attempt ended before the confirmation was installed (logout, account
+            // switch, a new QR session) or the login was already finished. Install
+            // nothing, persist nothing, and use the ended-session wire answer.
+            return Ok(self.session_ended_poll("no QR confirmation is pending"));
+        };
         let mut guard = self.qr.lock().await;
         let Some(session) = guard.as_mut() else {
-            return Ok(self.session_ended_poll("no QR session is pending"));
+            return Ok(self.session_ended_poll("no QR confirmation is pending"));
         };
-        let credentials = session
-            .take_credentials()
-            .ok_or_else(|| CloudError::Protocol("QR success without credentials".into()))?;
+        if session.id() != session_id {
+            return Ok(self.session_ended_poll("no QR confirmation is pending"));
+        }
+        let Some(credentials) = session.take_credentials() else {
+            // The same confirmed attempt was already installed (the session holds no
+            // credentials any more): a typed "already finished", never a protocol error.
+            return Ok(self.session_ended_poll("the QR login attempt has already finished"));
+        };
         // C16e R1: which field supplied the identity the refresh will send to SSO.
         let identity_source = session.identity_source();
         match self.install_login(credentials, identity_source).await {
             Ok(account) => {
                 self.finish_qr();
+                *guard = None;
                 Ok(QrLoginPoll {
                     state: QrLoginState::Confirmed,
                     failure: None,
@@ -959,6 +1055,7 @@ impl AccountSession {
             Err(error) => {
                 // Fail closed: no in-memory token survives a persistence failure.
                 self.finish_qr();
+                *guard = None;
                 Err(error)
             }
         }
@@ -1017,6 +1114,17 @@ impl AccountSession {
             .qr_png
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// Ends the current QR login attempt and invalidates any pending confirmation.
+    ///
+    /// Starting a new QR session, a logout and an account switch all call this. Advancing
+    /// the epoch is what binds a confirmation to the attempt that produced it: a record
+    /// written for an earlier epoch can no longer be installed, even if a caller is still
+    /// holding the `confirmed` answer of [`Self::poll_qr_begin`].
+    fn invalidate_qr_attempt(&self) {
+        self.qr_epoch.fetch_add(1, Ordering::SeqCst);
+        self.finish_qr();
     }
 
     /// Installs a completed QR login and reports it as successful.
@@ -1195,6 +1303,9 @@ impl AccountSession {
     /// Loads a stored account's credential set and makes it active.
     pub async fn switch_account(&self, account_id: &str) -> Result<SessionAccount, CloudError> {
         AccountId::new(account_id).map_err(CloudError::Secret)?;
+        // An account switch ends any QR login attempt in progress: a confirmation held for
+        // that attempt must not install the scanned account afterwards.
+        self.invalidate_qr_attempt();
         let Some(credentials) = crate::token::load(self.store.as_ref(), account_id).await? else {
             return Err(CloudError::NotConfigured(
                 "no stored credential set for that account",
@@ -1220,6 +1331,9 @@ impl AccountSession {
     /// The Xiaomi-side session is not revoked (there is no proven revoke endpoint); the UI
     /// must not claim otherwise.
     pub async fn logout(&self) -> Result<(), CloudError> {
+        // A logout ends any QR login attempt: a confirmation held across it must not
+        // install the account afterwards.
+        self.invalidate_qr_attempt();
         let snapshot = {
             let mut active = self.lock_active();
             *self.lock_cache() = None;
@@ -1234,7 +1348,6 @@ impl AccountSession {
         if let Err(error) = self.clear_marker().await {
             first_error.get_or_insert(error);
         }
-        self.finish_qr();
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
