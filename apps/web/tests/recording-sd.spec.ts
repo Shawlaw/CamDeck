@@ -4,7 +4,6 @@
  */
 import { afterEach, describe, expect, it } from "vitest";
 
-import { IpcFailure } from "../src/ipc/client";
 import {
   recordingResultSchema,
   recordingStatusSchema,
@@ -131,60 +130,9 @@ describe("C09b local recording controls", () => {
 });
 
 describe("C09b SD timeline drawer", () => {
-  it("loads the timeline, seeks a run, changes speed and returns to live", async () => {
-    const ipc = withRecordingDir();
-    const { wrapper, store } = await mountApp(ipc);
-
-    await wrapper.find('[data-testid="tile-sd-0"]').trigger("click");
-    await settle();
-
-    expect(ipc.callsFor("sd_timeline").at(-1)).toEqual({ streamId: "fixture-cam-a" });
-    expect(wrapper.find('[data-testid="sd-drawer"]').exists()).toBe(true);
-    expect(wrapper.findAll('[data-testid^="sd-segment-"]')).toHaveLength(2);
-    expect(store.state.sd.phase).toBe("ready");
-
-    await wrapper.find('[data-testid="sd-segment-1"]').trigger("click");
-    await settle();
-    expect(ipc.callsFor("sd_seek").at(-1)).toEqual({
-      streamId: "fixture-cam-a",
-      timestampMs: 1_700_000_120_000,
-      speed: 1,
-    });
-
-    await wrapper.find('[data-testid="sd-speed-4"]').trigger("click");
-    await settle();
-    expect(ipc.callsFor("sd_seek").at(-1)).toEqual({
-      streamId: "fixture-cam-a",
-      timestampMs: 1_700_000_120_000,
-      speed: 4,
-    });
-    expect(store.state.sd.speed).toBe(4);
-
-    await wrapper.find('[data-testid="sd-live"]').trigger("click");
-    await settle();
-    expect(ipc.callsFor("sd_live").at(-1)).toEqual({ streamId: "fixture-cam-a" });
-    expect(wrapper.find('[data-testid="sd-drawer"]').exists()).toBe(false);
-    wrapper.unmount();
-  });
-
-  it("shows a typed failure when the engine refuses the timeline (deferred live path)", async () => {
-    const ipc = withRecordingDir();
-    ipc.failNext(
-      "sd_timeline",
-      IpcFailure.fromUnknown({
-        code: "invalid_argument",
-        detail: { field: "streamId", reason: "sd_unavailable" },
-      }),
-    );
-    const { wrapper } = await mountApp(ipc);
-    await wrapper.find('[data-testid="tile-sd-0"]').trigger("click");
-    await settle();
-    expect(wrapper.find('[data-testid="sd-drawer"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="sd-error"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="sd-track"]').exists()).toBe(false);
-    wrapper.unmount();
-  });
-
+  // The drawer's behaviour (entry, days, ready/empty/error, accepted position, return to
+  // live, device switching, stale responses) lives in `sd-playback.spec.ts`; this block only
+  // pins the closed SD wire shapes and the client-side argument validation.
   it("validates the closed SD wire shapes and rejects a drifted payload", async () => {
     const ipc = withRecordingDir();
     const timeline = await ipc.client.call("sd_timeline", { streamId: "fixture-cam-a" });

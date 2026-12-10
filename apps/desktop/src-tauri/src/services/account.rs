@@ -18,7 +18,10 @@
 //!   upstream's default); a wrong region surfaces as a typed cloud error, never an empty
 //!   list.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+use camdeck_engine::StreamRegistration;
 
 use camdeck_micloud::{
     AccountSession, CameraSlot, CloudError, QrLoginState as CloudQrState, Region,
@@ -31,6 +34,7 @@ use crate::ipc::types::{
     Capabilities, CloudFailure, DataSource, Device, DeviceList, IpcError, IpcResult,
     QrFailureReason, QrLoginState,
 };
+use crate::sd::{registered_sd_channels, SdChannel};
 use crate::services::device::DeviceService;
 use crate::services::device_diagnostics;
 use crate::services::qr_image;
@@ -99,6 +103,19 @@ impl CloudAccountService {
 
     fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
         self.runtime.block_on(future)
+    }
+
+    fn sd_channels(&self) -> BTreeMap<String, SdChannel> {
+        // The plan uses the same cached account data as the device list. Its Xiaomi
+        // registrations determine where a timeline query is allowed; card presence is
+        // only known after the device answers.
+        let Ok(Some(plan)) = self.session.stream_plan() else {
+            return BTreeMap::new();
+        };
+        let registrations = plan.streams.into_iter().filter_map(|stream| {
+            StreamRegistration::xiaomi(stream.stream_id, stream.source).ok()
+        }).collect::<Vec<_>>();
+        registered_sd_channels(&registrations)
     }
 
     /// Restores the last signed-in account from the OS secret store at startup.
@@ -289,8 +306,12 @@ fn map_account(account_id: &str, region: Region, auth_state: AuthState) -> Accou
 }
 
 /// Maps one camera slot to the UI device model.
-pub fn map_slot(slot: &CameraSlot) -> Device {
+fn map_slot(slot: &CameraSlot, sd_channels: &BTreeMap<String, SdChannel>) -> Device {
     let camera = &slot.camera;
+    let sd_playback = matches!(
+        (slot.channel, sd_channels.get(&slot.stream_id)),
+        (None, Some(SdChannel::Primary)) | (Some(2), Some(SdChannel::Second))
+    );
     let state = match camera.state {
         camdeck_core::CameraState::Loading => CameraState::Loading,
         camdeck_core::CameraState::Online => CameraState::Online,
@@ -309,7 +330,7 @@ pub fn map_slot(slot: &CameraSlot) -> Device {
         capabilities: Capabilities {
             ptz: camera.capabilities.ptz,
             dual_lens: camera.capabilities.dual_lens,
-            sd_playback: camera.capabilities.sd_playback,
+            sd_playback,
             audio: camera.capabilities.audio,
             talk: camera.capabilities.talk,
             h265: camera.capabilities.h265,
@@ -354,8 +375,9 @@ impl DeviceService for CloudAccountService {
             .count();
         let mut account_dto = map_account(&account.account_id, account.region, auth_state);
         account_dto.shared_device_count = u32::try_from(shared).unwrap_or(u32::MAX);
+        let sd_channels = self.sd_channels();
         Ok(DeviceList {
-            devices: snapshot.slots.iter().map(map_slot).collect(),
+            devices: snapshot.slots.iter().map(|slot| map_slot(slot, &sd_channels)).collect(),
             account: account_dto,
             fetched_at_ms: u64::try_from(snapshot.fetched_at_ms).unwrap_or(0),
             source: DataSource::Live,
@@ -366,7 +388,7 @@ impl DeviceService for CloudAccountService {
         let slot = self
             .block_on(self.session.reconnect(device_id))
             .map_err(ipc_from_cloud)?;
-        Ok(map_slot(&slot))
+        Ok(map_slot(&slot, &self.sd_channels()))
     }
 
     fn switch_account(&self, account_id: &str) -> IpcResult<Account> {
