@@ -1,7 +1,8 @@
 # Recording, snapshots and SD playback (C09b)
 
-Status: **implemented for recording/snapshot; SD timeline + seek/speed implemented on the
-verified engine route contract with the live device path deferred** (see
+Status: **implemented for recording/snapshot; SD timeline, seek at 1x and return-to-live are
+wired for real account cameras and verified with synthetic engine responses only — no real
+camera's SD card has been tested yet** (see
 [feature disposition](feature-disposition-c09b.md) and
 `.agent-local/evidence/C09b/`).
 
@@ -95,12 +96,29 @@ the registered stream and mints one `read` capability per request.
 
 Limits (honest):
 
-* The routes only serve streams registered by the C16 real-account path. Without a
-  synthetic `xiaomi://` source the live route is a typed `invalid_argument
-  streamId=sd_unavailable`; the live device path is **deferred to C14/owner device run**.
-* `1x` seek is the verified contract. `4x`/`16x` are accepted and forwarded by the engine
-  route but their MISS-side semantics are **deferred** until a real device proves them.
-  The UI labels that, and any other speed is rejected locally.
+* The routes only serve streams registered by the C16 real-account path. The SD entry on a tile
+  comes from that accepted registration, never from the model profile.
+* **Timeline and seek need an active stream for the exact registered lens.** The engine switches
+  an already-connected camera session between live and recorded playback; without one it dials
+  the camera again. The core therefore checks the playback status first and refuses with a
+  distinct "no active stream" message instead of letting that happen. SD playback works only
+  while the tile is showing video.
+* The channel for a second lens is taken from the registration, not from the renderer, so a
+  seek can never aim the other lens.
+* `1x` is the only speed the UI offers. `4x`/`16x` are accepted and forwarded by the engine
+  route, but their MISS-side semantics are unproven, so both are shown disabled and labelled
+  unverified. Any other speed is rejected locally.
+* The position shown after a seek is the position the engine **accepted** (`file_start +
+  offset`, converted from seconds), not the one that was requested.
+* Closing the drawer, switching to another camera or removing the tile returns the stream to
+  live first. A seek that times out is treated as possibly active, so that cleanup still runs,
+  and a failed return to live stays retryable.
+* One absolute 90 s deadline covers the timeline request and its body; a slow card can keep the
+  drawer loading for that long and there is no cancel. The timeline document is bounded at 4 MiB.
+* **"No second camera session" is a core-side rule, not an end-to-end guarantee.** The pinned
+  engine's own timeline handler falls back to dialling the camera when its in-place read fails,
+  even with an active stream. The active-stream check and the timeline request are also two
+  steps, so a tile stopped in between leaves a millisecond-scale window for that fallback.
 * The app's client is proven against a synthetic, capability-verifying fixture server
   built from generated fMP4 segments + JPEG frames (`scripts/integration/c09b_product_probe.py`).
 

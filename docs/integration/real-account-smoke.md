@@ -293,24 +293,44 @@ rather than assuming the run is expected to be flaky:
 
 ## 5.10 Optional: verify SD-card playback yourself (owner, manual)
 
-C09b implemented SD timeline and seek, but it has **only been exercised against synthetic
-fixtures**. Nobody has yet proven that a real camera answers the timeline request, that the
-timestamps map to real recordings, or that a seek lands where it should. This section is for the
-owner to check that by hand; agents should not interfere.
+The SD drawer is wired for real account cameras: the entry appears for every camera the engine
+registered, the timeline is read from the camera's card, and a seek plays the recording in the
+same tile. It has **only been exercised against synthetic engine responses**. Nobody has yet
+proven that a real camera answers the timeline request, that the timestamps map to real
+recordings, or that a seek lands where it should. This section is for the owner to check that by
+hand; agents should not interfere.
+
+How it behaves:
+
+* **The tile must be showing live video.** The engine switches an already-connected camera
+  session between live and recorded playback, so without an active stream for that exact lens
+  the core refuses with a distinct "no active stream" message instead of letting the engine open
+  a second camera session. Start the tile first, then open the drawer.
+* Days and segments come from the camera. The position shown after a seek is the position the
+  engine **accepted**, not the one that was requested.
+* Only 1x is offered. 4x and 16x are disabled and labelled unverified.
+* Closing the drawer, switching to another camera or removing the tile returns that stream to
+  live first. If returning to live fails, the drawer says so and keeps a retry.
+* A slow card can keep the timeline loading for up to about 90 seconds. There is no cancel yet.
+* The engine reports an unsupported device, a camera timeout and a dial failure as one error, so
+  all three show the same "device-side query failed" message.
+* If the camera refuses an in-place read, the engine may open its own connection to the camera
+  to read the card. The app does not open a second one.
 
 What to do:
 
-1. Open one camera tile that has been recording to its SD card for at least a few hours.
+1. Open one camera tile that has been recording to its SD card for at least a few hours, and
+   wait until its live picture is showing.
 2. Open the SD drawer for that tile. Expect a loading phase, then a timeline with days and
-   segments. If it errors, note the code shown and the `sd_timeline` result.
-3. Seek to a point inside a segment. Expect the tile to switch from live to the recording and the
-   position indicator to follow.
-4. Try the offered speeds. 1x is expected to work; 4x and 16x are shown as `deferred` rather than
-   faked, so a refusal there is the intended behaviour, not a bug.
-5. Return to live and confirm the tile resumes the live picture.
+   segments. If it errors, note the message shown and the `sd_timeline` result.
+3. Pick a day, then seek to a point inside a segment. Expect the tile to switch from live to the
+   recording and the accepted position to be shown.
+4. Confirm that 4x and 16x are disabled.
+5. Close the drawer and confirm the tile resumes the live picture. Then stop the tile and open
+   the drawer again: expect "no active stream", not an error.
 
 What would count as a defect: a timeline that claims segments the camera does not have; a seek
-that plays unrelated footage; a position that drifts away from the requested timestamp; or the tile
+that plays unrelated footage; an accepted position nowhere near the requested one; or the tile
 failing to return to live.
 
 **Capture only de-identified facts** - the command's typed error code, counts of segments/days, the
@@ -335,7 +355,9 @@ Cannot (by design in C16):
 * no region selector: the region is **fixed to `cn`** (upstream's default). A non-`cn`
   account signs in but cannot list devices; the UI shows a typed cloud error instead of an
   empty list. No shared/family accounts;
-* SD-card playback is implemented (`sd_timeline` / `sd_seek` / `sd_live`, the SD drawer) but has **not been verified against a real camera's SD card** - see §5.10. Cloud event timeline and talk-back are not implemented at all;
+* SD-card playback works only while the tile is showing live video, and has **not been verified
+  against a real camera's SD card** - see §5.10. Cloud event timeline and talk-back are not
+  implemented at all;
 * no guarantee for any specific camera model (engine `xiaomi:` support decides); a camera
   that the Mi Home app plays may still fail here and that is a recorded blocker, not a
   silent success;
