@@ -15,13 +15,16 @@
  * * Closing returns the stream to live first. If that fails the drawer stays open with a
  *   retryable error instead of pretending the camera is live again.
  */
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 
 import Icon from "./Icon.vue";
 import { useAppStore } from "../stores/context";
 
 const store = useAppStore();
 const sd = computed(() => store.state.sd);
+/** Whether the grid is in single-tile focus (the drawer then docks to the right edge). */
+const focusMode = computed(() => store.state.tileFullscreenSlot !== null);
+const root = ref<HTMLElement | null>(null);
 /** Slider/segment selection (the *requested* position, not the confirmed one). */
 const requestedMs = ref<number | null>(null);
 const selectedDay = ref<string>("");
@@ -113,14 +116,25 @@ function isConfirmedHere(startMs: number, endMs: number): boolean {
 
 const errorKey = computed(() => sd.value.error ?? "sd.error");
 const playing = computed(() => sd.value.needsLive || sd.value.seeking || sd.value.closing);
+
+// Opening the drawer moves keyboard focus into it, so its controls are reachable with Tab
+// immediately (the panel is a non-modal dialog above the focused tile). The root itself is
+// the first stop; native tab order then visits close → day → track → segments → slider →
+// speed → seek → back-to-live.
+onMounted(() => {
+  root.value?.focus({ preventScroll: true });
+});
 </script>
 
 <template>
   <div
+    ref="root"
     class="sd-drawer"
+    :class="{ 'sd-drawer--focused': focusMode }"
     role="dialog"
     aria-modal="false"
     :aria-label="store.t('sd.title')"
+    tabindex="-1"
     data-testid="sd-drawer"
   >
     <header class="sd-drawer__head">
