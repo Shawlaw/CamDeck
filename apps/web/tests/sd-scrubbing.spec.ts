@@ -175,6 +175,29 @@ describe("C20 SD scrubbing preview and one-request-per-drag", () => {
     wrapper.unmount();
   });
 
+  it("waits for key release even when the platform delays the first repeat", async () => {
+    const { ipc, wrapper } = await mountWithSd();
+    const input = slider(wrapper);
+    try {
+      await input.trigger("keydown", { key: "ArrowRight" });
+      await settle(500);
+      expect(ipc.callsFor("sd_seek")).toHaveLength(0);
+      await input.trigger("keydown", { key: "ArrowRight", repeat: true });
+      await input.trigger("keyup", { key: "ArrowRight" });
+      await settle(20);
+      expect(ipc.callsFor("sd_seek")).toHaveLength(1);
+      expect(lastSeekTimestamp(ipc)).toBe(BASE + 20_000);
+
+      await input.trigger("keydown", { key: "ArrowRight" });
+      await input.trigger("blur");
+      await input.trigger("keyup", { key: "ArrowRight" });
+      await settle(20);
+      expect(ipc.callsFor("sd_seek")).toHaveLength(1);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it("seeks inside a recording on a track click and to the next start outside one (and says so)", async () => {
     const { ipc, wrapper } = await mountWithSd();
     const track = wrapper.find('[data-testid="sd-track"]');

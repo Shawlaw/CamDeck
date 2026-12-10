@@ -229,6 +229,8 @@ const REPLACEMENT_READY_POLL_MS = 100;
 
 export class TileController {
   private mse: MseSession | null = null;
+  /** The active MSE session whose error is already being handled. */
+  private failedMse: MseSession | null = null;
   private rtc: WebRtcSession | null = null;
   private audioRtc: WebRtcSession | null = null;
   private closed = false;
@@ -444,6 +446,7 @@ export class TileController {
   /** Re-attaches the live session to a replacement `<video>` node (C08-R10/C08b). */
   rebindVideo(video: HTMLVideoElement): void {
     if (this.closed || this.video === video) return;
+    this.cancelReplacement();
     const previous = this.video;
     // C20-F1: a promoted replacement element is not owned by Vue. Re-attaching the tile to the
     // element the component handed back restores the Vue element, removes every staging element
@@ -502,14 +505,13 @@ export class TileController {
   async replaceSession(): Promise<SessionReplacementOutcome> {
     if (this.closed || this.terminated) return "skipped";
     if (this.replacementInFlight) return "refused";
-    if (this.transport !== "mse" || !this.mse || !this.mseSlotHeld || !this.mseSlotOrigin) {
-      // Only an MSE session can be replaced in place. A WebRTC tile is deliberately skipped:
-      // the engine's playback switch only affects the already-connected MISS/MSE consumer, and
-      // a WebRTC peer has no decoder fed by that in-place switch. A tile without a live session
-      // has nothing to preserve either. This is documented as a known limitation in
-      // docs/operations/player-diagnostics.md and REPORT.md.
+    const active = this.mse;
+    if (this.transport !== "mse" || !active || !this.mseSlotHeld || !this.mseSlotOrigin) {
+      // The decoder replacement applies to live MSE/MISS consumers. See the limits in
+      // docs/storage/recording-and-sd.md.
       return "skipped";
     }
+    if (this.failedMse === active) return this.replacementFailed("recovering");
     const origin = this.mseSlotOrigin;
     if (!acquireMseReplacementSlot(origin, true)) {
       this.lastReplacement = "refused";
@@ -539,15 +541,23 @@ export class TileController {
           cancelled || minted.kind === "aborted" ? "cancelled" : "mint_timeout",
         );
       }
-      if (this.closed || this.terminated) return this.replacementFailed("closed");
+      if (cancelled || this.mse !== active) return this.replacementFailed("cancelled");
       const token = minted.value;
+      let candidateFailed = false;
       let settleFirstFrame: ((outcome: "frame" | "error") => void) | null = null;
       const firstFrame = new Promise<"frame" | "error">((resolve) => {
         settleFirstFrame = resolve;
       });
       const candidate = new MseSession(staging, {
         onFirstFrame: () => settleFirstFrame?.("frame"),
-        onError: () => settleFirstFrame?.("error"),
+        onError: (stage, status) => {
+          if (this.mse === candidate) {
+            void this.onMseError(stage, status);
+          } else if (this.replacementCandidate === candidate) {
+            candidateFailed = true;
+            settleFirstFrame?.("error");
+          }
+        },
         onMediaSourceCreated: () => {
           this.mediaSourceCreations += 1;
         },
@@ -579,14 +589,15 @@ export class TileController {
               : "start_error",
         );
       }
-      if (this.closed || this.terminated) return this.replacementFailed("closed");
+      if (cancelled || this.mse !== active) return this.replacementFailed("cancelled");
       const outcome = await this.waitForReplacementFrame(staging, firstFrame, deadline, cancel);
-      if (outcome !== "frame") {
-        return this.replacementFailed(outcome === "aborted" ? "cancelled" : "no_frame");
-      }
-      if (this.closed || this.terminated) return this.replacementFailed("closed");
-      keep = true;
+      // A frame can already be queued when the candidate errors or is cancelled. Check
+      // the current state before allowing it to take ownership of the tile.
+      if (cancelled || this.mse !== active) return this.replacementFailed("cancelled");
+      if (candidateFailed) return this.replacementFailed("candidate_error");
+      if (outcome !== "frame") return this.replacementFailed("no_frame");
       this.promoteReplacement(staging, candidate);
+      keep = true;
       this.lastReplacement = "swapped";
       this.replacements += 1;
       trace(`replace_swapped tile=${this.options.tileIndex}`);
@@ -601,8 +612,8 @@ export class TileController {
       if (!keep) {
         session?.close();
         this.discardReplacementVideo(staging);
-        this.syncDiagnostics();
       }
+      this.syncDiagnostics();
     }
   }
 
@@ -616,8 +627,8 @@ export class TileController {
   cancelReplacement(): void {
     if (!this.replacementInFlight) return;
     trace(`replace_cancel tile=${this.options.tileIndex}`);
-    this.replacementCandidate?.close();
     this.cancelReplacementWait?.();
+    this.replacementCandidate?.close();
   }
 
   /** C20-F2: one failure exit that keeps the old picture and records why. */
@@ -791,7 +802,6 @@ export class TileController {
     this.promotedVideo = null;
     this.restoreVueElement();
     this.video = this.vueVideo;
-    this.replacementVideo = null;
     return promotedElement;
   }
 
@@ -917,6 +927,13 @@ export class TileController {
     this.mseSlotHeld = false;
   }
 
+  private closeMseSession(): void {
+    const session = this.mse;
+    this.mse = null;
+    this.failedMse = null;
+    session?.close();
+  }
+
   /** Closes the tile; idempotent and leaves no engine consumer/peer behind. */
   async close(): Promise<void> {
     if (this.closed) return;
@@ -927,16 +944,9 @@ export class TileController {
     this.timers.dispose();
     this.releaseMseSlot();
     this.stopStats();
-    // C20-F2: a hung replacement must never outlive the tile. Closing the candidate aborts its
-    // HTTP read and resolving the race makes `replaceSession()` take its failure path (which
-    // releases the above-budget reservation in `finally`).
-    this.replacementCandidate?.close();
-    this.cancelReplacementWait?.();
-    this.mse?.close();
-    this.mse = null;
-    // C20-F1: a promoted staging element is ours, not Vue's; remove it and restore the tile's
-    // own `<video>` so a later controller/tile never inherits a stale hidden element. An
-    // in-flight replacement is closed/aborted below and by its own `finally`.
+    this.cancelReplacement();
+    this.closeMseSession();
+    // Remove the promoted element and restore the element owned by Vue for later controllers.
     const promoted = this.detachPromotedVideo();
     if (promoted) {
       try {
@@ -946,8 +956,6 @@ export class TileController {
       }
     }
     this.discardReplacementVideo(this.replacementVideo);
-    this.restoreVueElement();
-    this.video = this.vueVideo;
     this.rtc?.close();
     this.rtc = null;
     this.audioRtc?.close();
@@ -1026,7 +1034,9 @@ export class TileController {
    * permanently broken stream produced 231 `open()` cycles (the observed loop).
    */
   async reconnect(): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || this.terminated) return;
+    this.failedMse = this.mse;
+    this.cancelReplacement();
     const decision = this.retry.next();
     if (decision.kind === "terminal") {
       // Spend the last attempt on an honest terminal state, not on another open().
@@ -1044,6 +1054,7 @@ export class TileController {
     } catch {
       /* the core may not know the tile yet; the renderer's own backoff applies */
     }
+    if (this.closed || this.terminated) return;
     // The core's delay is authoritative when it has one, but it is capped by the renderer's
     // own bounded backoff so a core that answers a huge delay cannot park the tile.
     const delay = Math.min(planDelay ?? decision.delayMs, 8000);
@@ -1053,8 +1064,7 @@ export class TileController {
     );
     await this.sleepWhileOpen(delay);
     if (this.closed || this.terminated) return;
-    this.mse?.close();
-    this.mse = null;
+    this.closeMseSession();
     this.rtc?.close();
     this.rtc = null;
     // The reconnect re-selects the transport, so the old MSE connection reservation must be
@@ -1185,7 +1195,12 @@ export class TileController {
   }
 
   private async onMseError(stage: string, status?: number): Promise<void> {
-    if (this.closed) return;
+    const failed = this.mse;
+    if (this.closed || this.terminated || !failed || this.failedMse === failed) return;
+    this.failedMse = failed;
+    // Recovery owns the tile now. A staged decoder must release its reader and cannot
+    // promote alongside a reconnect or the WebRTC peer.
+    this.cancelReplacement();
     this.mseFailures += 1;
     trace(`mse_error tile=${this.options.tileIndex} stage=${stage} status=${status ?? 0} fallback=${this.fallbackCount}`);
     this.lastError = `mse_${stage}${status ? `_${status}` : ""}`;
@@ -1210,12 +1225,12 @@ export class TileController {
       // connection reservation is kept: the retry reuses the same transport slot.
       try {
         const token = await this.mint("playback");
-        this.mse?.close();
-        this.mse = null;
+        if (this.closed || this.terminated || this.mse !== failed) return;
+        this.closeMseSession();
         await this.startMse(token);
         return;
       } catch (error) {
-        this.fail(error);
+        if (!this.closed && !this.terminated) this.fail(error);
         return;
       }
     }
@@ -1234,12 +1249,12 @@ export class TileController {
       this.fallbackCount = 1;
       this.transport = "webrtc";
       this.update({ transport: "webrtc", fallbackCount: 1, phase: "reconnecting" });
-      this.mse?.close();
-      this.mse = null;
+      this.closeMseSession();
       // WebRTC needs the engine socket the MSE reader held.
       this.releaseMseSlot();
       try {
         const token = await this.mint("playback");
+        if (this.closed || this.terminated) return;
         trace("fallback_mint_ok");
         await this.options.ipc.call("stream_open", {
           streamId: this.options.streamId,
@@ -1247,6 +1262,7 @@ export class TileController {
           transport: "webrtc",
           muted: this.muted,
         });
+        if (this.closed || this.terminated) return;
         trace("fallback_stream_open_ok");
         await this.startWebRtc(token);
       } catch (error) {
@@ -1302,8 +1318,8 @@ export class TileController {
     // C08b-R04: a terminal tile must not keep an engine connection. Close the transport
     // sessions (reader included) and give the MSE budget slot back before publishing the
     // error; otherwise the tile can hold a sixth engine connection with no live session.
-    this.mse?.close();
-    this.mse = null;
+    this.cancelReplacement();
+    this.closeMseSession();
     this.rtc?.close();
     this.rtc = null;
     this.audioRtc?.close();
@@ -1352,8 +1368,8 @@ export class TileController {
       `codec_unsupported tile=${this.options.tileIndex} code=${code} codec=${decision.codecString ?? decision.family} mime=${decision.mime}`,
     );
     // Release everything the tile held before it ever created a MediaSource.
-    this.mse?.close();
-    this.mse = null;
+    this.cancelReplacement();
+    this.closeMseSession();
     this.rtc?.close();
     this.rtc = null;
     this.audioRtc?.close();

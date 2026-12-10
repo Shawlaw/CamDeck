@@ -1603,7 +1603,7 @@ export function createAppStore(options: StoreOptions): AppStore {
     if (sdSeekPending === pending) sdSeekPending = null;
   }
 
-  function finishSd(): Promise<boolean> {
+  function finishSd(retryPicture = false): Promise<boolean> {
     const sd = state.sd;
     const { streamId } = sd;
     if (sdClosePending) return sdClosePending;
@@ -1615,6 +1615,9 @@ export function createAppStore(options: StoreOptions): AppStore {
     const finish = async () => {
       await sdSeekPending;
       if (state.sd !== sd) return true;
+      // After a live acknowledgement, only the explicit picture retry needs another swap.
+      // Closing the drawer must also let tile actions proceed if that swap keeps failing.
+      const replacePicture = sd.needsLive || retryPicture;
       if (sd.needsLive) {
         const result = await safeCall("sd_live", { streamId });
         if (state.sd !== sd) return true;
@@ -1630,10 +1633,9 @@ export function createAppStore(options: StoreOptions): AppStore {
         sd.positionMs = null;
         sd.liveReturned = true;
       }
-      if (sd.liveReturned) {
-        // C20: returning to live also switched the camera session in place, so the tile gets the
-        // same make-before-break replacement (in reverse) before the drawer closes. A retry after
-        // a failed swap lands here again and re-runs only this swap (never another `sd_live`).
+      if (replacePicture && sd.liveReturned) {
+        // The live switch also needs a fresh decoder. An explicit retry refreshes the
+        // picture using the live state already acknowledged by the engine.
         sd.replacing = true;
         const outcome = await replaceSdSession();
         if (state.sd !== sd) return true;
@@ -1667,7 +1669,7 @@ export function createAppStore(options: StoreOptions): AppStore {
    */
   function retrySdSwap(): Promise<boolean> {
     if (!state.sd.liveReturned || state.sd.closing) return Promise.resolve(false);
-    return finishSd();
+    return finishSd(true);
   }
 
   /**

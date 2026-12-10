@@ -127,6 +127,40 @@ describe("C20-F3: an acknowledged return to live never claims playback", () => {
     store.detachController(slot, fake.controller as never);
     wrapper.unmount();
   });
+
+  it.each(["close", "stop", "reconnect"] as const)(
+    "allows %s after the camera is live even if its picture swap keeps failing",
+    async (action) => {
+      const { ipc, store, wrapper, slot } = await mountWithSd();
+      const fake = fakeController();
+      fake.outcomes.push("swapped", "failed", "failed");
+      store.attachController(slot, fake.controller as never);
+      try {
+        await store.sdSeek(BASE + 123_000);
+        await wrapper.find('[data-testid="sd-live"]').trigger("click");
+        await settle(20);
+        expect(store.state.sd.error).toBe("sd.liveReplaceFailed");
+        expect(store.state.sd.liveReturned).toBe(true);
+
+        if (action === "close") {
+          await wrapper.find('[data-testid="sd-close"]').trigger("click");
+        } else if (action === "stop") {
+          await store.stopTile(slot);
+          expect(store.state.tiles[slot]?.phase).toBe("stopped");
+        } else {
+          await store.retryTile(slot);
+        }
+        await settle();
+        expect(wrapper.find('[data-testid="sd-drawer"]').exists()).toBe(false);
+        expect(ipc.callsFor("sd_live")).toHaveLength(1);
+        expect(fake.outcomes).toEqual(["failed"]);
+        expect(fake.closed).toBe(action !== "close");
+      } finally {
+        store.detachController(slot, fake.controller as never);
+        wrapper.unmount();
+      }
+    },
+  );
 });
 
 describe("residual: engine restart/logout during a replacement", () => {

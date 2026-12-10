@@ -10,10 +10,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TileController, type ControllerOptions, type TilePlaybackPatch } from "../src/player/controller";
-import { mseReplacementSlotsInUse } from "../src/player/mse";
+import { mseReplacementSlotsInUse, mseSessionSlotsInUse } from "../src/player/mse";
 import { createFakeIpc } from "./helpers";
 
-type FakeBehavior = "ok" | "hangStart" | "noFrame";
+type FakeBehavior = "ok" | "noFrame" | "frameThenError";
 
 const mseMock = vi.hoisted(() => {
   const behaviors: FakeBehavior[] = [];
@@ -25,6 +25,7 @@ const mseMock = vi.hoisted(() => {
       onMediaSourceCreated?: () => void;
     };
     closed: boolean;
+    present: () => void;
   }> = [];
 
   function ready(video: HTMLVideoElement, width: number, height: number): void {
@@ -49,19 +50,23 @@ const mseMock = vi.hoisted(() => {
       this.video = video;
       this.hooks = hooks;
       this.behavior = behaviors.shift() ?? "ok";
-      const record = { video, hooks, closed: false };
-      this.record = record;
-      sessions.push(record);
+      this.record = {
+        video,
+        hooks,
+        closed: false,
+        present: () => {
+          ready(video, 480, 270);
+          hooks.onFirstFrame?.(5);
+        },
+      };
+      sessions.push(this.record);
     }
 
     async start(): Promise<void> {
       this.hooks.onMediaSourceCreated?.();
-      if (this.behavior === "hangStart") return new Promise<void>(() => {});
-      await Promise.resolve();
-      if (this.behavior === "ok") {
-        ready(this.video, 480, 270);
-        this.hooks.onFirstFrame?.(5);
-      }
+      if (this.behavior === "noFrame") return;
+      this.record.present();
+      if (this.behavior === "frameThenError") this.hooks.onError?.("append");
     }
 
     async rebind(): Promise<void> {}
@@ -78,6 +83,14 @@ vi.mock("../src/player/mse", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/player/mse")>();
   return { ...actual, MseSession: mseMock.FakeMseSession };
 });
+
+vi.mock("../src/player/webrtc", () => ({
+  WebRtcSession: class {
+    async start(): Promise<void> {}
+    async stats(): Promise<null> { return null; }
+    close(): void {}
+  },
+}));
 
 let originSequence = 0;
 
@@ -120,8 +133,8 @@ function createController(overrides: Partial<ControllerOptions> & { video?: HTML
   return { controller, video, stage, origin };
 }
 
-async function openController(): Promise<ReturnType<typeof createController>> {
-  const built = createController();
+async function openController(overrides: Partial<ControllerOptions> = {}): Promise<ReturnType<typeof createController>> {
+  const built = createController(overrides);
   void built.controller.open();
   await waitFor(() => built.controller.diagnostics().opensOk === 1);
   return built;
@@ -180,5 +193,126 @@ describe("C20-F1: element bookkeeping survives repeated swaps", () => {
     expect(controller.diagnostics().phase).toBe(phaseBefore);
     expect(controller.isClosed()).toBe(false);
     await controller.close();
+  });
+});
+
+describe("MSE recovery across an SD session replacement", () => {
+  it("uses the same fallback and slot cleanup for an error from the promoted session", async () => {
+    const { controller, origin } = await openController();
+    try {
+      expect(await controller.replaceSession()).toBe("swapped");
+      expect(await controller.replaceSession()).toBe("swapped");
+      const [, retired, active] = mseMock.sessions;
+      retired.hooks.onError?.("append");
+      expect(controller.diagnostics().mseFailures).toBe(0);
+
+      active.hooks.onError?.("append");
+      expect(controller.diagnostics()).toMatchObject({
+        transport: "webrtc",
+        mseFailures: 1,
+        lastError: "mse_append",
+      });
+      expect(active.closed).toBe(true);
+      expect(mseSessionSlotsInUse(origin)).toBe(0);
+      await waitFor(() => controller.diagnostics().opensOk === 2);
+    } finally {
+      await controller.close();
+    }
+  });
+
+  it("abandons a pending candidate when the active session falls back", async () => {
+    const { controller, stage, origin } = await openController();
+    try {
+      mseMock.behaviors.push("noFrame");
+      const pending = controller.replaceSession();
+      await waitFor(() => mseMock.sessions.length === 2);
+      const [active, candidate] = mseMock.sessions;
+
+      // The failure starts WebRTC recovery while a late decoder callback becomes ready.
+      active.hooks.onError?.("append");
+      candidate.present();
+      expect(await pending).toBe("failed");
+      expect(candidate.closed).toBe(true);
+      expect(controller.diagnostics()).toMatchObject({ transport: "webrtc", replacements: 0 });
+      expect(stage.querySelectorAll("video")).toHaveLength(1);
+      expect(mseReplacementSlotsInUse(origin)).toBe(0);
+      expect(mseSessionSlotsInUse(origin)).toBe(0);
+      await waitFor(() => controller.diagnostics().opensOk === 2);
+    } finally {
+      await controller.close();
+    }
+  });
+
+  it("cancels a pending candidate while a measured H.265 session awaits its reconnect plan", async () => {
+    const ipc = createFakeIpc();
+    ipc.state.codecs.set("fixture-cam-sd", {
+      family: "h265",
+      codecString: "hvc1.1.6.L93.B0",
+      mseMime: 'video/mp4; codecs="hvc1.1.6.L93.B0"',
+      probed: true,
+    });
+    const { controller, origin } = await openController({ ipc: ipc.client });
+    const plan = ipc.hold("stream_reconnect");
+    try {
+      mseMock.behaviors.push("noFrame");
+      const pending = controller.replaceSession();
+      await waitFor(() => mseMock.sessions.length === 2);
+      const [active, candidate] = mseMock.sessions;
+
+      active.hooks.onError?.("append");
+      candidate.present();
+      expect(await pending).toBe("failed");
+      expect(candidate.closed).toBe(true);
+      expect(mseSessionSlotsInUse(origin)).toBe(1);
+      expect(await controller.replaceSession()).toBe("failed");
+      expect(mseMock.sessions).toHaveLength(2);
+      expect(ipc.callsFor("stream_reconnect")).toHaveLength(1);
+
+      plan.release();
+      await waitFor(() => controller.diagnostics().opensOk === 2);
+      expect(active.closed).toBe(true);
+      expect(controller.diagnostics()).toMatchObject({ transport: "mse", phase: "ready", replacements: 0 });
+    } finally {
+      plan.release();
+      await controller.close();
+    }
+  });
+
+  it("honours cancellation after the candidate's first frame is queued", async () => {
+    const { controller, video, origin } = await openController();
+    try {
+      mseMock.behaviors.push("noFrame");
+      const pending = controller.replaceSession();
+      await waitFor(() => mseMock.sessions.length === 2);
+      const [active, candidate] = mseMock.sessions;
+
+      candidate.present();
+      controller.cancelReplacement();
+      expect(await pending).toBe("failed");
+      expect(active.closed).toBe(false);
+      expect(candidate.closed).toBe(true);
+      expect(controller.videoElement()).toBe(video);
+      expect(mseReplacementSlotsInUse(origin)).toBe(0);
+      expect(mseSessionSlotsInUse(origin)).toBe(1);
+    } finally {
+      await controller.close();
+    }
+  });
+
+  it("keeps the active session if a candidate fails after its first frame but before promotion", async () => {
+    const { controller, video, stage, origin } = await openController();
+    try {
+      mseMock.behaviors.push("frameThenError");
+      expect(await controller.replaceSession()).toBe("failed");
+      const [active, candidate] = mseMock.sessions;
+      expect(active.closed).toBe(false);
+      expect(candidate.closed).toBe(true);
+      expect(controller.videoElement()).toBe(video);
+      expect(stage.querySelectorAll("video")).toHaveLength(1);
+      expect(mseReplacementSlotsInUse(origin)).toBe(0);
+      expect(mseSessionSlotsInUse(origin)).toBe(1);
+    } finally {
+      await controller.close();
+    }
   });
 });

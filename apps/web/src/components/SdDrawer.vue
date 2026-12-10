@@ -16,8 +16,8 @@
  *    re-anchored by every accepted seek and stopped outside playback;
  *  * clicking the track seeks there when a recording covers it, otherwise jumps to the next
  *    recording's start and says so; clicking a segment still seeks to its start;
- *  * keyboard: ←/→ 10 s, Shift+←/→ 60 s, Home/End first/last recording, coalesced by a
- *    debounce so hold-to-repeat cannot spam seeks.
+ *  * keyboard: ←/→ 10 s, Shift+←/→ 60 s, Home/End first/last recording. Held keys
+ *    preview their steps and send one seek on release.
  *
  * Honest limits (kept in the copy, not only in code):
  * * The position shown as confirmed is the engine-acknowledged `fileStartMs + offsetMs`,
@@ -43,6 +43,7 @@ const track = ref<HTMLElement | null>(null);
 const previewMs = ref<number | null>(null);
 /** True while the user drags the slider or steps with the keyboard. */
 const dragging = ref(false);
+const pressedSeekKeys = new Set<string>();
 /** A short note when a track click landed outside every recording. */
 const trackNote = ref<MessageKey | null>(null);
 const selectedDay = ref<string>("");
@@ -228,6 +229,7 @@ async function seekTo(timestampMs: number): Promise<void> {
     return;
   }
   const target = clampToRange(timestampMs);
+  pressedSeekKeys.clear();
   previewMs.value = target;
   dragging.value = false;
   await store.sdSeek(target);
@@ -237,6 +239,7 @@ async function seekTo(timestampMs: number): Promise<void> {
 function onSliderInput(event: Event): void {
   const value = Number((event.target as HTMLInputElement).value);
   if (Number.isFinite(value)) {
+    pressedSeekKeys.clear();
     previewMs.value = value;
     dragging.value = true;
   }
@@ -252,32 +255,16 @@ function onSliderCommit(): void {
 
 // ------------------------------------------------------------------ keyboard
 
-let keyboardTimer: ReturnType<typeof setTimeout> | null = null;
-let keyboardPending: number | null = null;
-
-function clearKeyboardTimer(): void {
-  if (keyboardTimer !== null) {
-    clearTimeout(keyboardTimer);
-    keyboardTimer = null;
-  }
+function cancelKeyboardPreview(): void {
+  if (pressedSeekKeys.size === 0) return;
+  pressedSeekKeys.clear();
+  dragging.value = false;
+  const position = sd.value.positionMs;
+  const insideDay = position !== null && position >= firstMs.value && position <= lastMs.value;
+  previewMs.value = daySegments.value.length === 0 ? null : insideDay ? position : firstMs.value;
 }
 
-/** Coalesced commit: hold-to-repeat previews continuously, one seek follows the last step. */
-function flushKeyboardCommit(): void {
-  clearKeyboardTimer();
-  const target = keyboardPending;
-  keyboardPending = null;
-  if (target === null) return;
-  void seekTo(target);
-}
-
-function scheduleKeyboardCommit(): void {
-  clearKeyboardTimer();
-  keyboardTimer = setTimeout(() => {
-    keyboardTimer = null;
-    flushKeyboardCommit();
-  }, 250);
-}
+watch(selectedDay, cancelKeyboardPreview);
 
 /** ←/→ 10 s, Shift 60 s, Home/End first/last recording. Never sends a request per repeat. */
 function onSliderKeydown(event: KeyboardEvent): void {
@@ -303,13 +290,11 @@ function onSliderKeydown(event: KeyboardEvent): void {
   event.preventDefault();
   previewMs.value = clampToRange(target);
   dragging.value = true;
-  keyboardPending = previewMs.value;
-  scheduleKeyboardCommit();
+  pressedSeekKeys.add(event.key);
 }
 
 function onSliderKeyup(event: KeyboardEvent): void {
-  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-  flushKeyboardCommit();
+  if (pressedSeekKeys.delete(event.key) && pressedSeekKeys.size === 0) onSliderCommit();
 }
 
 // ------------------------------------------------------------------ track
@@ -384,10 +369,7 @@ onMounted(() => {
   root.value?.focus({ preventScroll: true });
 });
 
-onBeforeUnmount(() => {
-  stopPlayheadTimer();
-  clearKeyboardTimer();
-});
+onBeforeUnmount(stopPlayheadTimer);
 </script>
 
 <template>
@@ -524,6 +506,7 @@ onBeforeUnmount(() => {
               @change="onSliderCommit"
               @keydown="onSliderKeydown"
               @keyup="onSliderKeyup"
+              @blur="cancelKeyboardPreview"
             />
           </div>
           <span class="sd-drawer__clock">
