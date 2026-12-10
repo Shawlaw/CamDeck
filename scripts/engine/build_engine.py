@@ -6,9 +6,10 @@ reference script.
 
 Two patch modes exist:
 
-* **layered (default, C10)** - the six reviewable patches in ``engine/patches/`` are
+* **layered (default, C10)** - the seven reviewable patches in ``engine/patches/`` are
   applied in order (``01-camdeck``, ``02-compat``, ``03-security``, ``04-minimal``,
-  ``05-integration``, ``06-diagnostics``). Each patch's SHA-256, order and the base commit
+  ``05-integration``, ``06-diagnostics``,
+  ``07-init-from-keyframe``). Each patch's SHA-256, order and the base commit
   are checked against ``engine/upstream.lock.toml`` first; ``git apply --check`` runs before
   every ``git apply`` and both exit codes are recorded. This is how the shipped engine is
   built.
@@ -100,7 +101,15 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 #: Layered patch order (C10). Each file is ``engine/patches/<name>.patch`` and every
 #: one is applied to the output of the previous one; they are not interchangeable.
-LAYER_ORDER = ("01-camdeck", "02-compat", "03-security", "04-minimal", "05-integration", "06-diagnostics")
+LAYER_ORDER = (
+    "01-camdeck",
+    "02-compat",
+    "03-security",
+    "04-minimal",
+    "05-integration",
+    "06-diagnostics",
+    "07-init-from-keyframe",
+)
 DEFAULT_PATCH_ROOT = REPO_ROOT / "engine" / "patches"
 DEFAULT_ENGINE_LOCK = REPO_ROOT / "engine" / "upstream.lock.toml"
 DEFAULT_REFERENCE_PATCH_ROOT = REPO_ROOT / "engine_patch"

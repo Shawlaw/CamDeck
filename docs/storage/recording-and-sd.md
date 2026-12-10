@@ -128,6 +128,12 @@ Limits (honest):
   frame. An acknowledged `sd_live` clears the recorded position. If the picture swap fails, the
   drawer offers a picture-only retry and can be dismissed so the tile can stop or reconnect.
   Keyboard scrubbing previews while a key is held and sends one seek on release.
+  **The recording's decoder is described by the recording itself (C22).** A camera may record
+  at another resolution than it streams (the owner's: 1920×1080 live, 3840×2160 on the card).
+  The engine therefore builds each new MSE consumer's init segment from that consumer's own
+  first keyframe — its in-band VPS/SPS/PPS and the `Content-Type` that names them — instead of
+  the live producer's parameter sets, so the recording decodes at its real size; the tile's
+  `video_size` record shows the change (1920×1080 → 3840×2160) after such a seek.
   Every timeline/seek/live call records its outcome and the playback state seen before it,
   and an acknowledged seek is followed by two deferred state samples (`source=sd
   event=playback`), so a camera that accepts the command but never delivers a recording is

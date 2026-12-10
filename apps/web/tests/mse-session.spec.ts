@@ -14,7 +14,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { MseSession, type MseHooks } from "../src/player/mse";
+import { H264_BASELINE_MIME, H265_HVC1_MIME } from "../src/player/capabilities";
+import { MseSession, MSE_MIME, type MseHooks } from "../src/player/mse";
 import {
   MSE_MAX_SESSIONS_PER_ORIGIN,
   acquireMseReplacementSlot,
@@ -81,11 +82,15 @@ class FakeSourceBuffer extends EventTarget {
 }
 
 class FakeMediaSource extends EventTarget {
-  static isTypeSupported(): boolean {
-    return true;
+  /** When set, exactly these MIME strings are reported decodable (null = everything). */
+  static supportedTypes: string[] | null = null;
+  static isTypeSupported(type: string): boolean {
+    return FakeMediaSource.supportedTypes === null || FakeMediaSource.supportedTypes.includes(type);
   }
   readyState: "closed" | "open" = "closed";
   sourceBuffers: FakeSourceBuffer[] = [];
+  /** The MIME each SourceBuffer was opened with (C22: must be the response's own string). */
+  openedWith: string[] = [];
   duration = Number.NaN;
   appended: Uint8Array[] = [];
 
@@ -97,7 +102,8 @@ class FakeMediaSource extends EventTarget {
     });
   }
 
-  addSourceBuffer(): FakeSourceBuffer {
+  addSourceBuffer(mime = ""): FakeSourceBuffer {
+    this.openedWith.push(mime);
     const buffer = new FakeSourceBuffer();
     this.sourceBuffers.push(buffer);
     return buffer;
@@ -141,6 +147,24 @@ async function flush(times = 6): Promise<void> {
   }
 }
 
+/** The historical default announcement: what a synthetic H.264 engine answers with. */
+const H264_CONTENT_TYPE = H264_BASELINE_MIME;
+
+/**
+ * A media response in the engine's shape (C22).
+ *
+ * The session reads the codec from this response's `Content-Type`, so every fake fetch in this
+ * file has to announce one exactly like `/api/stream.mp4` does.
+ */
+function mediaResponse(
+  stream: ReadableStream<Uint8Array>,
+  contentType: string | null = H264_CONTENT_TYPE,
+): Response {
+  const headers = new Headers();
+  if (contentType !== null) headers.set("Content-Type", contentType);
+  return new Response(stream, { headers });
+}
+
 function hooks(): MseHooks & { errors: Array<[string, number | undefined]>; firstFrames: number[] } {
   const errors: Array<[string, number | undefined]> = [];
   const firstFrames: number[] = [];
@@ -160,6 +184,7 @@ describe("MSE session lifetime (C08b)", () => {
 
   beforeEach(() => {
     createdSources = [];
+    FakeMediaSource.supportedTypes = null;
     class TrackingMediaSource extends FakeMediaSource {
       constructor() {
         super();
@@ -196,7 +221,7 @@ describe("MSE session lifetime (C08b)", () => {
   it("keeps one MediaSource while the reader is reopened and keeps appending", async () => {
     const first = controllableStream();
     const second = controllableStream();
-    fetchMock.mockResolvedValueOnce(new Response(first.stream)).mockResolvedValueOnce(new Response(second.stream));
+    fetchMock.mockResolvedValueOnce(mediaResponse(first.stream)).mockResolvedValueOnce(mediaResponse(second.stream));
     const mint = vi.fn(async () => "capability-2");
     const sessionHooks = hooks();
     const session = new MseSession(mediaElement(), sessionHooks);
@@ -237,7 +262,7 @@ describe("MSE session lifetime (C08b)", () => {
 
   it("re-attaches a replacement element to the same MediaSource (new object URL only)", async () => {
     const stream = controllableStream();
-    fetchMock.mockImplementation(async () => new Response(controllableStream().stream));
+    fetchMock.mockImplementation(async () => mediaResponse(controllableStream().stream));
     const videoA = mediaElement();
     const videoB = mediaElement();
     const sessionHooks = hooks();
@@ -264,7 +289,7 @@ describe("MSE session lifetime (C08b)", () => {
 
   it("trims buffered history on QuotaExceededError and retries the same chunk", async () => {
     const stream = controllableStream();
-    fetchMock.mockImplementation(async () => new Response(stream.stream));
+    fetchMock.mockImplementation(async () => mediaResponse(stream.stream));
     const video = mediaElement();
     Object.defineProperty(video, "currentTime", { value: 60, writable: true, configurable: true });
     const sessionHooks = hooks();
@@ -294,7 +319,7 @@ describe("MSE session lifetime (C08b)", () => {
 
   it("close() ends the session: reader aborted, object URL revoked, no new MediaSource", async () => {
     const stream = controllableStream();
-    fetchMock.mockImplementation(async () => new Response(stream.stream));
+    fetchMock.mockImplementation(async () => mediaResponse(stream.stream));
     const video = mediaElement();
     const session = new MseSession(video, hooks());
     await session.start({
@@ -308,6 +333,438 @@ describe("MSE session lifetime (C08b)", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(session.mediaSourceCreations).toBe(1);
     expect(video.hasAttribute("src")).toBe(false);
+  });
+
+  describe("the MIME comes from the stream response (C22)", () => {
+    /**
+     * Starts one session against a fake fetch that answers with `contentType`.
+     *
+     * This is the shape the real engine serves: the media response's own `Content-Type` is the
+     * codec of the bytes that follow, and it is the only source the session may trust.
+     */
+    async function startSession(
+      contentType: string | null,
+      options: { declaredMime?: string } = {},
+    ): Promise<{
+      session: MseSession;
+      sessionHooks: ReturnType<typeof hooks>;
+      stream: ReturnType<typeof controllableStream>;
+    }> {
+      const stream = controllableStream();
+      fetchMock.mockResolvedValueOnce(
+        contentType === null
+          ? new Response(stream.stream)
+          : mediaResponse(stream.stream, contentType),
+      );
+      const sessionHooks = hooks();
+      const session = new MseSession(mediaElement(), sessionHooks);
+      await session.start({
+        engineOrigin: "http://127.0.0.1:9",
+        streamId: "cam",
+        token: "test-capability-token",
+        mint: async () => "capability-2",
+        mime: options.declaredMime,
+      });
+      return { session, sessionHooks, stream };
+    }
+
+    it("opens the SourceBuffer with the announced hvc1 Content-Type, not the default", async () => {
+      const { session, sessionHooks, stream } = await startSession(H265_HVC1_MIME);
+      expect(createdSources).toHaveLength(1);
+      // The whole point of C22: the stream's own announcement wins over every default.
+      expect(createdSources[0]?.openedWith).toEqual([H265_HVC1_MIME]);
+      expect(createdSources[0]?.openedWith[0]).not.toBe(MSE_MIME);
+      expect(session.mime).toBe(H265_HVC1_MIME);
+      // And the body of that same response is appended to that buffer.
+      stream.write([1, 2, 3]);
+      await flush();
+      expect(createdSources[0]?.sourceBuffers[0]?.appended.length).toBeGreaterThanOrEqual(1);
+      expect(sessionHooks.errors).toEqual([]);
+      expect(session.mediaSourceCreations).toBe(1);
+      session.close();
+    });
+
+    it("opens the avc1 Content-Type the stream announced on an avc1-only runtime", async () => {
+      // The runtime can only decode this exact H.264 string; the stream announces it.
+      FakeMediaSource.supportedTypes = [H264_CONTENT_TYPE];
+      const { session, sessionHooks } = await startSession(H264_CONTENT_TYPE, {
+        declaredMime: H265_HVC1_MIME,
+      });
+      expect(createdSources[0]?.openedWith).toEqual([H264_CONTENT_TYPE]);
+      expect(session.mime).toBe(H264_CONTENT_TYPE);
+      expect(sessionHooks.errors).toEqual([]);
+      session.close();
+    });
+
+    it("reports codec instead of guessing when the response announces no usable type", async () => {
+      for (const contentType of [null, "text/plain", 'video/webm; codecs="vp09.00.10.08"']) {
+        const before = createdSources.length;
+        const { session, sessionHooks } = await startSession(contentType);
+        expect(sessionHooks.errors, String(contentType)).toEqual([["codec", undefined]]);
+        // No MediaSource was created for a MIME nobody announced: a guess would open a decoder
+        // that cannot decode the payload, which is the reconnect storm C22 removes.
+        expect(createdSources.length, String(contentType)).toBe(before);
+        expect(session.mediaSourceCreations, String(contentType)).toBe(0);
+        session.close();
+      }
+    });
+
+    it("still reports request with the status for a non-2xx response", async () => {
+      fetchMock.mockResolvedValueOnce(
+        new Response("nope", {
+          status: 503,
+          headers: { "Content-Type": H264_CONTENT_TYPE },
+        }),
+      );
+      const sessionHooks = hooks();
+      const session = new MseSession(mediaElement(), sessionHooks);
+      await session.start({
+        engineOrigin: "http://127.0.0.1:9",
+        streamId: "cam",
+        token: "test-capability-token",
+        mint: async () => "capability-2",
+      });
+      expect(sessionHooks.errors).toEqual([["request", 503]]);
+      expect(createdSources).toHaveLength(0);
+      session.close();
+    });
+
+    it("close() while waiting for the response headers aborts the request and reports nothing", async () => {
+      const signals: AbortSignal[] = [];
+      fetchMock.mockImplementation(
+        (_url: string, init: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            const signal = init.signal as AbortSignal;
+            signals.push(signal);
+            signal.addEventListener("abort", () =>
+              reject(new DOMException("aborted", "AbortError")),
+            );
+          }),
+      );
+      const sessionHooks = hooks();
+      const session = new MseSession(mediaElement(), sessionHooks);
+      const starting = session.start({
+        engineOrigin: "http://127.0.0.1:9",
+        streamId: "cam",
+        token: "test-capability-token",
+        mint: async () => "capability-2",
+      });
+      await flush(2);
+      expect(signals).toHaveLength(1);
+      expect(signals[0]?.aborted).toBe(false);
+      // Teardown while the engine has not sent its response head yet.
+      session.close();
+      await starting;
+      expect(signals[0]?.aborted).toBe(true);
+      // A deliberate teardown is not a playback error.
+      expect(sessionHooks.errors).toEqual([]);
+      expect(createdSources).toHaveLength(0);
+    });
+  });
+
+  describe("rebind while the session is starting (C22-R01)", () => {
+    /** A `<video>` whose `requestVideoFrameCallback` a test can drive deterministically. */
+    function frameElement(): HTMLVideoElement & {
+      __frameCallback?: (now: number, metadata: { presentedFrames: number }) => void;
+    } {
+      const video = mediaElement() as HTMLVideoElement & {
+        __frameCallback?: (now: number, metadata: { presentedFrames: number }) => void;
+      };
+      (video as unknown as { requestVideoFrameCallback: unknown }).requestVideoFrameCallback = (
+        callback: (now: number, metadata: { presentedFrames: number }) => void,
+      ): number => {
+        video.__frameCallback = callback;
+        return 1;
+      };
+      return video;
+    }
+
+    it("retargets a rebind during the header wait and starts on the new element", async () => {
+      const stream = controllableStream();
+      let resolveFetch!: (response: Response) => void;
+      fetchMock.mockImplementation(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveFetch = resolve;
+          }),
+      );
+      const videoA = mediaElement();
+      const videoB = frameElement();
+      const sessionHooks = hooks();
+      const session = new MseSession(videoA, sessionHooks);
+      const starting = session.start({
+        engineOrigin: "http://127.0.0.1:9",
+        streamId: "cam",
+        token: "test-capability-token",
+        mint: async () => "capability-2",
+      });
+      await flush(2);
+      // Still waiting for the engine's response head: no MediaSource or object URL exists yet.
+      expect(createObjectUrl).not.toHaveBeenCalled();
+
+      // The grid/fullscreen rebind hands the session a new element while the camera starts.
+      await session.rebind(videoB);
+
+      resolveFetch(mediaResponse(stream.stream, H265_HVC1_MIME));
+      await starting;
+      await flush();
+      // The MediaSource was created on the NEW element; the old one never had a src.
+      expect(createdSources).toHaveLength(1);
+      expect(createObjectUrl).toHaveBeenCalledTimes(1);
+      expect(createObjectUrl.mock.calls[0]?.[0]).toBe(createdSources[0]);
+      expect(videoB.getAttribute("src")).toBe("blob:camdeck-1");
+      expect(videoA.hasAttribute("src")).toBe(false);
+      // One media request only: the rebind did not restart the reader.
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      stream.write([1, 2, 3]);
+      await flush();
+      expect(createdSources[0]?.sourceBuffers[0]?.appended.length).toBeGreaterThanOrEqual(1);
+      // A frame on the new element is this session's first frame (the callbacks were moved).
+      videoB.__frameCallback?.(0, { presentedFrames: 1 });
+      await flush();
+      expect(sessionHooks.firstFrames).toHaveLength(1);
+      expect(sessionHooks.errors).toEqual([]);
+      session.close();
+    });
+
+    it("retargets a rebind between the response head and sourceopen", async () => {
+      class DeferredMediaSource extends EventTarget {
+        static instances: DeferredMediaSource[] = [];
+        static isTypeSupported(): boolean {
+          return true;
+        }
+        readyState: "closed" | "open" = "closed";
+        sourceBuffers: FakeSourceBuffer[] = [];
+        constructor() {
+          super();
+          DeferredMediaSource.instances.push(this);
+        }
+        open(): void {
+          this.readyState = "open";
+          this.dispatchEvent(new Event("sourceopen"));
+        }
+        addSourceBuffer(): FakeSourceBuffer {
+          const buffer = new FakeSourceBuffer();
+          this.sourceBuffers.push(buffer);
+          return buffer;
+        }
+        removeSourceBuffer(buffer: FakeSourceBuffer): void {
+          this.sourceBuffers = this.sourceBuffers.filter((entry) => entry !== buffer);
+        }
+        endOfStream(): void {
+          /* not used */
+        }
+      }
+      vi.stubGlobal("MediaSource", DeferredMediaSource);
+      const stream = controllableStream();
+      fetchMock.mockResolvedValueOnce(mediaResponse(stream.stream, H265_HVC1_MIME));
+      const videoA = mediaElement();
+      const videoB = mediaElement();
+      const sessionHooks = hooks();
+      const session = new MseSession(videoA, sessionHooks);
+      const starting = session.start({
+        engineOrigin: "http://127.0.0.1:9",
+        streamId: "cam",
+        token: "test-capability-token",
+        mint: async () => "capability-2",
+      });
+      await flush(3);
+      // The response head arrived: one MediaSource exists, its URL is on the OLD element and
+      // the session is waiting for `sourceopen`.
+      expect(DeferredMediaSource.instances).toHaveLength(1);
+      expect(videoA.getAttribute("src")).toBe("blob:camdeck-1");
+
+      await session.rebind(videoB);
+      // The same MediaSource now belongs to the new element; the old one is cleared.
+      expect(videoB.getAttribute("src")).toBe("blob:camdeck-2");
+      expect(videoA.hasAttribute("src")).toBe(false);
+      expect(createObjectUrl).toHaveBeenCalledTimes(2);
+      expect(createObjectUrl.mock.calls[1]?.[0]).toBe(DeferredMediaSource.instances[0]);
+
+      DeferredMediaSource.instances[0]?.open();
+      await starting;
+      await flush();
+      stream.write([4, 5, 6]);
+      await flush();
+      expect(
+        DeferredMediaSource.instances[0]?.sourceBuffers[0]?.appended.length,
+      ).toBeGreaterThanOrEqual(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(sessionHooks.errors).toEqual([]);
+      session.close();
+    });
+
+    it("close() exactly at header delivery creates no MediaSource or object URL", async () => {
+      const stream = controllableStream();
+      let resolveFetch!: (response: Response) => void;
+      fetchMock.mockImplementation(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveFetch = resolve;
+          }),
+      );
+      const sessionHooks = hooks();
+      const video = mediaElement();
+      const session = new MseSession(video, sessionHooks);
+      const starting = session.start({
+        engineOrigin: "http://127.0.0.1:9",
+        streamId: "cam",
+        token: "test-capability-token",
+        mint: async () => "capability-2",
+      });
+      await flush(2);
+      expect(createObjectUrl).not.toHaveBeenCalled();
+
+      // Deliver the headers, then tear down in the microtask that runs after the session has
+      // validated them but before `start()` continues to create the MediaSource.
+      resolveFetch(mediaResponse(stream.stream, H265_HVC1_MIME));
+      await Promise.resolve();
+      session.close();
+      await starting;
+      await flush();
+
+      expect(createObjectUrl).not.toHaveBeenCalled();
+      expect(createdSources).toHaveLength(0);
+      expect(video.hasAttribute("src")).toBe(false);
+      expect(sessionHooks.errors).toEqual([]);
+    });
+
+    /**
+     * A MediaSource that models the real attach/detach behaviour: detaching the attached
+     * element closes it and fires `sourceclose`, attaching the new element fires `sourceopen`.
+     */
+    class AttachAwareMediaSource extends EventTarget {
+      static instances: AttachAwareMediaSource[] = [];
+      static isTypeSupported(): boolean {
+        return true;
+      }
+      readyState: "closed" | "open" = "closed";
+      sourceBuffers: FakeSourceBuffer[] = [];
+      addedBuffers = 0;
+      constructor() {
+        super();
+        AttachAwareMediaSource.instances.push(this);
+      }
+      open(): void {
+        this.readyState = "open";
+        this.dispatchEvent(new Event("sourceopen"));
+      }
+      close(): void {
+        this.readyState = "closed";
+        this.dispatchEvent(new Event("sourceclose"));
+      }
+      addSourceBuffer(): FakeSourceBuffer {
+        this.addedBuffers += 1;
+        const buffer = new FakeSourceBuffer();
+        this.sourceBuffers.push(buffer);
+        return buffer;
+      }
+      removeSourceBuffer(buffer: FakeSourceBuffer): void {
+        this.sourceBuffers = this.sourceBuffers.filter((entry) => entry !== buffer);
+      }
+      endOfStream(): void {
+        /* not used */
+      }
+    }
+
+    it("suppresses the sourceclose of a starting rebind and re-opens on the new element", async () => {
+      AttachAwareMediaSource.instances = [];
+      vi.stubGlobal("MediaSource", AttachAwareMediaSource);
+      const stream = controllableStream();
+      fetchMock.mockResolvedValueOnce(mediaResponse(stream.stream, H265_HVC1_MIME));
+      const videoA = mediaElement();
+      const videoB = frameElement();
+      const sessionHooks = hooks();
+      const session = new MseSession(videoA, sessionHooks);
+      const starting = session.start({
+        engineOrigin: "http://127.0.0.1:9",
+        streamId: "cam",
+        token: "test-capability-token",
+        mint: async () => "capability-2",
+      });
+      await flush(3);
+      const mediaSource = AttachAwareMediaSource.instances[0];
+      expect(mediaSource).toBeDefined();
+      // A real MediaSource closes (and fires `sourceclose`) when its element is detached.
+      (videoA as unknown as { load: () => void }).load = () => mediaSource?.close();
+
+      await session.rebind(videoB);
+      // The detach happened, but it is a deliberate hand-over: no playback error, guard held.
+      expect(sessionHooks.errors).toEqual([]);
+      expect((session as unknown as { rebinding: boolean }).rebinding).toBe(true);
+      expect(createObjectUrl).toHaveBeenCalledTimes(2);
+      expect(createObjectUrl.mock.calls[1]?.[0]).toBe(mediaSource);
+      expect(videoB.getAttribute("src")).toBe("blob:camdeck-2");
+      expect(videoA.hasAttribute("src")).toBe(false);
+
+      mediaSource?.open();
+      await starting;
+      await flush();
+      // The new element opened the same MediaSource: the guard is cleared, one buffer added.
+      expect((session as unknown as { rebinding: boolean }).rebinding).toBe(false);
+      expect(mediaSource?.addedBuffers).toBe(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      stream.write([1, 2, 3]);
+      await flush();
+      expect(mediaSource?.sourceBuffers[0]?.appended.length).toBeGreaterThanOrEqual(1);
+      videoB.__frameCallback?.(0, { presentedFrames: 1 });
+      await flush();
+      expect(sessionHooks.firstFrames).toHaveLength(1);
+      expect(sessionHooks.errors).toEqual([]);
+      session.close();
+    });
+
+    it("a second retarget keeps the guard and the final element until sourceopen", async () => {
+      AttachAwareMediaSource.instances = [];
+      vi.stubGlobal("MediaSource", AttachAwareMediaSource);
+      const stream = controllableStream();
+      fetchMock.mockResolvedValueOnce(mediaResponse(stream.stream, H265_HVC1_MIME));
+      const videoA = mediaElement();
+      const videoB = mediaElement();
+      const videoC = frameElement();
+      const sessionHooks = hooks();
+      const session = new MseSession(videoA, sessionHooks);
+      const starting = session.start({
+        engineOrigin: "http://127.0.0.1:9",
+        streamId: "cam",
+        token: "test-capability-token",
+        mint: async () => "capability-2",
+      });
+      await flush(3);
+      const mediaSource = AttachAwareMediaSource.instances[0];
+
+      (videoA as unknown as { load: () => void }).load = () => mediaSource?.close();
+      await session.rebind(videoB);
+      // Second rebind while the first is still waiting for `sourceopen`.
+      (videoB as unknown as { load: () => void }).load = () => mediaSource?.close();
+      await session.rebind(videoC);
+
+      // The guard stays held, the final element owns the latest URL, no URL is leaked.
+      expect((session as unknown as { rebinding: boolean }).rebinding).toBe(true);
+      expect(createObjectUrl).toHaveBeenCalledTimes(3);
+      expect(revokeObjectUrl.mock.calls).toEqual([["blob:camdeck-1"], ["blob:camdeck-2"]]);
+      expect(videoC.getAttribute("src")).toBe("blob:camdeck-3");
+      expect(videoA.hasAttribute("src")).toBe(false);
+      expect(videoB.hasAttribute("src")).toBe(false);
+      expect(mediaSource?.addedBuffers).toBe(0);
+
+      mediaSource?.open();
+      await starting;
+      await flush();
+      expect((session as unknown as { rebinding: boolean }).rebinding).toBe(false);
+      expect(mediaSource?.addedBuffers).toBe(1);
+      expect(sessionHooks.errors).toEqual([]);
+
+      stream.write([7, 8, 9]);
+      await flush();
+      videoC.__frameCallback?.(0, { presentedFrames: 1 });
+      await flush();
+      expect(sessionHooks.firstFrames).toHaveLength(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      session.close();
+    });
   });
 });
 

@@ -22,6 +22,11 @@ const mocks = vi.hoisted(() => {
       return true;
     }
 
+    /** C22-R08: this fake never receives a media response, so it never announced a MIME. */
+    announcedMime(): string | null {
+      return null;
+    }
+
     stats = { presentedFrames: 0, width: 640, height: 360, bufferedSeconds: 0 };
     hooks: { onMediaSourceCreated?: () => void };
 

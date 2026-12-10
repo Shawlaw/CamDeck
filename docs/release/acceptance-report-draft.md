@@ -100,7 +100,7 @@ the owner's own account.
 
 | Item | State |
 |---|---|
-| ≤15 MB installer target | **not claimable for the full product**: the app shell is 6,944,256 B in the `9374446` try build (`.agent-local/evidence/SD-usability/lead-current/merged-main-build/`, gitignored) but the engine sidecar is 13,980,160 B (six-layer C21 build). Recorded, not hidden. |
+| ≤15 MB installer target | **not claimable for the full product**: the app shell is 6,944,256 B in the `9374446` try build (`.agent-local/evidence/SD-usability/lead-current/merged-main-build/`, gitignored) but the engine sidecar is 13,996,032 B (seven-layer C22 build). Recorded, not hidden. |
 | 9-up transport mix | owner-approved: 5×MSE + 4×WebRTC (ADR-0004 Amendment 1). An all-MSE 9-up grid is unreachable in WebView2 (per-origin connection cap measured at 6). |
 | Decode cost of 9 simultaneous streams on target hardware | **unmeasured** → C14 |
 | 16-up grid | deferred/placeholder only (needs Q1 + ADR update + C14) |
@@ -137,9 +137,13 @@ order it was found:
 
 What this does **not** establish: a second or offline camera, macOS, a 24 h soak, 9-up decode
 cost, or anything about installer/signing. Those stay in C14 and in the release checklist below.
-The 2 s codec-probe ceiling is also uncalibrated against a cold cloud start; if a real engine ever
-needs longer to announce the head the tile falls back to `avc1` and would fail, which is recorded
-rather than hidden.
+The core's 2 s codec-probe ceiling is uncalibrated against a cold cloud start. Since C22 it no
+longer decides the decoder: the renderer opens the SourceBuffer with the `Content-Type` of the
+media response itself (the engine answers only once its producer is up), and an unmeasured
+`stream_open` codec is no longer treated as H.264. The probe still feeds the UI label. The
+owner's 2026-12-10 22:50 run, where a 10 s camera login made the probe time out and the tile
+cycle through four reconnects, is the recorded failure this removed; a post-C22 real-camera
+run has not yet been recorded.
 
 ## 5. Local try build (owner, unsigned)
 
