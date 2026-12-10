@@ -1254,18 +1254,18 @@ mod tests {
     /// (`AtomicBool`) and the fixed tree (`AtomicUsize`), so only the invariant is named
     /// here: the state is boolean, however it is stored.
     trait TransitionPending {
-        fn is_pending(self) -> bool;
+        fn is_pending(&self) -> bool;
     }
 
     impl TransitionPending for bool {
-        fn is_pending(self) -> bool {
-            self
+        fn is_pending(&self) -> bool {
+            *self
         }
     }
 
     impl TransitionPending for usize {
-        fn is_pending(self) -> bool {
-            self != 0
+        fn is_pending(&self) -> bool {
+            *self != 0
         }
     }
 
