@@ -38,7 +38,7 @@ index 9316ed6c..6b23e86b 100644
  
  	if timeout := core.ParseDuration(query.Get("duration"), 0); timeout > 0 {
 diff --git a/pkg/mp4/consumer.go b/pkg/mp4/consumer.go
-index 34849863..d72b85b6 100644
+index 34849863..9805786c 100644
 --- a/pkg/mp4/consumer.go
 +++ b/pkg/mp4/consumer.go
 @@ -1,6 +1,8 @@
@@ -58,7 +58,7 @@ index 34849863..d72b85b6 100644
  	"github.com/AlexxIT/go2rtc/pkg/h265"
  	"github.com/AlexxIT/go2rtc/pkg/pcm"
  	"github.com/pion/rtp"
-@@ -18,7 +21,17 @@ type Consumer struct {
+@@ -18,7 +21,24 @@ type Consumer struct {
  	wr    *core.WriteBuffer
  	muxer *Muxer
  	mu    sync.Mutex
@@ -68,15 +68,22 @@ index 34849863..d72b85b6 100644
 +	// ready is set once the init segment has been written into wr; only then may
 +	// fragments be written.
 +	ready bool
++	// writing is true from the start of WriteTo until it returns. OnInit may only be
++	// called while it is true: Stop() closes the write buffer and WriteTo returns, but a
++	// keyframe that was already dequeued by a sender goroutine may still be processed
++	// afterwards (Sender.Close does not join it). Mutating the HTTP header map then
++	// would race with the server finishing the response.
++	writing bool
 +
 +	// OnInit, when not nil, is called exactly once, immediately before the first byte
 +	// is written to the response writer, with the Content-Type that describes the init
-+	// segment that is actually sent.
++	// segment that is actually sent. It is only called while WriteTo is active, so it
++	// can never mutate the HTTP response after ServeHTTP returned.
 +	OnInit func(codecs string)
  
  	Rotate int `json:"-"`
  	ScaleX int `json:"-"`
-@@ -69,20 +82,7 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
+@@ -69,20 +89,7 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
  	switch track.Codec.Name {
  	case core.CodecH264:
  		handler.Handler = func(packet *rtp.Packet) {
@@ -98,7 +105,7 @@ index 34849863..d72b85b6 100644
  		}
  
  		if track.Codec.IsRTP() {
-@@ -93,20 +93,7 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
+@@ -93,20 +100,7 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
  
  	case core.CodecH265:
  		handler.Handler = func(packet *rtp.Packet) {
@@ -120,7 +127,7 @@ index 34849863..d72b85b6 100644
  		}
  
  		if track.Codec.IsRTP() {
-@@ -117,17 +104,7 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
+@@ -117,17 +111,7 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
  
  	default:
  		handler.Handler = func(packet *rtp.Packet) {
@@ -139,7 +146,7 @@ index 34849863..d72b85b6 100644
  		}
  
  		switch track.Codec.Name {
-@@ -158,20 +135,79 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
+@@ -158,20 +142,79 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
  
  	c.muxer.AddTrack(codec)
  
@@ -177,8 +184,8 @@ index 34849863..d72b85b6 100644
 +			c.mu.Unlock()
 +			return
 +		}
- 	}
- 
++	}
++
 +	// important to use Mutex because right fragment order
 +	b := c.muxer.GetPayload(trackID, packet)
 +	if n, err := c.wr.Write(b); err == nil {
@@ -192,8 +199,8 @@ index 34849863..d72b85b6 100644
 +	if !c.ready {
 +		c.mu.Unlock()
 +		return
-+	}
-+
+ 	}
+ 
 +	b := c.muxer.GetPayload(trackID, packet)
 +	if n, err := c.wr.Write(b); err == nil {
 +		c.Send += n
@@ -223,13 +230,13 @@ index 34849863..d72b85b6 100644
  	}
  
  	if c.Rotate != 0 {
-@@ -181,9 +217,226 @@ func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
+@@ -181,9 +224,372 @@ func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
  		PatchVideoScale(init, c.ScaleX, c.ScaleY)
  	}
  
 -	if _, err = wr.Write(init); err != nil {
 -		return 0, err
-+	if c.OnInit != nil {
++	if c.OnInit != nil && c.writing {
 +		c.OnInit(ContentType(c.Codecs()))
 +	}
 +
@@ -267,6 +274,13 @@ index 34849863..d72b85b6 100644
 +		return
 +	}
 +
++	// Never replace the cached sets with a truncated or header-only in-band set. All
++	// carried sets have to be structurally plausible; if any is not, keep the codec
++	// untouched rather than mixing a real set with a broken one.
++	if !validParamSets(codecName, inBand) {
++		return
++	}
++
 +	merged := paramSets{
 +		vps: firstNALU(inBand.vps, cached.vps),
 +		sps: firstNALU(inBand.sps, cached.sps),
@@ -287,8 +301,10 @@ index 34849863..d72b85b6 100644
 +
 +func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
 +	c.mu.Lock()
++	c.writing = true
 +	// Keep the audio-only consumer eager, exactly like before: there is no video
-+	// keyframe that could resolve the init segment later.
++	// keyframe that could resolve the init segment later. writing is already true, so
++	// the eager init still calls OnInit.
 +	if !c.start && len(c.Senders) == 1 && c.Senders[0].Codec.IsAudio() {
 +		c.start = true
 +		c.writeInitLocked(0, "", nil)
@@ -298,10 +314,19 @@ index 34849863..d72b85b6 100644
 +	// Start the senders only now, after AddConsumer finished adding every track.
 +	for _, sender := range c.Senders {
 +		sender.Start()
- 	}
- 
- 	return c.wr.WriteTo(wr)
- }
++	}
++
++	n, err := c.wr.WriteTo(wr)
++
++	// A sender may still be processing an already-dequeued packet; clearing writing
++	// under the same mutex serialises with it, so from here on OnInit can no longer run
++	// (and ServeHTTP may return).
++	c.mu.Lock()
++	c.writing = false
++	c.mu.Unlock()
++
++	return n, err
++}
 +
 +// maxParamSetBase64 bounds one parameter set copied from a keyframe. Real VPS/SPS/PPS
 +// NAL units are tens of bytes; anything close to this limit is not a parameter set.
@@ -406,6 +431,134 @@ index 34849863..d72b85b6 100644
 +	return (nalu[0] >> 1) & 0x3F
 +}
 +
++// validParamSets reports whether every parameter set carried in-band is structurally
++// plausible enough to replace the codec's cached set. Absent sets are fine (they are
++// not replacements); if any carried set is implausible, the whole replacement is
++// skipped and the codec keeps its cached sets.
++func validParamSets(codecName string, ps paramSets) bool {
++	switch codecName {
++	case core.CodecH264:
++		return validParamSet(codecName, ps.sps, h264.NALUTypeSPS) &&
++			validParamSet(codecName, ps.pps, h264.NALUTypePPS)
++	case core.CodecH265:
++		return validParamSet(codecName, ps.vps, h265.NALUTypeVPS) &&
++			validParamSet(codecName, ps.sps, h265.NALUTypeSPS) &&
++			validParamSet(codecName, ps.pps, h265.NALUTypePPS)
++	}
++	return false
++}
++
++const maxParamSetDimension = 8192
++
++// validParamSet checks one in-band NAL unit: the expected NAL type, a payload after the
++// NAL header, an RBSP that ends with a stop bit (the last byte must be non-zero;
++// trailing zero bytes mean the RBSP was cut), and for an SPS a picture size the shared
++// decoder can parse. VPS/PPS have no decoder in this tree, so their payload is only
++// checked structurally.
++//
++// Note on rbsp_trailing_bits: the stop bit is the last bit of the RBSP and is followed
++// by zero padding inside the last byte only. Bits above the stop bit in that byte are
++// earlier RBSP data, so the byte need not be a power of two: real x265/x264 VPS and PPS
++// end in e.g. 0x09, 0x89, 0x8b. Requiring b&(b-1)==0 would reject every real PPS/VPS
++// and disable the in-band override entirely, so the check is "last RBSP byte != 0",
++// which still rejects zero-padded/truncated tails.
++func validParamSet(codecName string, nalu []byte, wantType byte) bool {
++	if len(nalu) == 0 {
++		return true // not carried in-band, nothing to replace
++	}
++
++	headerSize := 1
++	if codecName == core.CodecH265 {
++		headerSize = 2
++	}
++	if len(nalu) <= headerSize { // header only, no payload
++		return false
++	}
++	if frameNALUType(codecName, nalu) != wantType {
++		return false
++	}
++
++	rbsp := removeEmulationPrevention(nalu[headerSize:])
++	if len(rbsp) == 0 || rbsp[len(rbsp)-1] == 0 {
++		return false
++	}
++
++	if wantType != spsType(codecName) {
++		return true
++	}
++
++	switch codecName {
++	case core.CodecH264:
++		sps := h264.DecodeSPS(nalu)
++		return sps != nil && plausibleSize(sps.Width(), sps.Height())
++	case core.CodecH265:
++		sps := h265.DecodeSPS(nalu)
++		if sps == nil || !plausibleSize(sps.Width(), sps.Height()) {
++			return false
++		}
++		// The shared decoder stops right after pic_height_in_luma_samples. An H.265 SPS
++		// has at least 24 mandatory bits after that point (conformance window, bit
++		// depths, sub-layer ordering, block sizes, scaling/AMP/SAO/PCM flags, the
++		// short-term RPS count, long-term/temporal-MVP/strong-intra flags, the VUI and
++		// extension flags and trailing bits), so a candidate that is not at least three
++		// bytes longer than the shortest prefix the decoder accepts is definitely cut.
++		// This rejects a truncation "just past the parsed fields" that the decoder alone
++		// would accept with the right (but unconsumed) picture size.
++		if p := h265MinSPSPrefix(nalu); p == 0 || len(nalu) < p+3 {
++			return false
++		}
++		return true
++	}
++	return false
++}
++
++// h265MinSPSPrefix returns the shortest prefix of an H.265 SPS that the shared decoder
++// accepts with a plausible size, or 0 when no prefix does. The check is deterministic
++// and only runs once per consumer (when an in-band SPS would replace the cached one).
++func h265MinSPSPrefix(nalu []byte) int {
++	// h265.DecodeSPS slices the two NAL header bytes, so start after them.
++	for n := 3; n <= len(nalu); n++ {
++		if sps := h265.DecodeSPS(nalu[:n]); sps != nil && plausibleSize(sps.Width(), sps.Height()) {
++			return n
++		}
++	}
++	return 0
++}
++
++func spsType(codecName string) byte {
++	if codecName == core.CodecH264 {
++		return h264.NALUTypeSPS
++	}
++	return h265.NALUTypeSPS
++}
++
++// plausibleSize keeps an in-band SPS from replacing the codec's sets with a picture size
++// no decoder could use (the muxer's 1920x1080 fallback would otherwise hide it).
++func plausibleSize(width, height uint16) bool {
++	return width != 0 && height != 0 &&
++		width <= maxParamSetDimension && height <= maxParamSetDimension &&
++		width%2 == 0 && height%2 == 0
++}
++
++// removeEmulationPrevention removes the 0x03 bytes a NAL payload inserts after 00 00.
++func removeEmulationPrevention(b []byte) []byte {
++	out := make([]byte, 0, len(b))
++	zeros := 0
++	for _, v := range b {
++		if zeros == 2 && v == 0x03 {
++			zeros = 0
++			continue
++		}
++		out = append(out, v)
++		if v == 0 {
++			zeros++
++		} else {
++			zeros = 0
++		}
++	}
++	return out
++}
++
 +// trimStartCode removes an Annex B start code that some cameras put in front of a
 +// parameter set inside the fmtp line.
 +func trimStartCode(b []byte) []byte {
@@ -448,16 +601,17 @@ index 34849863..d72b85b6 100644
 +			return ""
 +		}
 +		return h265.AVCCToCodec(h264.JoinNALU(ps.vps, ps.sps, ps.pps)).FmtpLine
-+	}
-+
+ 	}
+ 
+-	return c.wr.WriteTo(wr)
 +	return ""
-+}
+ }
 diff --git a/pkg/mp4/init_from_keyframe_test.go b/pkg/mp4/init_from_keyframe_test.go
 new file mode 100644
-index 00000000..c11d2369
+index 00000000..392545d0
 --- /dev/null
 +++ b/pkg/mp4/init_from_keyframe_test.go
-@@ -0,0 +1,675 @@
+@@ -0,0 +1,878 @@
 +package mp4
 +
 +import (
@@ -584,7 +738,23 @@ index 00000000..c11d2369
 +}
 +
 +// feed runs one packet through a track's handler (including the depay/repair wrapper).
++// It marks the consumer as actively writing first, exactly like the WriteTo goroutine
++// does while it streams, so the init path may call OnInit.
 +func (tc *testConsumer) feed(trackID int, payload []byte) {
++	tc.beginWriting()
++	tc.rawFeed(trackID, payload)
++}
++
++// beginWriting marks the consumer as streaming (the real WriteTo sets the same flag).
++func (tc *testConsumer) beginWriting() {
++	tc.cons.mu.Lock()
++	tc.cons.writing = true
++	tc.cons.mu.Unlock()
++}
++
++// rawFeed delivers a packet straight to the sender handler without touching the writing
++// flag. Tests use it to emulate an already-dequeued packet after the response ended.
++func (tc *testConsumer) rawFeed(trackID int, payload []byte) {
 +	tc.cons.Senders[trackID].Handler(&rtp.Packet{Payload: payload})
 +}
 +
@@ -849,6 +1019,98 @@ index 00000000..c11d2369
 +	}
 +}
 +
++// TestTruncatedInBandParamSetsKeepCachedCodec is the C22-R03 regression: a header-only,
++// truncated or implausible in-band set must never replace the codec's cached sprop-*
++// sets. Every case below was accepted (and serialized into the init) by the previous
++// revision, so the assertions here fail on it.
++func TestTruncatedInBandParamSetsKeepCachedCodec(t *testing.T) {
++	vps265 := mustHex(t, h265VPS2160)
++	sps265 := mustHex(t, h265SPS2160)
++	pps265 := mustHex(t, h265PPS2160)
++	h265 := h265Codec(t, h265VPS320, h265SPS320, h265PPS320)
++
++	sps264 := mustHex(t, h264SPS720)
++	pps264 := mustHex(t, h264PPS720)
++	h264 := h264Codec(t, h264SPS320Baseline, h264PPS320Baseline)
++
++	cases := []struct {
++		name     string
++		codec    *core.Codec
++		keyframe []byte
++	}{
++		// Header-only sets (no payload byte after the NAL header).
++		{"h265_header_only_pps", h265, avccNALUs(mustHex(t, h265VPS320), mustHex(t, h265SPS320), pps265[:2], idrH265)},
++		{"h264_header_only_pps", h264, avccNALUs(sps264, pps264[:1], idrH264)},
++		// Truncated VPS: the cut lands on a zero byte (zero-padded tail, no stop bit).
++		{"h265_truncated_vps_9", h265, avccNALUs(vps265[:9], sps265, pps265, idrH265)},
++		{"h265_truncated_vps_10", h265, avccNALUs(vps265[:10], sps265, pps265, idrH265)},
++		// Truncated SPS before the shared decoder can parse it.
++		{"h265_truncated_sps_6", h265, avccNALUs(vps265, sps265[:6], pps265, idrH265)},
++		{"h265_truncated_sps_10", h265, avccNALUs(vps265, sps265[:10], pps265, idrH265)},
++		{"h265_truncated_sps_12", h265, avccNALUs(vps265, sps265[:12], pps265, idrH265)},
++		// Truncated SPS that the shared decoder would accept (it stops after
++		// pic_height_in_luma_samples) but that is too short to contain the mandatory
++		// syntax after it - the case the 1920x1080 fallback used to hide.
++		{"h265_truncated_sps_just_past_fields", h265, avccNALUs(vps265, sps265[:25], pps265, idrH265)},
++		{"h265_truncated_sps_past_fields_2", h265, avccNALUs(vps265, sps265[:27], pps265, idrH265)},
++		// Truncated H.264 SPS that the shared decoder rejects.
++		{"h264_truncated_sps_8", h264, avccNALUs(sps264[:8], pps264, idrH264)},
++		{"h264_truncated_sps_12", h264, avccNALUs(sps264[:12], pps264, idrH264)},
++		{"h264_truncated_sps_18", h264, avccNALUs(sps264[:18], pps264, idrH264)},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			oldInit := referenceInit(t, tc.codec)
++			oldContentType := ContentType([]*core.Codec{tc.codec.Clone()})
++			oldFmtp := tc.codec.FmtpLine
++
++			consumer := newTestConsumer(t, tc.codec)
++			consumer.feed(0, tc.keyframe)
++			wire := consumer.flush(t)
++
++			if got := consumer.cons.Senders[0].Codec.FmtpLine; got != oldFmtp {
++				t.Fatalf("codec was replaced by an invalid in-band set:\ngot  %s\nwant %s", got, oldFmtp)
++			}
++			initLen := initLength(t, wire)
++			if !bytes.Equal(wire[:initLen], oldInit) {
++				t.Fatal("init changed although the in-band set is invalid; cached sets must be kept")
++			}
++			if consumer.contentType != oldContentType {
++				t.Fatalf("Content-Type changed: %q, want %q", consumer.contentType, oldContentType)
++			}
++		})
++	}
++}
++
++// TestRealParameterSetsPassValidation guards against an over-strict structural check:
++// the real x265/x264 VPS/PPS end in bytes such as 0x09/0x89/0x8b (several set bits), so
++// a "single set bit" rule would reject every real stream.
++func TestRealParameterSetsPassValidation(t *testing.T) {
++	cases := []struct {
++		name  string
++		codec string
++		sets  paramSets
++	}{
++		{"h265_320", core.CodecH265, frameParamSets(core.CodecH265,
++			avccNALUs(mustHex(t, h265VPS320), mustHex(t, h265SPS320), mustHex(t, h265PPS320)))},
++		{"h265_2160", core.CodecH265, frameParamSets(core.CodecH265,
++			avccNALUs(mustHex(t, h265VPS2160), mustHex(t, h265SPS2160), mustHex(t, h265PPS2160)))},
++		{"h264_320", core.CodecH264, frameParamSets(core.CodecH264,
++			avccNALUs(mustHex(t, h264SPS320High), mustHex(t, h264PPS320High)))},
++		{"h264_720", core.CodecH264, frameParamSets(core.CodecH264,
++			avccNALUs(mustHex(t, h264SPS720), mustHex(t, h264PPS720)))},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			if !validParamSets(tc.codec, tc.sets) {
++				t.Fatalf("real parameter sets rejected: %+v", tc.sets)
++			}
++		})
++	}
++}
++
 +// TestInitWithoutInBandSetsOnTheDecisionPath feeds a keyframe with no parameter sets
 +// directly to the init builder. This bypasses h265.RepairAVCC, which would prepend the
 +// codec's own sets for a RAW producer, so the "no in-band sets -> codec sets" decision
@@ -858,6 +1120,7 @@ index 00000000..c11d2369
 +	want := referenceInit(t, codec)
 +
 +	consumer := newTestConsumer(t, codec)
++	consumer.beginWriting()
 +	consumer.cons.mu.Lock()
 +	consumer.cons.start = true
 +	consumer.cons.writeInitLocked(0, core.CodecH265, avccNALUs(idrH265))
@@ -1081,6 +1344,100 @@ index 00000000..c11d2369
 +	}
 +	if want := referenceInit(t, codec); !bytes.Equal(wire, want) {
 +		t.Fatal("audio-only init differs from the previous (eager) implementation")
++	}
++}
++
++// waitWriting blocks until WriteTo has marked the consumer as streaming.
++func waitWriting(t *testing.T, c *Consumer) {
++	t.Helper()
++	deadline := time.Now().Add(5 * time.Second)
++	for time.Now().Before(deadline) {
++		c.mu.Lock()
++		writing := c.writing
++		c.mu.Unlock()
++		if writing {
++			return
++		}
++		time.Sleep(time.Millisecond)
++	}
++	t.Fatal("WriteTo did not start streaming")
++}
++
++// TestOnInitNotCalledAfterResponseEnded is the C22-R02 regression: Stop() closes the
++// write buffer and WriteTo returns (ServeHTTP may return), but a keyframe that a sender
++// already dequeued can still be processed. OnInit must not touch the ResponseWriter then.
++// The previous revision called it unconditionally, so this test fails on it.
++func TestOnInitNotCalledAfterResponseEnded(t *testing.T) {
++	codec := h265Codec(t, h265VPS320, h265SPS320, h265PPS320)
++	consumer := newTestConsumer(t, codec)
++
++	done := make(chan struct{})
++	go func() {
++		_, _ = consumer.cons.WriteTo(io.Discard)
++		close(done)
++	}()
++
++	waitWriting(t, consumer.cons)
++	_ = consumer.cons.Stop() // client cancelled: the response is over
++	select {
++	case <-done:
++	case <-time.After(5 * time.Second):
++		t.Fatal("WriteTo did not return after Stop")
++	}
++
++	// An already-dequeued keyframe is still processed after the response ended.
++	consumer.rawFeed(0, avccNALUs(mustHex(t, h265VPS2160), mustHex(t, h265SPS2160), mustHex(t, h265PPS2160), idrH265))
++
++	if consumer.onInitCalls != 0 {
++		t.Fatalf("OnInit called %d times after the response ended", consumer.onInitCalls)
++	}
++}
++
++// TestOnInitCalledOnceBeforeFirstByte is the positive half of C22-R02: while WriteTo is
++// streaming, the first keyframe calls OnInit exactly once, before the first byte.
++func TestOnInitCalledOnceBeforeFirstByte(t *testing.T) {
++	codec := h265Codec(t, h265VPS320, h265SPS320, h265PPS320)
++	consumer := newTestConsumer(t, codec)
++
++	written := make(chan []byte, 8)
++	callsAtFirstByte := make(chan int, 1)
++	writer := writerFunc(func(p []byte) (int, error) {
++		select {
++		case callsAtFirstByte <- consumer.onInitCalls:
++		default:
++		}
++		written <- append([]byte(nil), p...)
++		return len(p), nil
++	})
++
++	done := make(chan struct{})
++	go func() {
++		_, _ = consumer.cons.WriteTo(writer)
++		close(done)
++	}()
++
++	waitWriting(t, consumer.cons)
++	consumer.rawFeed(0, avccNALUs(mustHex(t, h265VPS2160), mustHex(t, h265SPS2160), mustHex(t, h265PPS2160), idrH265))
++
++	var wire []byte
++	select {
++	case wire = <-written:
++	case <-time.After(5 * time.Second):
++		t.Fatal("no bytes written")
++	}
++	if calls := <-callsAtFirstByte; calls != 1 {
++		t.Fatalf("OnInit calls at the first byte = %d, want 1", calls)
++	}
++	if consumer.onInitCalls != 1 {
++		t.Fatalf("OnInit calls = %d, want 1", consumer.onInitCalls)
++	}
++
++	_ = consumer.cons.Stop()
++	<-done
++
++	initLen := initLength(t, wire)
++	if initLen < len(wire) && string(wire[initLen+4:initLen+8]) != "moof" {
++		t.Fatalf("init is not followed by moof (init %d of %d)", initLen, len(wire))
 +	}
 +}
 +

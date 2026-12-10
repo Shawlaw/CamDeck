@@ -254,8 +254,8 @@ concern = "C21 pure additions: the Xiaomi MISS producer logs one dial line (mode
 
 [engine.patch.layers.files."07-init-from-keyframe"]
 path = "engine/patches/07-init-from-keyframe.patch"
-sha256 = "7b22df23d993f59cab6ff72447451b0816a245d3c9e02f8c5d1c649095715b90"
-bytes = 38183
+sha256 = "76a76985fc25c06422e82c30b6c2ebfd2e307ec6f903fcb73834a296f1bf432a"
+bytes = 52065
 concern = "C22: the mp4 consumer builds its fMP4 init segment (ftyp+moov, hvcC/avcC, tkhd size) lazily at its own first accepted video keyframe, from the VPS/SPS/PPS that keyframe carries in-band when they differ from the producer codec's sprop-* sets (an in-place SD seek switches a 1080p live producer to a 4K recording); the track codec is rebuilt exactly as AVCCToCodec does, the Content-Type is sent only once the init is resolved (OnInit), senders start in WriteTo so the init covers every track, audio-only stays eager; no route, parameter, authentication or goroutine is added"
 
 [build.minimal]
@@ -280,8 +280,8 @@ c10b_evidence = ".agent-local/evidence/C10b/ (gitignored; build/negative/media/v
 [build.minimal.targets."windows/amd64"]
 goos = "windows"
 goarch = "amd64"
-size_bytes = 13991424
-sha256 = "bd31e00859cac86c7851db474c62287406586deeec385dce9acf637046d8a351"
+size_bytes = 13995520
+sha256 = "21c110b64d5313e511a89d5bef704b48d75957b29da73399892ff9b1a3b7024b"
 size_delta_bytes = -7426560
 size_delta_percent = -34.69
 runtime_verified = true
@@ -392,17 +392,18 @@ evidence = ".agent-local/evidence/C21-engine/ (gitignored; REPORT.md, commands.l
 task = "C22: codec from the stream (renderer) + mp4 init segment from each consumer's first keyframe (engine)"
 recorded_at = "2026-12-10T16:20:00Z"
 why = "The owner's camera streams live H.265 at 1920x1080 but records H.265 at 3840x2160. An in-place SD seek keeps the producer, so every new MSE consumer received an init segment built from the LIVE parameter sets (layer 06: cached_w=1920 cached_h=1080 frame_w=3840 frame_h=2160 ps_changed=true) and the 4K recording was shown in a 1080p frame. Upstream dials a dedicated playback stream per seek so its codec is probed from the recording; the minimised engine has no stream CRUD, so the init is taken from each consumer's own first keyframe instead."
-layer = "engine/patches/07-init-from-keyframe.patch (+996/-53; pkg/mp4/consumer.go, pkg/mp4/muxer.go, internal/mp4/mp4.go, new pkg/mp4/init_from_keyframe_test.go)"
-patch_sha256 = "7b22df23d993f59cab6ff72447451b0816a245d3c9e02f8c5d1c649095715b90"
-patch_bytes = 38183
-binary_size_bytes = 13991424
-binary_sha256 = "bd31e00859cac86c7851db474c62287406586deeec385dce9acf637046d8a351"
+layer = "engine/patches/07-init-from-keyframe.patch (+1353/-54; pkg/mp4/consumer.go, pkg/mp4/muxer.go, internal/mp4/mp4.go, new pkg/mp4/init_from_keyframe_test.go; revision 1 adds the OnInit/WriteTo serialisation and the structural parameter-set validation from the independent review)"
+patch_sha256 = "76a76985fc25c06422e82c30b6c2ebfd2e307ec6f903fcb73834a296f1bf432a"
+patch_bytes = 52065
+binary_size_bytes = 13995520
+binary_sha256 = "21c110b64d5313e511a89d5bef704b48d75957b29da73399892ff9b1a3b7024b"
 previous_pin_sha256 = "29e5d13056ee821d3b5e6734086fd92246f3667f7dbc7186e52c22d063aba494"
 wire_format = "unchanged for a stream whose in-band sets equal the codec's (init byte-identical): ftyp+moov then moof/mdat; when they differ, the moov's hvcC/avcC and tkhd come from the first keyframe's in-band VPS/SPS/PPS and the Content-Type names that codec"
 verification = [
-  "go test -count=1 ./pkg/mp4/... ./internal/mp4/... ./pkg/xiaomi/miss/... ./internal/... ./pkg/... exit 0 (pkg/mp4: 11 tests / 24 sub-tests: in-band override H.265 and H.264 with tkhd/stsd/hvcC parsed, equal sets byte-identical, no in-band sets -> codec's, malformed never panics, nothing before the first keyframe); lock package set exit 0; gofmt clean",
+  "go test -count=1 ./pkg/mp4/... ./internal/mp4/... ./pkg/xiaomi/miss/... ./internal/... ./pkg/... exit 0 (pkg/mp4: 15 tests / 40 sub-tests: in-band override H.265 and H.264 with tkhd/stsd/hvcC parsed, equal sets byte-identical, no in-band sets -> codec's, header-only/truncated sets never replace the cached codec, OnInit never runs after the response ended, real x265/x264 sets pass validation, malformed never panics, nothing before the first keyframe); lock package set exit 0; gofmt clean",
   "go vet ./pkg/mp4/... ./internal/mp4/... exit 0; go vet ./... exit 1 with the same 8 pre-existing upstream findings",
   "media_matrix.py 9/9, multi_consumer.py 23/23, c09b_product_probe.py 25/25 (incl. recording.clean: the real fMP4 recorder reading /api/stream.mp4) on this build; negative_matrix.py 111/112 (the documented sockets.idle-loopback host issue)",
-  "four builds from independent fresh trees identical",
+  "eight builds from independent fresh trees identical (four per revision; the lead's two official builds of revision 1 are recorded in .agent-local/evidence/C22-lead-review/official)",
+  "synthetic MISS camera end to end (.agent-local/evidence/C22-engine-e2e/): a new consumer's hvcC SPS is live -> recorded -> live across seek and return to live, while the previous binary (29e5d130...) keeps the live SPS after the seek; an existing consumer's init prefix stays byte-identical through the switches",
 ]
 evidence = ".agent-local/evidence/C22-engine/ (REPORT.md, commands.log, 99_patch_binary_integrity.txt)"
