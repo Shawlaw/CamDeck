@@ -11,24 +11,15 @@
 //! acknowledges the file start/offset it selected. The renderer never supplies a URL, a
 //! device id or a time range: the core passes the opaque stream id it registered.
 //!
-//! # Honest limits
-//!
-//! * The routes only serve streams the C16 account path registered from a real Xiaomi
-//!   account. With synthetic media there is no `xiaomi://` stream, so the live path is
-//!   proven at the **contract** level (capability gating, typed errors, JSON shapes) and
-//!   with a synthetic fixture transport; real-device timeline/seek is `deferred` for C14
-//!   (see the C09b disposition table).
-//! * `4x`/`16x` are forwarded because the engine route accepts a positive `speed`; the
-//!   Xiaomi MISS playback semantics of those values are not proven without a device, so
-//!   they are marked `deferred` in the disposition table. Unsupported values (anything
-//!   else) are rejected locally with `invalid_argument speed=unsupported`.
-//! * A seek response is accepted only when the engine says `ok:true`; a malformed body,
-//!   an unknown status or a non-2xx response becomes a typed error, never a fake position.
+//! Timeline takes the channel from the registered source. Playback takes it from its query,
+//! so the core must explicitly pass the second lens's registered channel for both the
+//! activity check and the state-changing request.
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use camdeck_engine::{HttpClient, HttpClientError, HttpTimeouts, LoopbackEndpoint};
+use camdeck_engine::{HttpClient, HttpClientError, HttpTimeouts, LoopbackEndpoint, StreamRegistration};
 use camdeck_security::SessionKey;
 use camdeck_security::token::{self, CapabilityOps};
 use serde::Deserialize;
@@ -47,15 +38,74 @@ pub const SUPPORTED_SPEEDS: [u8; 3] = [1, 4, 16];
 pub const MIN_SD_TIMESTAMP_MS: u64 = 1_262_304_000_000;
 /// Allowed clock skew for a "future" seek target (a device clock is not our clock).
 pub const MAX_SD_FUTURE_SKEW_MS: u64 = 5 * 60 * 1000;
-/// Capability lifetime for one SD request (one request per mint, like snapshots).
+/// Capability lifetime for one SD operation, including its optional activity check.
 const SD_CAPABILITY_TTL_SECS: u64 = 30;
-/// Bounded response size for timeline/playback JSON (the engine returns small documents).
+/// Bounded response size for the playback-status and seek/live JSON documents.
 const SD_MAX_BODY_BYTES: usize = 256 * 1024;
+/// Bounded response size for the timeline document.
+///
+/// The timeline route merges the camera's whole SD index into one JSON body. Go streams it
+/// chunked (no `Content-Length`) and the engine itself accepts a 16 MiB RDT index, so the
+/// 256 KiB control-response budget is too small for a full card; 4 MiB still bounds the
+/// decoded document by a hard ceiling. The run/day counts are capped separately below.
+const SD_MAX_TIMELINE_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TIMELINE_RUNS: usize = 100_000;
 const MAX_TIMELINE_DAYS: usize = 400;
+// One RDT read may take 20s. The timeline handler can try two request formats per
+// lens, then retry through a fresh connection if reuse of an active session failed.
+const TIMELINE_TIMEOUT: Duration = Duration::from_secs(90);
+const PLAYBACK_TIMEOUT: Duration = Duration::from_secs(50);
+
+/// Channels in the registered Xiaomi sources. The engine's MISS session key uses `2`
+/// for the fixed lens, even though its on-card storage channel is `10`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SdChannel {
+    Primary,
+    Second,
+}
+
+impl SdChannel {
+    fn query(self) -> &'static str {
+        match self {
+            Self::Primary => "",
+            Self::Second => "&channel=2",
+        }
+    }
+}
+
+pub(crate) fn registered_sd_channels(
+    streams: &[StreamRegistration],
+) -> BTreeMap<String, SdChannel> {
+    let mut seen = BTreeSet::new();
+    let mut channels = BTreeMap::new();
+    for stream in streams {
+        let id = stream.stream_id();
+        if !seen.insert(id) {
+            channels.remove(id);
+            continue;
+        }
+        let source = stream.source();
+        if !source.starts_with("xiaomi://") {
+            continue;
+        }
+        let Some((_, query)) = source.split_once('?') else {
+            continue;
+        };
+        let mut channel = query.split('&').filter_map(|pair| pair.strip_prefix("channel="));
+        let lens = match (channel.next(), channel.next()) {
+            (None, None) => SdChannel::Primary,
+            (Some("2"), None) => SdChannel::Second,
+            _ => continue,
+        };
+        channels.insert(id.to_string(), lens);
+    }
+    channels
+}
 
 /// SD playback surface consumed by the control API.
 pub trait SdControl: Send + Sync {
+    /// Replaces the controlled Xiaomi targets using the supervisor's validated registrations.
+    fn set_streams(&self, _streams: &[StreamRegistration]) {}
     /// Recorded runs for one stream.
     fn timeline(&self, stream_id: &str) -> IpcResult<SdTimeline>;
     /// Seeks to a recorded position and playback speed.
@@ -95,32 +145,48 @@ impl SdControl for UnavailableSd {
 pub struct DesktopSd {
     engine: Arc<dyn EngineControl>,
     runtime: tokio::runtime::Runtime,
+    /// Streams the supervisor registered, with the lens channel the *source* selects.
+    ///
+    /// Always present, initially empty: a request for a stream that is not in this map is
+    /// refused before any capability is minted or any request is sent (fail closed).
+    channels: RwLock<BTreeMap<String, SdChannel>>,
+    /// Serialises timeline/seek/live so one drawer's operations cannot interleave
+    /// (a late seek must not apply after a return-to-live, or vice versa).
+    playback_control: Mutex<()>,
 }
 
 impl DesktopSd {
     /// Creates the service for one app instance.
     pub fn new(engine: Arc<dyn EngineControl>) -> Result<Self, IpcError> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .map_err(|_| IpcError::Internal {
                 reason: "sd_runtime".to_string(),
             })?;
-        Ok(Self { engine, runtime })
+        Ok(Self {
+            engine,
+            runtime,
+            channels: RwLock::default(),
+            playback_control: Mutex::new(()),
+        })
     }
 
     fn now_ms() -> u64 {
         camdeck_storage::now_ms()
     }
 
-    /// Mints a one-request `read` capability and builds a client for the engine origin.
-    fn client(&self, stream_id: &str) -> IpcResult<HttpClient> {
-        let key: Arc<SessionKey> = self.engine.session_key().ok_or_else(|| {
+    /// Mints a scoped `read` capability for the given engine instance.
+    fn client(&self, stream_id: &str, total: Duration) -> IpcResult<HttpClient> {
+        let unreachable = || {
             IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable)
-        })?;
-        let origin = self.engine.origin().ok_or_else(|| {
-            IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable)
-        })?;
+        };
+        let origin = self.engine.origin().ok_or_else(unreachable)?;
+        let key: Arc<SessionKey> = self.engine.session_key().ok_or_else(unreachable)?;
+        if self.engine.origin().as_deref() != Some(origin.as_str()) {
+            return Err(unreachable());
+        }
         let endpoint = LoopbackEndpoint::parse(&origin).map_err(|_| IpcError::Internal {
             reason: "engine_origin".to_string(),
         })?;
@@ -137,33 +203,96 @@ impl DesktopSd {
             token,
             HttpTimeouts {
                 connect: Duration::from_secs(2),
-                total: Duration::from_secs(20),
+                total,
             },
         ))
     }
 
-    fn request_json(&self, client: &HttpClient, path: &str, method: &str) -> IpcResult<Vec<u8>> {
-        let response = if method == "POST" {
+    fn request_json(&self, client: &HttpClient, path: &str, post: bool) -> IpcResult<Vec<u8>> {
+        let response = if post {
             self.runtime.block_on(client.post(path))
         } else {
             self.runtime.block_on(client.get(path))
         };
         let response = response.map_err(map_engine_error)?;
         if response.body.len() > SD_MAX_BODY_BYTES {
-            return Err(IpcError::Internal {
-                reason: "sd_response_too_large".to_string(),
-            });
+            return Err(response_too_large());
         }
         Ok(response.body)
+    }
+
+    fn timeline_body(&self, client: &HttpClient, path: &str) -> IpcResult<Vec<u8>> {
+        // Timeline JSON can arrive `Transfer-Encoding: chunked` (Go does not know the length
+        // up front), which the bounded JSON client rejects. Use the streaming reader instead,
+        // but keep one absolute deadline across the open *and* the whole body, and bound the
+        // accumulated document even without a declared `Content-Length`.
+        self.runtime.block_on(async {
+            tokio::time::timeout(TIMELINE_TIMEOUT, async {
+                let mut response = client.open_stream(path).await.map_err(map_engine_error)?;
+                let mut body = Vec::new();
+                while let Some(chunk) = response.read_chunk().await.map_err(|error| match error {
+                    camdeck_engine::StreamError::TooLarge => response_too_large(),
+                    _ => protocol_error(),
+                })? {
+                    if body.len().saturating_add(chunk.len()) > SD_MAX_TIMELINE_BODY_BYTES {
+                        return Err(response_too_large());
+                    }
+                    body.extend(chunk);
+                }
+                Ok(body)
+            }).await.map_err(|_| map_engine_error(HttpClientError::Timeout))?
+        })
+    }
+
+    /// Reads the engine's playback state for one registered stream.
+    fn active_session(&self, client: &HttpClient, path: &str) -> IpcResult<bool> {
+        let body = self.request_json(client, path, false)?;
+        let status: EnginePlaybackStatus =
+            serde_json::from_slice(&body).map_err(|_| protocol_error())?;
+        Ok(status.active)
+    }
+
+    /// The lens channel the accepted registration selects for this stream.
+    fn channel_for(&self, stream_id: &str) -> IpcResult<SdChannel> {
+        self.channels
+            .read()
+            .expect("SD stream map")
+            .get(stream_id)
+            .copied()
+            .ok_or_else(|| IpcError::invalid("streamId", "sd_unavailable"))
+    }
+}
+
+fn protocol_error() -> IpcError {
+    IpcError::Internal {
+        reason: "sd_protocol".to_string(),
+    }
+}
+
+fn response_too_large() -> IpcError {
+    IpcError::Internal {
+        reason: "sd_response_too_large".to_string(),
     }
 }
 
 impl SdControl for DesktopSd {
+    fn set_streams(&self, streams: &[StreamRegistration]) {
+        *self.channels.write().expect("SD stream map") = registered_sd_channels(streams);
+    }
+
     fn timeline(&self, stream_id: &str) -> IpcResult<SdTimeline> {
         crate::ipc::types::validate_id("streamId", stream_id)?;
-        let client = self.client(stream_id)?;
+        let _control = self.playback_control.lock().expect("SD playback control");
+        let channel = self.channel_for(stream_id)?;
+        let client = self.client(stream_id, TIMELINE_TIMEOUT)?;
+        // The engine reads the timeline over the camera's *already-connected* MISS session
+        // and only takes the channel from the registered source. With no active producer it
+        // would dial a second camera session, which this core never allows: check first.
+        if !self.active_session(&client, &playback_path(stream_id, channel))? {
+            return Err(IpcError::invalid("sd", "no_active_stream"));
+        }
         let path = format!("/api/xiaomi/timeline?src={stream_id}");
-        let body = self.request_json(&client, &path, "GET")?;
+        let body = self.timeline_body(&client, &path)?;
         parse_timeline(stream_id, &body)
     }
 
@@ -182,41 +311,76 @@ impl SdControl for DesktopSd {
         if timestamp_ms < MIN_SD_TIMESTAMP_MS || timestamp_ms > latest {
             return Err(IpcError::invalid("timestampMs", "out_of_range"));
         }
+        let _control = self.playback_control.lock().expect("SD playback control");
+        let channel = self.channel_for(stream_id)?;
+        let path = playback_path(stream_id, channel);
+        let client = self.client(stream_id, PLAYBACK_TIMEOUT)?;
+        // `SeekActive` only works on the camera's already-connected MISS producer; it never
+        // opens a new camera session. Without one the engine answers 502 and the seek would
+        // be lost silently, so refuse with an honest typed reason.
+        if !self.active_session(&client, &path)? {
+            return Err(IpcError::invalid("sd", "no_active_stream"));
+        }
         let timestamp_secs = timestamp_ms / 1000;
-        let client = self.client(stream_id)?;
-        let path = format!(
-            "/api/xiaomi/playback?src={stream_id}&action=seek&ts={timestamp_secs}&speed={speed}"
-        );
-        let body = self.request_json(&client, &path, "POST")?;
-        let ack: EngineSeek = serde_json::from_slice(&body).map_err(|_| IpcError::Internal {
-            reason: "sd_protocol".to_string(),
-        })?;
+        let path = format!("{path}&action=seek&ts={timestamp_secs}&speed={speed}");
+        let body = self.request_json(&client, &path, true)?;
+        let ack: EngineSeek = serde_json::from_slice(&body).map_err(|_| protocol_error())?;
         if !ack.ok {
             return Err(IpcError::invalid("sd", "seek_rejected"));
+        }
+        // Go reports the accepted file start and in-file offset in **seconds**. Convert
+        // exactly (rejecting overflow) and only report the position the engine accepted.
+        let file_start_ms = ack
+            .file_start
+            .and_then(|seconds| seconds.checked_mul(1000))
+            .filter(|start| *start >= MIN_SD_TIMESTAMP_MS)
+            .ok_or_else(protocol_error)?;
+        let offset_ms = ack
+            .offset
+            .and_then(|seconds| seconds.checked_mul(1000))
+            .ok_or_else(protocol_error)?;
+        if !file_start_ms
+            .checked_add(offset_ms)
+            .is_some_and(|actual| actual <= latest)
+        {
+            return Err(protocol_error());
         }
         Ok(SdPlayback {
             stream_id: stream_id.to_string(),
             timestamp_ms,
             speed,
-            file_start_ms: ack.file_start.saturating_mul(1000),
-            offset_ms: ack.offset,
+            file_start_ms,
+            offset_ms,
             accepted: true,
         })
     }
 
     fn live(&self, stream_id: &str) -> IpcResult<SdLive> {
         crate::ipc::types::validate_id("streamId", stream_id)?;
-        let client = self.client(stream_id)?;
-        let path = format!("/api/xiaomi/playback?src={stream_id}&action=live");
-        let body = self.request_json(&client, &path, "POST")?;
-        let ack: EngineLive = serde_json::from_slice(&body).map_err(|_| IpcError::Internal {
-            reason: "sd_protocol".to_string(),
-        })?;
+        let _control = self.playback_control.lock().expect("SD playback control");
+        let channel = self.channel_for(stream_id)?;
+        let path = playback_path(stream_id, channel);
+        let client = self.client(stream_id, PLAYBACK_TIMEOUT)?;
+        // A producer that still exists may be in playback, or may still be applying a seek
+        // whose response was lost/timed out. Always ask it to return to live; the engine's
+        // `SwitchToLive` is idempotent when it is already live. If the producer is gone there
+        // is nothing to unwind (the engine would answer 502 "no active stream").
+        if self.active_session(&client, &path)? {
+            let body = self.request_json(&client, &format!("{path}&action=live"), true)?;
+            let ack: EngineLive = serde_json::from_slice(&body).map_err(|_| protocol_error())?;
+            if !ack.ok {
+                return Err(IpcError::invalid("sd", "live_rejected"));
+            }
+        }
         Ok(SdLive {
             stream_id: stream_id.to_string(),
-            accepted: ack.ok,
+            accepted: true,
         })
     }
+}
+
+fn playback_path(stream_id: &str, channel: SdChannel) -> String {
+    format!("/api/xiaomi/playback?src={stream_id}{}", channel.query())
 }
 
 /// Parses the engine timeline document into the closed wire DTO.
@@ -225,38 +389,29 @@ impl SdControl for DesktopSd {
 /// `elapsed_ms`, `protocol`) are ignored here on purpose so a future additive engine field
 /// does not break 1.0 parsing, while every field this build *uses* is validated.
 pub fn parse_timeline(stream_id: &str, body: &[u8]) -> IpcResult<SdTimeline> {
-    let parsed: EngineTimeline = serde_json::from_slice(body).map_err(|_| IpcError::Internal {
-        reason: "sd_protocol".to_string(),
-    })?;
+    let mut parsed: EngineTimeline = serde_json::from_slice(body).map_err(|_| protocol_error())?;
     if parsed.segments.len() > MAX_TIMELINE_RUNS || parsed.days.len() > MAX_TIMELINE_DAYS {
-        return Err(IpcError::Internal {
-            reason: "sd_response_too_large".to_string(),
-        });
+        return Err(response_too_large());
     }
     let mut segments = Vec::with_capacity(parsed.segments.len());
     for segment in parsed.segments {
-        if segment.start == 0 || segment.end < segment.start {
-            return Err(IpcError::Internal {
-                reason: "sd_protocol".to_string(),
-            });
+        let start_ms = u64::from(segment.start) * 1000;
+        if start_ms < MIN_SD_TIMESTAMP_MS || segment.end <= segment.start {
+            return Err(protocol_error());
         }
         segments.push(SdSegment {
-            start_ms: segment.start.saturating_mul(1000),
-            end_ms: segment.end.saturating_mul(1000),
-            duration_ms: segment
-                .duration
-                .max(segment.end - segment.start)
-                .saturating_mul(1000),
+            start_ms,
+            end_ms: u64::from(segment.end) * 1000,
+            duration_ms: u64::from(segment.end - segment.start) * 1000,
             kind: segment.kind,
         });
     }
-    for day in &parsed.days {
-        if !valid_day(day) {
-            return Err(IpcError::Internal {
-                reason: "sd_protocol".to_string(),
-            });
-        }
+    if parsed.days.iter().any(|day| !valid_day(day)) || segments.is_empty() != parsed.days.is_empty() {
+        return Err(protocol_error());
     }
+    segments.sort_by_key(|segment| segment.start_ms);
+    parsed.days.sort_unstable();
+    parsed.days.dedup();
     Ok(SdTimeline {
         stream_id: stream_id.to_string(),
         segments,
@@ -266,13 +421,22 @@ pub fn parse_timeline(stream_id: &str, body: &[u8]) -> IpcResult<SdTimeline> {
 
 fn valid_day(day: &str) -> bool {
     let bytes = day.as_bytes();
-    bytes.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' ||
+        bytes.iter().enumerate().any(|(index, byte)| index != 4 && index != 7 && !byte.is_ascii_digit()) {
+        return false;
+    }
+    let year: u32 = day[..4].parse().expect("ASCII year");
+    let month: u32 = day[5..7].parse().expect("ASCII month");
+    let day: u32 = day[8..].parse().expect("ASCII day");
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month {
+        2 if leap_year => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => 0,
+    };
+    year > 0 && (1..=last).contains(&day)
 }
 
 /// Maps an engine HTTP failure onto a stable typed IPC error (never the engine's text).
@@ -288,15 +452,16 @@ fn map_engine_error(error: HttpClientError) -> IpcError {
         HttpClientError::Status(502) | HttpClientError::Status(503) => {
             IpcError::invalid("sd", "device_unreachable")
         }
+        HttpClientError::Timeout | HttpClientError::Status(504) => {
+            IpcError::Internal { reason: "sd_timeout".to_string() }
+        }
         HttpClientError::Status(_) | HttpClientError::RedirectBlocked => IpcError::Internal {
             reason: "sd_engine_status".to_string(),
         },
         HttpClientError::Connect(_) | HttpClientError::Io(_) => {
             IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable)
         }
-        HttpClientError::Timeout => {
-            IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::Unreachable)
-        }
+        HttpClientError::ResponseTooLarge => response_too_large(),
         _ => IpcError::Internal {
             reason: "sd_engine_protocol".to_string(),
         },
@@ -305,35 +470,32 @@ fn map_engine_error(error: HttpClientError) -> IpcError {
 
 #[derive(Deserialize)]
 struct EngineTimeline {
-    #[serde(default)]
     segments: Vec<EngineSegment>,
-    #[serde(default)]
     days: Vec<String>,
 }
 
 #[derive(Deserialize)]
 struct EngineSegment {
-    start: u64,
-    end: u64,
-    #[serde(default)]
-    duration: u64,
-    #[serde(rename = "type", default)]
+    start: u32,
+    end: u32,
+    #[serde(rename = "type")]
     kind: u8,
 }
 
-#[derive(Deserialize, Default)]
-struct EngineSeek {
-    #[serde(default)]
-    ok: bool,
-    #[serde(default)]
-    file_start: u64,
-    #[serde(default)]
-    offset: u64,
+#[derive(Deserialize)]
+struct EnginePlaybackStatus {
+    active: bool,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
+struct EngineSeek {
+    ok: bool,
+    file_start: Option<u64>,
+    offset: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct EngineLive {
-    #[serde(default)]
     ok: bool,
 }
 
@@ -342,7 +504,16 @@ mod tests {
     use super::*;
     use crate::engine::EngineLifecycle;
     use camdeck_engine::StreamRegistration;
+    use crate::player::UnintegratedPlayer;
+    use crate::services::account::CloudAccountService;
+    use crate::services::device::DeviceService;
+    use crate::state::AppState;
+    use camdeck_micloud::{AccountSession, Clock, Credentials, DeviceProfileCatalog, HttpMethod,
+        HttpRequest, HttpResponse, HttpTransport, Region, SystemClock, TransportError};
+    use camdeck_security::store::MemorySecretStore;
+    use std::future::Future;
     use std::io::{Read, Write};
+    use std::pin::Pin;
     use std::net::{TcpListener, TcpStream};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -403,20 +574,42 @@ mod tests {
     /// A local fixture standing in for the patched engine's SD routes. It verifies the
     /// presented capability with the real verifier (MAC/expiry/stream scope), so every test
     /// also proves the token path. `mode` selects status codes for the negative cases.
+    ///
+    /// Each connection is handled on its own thread so a test can observe whether the core
+    /// serialises two operations (a serialised core sends the second request only after the
+    /// first response arrived).
     struct SdFixture {
         port: u16,
         key: Arc<SessionKey>,
         requests: Arc<Mutex<Vec<String>>>,
+        /// Ordered `req <line>` / `res <line>` markers for the serialisation proof.
+        events: Arc<Mutex<Vec<String>>>,
         hits: Arc<AtomicUsize>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum FixtureMode {
         Healthy,
+        /// Timeline body framed with `Content-Length` instead of chunked.
+        ContentLength,
         NotXiaomi,
         UnknownStream,
         Unauthorized,
+        NoActive,
+        Empty,
+        /// Every request answers 504 (client-side request timeout mapping).
+        Timeout,
+        /// The timeline handler reports the engine's device-side gateway failure (502).
+        Gateway,
+        /// The seek POST stalls before answering, so a second operation can race it.
+        SlowSeek,
+        /// The seek POST answers 504 (the engine/device read deadline elapsed).
+        SeekTimeout,
         RejectSeek,
+        RejectLive,
+        /// The engine's return-to-live handler fails with the device gateway status.
+        LiveGateway,
+        MalformedAck,
     }
 
     impl SdFixture {
@@ -425,27 +618,36 @@ mod tests {
             let port = listener.local_addr().expect("addr").port();
             let key = Arc::new(SessionKey::generate().expect("key"));
             let requests = Arc::new(Mutex::new(Vec::new()));
+            let events = Arc::new(Mutex::new(Vec::new()));
             let hits = Arc::new(AtomicUsize::new(0));
             let server_key = Arc::clone(&key);
             let server_requests = Arc::clone(&requests);
+            let server_events = Arc::clone(&events);
             let server_hits = Arc::clone(&hits);
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(mut socket) = stream else { break };
-                    let request = read_request(&mut socket);
-                    server_hits.fetch_add(1, Ordering::SeqCst);
-                    server_requests
-                        .lock()
-                        .expect("requests lock")
-                        .push(request.clone());
-                    let response = respond(&server_key, &request, mode);
-                    let _ = socket.write_all(&response);
+                    let key = Arc::clone(&server_key);
+                    let requests = Arc::clone(&server_requests);
+                    let events = Arc::clone(&server_events);
+                    let hits = Arc::clone(&server_hits);
+                    std::thread::spawn(move || {
+                        let request = read_request(&mut socket);
+                        let line = request.lines().next().unwrap_or_default().to_string();
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        events.lock().expect("events lock").push(format!("req {line}"));
+                        requests.lock().expect("requests lock").push(line.clone());
+                        let response = respond(&key, &request, mode);
+                        let _ = socket.write_all(&response);
+                        events.lock().expect("events lock").push(format!("res {line}"));
+                    });
                 }
             });
             Self {
                 port,
                 key,
                 requests,
+                events,
                 hits,
             }
         }
@@ -457,9 +659,21 @@ mod tests {
             })
         }
 
-        fn service(&self) -> DesktopSd {
-            DesktopSd::new(self.engine()).expect("sd service")
+        fn service_with(&self, streams: &[StreamRegistration]) -> DesktopSd {
+            let service = DesktopSd::new(self.engine()).expect("sd service");
+            service.set_streams(streams);
+            service
         }
+
+        fn service(&self) -> DesktopSd {
+            self.service_with(&[register("cam-sd", "cam-sd", "")])
+        }
+    }
+
+    fn register(id: &str, did: &str, channel: &str) -> StreamRegistration {
+        StreamRegistration::xiaomi(id, format!(
+            "xiaomi://12345:cn@?did={did}&model=xiaomi.camera.082ac1{channel}"
+        )).expect("registration")
     }
 
     fn read_request(socket: &mut TcpStream) -> String {
@@ -490,13 +704,10 @@ mod tests {
 
     fn respond(key: &SessionKey, request: &str, mode: FixtureMode) -> Vec<u8> {
         let first = request.lines().next().unwrap_or("");
+        let method = first.split(' ').next().unwrap_or("");
         let path = first.split(' ').nth(1).unwrap_or("");
         let token = capability_from(request);
-        let expected = if path.contains("unknown-stream") {
-            "unknown-stream"
-        } else {
-            "cam-sd"
-        };
+        let expected = path.split_once("?src=").and_then(|(_, query)| query.split('&').next()).unwrap_or_default();
         let verified = token::verify(
             key,
             token,
@@ -513,30 +724,77 @@ mod tests {
         if mode == FixtureMode::UnknownStream {
             return status(404, "stream not found");
         }
+        if mode == FixtureMode::Timeout {
+            return status(504, "timeout");
+        }
         if path.contains("/api/xiaomi/timeline") {
-            return status(
-                200,
-                r#"{"segments":[{"start":1700000000,"end":1700000060,"duration":60,"type":1},{"start":1700000120,"end":1700000180,"duration":60,"type":1}],"days":["2023-11-14"],"raw_count":2,"elapsed_ms":3,"protocol":"miss"}"#,
-            );
+            if mode == FixtureMode::Gateway {
+                // The patched engine coalesces device-unsupported, camera timeout and dial
+                // failure into one 502 for this route.
+                return status(502, "device-side query failed");
+            }
+            if mode == FixtureMode::Empty {
+                return status(200, r#"{"segments":[],"days":[]}"#);
+            }
+            return timeline_response(mode);
         }
         if path.contains("/api/xiaomi/playback") {
-            if mode == FixtureMode::RejectSeek {
-                return status(200, r#"{"ok":false}"#);
+            if method == "GET" {
+                let active = mode != FixtureMode::NoActive;
+                return status(200, &format!(r#"{{"active":{active},"is_playback":false}}"#));
+            }
+            // The engine selects the MISS session (and therefore the lens) from the channel
+            // the *request* carries for playback. Mirror that: a second-lens stream must send
+            // `&channel=2`, and the primary lens must never carry it.
+            let second_lens = expected.ends_with("ch2");
+            if second_lens != path.contains("&channel=2") {
+                return status(400, "wrong lens");
             }
             if path.contains("action=seek") {
-                return status(
-                    200,
-                    r#"{"ok":true,"did":"fixture","channel":"0","file_start":1700000000,"offset":1200,"speed":4}"#,
-                );
+                if mode == FixtureMode::SlowSeek {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                return match mode {
+                    FixtureMode::RejectSeek => status(200, r#"{"ok":false}"#),
+                    FixtureMode::SeekTimeout => status(504, "seek timeout"),
+                    FixtureMode::MalformedAck => status(200, r#"{"ok":true,"file_start":1700000000,"offset":18446744073709551615}"#),
+                    _ => status(200, r#"{"ok":true,"file_start":1700000000,"offset":12}"#),
+                };
             }
             if path.contains("action=live") {
-                return status(
-                    200,
-                    r#"{"ok":true,"did":"fixture","channel":"0","mode":"live"}"#,
-                );
+                return match mode {
+                    FixtureMode::RejectLive => status(200, r#"{"ok":false}"#),
+                    FixtureMode::LiveGateway => status(502, "no active stream"),
+                    _ => status(200, r#"{"ok":true,"mode":"live"}"#),
+                };
             }
         }
         status(404, "not found")
+    }
+
+    /// Timeline JSON exactly as the patched engine emits it: seconds, merged runs, `days`,
+    /// plus additive keys the core must ignore.
+    fn timeline_json(separator: &str) -> String {
+        format!(
+            r#"{{"segments":[{{"start":1700000000,"end":1700000060,"duration":60,"type":1}}{separator}{{"start":1700000120,"end":1700000180,"duration":60,"type":1}}],"days":["2023-11-14"],"raw_count":2,"elapsed_ms":3,"protocol":"miss"}}"#
+        )
+    }
+
+    fn timeline_response(mode: FixtureMode) -> Vec<u8> {
+        let body = timeline_json(",");
+        if mode == FixtureMode::ContentLength {
+            // Some proxies/engine builds know the length up front: both framings must work.
+            return status(200, &body);
+        }
+        let first = r#"{"segments":[{"start":1700000000,"end":1700000060,"duration":60,"type":1},"#;
+        let last = r#"{"start":1700000120,"end":1700000180,"duration":60,"type":1}],"days":["2023-11-14"],"raw_count":2,"elapsed_ms":3,"protocol":"miss"}"#;
+        debug_assert_eq!(format!("{first}{last}"), body);
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{first}\r\n{:x}\r\n{last}\r\n0\r\n\r\n",
+            first.len(),
+            last.len()
+        )
+        .into_bytes()
     }
 
     fn status(code: u16, body: &str) -> Vec<u8> {
@@ -547,6 +805,95 @@ mod tests {
         .into_bytes();
         out.extend_from_slice(body.as_bytes());
         out
+    }
+
+    #[derive(Debug)]
+    struct SyntheticAccountTransport;
+
+    impl HttpTransport for SyntheticAccountTransport {
+        fn execute<'a, 'async_trait>(
+            &'a self,
+            request: HttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, TransportError>> + Send + 'async_trait>>
+        where
+            'a: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                assert_eq!(request.method, HttpMethod::Post);
+                assert!(request.url.ends_with("/v2/home/device_list_page"));
+                let payload = serde_json::json!({"code": 0, "result": {"list": [
+                    {"did":"sd", "name":"Synthetic dual camera", "model":"xiaomi.camera.082ac1", "localip":"", "isOnline":true},
+                    {"did":"bad-host", "name":"Synthetic invalid source", "model":"chuangmi.camera.ipc019", "localip":"invalid.example"}
+                ]}});
+                Ok(HttpResponse::new(200, vec![], payload.to_string().into_bytes()))
+            })
+        }
+    }
+
+    #[test]
+    fn live_account_projection_exposes_only_registered_slots_and_controls_the_exact_lens() {
+        use crate::ipc::types::{AppOrigin, DataSource, OriginAllocation};
+        let fixture = SdFixture::start(FixtureMode::Healthy);
+        let engine = fixture.engine();
+        let store = Arc::new(MemorySecretStore::default());
+        let clock = Arc::new(SystemClock);
+        let credentials = Credentials::from_login(
+            "12345", Some("synthetic-pass"), Some("synthetic-service"),
+            "c3ludGhldGlj", clock.now_ms(),
+        ).expect("synthetic credentials");
+        tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime")
+            .block_on(camdeck_micloud::token::persist(store.as_ref(), &credentials)).expect("memory store");
+        let account = Arc::new(CloudAccountService::new(AccountSession::new(
+            store, Arc::new(SyntheticAccountTransport), clock, Region::Cn, DeviceProfileCatalog::empty(),
+        )).expect("account service"));
+        account.switch_account("12345").expect("load synthetic account");
+        let origin = AppOrigin {
+            origin: "http://127.0.0.1:5000".to_string(), scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(), port: 5000, allocation: OriginAllocation::Ephemeral,
+        };
+        let state = AppState::in_memory(origin, Arc::clone(&account) as Arc<dyn DeviceService>, Arc::clone(&engine), Arc::new(UnintegratedPlayer))
+            .with_sd(Arc::new(DesktopSd::new(engine).expect("SD service")));
+        let list = state.device_list(false).expect("production device projection");
+        assert_eq!(list.source, DataSource::Live);
+        // The cloud/profile projection never proves SD playback (the profile has no field
+        // for it); the capability below comes only from the accepted engine registration.
+        let snapshot = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(account.session().devices(false))
+            .expect("synthetic device snapshot");
+        assert!(
+            snapshot
+                .slots
+                .iter()
+                .all(|slot| !slot.camera.capabilities.sd_playback),
+            "the projection must not inherit a model-derived SD claim"
+        );
+        let projected: BTreeMap<_, _> = list.devices.into_iter().map(|device| (device.id, device.capabilities.sd_playback)).collect();
+        assert_eq!(projected, BTreeMap::from([
+            ("cam_bad-host".to_string(), false), ("cam_sd".to_string(), true), ("cam_sd_ch2".to_string(), true),
+        ]));
+        assert!(state.device_reconnect("cam_sd_ch2").expect("production reconnect").capabilities.sd_playback);
+        state.reconcile_account_with_engine();
+        assert_eq!(state.sd_timeline("cam_bad-host"), Err(IpcError::invalid("streamId", "sd_unavailable")));
+        state.sd_timeline("cam_sd_ch2").expect("second lens timeline");
+        state.sd_seek("cam_sd_ch2", 1_700_000_005_000, 1).expect("second lens seek");
+        state.sd_live("cam_sd_ch2").expect("second lens live");
+        state.sd_seek("cam_sd", 1_700_000_005_000, 1).expect("primary lens seek");
+        // Every request went to the registered stream, and every second-lens request carried
+        // the channel its registration selected (`channel=2`); the primary never did.
+        assert_eq!(fixture.requests.lock().expect("requests").as_slice(), [
+            "GET /api/xiaomi/playback?src=cam_sd_ch2&channel=2 HTTP/1.1",
+            "GET /api/xiaomi/timeline?src=cam_sd_ch2 HTTP/1.1",
+            "GET /api/xiaomi/playback?src=cam_sd_ch2&channel=2 HTTP/1.1",
+            "POST /api/xiaomi/playback?src=cam_sd_ch2&channel=2&action=seek&ts=1700000005&speed=1 HTTP/1.1",
+            "GET /api/xiaomi/playback?src=cam_sd_ch2&channel=2 HTTP/1.1",
+            "POST /api/xiaomi/playback?src=cam_sd_ch2&channel=2&action=live HTTP/1.1",
+            "GET /api/xiaomi/playback?src=cam_sd HTTP/1.1",
+            "POST /api/xiaomi/playback?src=cam_sd&action=seek&ts=1700000005&speed=1 HTTP/1.1",
+        ]);
     }
 
     #[test]
@@ -560,17 +907,26 @@ mod tests {
         assert_eq!(timeline.segments[0].duration_ms, 60_000);
         assert_eq!(timeline.segments[0].kind, 1);
         assert_eq!(timeline.days, vec!["2023-11-14"]);
-        // The capability was minted for this stream and used as a header, not a URL.
+        // The fixture verified the scoped capability from the Authorization header. The
+        // activity check comes first so the engine never dials a second camera session.
         let requests = fixture.requests.lock().expect("requests");
-        assert!(
-            requests
-                .iter()
-                .all(|request| request.contains("Bearer c1."))
-        );
-        let first_line = requests[0].lines().next().expect("line");
-        assert!(first_line.contains("src=cam-sd"));
-        assert!(!first_line.contains("c1."));
-        assert_eq!(fixture.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.as_slice(), [
+            "GET /api/xiaomi/playback?src=cam-sd HTTP/1.1",
+            "GET /api/xiaomi/timeline?src=cam-sd HTTP/1.1",
+        ]);
+        assert_eq!(fixture.hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn timeline_parses_a_content_length_response_as_well_as_a_chunked_one() {
+        // Go streams the timeline chunked because it does not know the body length up front;
+        // a proxy or a future engine may declare `Content-Length`. Both must parse.
+        for mode in [FixtureMode::Healthy, FixtureMode::ContentLength] {
+            let fixture = SdFixture::start(mode);
+            let timeline = fixture.service().timeline("cam-sd").expect("timeline");
+            assert_eq!(timeline.segments.len(), 2, "{mode:?}");
+            assert_eq!(timeline.days, vec!["2023-11-14"], "{mode:?}");
+        }
     }
 
     #[test]
@@ -583,9 +939,10 @@ mod tests {
         assert_eq!(playback.timestamp_ms, 1_700_000_005_000);
         assert_eq!(playback.speed, 4);
         assert_eq!(playback.file_start_ms, 1_700_000_000_000);
-        assert_eq!(playback.offset_ms, 1200);
+        assert_eq!(playback.offset_ms, 12_000);
+        assert_eq!(playback.file_start_ms + playback.offset_ms, 1_700_000_012_000);
         assert!(playback.accepted);
-        let request = fixture.requests.lock().expect("requests")[0].clone();
+        let request = fixture.requests.lock().expect("requests")[1].clone();
         assert!(request.starts_with(
             "POST /api/xiaomi/playback?src=cam-sd&action=seek&ts=1700000005&speed=4 "
         ));
@@ -646,7 +1003,7 @@ mod tests {
             .seek("cam-sd", 1_700_000_005_000, 1)
             .expect("valid seek");
         assert_eq!(playback.timestamp_ms, 1_700_000_005_000);
-        let request = fixture.requests.lock().expect("requests")[0].clone();
+        let request = fixture.requests.lock().expect("requests")[1].clone();
         assert!(
             request.contains("ts=1700000005&speed=1"),
             "engine must see whole seconds: {request}"
@@ -676,6 +1033,13 @@ mod tests {
                 FixtureMode::Unauthorized,
                 IpcError::unavailable(Component::EngineSupervisor, UnavailableReason::AuthRequired),
             ),
+            (FixtureMode::Timeout, IpcError::Internal { reason: "sd_timeout".to_string() }),
+            // The patched engine coalesces device-unsupported, camera timeout and dial
+            // failure into one 502 on the timeline route; it must become one honest code.
+            (
+                FixtureMode::Gateway,
+                IpcError::invalid("sd", "device_unreachable"),
+            ),
         ] {
             let fixture = SdFixture::start(mode);
             let error = fixture.service().timeline("cam-sd").expect_err("refused");
@@ -689,6 +1053,182 @@ mod tests {
                 .expect_err("rejected"),
             IpcError::invalid("sd", "seek_rejected")
         );
+    }
+
+    #[test]
+    fn absent_producer_blocks_timeline_and_seek_but_live_cleanup_is_idempotent() {
+        // Without an active MISS producer the engine's timeline route would dial a second
+        // camera session, and SeekActive would fail. Both are refused locally before any
+        // timeline/seek request; returning to live is a no-op that still succeeds.
+        let fixture = SdFixture::start(FixtureMode::NoActive);
+        let service = fixture.service();
+        assert_eq!(
+            service.timeline("cam-sd"),
+            Err(IpcError::invalid("sd", "no_active_stream"))
+        );
+        assert_eq!(
+            service.seek("cam-sd", 1_700_000_000_000, 1),
+            Err(IpcError::invalid("sd", "no_active_stream"))
+        );
+        assert!(service.live("cam-sd").expect("already live").accepted);
+        let requests = fixture.requests.lock().expect("requests");
+        assert!(
+            requests.iter().all(|line| line.starts_with("GET ")),
+            "no state-changing request may be sent without a producer: {requests:?}"
+        );
+        assert!(!requests.iter().any(|line| line.contains("/api/xiaomi/timeline")));
+    }
+
+    #[test]
+    fn playback_targets_the_lens_selected_by_the_registered_source() {
+        let fixture = SdFixture::start(FixtureMode::Healthy);
+        let service = fixture.service_with(&[
+            register("cam-sd", "cam-sd", ""),
+            register("cam-sd-ch2", "cam-sd", "&channel=2"),
+        ]);
+        let primary = service.seek("cam-sd", 1_700_000_005_000, 1).expect("primary seek");
+        assert_eq!(primary.stream_id, "cam-sd");
+        let second = service.seek("cam-sd-ch2", 1_700_000_005_000, 1).expect("second seek");
+        assert_eq!(second.stream_id, "cam-sd-ch2");
+        let requests = fixture.requests.lock().expect("requests");
+        assert!(requests.iter().any(|line| line
+            == "POST /api/xiaomi/playback?src=cam-sd&action=seek&ts=1700000005&speed=1 HTTP/1.1"));
+        assert!(requests.iter().any(|line| line
+            == "POST /api/xiaomi/playback?src=cam-sd-ch2&channel=2&action=seek&ts=1700000005&speed=1 HTTP/1.1"));
+        // The core never aims a second-lens seek at channel 1 and never adds a channel to
+        // the primary lens: the fixture answers 400 for a mismatched lens.
+        assert!(!requests.iter().any(|line| line.contains("src=cam-sd-ch2&action=")));
+        assert!(!requests.iter().any(|line| {
+            line.contains("src=cam-sd&") && line.contains("channel=2")
+        }));
+    }
+
+    #[test]
+    fn a_timed_out_seek_is_followed_by_live_cleanup() {
+        // A lost seek acknowledgement is not proof the camera stayed live: the producer may
+        // already be in playback, so cleanup must still be attempted.
+        let fixture = SdFixture::start(FixtureMode::SeekTimeout);
+        let service = fixture.service();
+        assert_eq!(
+            service.seek("cam-sd", 1_700_000_005_000, 1),
+            Err(IpcError::Internal { reason: "sd_timeout".to_string() })
+        );
+        assert!(service.live("cam-sd").expect("cleanup").accepted);
+        let requests = fixture.requests.lock().expect("requests");
+        assert!(
+            requests.iter().any(|line| line.contains("action=live")),
+            "cleanup must POST live after a seek without a definite result: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn failed_return_to_live_is_a_typed_retryable_error() {
+        for (mode, expected) in [
+            (
+                FixtureMode::LiveGateway,
+                IpcError::invalid("sd", "device_unreachable"),
+            ),
+            (FixtureMode::RejectLive, IpcError::invalid("sd", "live_rejected")),
+        ] {
+            let fixture = SdFixture::start(mode);
+            let service = fixture.service();
+            assert_eq!(service.live("cam-sd").expect_err("refused"), expected, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn serialises_timeline_seek_and_live_so_a_late_seek_cannot_beat_live() {
+        // The fixture stalls the seek POST for 150 ms. A serialised core cannot send the
+        // return-to-live request until that seek response arrived, so the live GET is
+        // accepted after the seek response was written.
+        let fixture = SdFixture::start(FixtureMode::SlowSeek);
+        let service = Arc::new(fixture.service());
+        let seek_service = Arc::clone(&service);
+        let seek = std::thread::spawn(move || seek_service.seek("cam-sd", 1_700_000_005_000, 1));
+        std::thread::sleep(Duration::from_millis(40));
+        let live = service.live("cam-sd").expect("live after seek");
+        assert!(live.accepted);
+        assert!(seek.join().expect("seek thread").is_ok());
+        let events = fixture.events.lock().expect("events");
+        let seek_response = events
+            .iter()
+            .position(|event| event.starts_with("res POST ") && event.contains("action=seek"))
+            .expect("seek response");
+        let activity_checks: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| {
+                event.as_str() == "req GET /api/xiaomi/playback?src=cam-sd HTTP/1.1"
+            })
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(activity_checks.len(), 2, "one activity check per operation: {events:?}");
+        assert!(activity_checks[0] < seek_response);
+        assert!(
+            activity_checks[1] > seek_response,
+            "live must wait for the in-flight seek: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.contains("action=live")),
+            "live must be requested after the seek: {events:?}"
+        );
+    }
+
+    #[test]
+    fn replacing_the_registered_streams_fails_closed_immediately() {
+        // Logout/account switch/engine restart clears the map before any request can be
+        // sent; a late caller for the old stream is refused instead of reaching an engine
+        // that may belong to another account.
+        let fixture = SdFixture::start(FixtureMode::Healthy);
+        let service = fixture.service();
+        service.timeline("cam-sd").expect("timeline");
+        let hits = fixture.hits.load(Ordering::SeqCst);
+        service.set_streams(&[]);
+        assert_eq!(
+            service.timeline("cam-sd"),
+            Err(IpcError::invalid("streamId", "sd_unavailable"))
+        );
+        assert_eq!(
+            service.seek("cam-sd", 1_700_000_000_000, 1),
+            Err(IpcError::invalid("streamId", "sd_unavailable"))
+        );
+        assert_eq!(
+            service.live("cam-sd"),
+            Err(IpcError::invalid("streamId", "sd_unavailable"))
+        );
+        assert_eq!(
+            fixture.hits.load(Ordering::SeqCst),
+            hits,
+            "a cleared registration map must not reach the engine"
+        );
+    }
+
+    #[test]
+    fn explicitly_empty_timeline_and_failed_playback_acknowledgments_remain_distinct() {
+        let empty = SdFixture::start(FixtureMode::Empty).service().timeline("cam-sd").expect("empty card");
+        assert!(empty.segments.is_empty());
+        assert!(empty.days.is_empty());
+        assert_eq!(SdFixture::start(FixtureMode::MalformedAck).service().seek("cam-sd", 1_700_000_000_000, 1),
+            Err(protocol_error()));
+        assert_eq!(SdFixture::start(FixtureMode::RejectLive).service().live("cam-sd"),
+            Err(IpcError::invalid("sd", "live_rejected")));
+    }
+
+    #[test]
+    fn ambiguous_and_non_xiaomi_registrations_cannot_control_a_lens() {
+        let fixture = SdFixture::start(FixtureMode::Healthy);
+        let service = fixture.service();
+        service.set_streams(&[
+            register("ambiguous", "primary", ""),
+            register("ambiguous", "second", "&channel=2"),
+            register("invalid-channel", "primary", "&channel=1&channel=2"),
+            StreamRegistration::new("rtsp", "rtsp://127.0.0.1:1234/fixture").expect("rtsp"),
+        ]);
+        for stream in ["cam-sd", "ambiguous", "invalid-channel", "rtsp"] {
+            assert_eq!(service.timeline(stream), Err(IpcError::invalid("streamId", "sd_unavailable")));
+            assert_eq!(service.seek(stream, 1_700_000_000_000, 1), Err(IpcError::invalid("streamId", "sd_unavailable")));
+        }
+        assert_eq!(fixture.hits.load(Ordering::SeqCst), 0);
     }
 
     #[test]
