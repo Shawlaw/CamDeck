@@ -125,7 +125,15 @@ function makeHarness(): Harness {
   const patches: TilePlaybackPatch[] = [];
   const { video, audio } = mediaElements();
   const body = controllableStream();
-  vi.stubGlobal("fetch", vi.fn(async () => new Response(body.stream)));
+  // The session reads its MIME from the media response's `Content-Type` (C22), so the fake
+  // engine announces the exact H.264 type this fake runtime supports.
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async () =>
+        new Response(body.stream, { headers: { "Content-Type": H264_BASELINE_MIME } }),
+    ),
+  );
   FakeMediaSource.supportedMimes = [H264_BASELINE_MIME];
   const controller = new TileController({
     ipc: ipc.client,

@@ -206,6 +206,35 @@ export function isTypeSupported(mime: string, api: MediaSourceLike | null): bool
   }
 }
 
+/**
+ * C22: reads the codec a `MediaSource` MIME names (`video/mp4; codecs="hvc1…"`).
+ *
+ * This is how the renderer interprets a MIME that came from the **stream itself** — the media
+ * response's `Content-Type` — rather than from the core's `stream_open` probe. It only reports
+ * what the string announces: no `codecs` parameter, an unparsable value or a family this
+ * product does not transport returns `null`, and the caller must not invent a codec from it.
+ * The family rules match the core's own parser: `avc1`/`avc3` → `h264`, `hvc1`/`hev1` →
+ * `h265`. A multi-codec list uses its first video entry, because MSE opens one SourceBuffer
+ * per codec.
+ */
+export function streamCodecFromMime(mime: string | null | undefined): StreamCodec | null {
+  if (!mime) return null;
+  const match = /codecs\s*=\s*(?:"([^"]+)"|([^;\s]+))/i.exec(mime);
+  const raw = (match?.[1] ?? match?.[2] ?? "").trim();
+  if (!raw) return null;
+  const entries = raw.split(",").map((entry) => entry.trim());
+  const video = entries.find((entry) => /^(?:avc[13]|hvc1|hev1)/i.test(entry)) ?? entries[0] ?? "";
+  if (!video || !/^[A-Za-z0-9.-]+$/.test(video)) return null;
+  const lowered = video.toLowerCase();
+  const family: CodecFamily = lowered.startsWith("avc")
+    ? "h264"
+    : lowered.startsWith("hvc1") || lowered.startsWith("hev1")
+      ? "h265"
+      : "unknown";
+  if (family === "unknown") return null;
+  return { family, codecString: video, mseMime: mime, probed: true };
+}
+
 /** Human/UI-facing short codec label (`h265` → `H.265`). */
 export function describeCodec(decision: CodecDecision): string {
   if (decision.kind === "unsupported") {

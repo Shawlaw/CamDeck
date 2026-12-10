@@ -19,9 +19,12 @@
  *  * a dropped reader re-opens only the HTTP reader, never the MediaSource;
  *  * only `close()` (tile removal, stream switch, explicit teardown) tears the session down.
  *
- * The MIME is negotiated per stream (C16g): `start()` receives the MIME the core measured
- * from the engine's own `Content-Type`, so an H.265 (`hvc1…`) stream opens a MediaSource
- * that can actually decode the payload instead of a hard-coded `avc1` one.
+ * The MIME comes from the **stream itself** (C22): `start()` no longer trusts a MIME the
+ * caller passed — it fetches the media response first and opens the SourceBuffer with the
+ * exact `Content-Type` that response announces. The engine sends `/api/stream.mp4` response
+ * headers only after its producer is up, so that header is the codec of the bytes that
+ * follow (`video/mp4; codecs="hvc1…"` for H.265, `avc1…` for H.264). That is how an H.265
+ * stream gets an HEVC MediaSource even when `stream_open`'s 2 s codec probe timed out.
  */
 
 import { H264_BASELINE_MIME } from "./capabilities";
@@ -29,11 +32,9 @@ import { H264_BASELINE_MIME } from "./capabilities";
 /**
  * The historical default MSE MIME (H.264 baseline).
  *
- * C16g: this is no longer the only MIME a session can use, and it is never assumed to
- * describe the stream. `MediaSource` must be created with a concrete MIME *before* any
- * media byte arrives, so the session opens the MIME the **core measured** for that stream
- * (see `capabilities.ts`); this constant remains the default/fallback name (an unmeasured
- * stream, or a test that does not negotiate).
+ * C16g/C22: it is never assumed to describe a stream. It is the pre-response fallback name
+ * only (a session that has not received its media response yet, or a test that stubs MSE);
+ * a live session opens the MIME its media response announced (see `start()`).
  */
 export const MSE_MIME = H264_BASELINE_MIME;
 export const MSE_PATH = "/api/stream.mp4";
@@ -84,14 +85,48 @@ export type MseStartOptions = {
   /** Mints a fresh playback capability for a reader reopen (never logged). */
   mint: () => Promise<string>;
   /**
-   * C16g: the MIME the core measured for **this stream** (`stream_open.codec.mseMime`).
+   * C16g/C22: the MIME the core measured for **this stream** (`stream_open.codec.mseMime`),
+   * passed only when the core really measured it (otherwise `undefined`).
    *
-   * `MediaSource.addSourceBuffer` must be called before any media byte arrives, so this is
-   * the only chance to open the right codec. Omitted → the historical H.264 default (a test
-   * or an unmeasured stream), never a guess at H.265.
+   * C22: it is not used to open the SourceBuffer. `start()` takes the MIME from the media
+   * response's own `Content-Type` (the engine only sends that header once the producer is up,
+   * so it is the exact codec of the bytes that follow). This value is the pre-response name
+   * (diagnostics / `mime` getter) and must never override a response header. A missing or
+   * garbage response `Content-Type` is **not** replaced by this value either: falling back to
+   * a default MIME would re-create exactly the bug C22 removes, so the session reports `codec`
+   * instead (the controller's terminal, honest unsupported state).
    */
   mime?: string;
 };
+
+/** One validated HTTP media reader, ready to be pumped into the session's SourceBuffer. */
+type OpenedResponse = {
+  response: Response;
+  generation: number;
+  abort: AbortController;
+};
+
+/**
+ * C22: the MSE type a media response announces, or `null` when it announces none.
+ *
+ * The engine answers `/api/stream.mp4` with `Content-Type: video/mp4; codecs="hvc1…"` — the
+ * codec of the bytes it is about to send. A missing header, a non-`video/mp4` media type or
+ * an empty value is **never** replaced by a guess: the session reports `codec` and the
+ * controller reaches its honest terminal state instead of opening a decoder that cannot
+ * decode the stream (the owner's H.265 reconnect storm).
+ */
+function announcedMseType(response: Response): string | null {
+  let raw: string | null | undefined;
+  try {
+    raw = response.headers?.get("content-type");
+  } catch {
+    raw = null;
+  }
+  if (!raw) return null;
+  const type = raw.trim();
+  if (!/^video\/mp4(?:[;\s]|$)/i.test(type)) return null;
+  return type;
+}
 
 function trace(message: string): void {
   if (import.meta.env.MODE === "test") return;
@@ -222,12 +257,13 @@ export class MseSession {
   private mediaSource: MediaSource | null = null;
   private sourceBuffer: SourceBuffer | null = null;
   private objectUrl: string | null = null;
+  /** C22: the exact MIME the media response announced (null until its headers arrive). */
+  private sessionMime: string | null = null;
 
   private readerAbort: AbortController | null = null;
   private readerGeneration = 0;
   private readerEstablished = false;
   private readerReopenAttempt = 0;
-  private firstReaderSettled: (() => void) | null = null;
 
   private queue: Uint8Array[] = [];
   private queuedBytes = 0;
@@ -259,9 +295,14 @@ export class MseSession {
     return typeof MediaSource !== "undefined" && MediaSource.isTypeSupported(mime);
   }
 
-  /** The MIME this session opened its one SourceBuffer with (C16g negotiation result). */
+  /**
+   * The MIME this session's one SourceBuffer uses.
+   *
+   * C22: the exact string the media response announced, once its headers have arrived; before
+   * that (and for a session that never got a valid response) the declared/measured MIME.
+   */
   get mime(): string {
-    return this.options?.mime ?? MSE_MIME;
+    return this.sessionMime ?? this.options?.mime ?? MSE_MIME;
   }
 
   get stats(): MseStats {
@@ -310,15 +351,22 @@ export class MseSession {
   }
 
   /**
-   * Opens the session: creates the one MediaSource, adds its SourceBuffer and starts the
-   * long-lived reader. Resolves once the first response is accepted (or after reporting a
-   * failure through `onError`), so the controller can tell "playing" from "failed".
+   * Opens the session: fetches the media response, creates the one MediaSource with the MIME
+   * that response announced, adds its SourceBuffer and starts the long-lived reader. Resolves
+   * once the first reader is accepted (or after reporting a failure through `onError`), so the
+   * controller can tell "playing" from "failed".
    */
   async start(options: MseStartOptions): Promise<void> {
     this.options = options;
     this.startedAt = performance.now();
     this.closed = false;
     this.attachFrameCallbacks();
+    // C22: fetch first. The engine sends the `/api/stream.mp4` response headers only once the
+    // producer is up, so this response's `Content-Type` is the exact codec of the bytes that
+    // follow — the stream tells the session which SourceBuffer to open, instead of the session
+    // guessing a MIME before the engine has answered (the owner's H.265 reconnect storm).
+    const opened = await this.openReader(true);
+    if (!opened) return;
     try {
       const mediaSource = new MediaSource();
       this.mediaSource = mediaSource;
@@ -335,6 +383,10 @@ export class MseSession {
       trace("source_open");
     } catch (error) {
       trace(`startup_fail ${String(error)}`);
+      // The response body was already accepted, so a MediaSource this runtime refuses must not
+      // leave the engine consumer attached to a session that will never append a byte.
+      this.readerAbort?.abort();
+      this.readerAbort = null;
       // A MIME this MediaSource refuses is not a transient startup failure: reporting it as
       // `media_source` would let the controller fall back and retry forever (C16g).
       const message = error instanceof Error ? error.message : "";
@@ -342,10 +394,8 @@ export class MseSession {
       if (!this.closed) this.hooks.onError(stage);
       return;
     }
-    await new Promise<void>((resolve) => {
-      this.firstReaderSettled = resolve;
-      void this.runReader(true);
-    });
+    if (this.closed) return;
+    this.acceptReader(opened);
   }
 
   /** Waits for `sourceopen` and adds the session's single SourceBuffer. */
@@ -359,9 +409,9 @@ export class MseSession {
 
   /** Adds (or re-adds) the SourceBuffer and wires the serialized append pipeline. */
   private addSourceBuffer(mediaSource: MediaSource): SourceBuffer {
-    // The negotiated MIME: H.264 → avc1, H.265 → the exact hvc1/hev1 string the engine
-    // reported for this stream. Opening `avc1` for an `hvc1` payload is what made every
-    // H.265 tile fail to decode and reconnect forever (C16g).
+    // C22: the MIME is the exact string the media response announced for **this** stream
+    // (H.264 → the engine's `avc1…`, H.265 → its `hvc1…`/`hev1…`). Opening `avc1` for an
+    // `hvc1` payload is what made every H.265 tile fail to decode and reconnect forever.
     const mime = this.mime;
     let buffer: SourceBuffer;
     try {
@@ -403,17 +453,20 @@ export class MseSession {
   // ------------------------------------------------------------------ reader pipeline
 
   /**
-   * One long-lived HTTP reader. The response has no `duration` parameter, so the engine keeps
-   * the consumer open until the client drops and every byte read goes through `enqueue()`
-   * into the same SourceBuffer. On end-of-response/network errors the reader (never the
-   * MediaSource) is re-opened with bounded backoff.
+   * Opens and validates one HTTP media reader.
+   *
+   * The **first** reader is the session's only MIME source (C22): its response `Content-Type`
+   * must be a `video/mp4` type this runtime supports, otherwise the session reports `codec`
+   * and no MediaSource is ever created. Reader reopens keep the already-open SourceBuffer, so
+   * they neither re-validate nor change the MIME.
+   *
+   * The response has no `duration` parameter, so the engine keeps the consumer open until the
+   * client drops. Every error stage name is unchanged from C16g (`fetch`, `request`, `body`,
+   * `capability`, `codec`); an abort caused by `close()` reports nothing.
    */
-  private async runReader(initial: boolean): Promise<void> {
+  private async openReader(initial: boolean): Promise<OpenedResponse | null> {
     const options = this.options;
-    if (!options || this.closed) {
-      this.settleFirstReader();
-      return;
-    }
+    if (!options || this.closed) return null;
     const generation = ++this.readerGeneration;
     const abort = new AbortController();
     this.readerAbort = abort;
@@ -423,14 +476,10 @@ export class MseSession {
         token = await options.mint();
       } catch {
         if (!this.closed && generation === this.readerGeneration) this.hooks.onError("capability");
-        this.settleFirstReader();
-        return;
+        return null;
       }
     }
-    if (this.closed || generation !== this.readerGeneration) {
-      this.settleFirstReader();
-      return;
-    }
+    if (this.closed || generation !== this.readerGeneration) return null;
     let response: Response;
     try {
       response = await fetch(
@@ -444,48 +493,67 @@ export class MseSession {
       );
     } catch {
       // A tile teardown aborts the request; that is not a playback error.
-      if (this.closed || generation !== this.readerGeneration) {
-        this.settleFirstReader();
-        return;
-      }
+      if (this.closed || generation !== this.readerGeneration) return null;
       if (initial) {
         this.hooks.onError("fetch");
-        this.settleFirstReader();
-        return;
+        return null;
       }
       this.scheduleReaderReopen(generation);
-      this.settleFirstReader();
-      return;
+      return null;
     }
     trace(`fetch_status ${response.status}`);
-    if (this.closed || generation !== this.readerGeneration) {
-      this.settleFirstReader();
-      return;
-    }
+    if (this.closed || generation !== this.readerGeneration) return null;
     if (!response.ok) {
       // 401/403 are token problems and 5xx engine problems: never retried in-session; the
       // controller owns the single refresh/fallback decision.
       this.hooks.onError("request", response.status);
-      this.settleFirstReader();
-      return;
+      return null;
+    }
+    if (initial) {
+      const announced = announcedMseType(response);
+      if (!announced) {
+        // No usable `Content-Type`: the session cannot know which decoder to open and will not
+        // guess. The controller turns `codec` into its terminal, honest unsupported state.
+        trace("response_mime_missing");
+        this.hooks.onError("codec");
+        return null;
+      }
+      // Record the announced MIME *before* judging it, so a terminal message can name the
+      // codec that actually arrived even when this runtime cannot decode it (C22).
+      this.sessionMime = announced;
+      if (!MseSession.supported(announced)) {
+        trace(`response_mime_unsupported ${announced}`);
+        this.hooks.onError("codec");
+        return null;
+      }
+      trace(`response_mime ${announced}`);
     }
     if (!response.body) {
       this.hooks.onError("body", response.status);
-      this.settleFirstReader();
-      return;
+      return null;
     }
+    return { response, generation, abort };
+  }
+
+  /** Accepts one validated reader: marks the session live and starts pumping its body. */
+  private acceptReader(opened: OpenedResponse): void {
     this.readerEstablished = true;
     this.readerReopenAttempt = 0;
     trace("read_loop");
-    void this.pumpReader(response.body, generation, abort);
-    this.settleFirstReader();
+    void this.pumpReader(
+      opened.response.body as ReadableStream<Uint8Array>,
+      opened.generation,
+      opened.abort,
+    );
   }
 
-  /** Resolves the `start()` promise exactly once (first reader accepted or failed). */
-  private settleFirstReader(): void {
-    const settle = this.firstReaderSettled;
-    this.firstReaderSettled = null;
-    settle?.();
+  /**
+   * Re-opens the reader on the same MediaSource after an end-of-response/network failure. The
+   * MIME was fixed by the first response (C22), so only the HTTP reader is replaced.
+   */
+  private async runReader(): Promise<void> {
+    const opened = await this.openReader(false);
+    if (opened) this.acceptReader(opened);
   }
 
   /** Reads the response body into the append queue until the response ends or errors. */
@@ -545,7 +613,7 @@ export class MseSession {
       if (!this.closed) this.hooks.onError("sourcebuffer_reset");
       return;
     }
-    await this.runReader(false);
+    await this.runReader();
   }
 
   /**
@@ -808,7 +876,7 @@ export class MseSession {
     }
     this.needsSeekToBufferedStart = true;
     this.readerReopenAttempt = 0;
-    await this.runReader(false);
+    await this.runReader();
     if (superseded) await this.rebind(superseded);
   }
 
@@ -852,7 +920,6 @@ export class MseSession {
     this.readerAbort = null;
     this.discardQueue();
     this.frameGeneration += 1;
-    this.settleFirstReader();
     try {
       this.video.pause();
       this.video.removeAttribute("src");

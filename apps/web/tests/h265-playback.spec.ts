@@ -179,6 +179,24 @@ function h265FixtureIpc(): FakeIpc {
   return ipc;
 }
 
+/**
+ * The core's answer when its bounded codec probe timed out (C22).
+ *
+ * This is the owner's real shape: the MISS login took ~10 s, the 2 s probe answered nothing, so
+ * `stream_open.codec` is `unknown` / `probed: false` and `mseMime` is only the historical
+ * default. The stream's own `Content-Type` must decide the SourceBuffer.
+ */
+function unmeasuredCodecIpc(streamId: string): FakeIpc {
+  const ipc = createFakeIpc();
+  ipc.state.codecs.set(streamId, {
+    family: "unknown",
+    codecString: null,
+    mseMime: 'video/mp4; codecs="avc1.42E01E"',
+    probed: false,
+  });
+  return ipc;
+}
+
 type Harness = {
   ipc: FakeIpc;
   controller: TileController;
@@ -193,13 +211,22 @@ function makeHarness(options: {
   tileIndex: number;
   ipc?: FakeIpc;
   supportedMimes?: string[];
+  /** C22: the `Content-Type` the synthetic engine's media response announces. */
+  contentType?: string | null;
 }): Harness {
   const ipc = options.ipc ?? createFakeIpc();
   const patches: TilePlaybackPatch[] = [];
   const terminals: string[] = [];
   const { video, audio } = mediaElements();
   const stream = controllableStream();
-  const fetchMock = vi.fn(async () => new Response(stream.stream));
+  // The engine's `/api/stream.mp4` answers with its own `Content-Type`; the session opens the
+  // SourceBuffer with exactly that string (C22), so the fake fetch must announce one.
+  const contentType = options.contentType === undefined ? H264_MIME : options.contentType;
+  const fetchMock = vi.fn(async () => {
+    const headers = new Headers();
+    if (contentType !== null) headers.set("Content-Type", contentType);
+    return new Response(stream.stream, { headers });
+  });
   vi.stubGlobal("fetch", fetchMock);
   const controller = new TileController({
     ipc: ipc.client,
@@ -251,6 +278,7 @@ describe("H.265 playback through the real controller (C16g)", () => {
       streamId: "fixture-cam-e",
       tileIndex: 4,
       ipc: h265FixtureIpc(),
+      contentType: OWNER_H265_MIME,
     });
     await harness.controller.open();
     await flush();
@@ -326,7 +354,12 @@ describe("H.265 playback through the real controller (C16g)", () => {
     // `isTypeSupported` says yes but `addSourceBuffer` throws NotSupportedError: the session
     // reports the distinct `codec` stage, which the controller turns into the same terminal
     // state instead of a fallback/reconnect storm.
-    const harness = makeHarness({ streamId: "fixture-cam-e", tileIndex: 4, ipc: h265FixtureIpc() });
+    const harness = makeHarness({
+      streamId: "fixture-cam-e",
+      tileIndex: 4,
+      ipc: h265FixtureIpc(),
+      contentType: OWNER_H265_MIME,
+    });
     const original = FakeMediaSource.prototype.addSourceBuffer;
     FakeMediaSource.prototype.addSourceBuffer = function (mime: string) {
       if (mime.includes("hvc1")) throw new DOMException("nope", "NotSupportedError");
@@ -343,6 +376,221 @@ describe("H.265 playback through the real controller (C16g)", () => {
     expect(harness.terminals).toEqual(["codec_unsupported_h265"]);
     // Only ever one attempt: the failure was not retried.
     expect(harness.ipc.callsFor("stream_open").length).toBe(1);
+    await harness.controller.close();
+  });
+});
+
+describe("codec from the stream response (C22)", () => {
+  it("an unmeasured stream opens the hvc1 MIME the response announces and reaches first_frame", async () => {
+    // The owner's shape: the 2 s codec probe timed out behind a ~10 s MISS login, so
+    // `stream_open.codec` is unknown/probed=false and `mseMime` is only the H.264 default.
+    const harness = makeHarness({
+      streamId: "fixture-cam-c22",
+      tileIndex: 4,
+      ipc: unmeasuredCodecIpc("fixture-cam-c22"),
+      contentType: OWNER_H265_MIME,
+    });
+    await harness.controller.open();
+    await flush();
+
+    const ipcCodec = harness.ipc.state.codecs.get("fixture-cam-c22");
+    expect(ipcCodec).toMatchObject({ family: "unknown", probed: false });
+    // …and the session adopts the stream's announced codec as this tile's measurement (C22).
+    expect(harness.controller.negotiatedCodec()).toBe("h265");
+    expect(harness.controller.diagnostics().codecProbed).toBe(true);
+    // No early terminal decision was taken from the unmeasured default …
+    expect(harness.controller.isTerminated()).toBe(false);
+    expect(harness.patches.some((patch) => patch.phase === "unsupported")).toBe(false);
+
+    // … the stream's own `Content-Type` opened the SourceBuffer, not the H.264 default.
+    const source = FakeMediaSource.instances[0];
+    expect(source).toBeDefined();
+    expect(source?.sourceBuffers[0]?.openedWith).toBe(OWNER_H265_MIME);
+    expect(source?.sourceBuffers[0]?.openedWith).not.toBe(H264_MIME);
+    expect(harness.controller.negotiatedMime()).toBe(OWNER_H265_MIME);
+    expect(harness.controller.diagnostics().mseMime).toBe(OWNER_H265_MIME);
+    // No H.265-specific terminal state: this machine can decode it.
+    expect(harness.controller.codecUnsupported()).toBe(false);
+
+    // The synthetic fMP4 segment reaches that buffer and a presented frame is first_frame.
+    harness.stream.write(syntheticHevcSegment());
+    await flush();
+    expect(source?.sourceBuffers[0]?.appended.length).toBeGreaterThanOrEqual(1);
+    presentFrame(document.querySelector("video") as HTMLVideoElement);
+    await flush();
+    expect(harness.controller.diagnostics().firstFrameMs).not.toBeNull();
+    expect(harness.patches.some((patch) => patch.phase === "ready" && patch.playing === true)).toBe(
+      true,
+    );
+    expect(harness.terminals).toEqual([]);
+    await harness.controller.close();
+  });
+
+  it("an hvc1 Content-Type this runtime cannot decode is terminal with the H.265 message", async () => {
+    // The core could not measure the codec, but the stream itself says hvc1 and this runtime
+    // has no HEVC decoder: the terminal message must still name H.265 (C16g vocabulary).
+    const harness = makeHarness({
+      streamId: "fixture-cam-c22",
+      tileIndex: 4,
+      ipc: unmeasuredCodecIpc("fixture-cam-c22"),
+      contentType: OWNER_H265_MIME,
+      supportedMimes: [H264_MIME],
+    });
+    await harness.controller.open();
+    await flush();
+
+    expect(harness.controller.isTerminated()).toBe(true);
+    expect(harness.controller.codecUnsupported()).toBe(true);
+    const unsupported = harness.patches.find((patch) => patch.phase === "unsupported");
+    expect(unsupported).toBeDefined();
+    expect(unsupported?.errorCode).toBe("codec_unsupported_h265");
+    expect(unsupported?.codec).toBe("h265");
+    expect(harness.terminals).toEqual(["codec_unsupported_h265"]);
+    // The response *was* read (its header named the codec), but no MediaSource was created and
+    // the tile never entered the reconnect loop.
+    expect(harness.fetchMock).toHaveBeenCalledTimes(1);
+    expect(FakeMediaSource.instances).toHaveLength(0);
+    expect(harness.ipc.callsFor("stream_open").length).toBe(1);
+    expect(harness.ipc.callsFor("stream_close").length).toBe(1);
+    await harness.controller.close();
+  });
+
+  it("a measured-and-unsupported codec still terminates before any media request", async () => {
+    // C22 must not weaken C16g: when the core *did* measure an undecodable codec, the tile goes
+    // terminal before the fetch — the fetch-first path is for unmeasured streams only.
+    const harness = makeHarness({
+      streamId: "fixture-cam-e",
+      tileIndex: 4,
+      ipc: h265FixtureIpc(),
+      supportedMimes: [H264_MIME],
+    });
+    await harness.controller.open();
+    await flush();
+
+    expect(harness.controller.isTerminated()).toBe(true);
+    expect(harness.controller.codecUnsupported()).toBe(true);
+    expect(harness.terminals).toEqual(["codec_unsupported_h265"]);
+    expect(harness.fetchMock).not.toHaveBeenCalled();
+    expect(FakeMediaSource.instances).toHaveLength(0);
+    expect(harness.ipc.callsFor("stream_open").length).toBe(1);
+    await harness.controller.close();
+  });
+
+  it("adopts the announced codec and keeps an H.265 failure off the WebRTC fallback", async () => {
+    const harness = makeHarness({
+      streamId: "fixture-cam-adopt",
+      tileIndex: 5,
+      ipc: unmeasuredCodecIpc("fixture-cam-adopt"),
+      contentType: OWNER_H265_MIME,
+    });
+    const stream = controllableStream();
+    let fetches = 0;
+    harness.fetchMock.mockImplementation(async () => {
+      fetches += 1;
+      if (fetches === 1) {
+        return new Response(stream.stream, { headers: { "Content-Type": OWNER_H265_MIME } });
+      }
+      // The reader reopen after the response ends is refused by the engine: a `request` error on
+      // a session that is now known to carry H.265.
+      return new Response("engine busy", { status: 503 });
+    });
+    await harness.controller.open();
+    await flush();
+
+    // The stream's own header is a measurement: the tile reports measured H.265, probed.
+    const adopted = harness.controller.diagnostics();
+    expect(adopted.codec).toBe("h265");
+    expect(adopted.codecProbed).toBe(true);
+    expect(adopted.mseMime).toBe(OWNER_H265_MIME);
+    expect(harness.controller.negotiatedCodec()).toBe("h265");
+    expect(adopted.fallbackCount).toBe(0);
+
+    // The live response ends and the reader reopen is answered with 503.
+    stream.end();
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    await flush();
+
+    // C16g behaviour for a measured H.265 stream: bounded reconnect, never the useless WebRTC
+    // fallback (the WebRTC receiver offers no H.265 and the engine does not transcode).
+    const after = harness.controller.diagnostics();
+    expect(after.fallbackCount).toBe(0);
+    expect(after.mseFailures).toBe(1);
+    expect(harness.patches.some((patch) => patch.transport === "webrtc")).toBe(false);
+    expect(harness.patches.some((patch) => patch.phase === "reconnecting")).toBe(true);
+    await harness.controller.close();
+  });
+
+  it("a slow response head does not consume the first-frame budget", async () => {
+    vi.useFakeTimers();
+    const harness = makeHarness({
+      streamId: "fixture-cam-slow",
+      tileIndex: 1,
+      contentType: OWNER_H265_MIME,
+    });
+    const stream = controllableStream();
+    harness.fetchMock.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          // The engine answers only once its producer is up: 25 s, past the old pre-fetch 20 s
+          // first-frame timer, but inside the dedicated start budget.
+          setTimeout(
+            () =>
+              resolve(
+                new Response(stream.stream, {
+                  headers: { "Content-Type": OWNER_H265_MIME },
+                }),
+              ),
+            25_000,
+          );
+        }),
+    );
+    const opening = harness.controller.open();
+    // Still waiting for the response head: the first-frame budget has not started and nothing
+    // may be declared a media failure yet.
+    await vi.advanceTimersByTimeAsync(21_000);
+    expect(harness.controller.diagnostics().mseFailures).toBe(0);
+    expect(
+      harness.patches.some((patch) => patch.phase === "error" || patch.phase === "reconnecting"),
+    ).toBe(false);
+
+    // Headers arrive: the session starts and bytes can flow.
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    await opening;
+    expect(harness.controller.diagnostics().mseFailures).toBe(0);
+
+    presentFrame(document.querySelector("video") as HTMLVideoElement);
+    await flush();
+    expect(harness.controller.diagnostics().firstFrameMs).not.toBeNull();
+    expect(harness.patches.some((patch) => patch.phase === "ready" && patch.playing === true)).toBe(
+      true,
+    );
+
+    // The re-armed first-frame watchdog never fires into a healthy session.
+    await vi.advanceTimersByTimeAsync(30_000);
+    await flush();
+    expect(harness.controller.isTerminated()).toBe(false);
+    expect(harness.controller.diagnostics().mseFailures).toBe(0);
+    await harness.controller.close();
+  });
+
+  it("a live session that never presents a frame still times out 20 s after it started", async () => {
+    vi.useFakeTimers();
+    const harness = makeHarness({ streamId: "fixture-cam-silent", tileIndex: 2 });
+    void harness.controller.open();
+    await flush();
+    expect(harness.controller.diagnostics().mseFailures).toBe(0);
+    // The first-frame clock runs from the live session, so 19 s after start is still healthy…
+    await vi.advanceTimersByTimeAsync(19_000);
+    await flush();
+    expect(harness.controller.diagnostics().mseFailures).toBe(0);
+    // …and 20 s after start the watchdog fires (the pre-start budget was only 30 s).
+    await vi.advanceTimersByTimeAsync(1_100);
+    await flush();
+    expect(harness.controller.diagnostics().mseFailures).toBe(1);
+    expect(
+      harness.patches.some((patch) => patch.phase === "reconnecting" || patch.phase === "error"),
+    ).toBe(true);
     await harness.controller.close();
   });
 });
@@ -443,7 +691,13 @@ describe("diagnostics ownership across a tile restart (C16g)", () => {
   function freshBodiesPerFetch(): void {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start() {} }))),
+      vi.fn(
+        async () =>
+          new Response(new ReadableStream<Uint8Array>({ start() {} }), {
+            // The session reads its MIME from this header (C22).
+            headers: { "Content-Type": H264_MIME },
+          }),
+      ),
     );
   }
 

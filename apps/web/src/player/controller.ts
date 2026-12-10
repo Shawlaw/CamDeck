@@ -17,6 +17,11 @@
  * C16g codec handling: the MIME is negotiated from the codec the **core measured** for this
  * stream (`stream_open.codec`), and a codec this runtime cannot decode reaches a terminal,
  * honest `unsupported` state naming H.265 — it never enters the reconnect loop at all.
+ *
+ * C22 codec-from-the-stream: a codec the core could **not** measure (`probed: false`, the
+ * 2 s probe timed out on the owner's 10 s MISS login) is never pre-decided from the default
+ * MIME. The MSE session fetches first and opens the SourceBuffer with the `Content-Type` the
+ * engine's own media response announces, which is the exact codec of the bytes that follow.
  */
 
 import type { IpcClient } from "../ipc/client";
@@ -31,6 +36,7 @@ import { E2E_SEAMS_ENABLED } from "../config/e2e-seams";
 import {
   H264_BASELINE_MIME,
   negotiateMime,
+  streamCodecFromMime,
   type CodecDecision,
   type StreamCodec,
 } from "./capabilities";
@@ -227,6 +233,27 @@ const REPLACEMENT_TIMEOUT_MS = 10_000;
 /** Poll cadence of the replacement's decode readiness fallback (rVFC may be throttled). */
 const REPLACEMENT_READY_POLL_MS = 100;
 
+/**
+ * C22: budget for the first real frame of a live session, counted from when the session exists.
+ *
+ * "First frame" is a property of a media session, not of the HTTP request that creates it: the
+ * engine sends its `/api/stream.mp4` response headers only once its producer is up (the owner
+ * measured ~10 s for a MISS login), so the first-frame clock must start when
+ * `MseSession.start()` resolves and bytes can flow.
+ */
+const FIRST_FRAME_TIMEOUT_MS = 20_000;
+
+/**
+ * C22: bound for the phase *before* a session exists — media-response header wait plus
+ * `MediaSource`/`SourceBuffer` setup inside `MseSession.start()`.
+ *
+ * It cannot be the first-frame budget: a slow engine start (the producer login) would spend it
+ * before the first byte arrives and turn a working stream into a false `first_frame_timeout`.
+ * It still must be bounded — a start that never answers would hold the tile's engine reader and
+ * MSE slot forever — so the start phase gets its own, deliberately generous ceiling.
+ */
+const MSE_START_TIMEOUT_MS = 30_000;
+
 export class TileController {
   private mse: MseSession | null = null;
   /** The active MSE session whose error is already being handled. */
@@ -419,7 +446,15 @@ export class TileController {
    * Opens the tile: capability → stream_open (which carries the measured codec) → codec
    * negotiation → MSE (or the fault-injected fallback).
    */
-  private armFirstFrameWatchdog(): void {
+  /**
+   * C16g/C22: (re)arms the frame watchdog for the active transport.
+   *
+   * `timeoutMs` separates the two phases an MSE attempt has: while `MseSession.start()` is still
+   * running (capability → fetch → response head → SourceBuffer) the start budget applies, and
+   * once the session is live this is re-armed with the first-frame budget so the clock starts
+   * when bytes can actually flow.
+   */
+  private armFirstFrameWatchdog(timeoutMs: number = FIRST_FRAME_TIMEOUT_MS): void {
     this.clearFirstFrameWatchdog();
     this.firstFrameTimer = setTimeout(() => {
       this.firstFrameTimer = null;
@@ -436,7 +471,7 @@ export class TileController {
       } else {
         void this.onMseError("first_frame_timeout").catch(() => undefined);
       }
-    }, 20000);
+    }, timeoutMs);
   }
 
   private clearFirstFrameWatchdog(): void {
@@ -597,7 +632,9 @@ export class TileController {
             streamId: this.options.streamId,
             token,
             mint: () => this.mint("playback"),
-            mime: this.decision?.mime ?? H264_BASELINE_MIME,
+            // C22: a replacement session reads the MIME from the stream response as well; the
+            // live session's MIME is the honest declared value here (diagnostics only).
+            mime: this.mse?.mime ?? this.measuredMime(),
           })
           .then(() => "started" as const)
           .catch(() => "error" as const),
@@ -907,7 +944,11 @@ export class TileController {
     this.codec = openedCodec;
     if (transport === "mse") {
       this.decision = negotiateMime(openedCodec);
-      if (this.decision.kind === "unsupported") {
+      // C22: only a real measurement may pre-decide the outcome. `probed: false` means the
+      // core's bounded probe timed out and `mseMime` is the historical default, not a fact
+      // about this stream — condemning it here is what sent the owner's H.265 camera into the
+      // reconnect storm. In that case the stream's own `Content-Type` decides (see `mse.ts`).
+      if (openedCodec?.probed === true && this.decision.kind === "unsupported") {
         // Terminal, honest state: never enter the reconnect loop for a codec this runtime
         // cannot decode (the owner's "一直重连中" symptom).
         this.terminalCodecUnsupported(this.decision);
@@ -1143,10 +1184,25 @@ export class TileController {
     return grant.token;
   }
 
+  /**
+   * C22: the MIME the core actually **measured** for this stream, or `undefined`.
+   *
+   * `probed: false` means the core could not ask the engine in time and `mseMime` is the
+   * historical H.264 default — a default is not a measurement, so the session must not be
+   * told to trust it. The media response's own `Content-Type` decides in that case.
+   */
+  private measuredMime(): string | undefined {
+    if (this.codec?.probed !== true || !this.codec.codecString) return undefined;
+    return this.codec.mseMime;
+  }
+
   private async startMse(token: string): Promise<void> {
     this.resetSessionWatch();
     this.mseAttempts += 1;
-    this.armFirstFrameWatchdog();
+    // C22: the session does not exist yet, so this only bounds the start phase (capability is
+    // already minted; the engine's response head may take long because it answers only once its
+    // producer is up). The first-frame budget is armed again below, once the session is live.
+    this.armFirstFrameWatchdog(MSE_START_TIMEOUT_MS);
     const origin = this.originOrFail();
     const session = new MseSession(this.video, {
       onFirstFrame: (elapsed) => {
@@ -1189,9 +1245,35 @@ export class TileController {
       streamId: this.options.streamId,
       token,
       mint: () => this.mint("playback"),
-      // C16g: the negotiated MIME (`avc1…` for H.264, the engine's exact `hvc1…` for H.265).
-      mime: this.decision?.mime ?? H264_BASELINE_MIME,
+      // C22: only a measured MIME is declared. The session opens the SourceBuffer with the
+      // MIME the media response itself announces (the engine sends its headers only after the
+      // producer is up), so an unmeasured stream is still opened with its real codec.
+      mime: this.measuredMime(),
     });
+    // C22: only a session that is still current, not closed/terminated and not already failed
+    // may publish what it opened with. A failed start owns no tile state (recovery does).
+    if (this.closed || this.terminated || this.mse !== session || this.failedMse === session) {
+      // Still count the attempt exactly like before (a resolved start is an `opensOk`).
+      this.opensOk += 1;
+      return;
+    }
+    // C22: the stream's own announcement is a measurement too. When the core's bounded codec
+    // probe produced nothing (`probed: false`), adopt the announced MIME as the measured codec:
+    // the tile then knows it is H.265, so a later MSE failure takes the existing bounded-reconnect
+    // path instead of spending the one WebRTC fallback, which cannot carry HEVC.
+    if (this.codec?.probed !== true) {
+      const observed = streamCodecFromMime(session.mime);
+      if (observed) this.codec = observed;
+    }
+    // C22: publish what the session actually opened with, so UI/diagnostics never keep
+    // claiming the pre-response default for a stream that announced another codec.
+    if (this.decision?.kind === "open") {
+      this.decision = { ...this.decision, mime: session.mime };
+    }
+    this.syncDiagnostics();
+    // C22: the first-frame clock starts now. The header wait (the engine answers only once its
+    // producer is up; the owner measured ~10 s on a MISS login) must not eat the 20 s budget.
+    if (this.firstFrameMs === null) this.armFirstFrameWatchdog();
     // A successful session start is the only thing that may legitimately create a MediaSource;
     // failed `open()` attempts (origin/mint/stream_open) must never inflate this counter
     // (C08b-R2-01: the invariant is `mediaSourceCreations === opensOk`, not `=== opens`).
@@ -1232,19 +1314,10 @@ export class TileController {
     trace(`mse_error tile=${this.options.tileIndex} stage=${stage} status=${status ?? 0} fallback=${this.fallbackCount}`);
     this.lastError = `mse_${stage}${status ? `_${status}` : ""}`;
     if (stage === "codec") {
-      // C16g: the MediaSource refused the negotiated MIME outright. A retry would make the
-      // identical request, and WebRTC cannot carry HEVC either, so this is terminal — never
-      // a fallback and never a reconnect. The message names the codec and the remedy.
-      const decision: CodecDecision = this.decision?.kind === "unsupported"
-        ? this.decision
-        : {
-            kind: "unsupported",
-            mime: this.decision?.mime ?? H264_BASELINE_MIME,
-            family: this.codec?.family ?? "unknown",
-            reason: this.codec?.family === "h265" ? "h265_no_os_decoder" : "codec_not_supported",
-            codecString: this.codec?.codecString ?? null,
-          };
-      this.terminalCodecUnsupported(decision);
+      // C16g: the MediaSource refused the MIME outright. A retry would make the identical
+      // request, and WebRTC cannot carry HEVC either, so this is terminal — never a fallback
+      // and never a reconnect. The message names the codec and the remedy.
+      this.terminalCodecUnsupported(this.codecFailureDecision(failed));
       return;
     }
     if (status === 401 || status === 403) {
@@ -1368,6 +1441,33 @@ export class TileController {
   }
 
   /**
+   * C22: the terminal decision for a `codec`-stage failure.
+   *
+   * The MIME that failed can be the one the **stream itself** announced (the media response's
+   * `Content-Type`), even when `stream_open` could not measure the codec (`probed: false`,
+   * exactly the owner's 10 s MISS login). That announcement *is* a measurement of the
+   * payload, so it is classified like a probed codec — which is what keeps the honest,
+   * H.265-specific terminal message instead of a generic one. Only when nothing announced a
+   * codec does the decision fall back to what the core measured (or the default), and then the
+   * message stays generic on purpose.
+   */
+  private codecFailureDecision(failed: MseSession): Extract<CodecDecision, { kind: "unsupported" }> {
+    if (this.decision?.kind === "unsupported") return this.decision;
+    const observed = streamCodecFromMime(failed.mime);
+    const negotiated = observed ? negotiateMime(observed) : null;
+    if (negotiated?.kind === "unsupported") return negotiated;
+    const family = observed?.family ?? this.codec?.family ?? "unknown";
+    const codecString = observed?.codecString ?? this.codec?.codecString ?? null;
+    return {
+      kind: "unsupported",
+      mime: observed?.mseMime ?? this.decision?.mime ?? H264_BASELINE_MIME,
+      family,
+      reason: family === "h265" ? "h265_no_os_decoder" : "codec_not_supported",
+      codecString,
+    };
+  }
+
+  /**
    * Terminal state for a codec this runtime cannot decode (C16g).
    *
    * This is the honest replacement for the endless reconnect: the payload is H.265, no
@@ -1413,7 +1513,9 @@ export class TileController {
       phase: "unsupported",
       errorCode: code,
       playing: false,
-      codec: this.codec?.family ?? null,
+      // C22: when the stream's own `Content-Type` named the codec, that is what the tile
+      // should say it cannot play; otherwise the core's measurement (or nothing) stays.
+      codec: decision.family === "unknown" ? (this.codec?.family ?? null) : decision.family,
     });
     this.options.onTerminal(code);
     this.diagnostics();

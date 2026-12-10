@@ -55,7 +55,7 @@ Event catalog (values are names/numbers only):
 | engine | `engine_stop_requested` / `engine_stopped` | — | explicit stop / watchdog ended |
 | engine | `engine_output` | `stream` = `stdout`/`stderr`, `line` | captured child output (redacted) |
 | engine | `engine_output_truncated` | `forwarded_lines` | the per-child 2000-line budget was reached |
-| player | `stream_open` | `tile`, `stream` (8-hex fingerprint), `transport`, `codec` (`h264`/`h265`/`unknown`), `probed`, `codec_string` | one session opened |
+| player | `stream_open` | `tile`, `stream` (8-hex fingerprint), `transport`, `codec` (`h264`/`h265`/`unknown`), `probed`, `codec_string` | one session opened. `probed=false`/`unknown` means the core's 2 s codec probe timed out while the engine was still connecting the camera (C22): the tile then takes the codec from the media response itself and no longer opens an H.264 decoder by default |
 | player | `first_frame` | `tile`, `first_frame_ms`, `transport`, `presented_frames` | the stream really decoded |
 | player | `phase` | `tile`, `from`, `to`, `code`, `transport`, `presented_frames` | every renderer phase transition |
 | player | `reader_reopen` | `tile`, `count`, `presented_frames` | HTTP reader re-opened inside the same MediaSource |
@@ -120,6 +120,17 @@ the playback records, so `stream_registered` ties a camera's model to every late
 about that stream.
 
 ## 3. What a stalled stream looks like
+
+C22 note on a slow camera start: the owner's 2026-12-10 22:50 run shows the pattern this
+change removed — `stream_open … codec=unknown probed=false`, then `mse_append`, a WebRTC
+fallback that cannot carry H.265 (`webrtc_signalling_500`), and `mse_request` on every retry
+while the engine logged `streams: miss: auth: …` six times (the camera refusing re-logins
+while the tile kept tearing its session down). Since C22 the renderer waits for the media
+response's `Content-Type` (start phase bounded at 30 s), opens the decoder the stream
+announces, adopts that codec as the measured one, and only then starts the 20 s first-frame
+watchdog, so a 10 s camera login produces one `stream_open`, a `first_frame` and no reconnect.
+The engine answers `/api/stream.mp4` only once its producer is up; a 5xx during that wait is
+still the ordinary `mse_request` reconnect path.
 
 - **In the log:** first a normal lifecycle (`stream_open` with the measured codec, then
   `first_frame`, then `phase to=ready`). If frames stop advancing for **12 s**

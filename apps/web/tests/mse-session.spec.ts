@@ -14,7 +14,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { MseSession, type MseHooks } from "../src/player/mse";
+import { H264_BASELINE_MIME, H265_HVC1_MIME } from "../src/player/capabilities";
+import { MseSession, MSE_MIME, type MseHooks } from "../src/player/mse";
 import {
   MSE_MAX_SESSIONS_PER_ORIGIN,
   acquireMseReplacementSlot,
@@ -81,11 +82,15 @@ class FakeSourceBuffer extends EventTarget {
 }
 
 class FakeMediaSource extends EventTarget {
-  static isTypeSupported(): boolean {
-    return true;
+  /** When set, exactly these MIME strings are reported decodable (null = everything). */
+  static supportedTypes: string[] | null = null;
+  static isTypeSupported(type: string): boolean {
+    return FakeMediaSource.supportedTypes === null || FakeMediaSource.supportedTypes.includes(type);
   }
   readyState: "closed" | "open" = "closed";
   sourceBuffers: FakeSourceBuffer[] = [];
+  /** The MIME each SourceBuffer was opened with (C22: must be the response's own string). */
+  openedWith: string[] = [];
   duration = Number.NaN;
   appended: Uint8Array[] = [];
 
@@ -97,7 +102,8 @@ class FakeMediaSource extends EventTarget {
     });
   }
 
-  addSourceBuffer(): FakeSourceBuffer {
+  addSourceBuffer(mime = ""): FakeSourceBuffer {
+    this.openedWith.push(mime);
     const buffer = new FakeSourceBuffer();
     this.sourceBuffers.push(buffer);
     return buffer;
@@ -141,6 +147,24 @@ async function flush(times = 6): Promise<void> {
   }
 }
 
+/** The historical default announcement: what a synthetic H.264 engine answers with. */
+const H264_CONTENT_TYPE = H264_BASELINE_MIME;
+
+/**
+ * A media response in the engine's shape (C22).
+ *
+ * The session reads the codec from this response's `Content-Type`, so every fake fetch in this
+ * file has to announce one exactly like `/api/stream.mp4` does.
+ */
+function mediaResponse(
+  stream: ReadableStream<Uint8Array>,
+  contentType: string | null = H264_CONTENT_TYPE,
+): Response {
+  const headers = new Headers();
+  if (contentType !== null) headers.set("Content-Type", contentType);
+  return new Response(stream, { headers });
+}
+
 function hooks(): MseHooks & { errors: Array<[string, number | undefined]>; firstFrames: number[] } {
   const errors: Array<[string, number | undefined]> = [];
   const firstFrames: number[] = [];
@@ -160,6 +184,7 @@ describe("MSE session lifetime (C08b)", () => {
 
   beforeEach(() => {
     createdSources = [];
+    FakeMediaSource.supportedTypes = null;
     class TrackingMediaSource extends FakeMediaSource {
       constructor() {
         super();
@@ -196,7 +221,7 @@ describe("MSE session lifetime (C08b)", () => {
   it("keeps one MediaSource while the reader is reopened and keeps appending", async () => {
     const first = controllableStream();
     const second = controllableStream();
-    fetchMock.mockResolvedValueOnce(new Response(first.stream)).mockResolvedValueOnce(new Response(second.stream));
+    fetchMock.mockResolvedValueOnce(mediaResponse(first.stream)).mockResolvedValueOnce(mediaResponse(second.stream));
     const mint = vi.fn(async () => "capability-2");
     const sessionHooks = hooks();
     const session = new MseSession(mediaElement(), sessionHooks);
@@ -237,7 +262,7 @@ describe("MSE session lifetime (C08b)", () => {
 
   it("re-attaches a replacement element to the same MediaSource (new object URL only)", async () => {
     const stream = controllableStream();
-    fetchMock.mockImplementation(async () => new Response(controllableStream().stream));
+    fetchMock.mockImplementation(async () => mediaResponse(controllableStream().stream));
     const videoA = mediaElement();
     const videoB = mediaElement();
     const sessionHooks = hooks();
@@ -264,7 +289,7 @@ describe("MSE session lifetime (C08b)", () => {
 
   it("trims buffered history on QuotaExceededError and retries the same chunk", async () => {
     const stream = controllableStream();
-    fetchMock.mockImplementation(async () => new Response(stream.stream));
+    fetchMock.mockImplementation(async () => mediaResponse(stream.stream));
     const video = mediaElement();
     Object.defineProperty(video, "currentTime", { value: 60, writable: true, configurable: true });
     const sessionHooks = hooks();
@@ -294,7 +319,7 @@ describe("MSE session lifetime (C08b)", () => {
 
   it("close() ends the session: reader aborted, object URL revoked, no new MediaSource", async () => {
     const stream = controllableStream();
-    fetchMock.mockImplementation(async () => new Response(stream.stream));
+    fetchMock.mockImplementation(async () => mediaResponse(stream.stream));
     const video = mediaElement();
     const session = new MseSession(video, hooks());
     await session.start({
@@ -308,6 +333,133 @@ describe("MSE session lifetime (C08b)", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(session.mediaSourceCreations).toBe(1);
     expect(video.hasAttribute("src")).toBe(false);
+  });
+
+  describe("the MIME comes from the stream response (C22)", () => {
+    /**
+     * Starts one session against a fake fetch that answers with `contentType`.
+     *
+     * This is the shape the real engine serves: the media response's own `Content-Type` is the
+     * codec of the bytes that follow, and it is the only source the session may trust.
+     */
+    async function startSession(
+      contentType: string | null,
+      options: { declaredMime?: string } = {},
+    ): Promise<{
+      session: MseSession;
+      sessionHooks: ReturnType<typeof hooks>;
+      stream: ReturnType<typeof controllableStream>;
+    }> {
+      const stream = controllableStream();
+      fetchMock.mockResolvedValueOnce(
+        contentType === null
+          ? new Response(stream.stream)
+          : mediaResponse(stream.stream, contentType),
+      );
+      const sessionHooks = hooks();
+      const session = new MseSession(mediaElement(), sessionHooks);
+      await session.start({
+        engineOrigin: "http://127.0.0.1:9",
+        streamId: "cam",
+        token: "test-capability-token",
+        mint: async () => "capability-2",
+        mime: options.declaredMime,
+      });
+      return { session, sessionHooks, stream };
+    }
+
+    it("opens the SourceBuffer with the announced hvc1 Content-Type, not the default", async () => {
+      const { session, sessionHooks, stream } = await startSession(H265_HVC1_MIME);
+      expect(createdSources).toHaveLength(1);
+      // The whole point of C22: the stream's own announcement wins over every default.
+      expect(createdSources[0]?.openedWith).toEqual([H265_HVC1_MIME]);
+      expect(createdSources[0]?.openedWith[0]).not.toBe(MSE_MIME);
+      expect(session.mime).toBe(H265_HVC1_MIME);
+      // And the body of that same response is appended to that buffer.
+      stream.write([1, 2, 3]);
+      await flush();
+      expect(createdSources[0]?.sourceBuffers[0]?.appended.length).toBeGreaterThanOrEqual(1);
+      expect(sessionHooks.errors).toEqual([]);
+      expect(session.mediaSourceCreations).toBe(1);
+      session.close();
+    });
+
+    it("opens the avc1 Content-Type the stream announced on an avc1-only runtime", async () => {
+      // The runtime can only decode this exact H.264 string; the stream announces it.
+      FakeMediaSource.supportedTypes = [H264_CONTENT_TYPE];
+      const { session, sessionHooks } = await startSession(H264_CONTENT_TYPE, {
+        declaredMime: H265_HVC1_MIME,
+      });
+      expect(createdSources[0]?.openedWith).toEqual([H264_CONTENT_TYPE]);
+      expect(session.mime).toBe(H264_CONTENT_TYPE);
+      expect(sessionHooks.errors).toEqual([]);
+      session.close();
+    });
+
+    it("reports codec instead of guessing when the response announces no usable type", async () => {
+      for (const contentType of [null, "text/plain", 'video/webm; codecs="vp09.00.10.08"']) {
+        const before = createdSources.length;
+        const { session, sessionHooks } = await startSession(contentType);
+        expect(sessionHooks.errors, String(contentType)).toEqual([["codec", undefined]]);
+        // No MediaSource was created for a MIME nobody announced: a guess would open a decoder
+        // that cannot decode the payload, which is the reconnect storm C22 removes.
+        expect(createdSources.length, String(contentType)).toBe(before);
+        expect(session.mediaSourceCreations, String(contentType)).toBe(0);
+        session.close();
+      }
+    });
+
+    it("still reports request with the status for a non-2xx response", async () => {
+      fetchMock.mockResolvedValueOnce(
+        new Response("nope", {
+          status: 503,
+          headers: { "Content-Type": H264_CONTENT_TYPE },
+        }),
+      );
+      const sessionHooks = hooks();
+      const session = new MseSession(mediaElement(), sessionHooks);
+      await session.start({
+        engineOrigin: "http://127.0.0.1:9",
+        streamId: "cam",
+        token: "test-capability-token",
+        mint: async () => "capability-2",
+      });
+      expect(sessionHooks.errors).toEqual([["request", 503]]);
+      expect(createdSources).toHaveLength(0);
+      session.close();
+    });
+
+    it("close() while waiting for the response headers aborts the request and reports nothing", async () => {
+      const signals: AbortSignal[] = [];
+      fetchMock.mockImplementation(
+        (_url: string, init: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            const signal = init.signal as AbortSignal;
+            signals.push(signal);
+            signal.addEventListener("abort", () =>
+              reject(new DOMException("aborted", "AbortError")),
+            );
+          }),
+      );
+      const sessionHooks = hooks();
+      const session = new MseSession(mediaElement(), sessionHooks);
+      const starting = session.start({
+        engineOrigin: "http://127.0.0.1:9",
+        streamId: "cam",
+        token: "test-capability-token",
+        mint: async () => "capability-2",
+      });
+      await flush(2);
+      expect(signals).toHaveLength(1);
+      expect(signals[0]?.aborted).toBe(false);
+      // Teardown while the engine has not sent its response head yet.
+      session.close();
+      await starting;
+      expect(signals[0]?.aborted).toBe(true);
+      // A deliberate teardown is not a playback error.
+      expect(sessionHooks.errors).toEqual([]);
+      expect(createdSources).toHaveLength(0);
+    });
   });
 });
 
