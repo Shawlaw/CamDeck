@@ -266,6 +266,15 @@ const stallText = computed(() =>
  * the owner to retry a stream that could never play. This names the codec and the remedy.
  */
 const unsupportedText = computed(() => {
+  // C22-R08: nothing announced and nothing was measured — the engine answered without a usable
+  // `Content-Type`, so the decode path was never even chosen. Naming H.264 (or any codec) here
+  // would invent a cause; the honest hint is "no codec information" plus the diagnostics route.
+  if (
+    props.tile.errorCode === "codec_unsupported" &&
+    (!props.tile.codec || props.tile.codec === "unknown")
+  ) {
+    return store.t("grid.tile.unsupportedNoCodecHint");
+  }
   // H.265 has a concrete, actionable remedy (install the OS HEVC extension), so it gets the
   // specific message; any other undecodable codec names itself.
   if (props.tile.codec === "h265") return store.t("grid.tile.unsupportedHint");

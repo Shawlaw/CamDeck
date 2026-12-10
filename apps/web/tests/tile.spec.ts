@@ -30,7 +30,7 @@ describe("camera tiles", () => {
       playing: false,
     });
     await settle();
-    expect(wrapper.find('[data-testid="tile-phase-4"]').text()).toBe("H.265 无法解码");
+    expect(wrapper.find('[data-testid="tile-phase-4"]').text()).toBe("无法解码视频流");
     const hint = wrapper.find('[data-testid="tile-unsupported-hint-4"]').text();
     expect(hint).toContain("H.265");
     expect(hint).toContain("HEVC");
@@ -54,18 +54,66 @@ describe("camera tiles", () => {
       playing: false,
     });
     await settle();
-    expect(wrapper.find('[data-testid="tile-phase-4"]').text()).toBe("H.265 无法解码");
+    expect(wrapper.find('[data-testid="tile-phase-4"]').text()).toBe("无法解码视频流");
 
     // A late/duplicate generic terminal callback must not replace the codec state.
     store.setTilePlayback(4, { phase: "error", errorCode: "codec_unsupported_h265" });
     await settle();
-    expect(wrapper.find('[data-testid="tile-phase-4"]').text()).toBe("H.265 无法解码");
+    expect(wrapper.find('[data-testid="tile-phase-4"]').text()).toBe("无法解码视频流");
     expect(wrapper.find('[data-testid="tile-unsupported-hint-4"]').text()).toContain("HEVC");
 
     // An explicit restart still leaves the terminal state (the owner installed the extension).
     store.setTilePlayback(4, { phase: "connecting" });
     await settle();
-    expect(wrapper.find('[data-testid="tile-phase-4"]').text()).not.toBe("H.265 无法解码");
+    expect(wrapper.find('[data-testid="tile-phase-4"]').text()).not.toBe("无法解码视频流");
+    wrapper.unmount();
+  });
+
+  it("names the real cause of an unsupported tile instead of inventing H.264", async () => {
+    // C22-R08: when the media response announced no usable Content-Type, nothing was measured
+    // and no decode path was chosen. The old fallback hint said "cannot decode H.264", which
+    // invented a codec: the honest hint is "the stream carried no codec information" + the
+    // diagnostics route. The other two branches keep their existing, accurate hints.
+    const { wrapper, store } = await mountApp();
+
+    // (a) Nothing announced, nothing measured → the no-codec hint.
+    store.setTilePlayback(4, {
+      phase: "unsupported",
+      codec: null,
+      errorCode: "codec_unsupported",
+      playing: false,
+    });
+    await settle();
+    const noCodecHint = wrapper.find('[data-testid="tile-unsupported-hint-4"]').text();
+    expect(noCodecHint).toContain("Content-Type");
+    expect(noCodecHint).toContain("播放诊断");
+    expect(noCodecHint).not.toContain("H.264");
+
+    // (b) A measured H.265 stream keeps the H.265/HEVC remedy.
+    store.setTilePlayback(4, {
+      phase: "unsupported",
+      codec: "h265",
+      errorCode: "codec_unsupported_h265",
+      playing: false,
+    });
+    await settle();
+    const h265Hint = wrapper.find('[data-testid="tile-unsupported-hint-4"]').text();
+    expect(h265Hint).toContain("H.265");
+    expect(h265Hint).toContain("HEVC");
+    expect(h265Hint).not.toContain("Content-Type");
+
+    // (c) An announced-but-undecodable H.264 stream still names the actual codec.
+    store.setTilePlayback(4, {
+      phase: "unsupported",
+      codec: "h264",
+      errorCode: "codec_unsupported",
+      playing: false,
+    });
+    await settle();
+    const h264Hint = wrapper.find('[data-testid="tile-unsupported-hint-4"]').text();
+    expect(h264Hint).toContain("H.264");
+    expect(h264Hint).toContain("不支持");
+    expect(h264Hint).not.toContain("Content-Type");
     wrapper.unmount();
   });
 
