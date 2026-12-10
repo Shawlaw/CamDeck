@@ -340,6 +340,8 @@ export const playerAudioState = oneOf(["muted", "playing", "unavailable"] as con
 
 const MAX_FRAME_COUNT = 10_000_000_000;
 const MAX_VIDEO_DIMENSION = 16_384;
+/** C21: the core's sanity bound for the per-tile replacement counters. */
+const MAX_REPLACEMENTS = 1_000_000;
 
 /** Renderer phases a statistics sample may name (C17 closed vocabulary). */
 export const playerPhase = oneOf([
@@ -418,6 +420,11 @@ export const playerStatsSchema: Schema<PlayerStats> = (value, path) => {
     fail(`${path}.audioEnergy`, "out of range 0..1");
   }
   if (parsed.fallbackCount > 1) fail(`${path}.fallbackCount`, "at most one fallback");
+  // C21-R04: the same bound the core enforces, so a renderer bug cannot post a counter the
+  // core would then refuse (and the sample would be dropped instead of recorded).
+  for (const key of ["replacements", "replacementSeq"] as const) {
+    if (parsed[key] > MAX_REPLACEMENTS) fail(`${path}.${key}`, "out of range");
+  }
   return parsed;
 };
 

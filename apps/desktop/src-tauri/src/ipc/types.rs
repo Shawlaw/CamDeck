@@ -1604,8 +1604,11 @@ pub fn validate_player_stats(stats: &PlayerStatsDto) -> IpcResult<()> {
         }
     }
     if let Some(reason) = &stats.replacement_reason {
+        // The renderer emits snake_case codes (`no_frame`), so a leading underscore is not a
+        // code either; all three sides of the contract agree on this alphabet (C21-R04).
         let valid = !reason.is_empty()
             && reason.len() <= 32
+            && reason.starts_with(|character: char| character.is_ascii_lowercase())
             && reason
                 .chars()
                 .all(|character| character.is_ascii_lowercase() || character == '_');
@@ -1822,6 +1825,15 @@ mod tests {
         );
         stats.replacement_result = Some("swapped".to_string());
         stats.replacement_reason = Some("No Frame".to_string());
+        assert_eq!(
+            validate_player_stats(&stats),
+            Err(IpcError::invalid(
+                "stats.replacementReason",
+                "invalid_characters"
+            ))
+        );
+        // C21-R04: a leading underscore is not a renderer code either (all three sides agree).
+        stats.replacement_reason = Some("_no_frame".to_string());
         assert_eq!(
             validate_player_stats(&stats),
             Err(IpcError::invalid(

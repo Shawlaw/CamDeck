@@ -85,9 +85,9 @@ facts used to exist only on stderr.
 | shell | `streams_registered` | `registered`, `refused` | the plan's streams that reached the player, and how many the engine constructor refused |
 | shell | `account_engine` | `step` = `configure`/`register`/`stop`/`start`, `result` = `error`, `code` | a failed step of applying the account to the engine (a successful restart is `engine_running`) |
 | shell | `data_source` | `source` = `live`/`mock`, `channel`, `streams` | which device service the app runs on |
-| ipc | `op` | `op`, `elapsed_ms`, (`device`/`stream` fingerprint), (`pan`/`tilt`/`zoom` in hundredths), (`on`), `result` = `ok`/`error`, (`count`), (`state`), (`bytes`), (`code`) | one record per device or camera operation: `device_list`, `device_reconnect`, `account_switch`, `account_logout`, `account_qr_start`, `engine_start`, `engine_stop`, `ptz_move`, `camera_power_set`, `dual_lens_switch`, `snapshot_take`, `recording_start`, `recording_stop` |
+| ipc | `op` | `op`, `elapsed_ms`, (`device`/`stream` fingerprint), (`pan`/`tilt`/`zoom` in hundredths), (`on`), `result` = `ok`/`error`, (`count`), (`state`), (`bytes`), (`code`) | one record per device or camera operation: `device_list`, `device_reconnect`, `account_switch`, `account_logout`, `account_qr_start`, `engine_start`, `engine_stop`, `ptz_move`, `camera_power_set`, `dual_lens_switch`, `snapshot_take`, `recording_start`, `recording_stop`; an `sd_*` command refused before it reaches the SD service (expired session, unknown id, no SD integration) is recorded here too |
 | player | `video_size` | `tile`, `width`, `height`, `previous_width`, `previous_height`, `transport` | the decoder's natural size changed |
-| player | `replacement` | `tile`, `result` = `swapped`/`failed`/`refused`/`skipped`, `reason`, `replacements`, `transport` | one finished make-before-break session replacement (SD seek or return to live); `reason` is a closed code such as `no_frame`, `start_timeout`, `mint_timeout`, `candidate_error`, `cancelled`, `busy` (another swap in flight), `budget` (MSE exception taken), `no_session` (WebRTC or stopped tile), `recovering`, `closed` |
+| player | `replacement` | `tile`, `seq`, `result` = `swapped`/`failed`/`refused`/`skipped`, `reason`, `replacements`, `transport` | one finished make-before-break session replacement (SD seek or return to live); `seq` is the tile's attempt counter; `reason` is a closed code such as `no_frame`, `start_timeout`, `mint_timeout`, `candidate_error`, `cancelled`, `busy` (another swap in flight), `budget` (MSE exception taken), `no_session` (WebRTC or stopped tile), `recovering`, `closed` |
 | sd | `timeline` | `stream`, `accepted`, `segments`, `days`, `elapsed_ms`, (`code`), `pre_active`, `pre_playback`, `pre_seeking`, `pre_speed` | timeline read; `pre_*` is the engine's playback state observed right before the request |
 | sd | `seek` | `stream`, `speed`, `elapsed_ms`, `accepted`, `reason`, `offset_seconds`, (`pre_*`) | seek acknowledged (`offset_seconds` is the in-file position the engine selected) or its typed code |
 | sd | `live` | `stream`, `elapsed_ms`, `accepted`, (`code`), (`pre_*`) | return to live acknowledged or its typed code |
@@ -95,7 +95,7 @@ facts used to exist only on stderr.
 
 `account_qr_poll` and `issue_capability` repeat every few seconds and playback (`stream_*`),
 SD and statistics commands already write the richer records above, so none of them is repeated
-as an `ipc op` line.
+as an `ipc op` line on success.
 
 Reading an SD seek that "does not work":
 

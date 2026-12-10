@@ -34,6 +34,26 @@ pub fn default_layout() -> Layout {
     Layout::default()
 }
 
+/// C21: a camera model that may be recorded in clear — a product code such as
+/// `chuangmi.camera.038a2`.
+///
+/// Only `[A-Za-z0-9._+-]`, at most 64 bytes, never a long purely numeric value and never
+/// three or more all-numeric dotted labels (an address is not a model). Anything else
+/// yields `None`, so the record shows `-` instead of free text (C21-R03).
+fn recordable_model(model: &str) -> Option<&str> {
+    let looks_like_code = !model.is_empty()
+        && model.len() <= 64
+        && model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+'));
+    looks_like_code.then_some(model).filter(|model| {
+        let numeric = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+        let all_digits = numeric(model);
+        let dotted_address = model.split('.').count() >= 3 && model.split('.').all(numeric);
+        !(dotted_address || (all_digits && model.len() > 4))
+    })
+}
+
 /// Handle to the desktop shell state.
 #[derive(Clone)]
 pub struct AppState {
@@ -537,6 +557,10 @@ impl AppState {
     /// C21: facts a registered `xiaomi://` source carries that are safe to record — the
     /// camera's product model and whether it dials a LAN host (`None` when hostless, i.e.
     /// the cloud-relay path). Non-Xiaomi sources report no model.
+    ///
+    /// The model is recorded only when it is shaped like a product code (C21-R03): the plan
+    /// builder already refuses models outside the engine-safe alphabet, but the record must
+    /// not depend on that, so an address-shaped or free-text value becomes `-` here too.
     fn registered_stream_facts(source: &str) -> (Option<&str>, Option<bool>) {
         if !source.starts_with("xiaomi://") {
             return (None, None);
@@ -550,7 +574,7 @@ impl AppState {
         let model = query
             .split('&')
             .find_map(|pair| pair.strip_prefix("model="))
-            .filter(|model| !model.is_empty());
+            .and_then(recordable_model);
         (model, Some(!hostless))
     }
 
@@ -2009,6 +2033,32 @@ mod tests {
             (None, Some(true))
         );
     }
+
+    #[test]
+    fn only_product_code_shaped_models_reach_the_record() {
+        // C21-R03: the plan builder already refuses unsafe models, but the record must not
+        // depend on it — an address, free text, a long number or an overlong value is `-`.
+        let model_of = |model: &str| {
+            AppState::registered_stream_facts(&format!(
+                "xiaomi://12345:cn@192.168.1.50?did=device-secret&model={model}"
+            ))
+            .0
+            .map(str::to_string)
+        };
+        assert_eq!(model_of("chuangmi.camera.038a2").as_deref(), Some("chuangmi.camera.038a2"));
+        assert_eq!(model_of("isa.camera.hlmax_v2+eu").as_deref(), Some("isa.camera.hlmax_v2+eu"));
+        for hostile in [
+            "192.168.1.5",
+            "10.0.0.1.254",
+            "My home address",
+            "user:pass@10.0.0.1",
+            "1234567890123",
+            "a".repeat(65).as_str(),
+            "",
+        ] {
+            assert_eq!(model_of(hostile), None, "{hostile:?}");
+        }
+        assert_eq!(recordable_model("1234"), Some("1234"), "a short number is a code");    }
 
     /// A restored, already-signed-in account whose plan carries one synthetic Xiaomi camera.
     ///

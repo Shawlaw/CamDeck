@@ -457,6 +457,7 @@ out-of-scope items as done.
 | `-race` Go tests | `-race` needs cgo; `CGO_ENABLED=0` on this host. Run `go test -race` for the touched packages in Linux CI. |
 | darwin/arm64 runtime verification | No macOS hardware in this environment; C10 only builds windows/amd64 (cross-compile not claimed). |
 | C08 E2E | C08 was not merged when C10 started (recorded DAG deviation); C08 must re-run against this engine (§9.3). |
+| Full real-time browser decode | Out of C10 scope (C03/C08); the matrix is signalling + fMP4 container + socket evidence, as C02. |
 
 ---
 
@@ -510,5 +511,3 @@ out-of-scope items as done.
   `scripts/engine/build_engine.py`) are byte-identical.
 - Not proven: anything on a real camera. The synthetic camera reproduces the protocol and
   scripted timestamps/parameter sets only.
-| Full real-time browser decode | Out of C10 scope (C03/C08); the matrix is signalling + fMP4 container + socket evidence, as C02. |
-

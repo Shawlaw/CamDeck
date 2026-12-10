@@ -157,11 +157,14 @@ pub struct DesktopSd {
     /// Serialises timeline/seek/live so one drawer's operations cannot interleave
     /// (a late seek must not apply after a return-to-live, or vice versa).
     playback_control: Mutex<()>,
-    /// C21: bumped by every timeline/seek/live call. A deferred playback probe only records
+    /// C21: bumped by every validated seek/live call. A deferred playback probe only records
     /// when this is unchanged, so a superseded seek never logs a stale state.
     probe_generation: Arc<AtomicU64>,
     /// C21: deferred probe threads alive at once (a user dragging the timeline).
     probes_in_flight: Arc<AtomicU32>,
+    /// C21: how many of those slots each operation generation holds, so a superseded
+    /// generation's budget can be released before its threads wake (C21-R05).
+    probe_slots: Arc<Mutex<BTreeMap<u64, u32>>>,
     /// C21: when to sample the engine's playback state after an acknowledged seek/live.
     /// Empty vectors disable the sampling (deterministic tests).
     probe_delays: ProbeDelays,
@@ -197,8 +200,9 @@ impl Default for ProbeDelays {
     }
 }
 
-/// Upper bound on deferred probe threads alive at once.
-const MAX_PLAYBACK_PROBES: u32 = 8;
+/// Upper bound on deferred probe threads alive at once (two per seek; a superseded seek's
+/// slots are released as soon as the next operation starts).
+const MAX_PLAYBACK_PROBES: u32 = 16;
 /// Largest in-file position (seconds) considered plausible in a sampled state.
 const MAX_PLAYBACK_POSITION_S: u64 = 10_000_000;
 
@@ -219,6 +223,7 @@ impl DesktopSd {
             playback_control: Mutex::new(()),
             probe_generation: Arc::new(AtomicU64::new(0)),
             probes_in_flight: Arc::new(AtomicU32::new(0)),
+            probe_slots: Arc::new(Mutex::new(BTreeMap::new())),
             probe_delays: ProbeDelays::default(),
             probe_sink: None,
         })
@@ -314,8 +319,18 @@ impl DesktopSd {
     }
 
     /// C21: starts a new operation generation, so probes queued by an earlier seek or
-    /// return to live are dropped instead of recording a state that no longer applies.
+    /// return to live are dropped instead of recording a state that no longer applies, and
+    /// releases the budget those superseded probes still hold (C21-R05: a user who seeks
+    /// several times within the probe window keeps getting samples for the latest seek).
     fn begin_operation(&self) -> u64 {
+        let mut slots = self.probe_slots.lock().expect("SD probe slots");
+        let superseded: u32 = slots.values().copied().sum();
+        if superseded > 0 {
+            self.probes_in_flight
+                .fetch_sub(superseded, Ordering::SeqCst);
+        }
+        slots.clear();
+        drop(slots);
         self.probe_generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
@@ -356,16 +371,16 @@ impl DesktopSd {
         if in_flight.saturating_add(delays.len() as u32) > MAX_PLAYBACK_PROBES {
             return;
         }
-        self.probes_in_flight
-            .fetch_add(delays.len() as u32, Ordering::SeqCst);
+        self.reserve_probe_slots(generation, delays.len() as u32);
         let recorder = Arc::new(recorder);
         for delay in delays.iter().copied() {
             let engine = Arc::clone(&self.engine);
             let generation_counter = Arc::clone(&self.probe_generation);
             let in_flight = Arc::clone(&self.probes_in_flight);
+            let probe_slots = Arc::clone(&self.probe_slots);
             let recorder = Arc::clone(&recorder);
             let stream_id = stream_id.to_string();
-            let _ = std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("sd-playback-probe".to_string())
                 .spawn(move || {
                     std::thread::sleep(delay);
@@ -379,8 +394,47 @@ impl DesktopSd {
                             }
                         }
                     }
-                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    // Give the slot back only if this generation still holds it: a newer
+                    // operation has already released the budget of a superseded one.
+                    let mut slots = probe_slots.lock().expect("SD probe slots");
+                    if let Some(held) = slots.get_mut(&generation) {
+                        if *held <= 1 {
+                            slots.remove(&generation);
+                        } else {
+                            *held -= 1;
+                        }
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
                 });
+            // A probe that could not be spawned must not keep its slot for the process
+            // lifetime: four such failures would silence every later seek (C21-R05).
+            if spawned.is_err() {
+                self.release_probe_slot(generation);
+            }
+        }
+    }
+
+    /// C21: reserves `count` budget slots for `generation`'s deferred probes.
+    fn reserve_probe_slots(&self, generation: u64, count: u32) {
+        self.probes_in_flight.fetch_add(count, Ordering::SeqCst);
+        *self
+            .probe_slots
+            .lock()
+            .expect("SD probe slots")
+            .entry(generation)
+            .or_default() += count;
+    }
+
+    /// C21: gives one reserved slot back (a probe that never ran).
+    fn release_probe_slot(&self, generation: u64) {
+        let mut slots = self.probe_slots.lock().expect("SD probe slots");
+        if let Some(held) = slots.get_mut(&generation) {
+            if *held <= 1 {
+                slots.remove(&generation);
+            } else {
+                *held -= 1;
+            }
+            self.probes_in_flight.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -563,7 +617,8 @@ impl SdControl for DesktopSd {
 
     fn timeline(&self, stream_id: &str) -> IpcResult<SdTimeline> {
         let started = Instant::now();
-        self.begin_operation();
+        // A timeline read changes no playback state, so it neither starts an operation
+        // generation nor cancels the probes a recent seek queued (C21-R05).
         let mut pre_state = None;
         let result = (|| {
             crate::ipc::types::validate_id("streamId", stream_id)?;
@@ -588,7 +643,9 @@ impl SdControl for DesktopSd {
 
     fn seek(&self, stream_id: &str, timestamp_ms: u64, speed: u8) -> IpcResult<SdPlayback> {
         let started = Instant::now();
-        let generation = self.begin_operation();
+        // The generation starts only once the arguments are valid: a refused call must not
+        // cancel the probes an earlier, acknowledged seek is still waiting for (C21-R05).
+        let mut generation = 0u64;
         let mut pre_state = None;
         let result = (|| {
             crate::ipc::types::validate_id("streamId", stream_id)?;
@@ -605,6 +662,7 @@ impl SdControl for DesktopSd {
             if timestamp_ms < MIN_SD_TIMESTAMP_MS || timestamp_ms > latest {
                 return Err(IpcError::invalid("timestampMs", "out_of_range"));
             }
+            generation = self.begin_operation();
             let _control = self.playback_control.lock().expect("SD playback control");
             let channel = self.channel_for(stream_id)?;
             let path = playback_path(stream_id, channel);
@@ -665,10 +723,11 @@ impl SdControl for DesktopSd {
 
     fn live(&self, stream_id: &str) -> IpcResult<SdLive> {
         let started = Instant::now();
-        let generation = self.begin_operation();
+        let mut generation = 0u64;
         let mut pre_state = None;
         let result = (|| {
             crate::ipc::types::validate_id("streamId", stream_id)?;
+            generation = self.begin_operation();
             let _control = self.playback_control.lock().expect("SD playback control");
             let channel = self.channel_for(stream_id)?;
             let path = playback_path(stream_id, channel);
@@ -1003,22 +1062,35 @@ struct EngineSegment {
 ///
 /// `active` is the only field the request path depends on. The C21 fields describe what the
 /// camera is really doing and are additive on the engine side, so they default when an
-/// engine omits them. `start_time` and `ts` are absolute recording times and are never
-/// written to a record: only their difference (the in-file position) is.
+/// engine omits them — and, being diagnostic only, a field of an unexpected type falls back
+/// to its default too instead of failing a seek that the engine accepted (C21-R11).
+/// `start_time` and `ts` are absolute recording times and are never written to a record:
+/// only their difference (the in-file position) is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 struct EnginePlaybackStatus {
     active: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     start_time: u64,
     /// Unix seconds of the current recording position (0 while live or unknown).
-    #[serde(default, rename = "ts")]
+    #[serde(default, rename = "ts", deserialize_with = "lenient")]
     timestamp: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     speed: u8,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     is_playback: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     seeking: bool,
+}
+
+/// Deserializes a diagnostic-only field leniently: a value that does not fit the type
+/// becomes the type's default instead of failing the whole document.
+fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 #[derive(Deserialize)]
@@ -1543,6 +1615,61 @@ mod tests {
     }
 
     #[test]
+    fn a_superseded_seek_releases_its_probe_budget_and_a_refused_call_cancels_nothing() {
+        // C21-R05: several seeks inside the probe window must keep producing samples for the
+        // latest one, the budget of a superseded seek is released at once, a refused call and
+        // a timeline read cancel nothing, and a released slot is never given back twice.
+        let fixture = SdFixture::start(FixtureMode::Healthy);
+        let (sink, lines) = probe_sink();
+        let service = DesktopSd::new(fixture.engine())
+            .expect("sd service")
+            .with_playback_probe_delays(ProbeDelays {
+                seek: vec![Duration::from_millis(150), Duration::from_millis(300)],
+                live: Vec::new(),
+            })
+            .with_playback_probe_sink(move |stream_id, op, delay, probe| sink(stream_id, op, delay, probe));
+        service.set_streams(&[register("cam-sd", "cam-sd", "")]);
+        let in_flight = || service.probes_in_flight.load(Ordering::SeqCst);
+
+        service
+            .seek("cam-sd", 1_700_000_012_000, 1)
+            .expect("acknowledged seek");
+        assert_eq!(in_flight(), 2);
+        // A refused seek starts no operation generation.
+        assert_eq!(
+            service.seek("cam-sd", 1_700_000_012_500, 1),
+            Err(IpcError::invalid("timestampMs", "not_whole_second"))
+        );
+        assert_eq!(in_flight(), 2);
+        // Neither does reading the timeline.
+        service.timeline("cam-sd").expect("timeline");
+        assert_eq!(in_flight(), 2);
+
+        // A second seek supersedes the first: its two slots are released before the new
+        // ones are reserved, so the budget never runs out under rapid seeking.
+        service
+            .seek("cam-sd", 1_700_000_030_000, 1)
+            .expect("acknowledged seek");
+        assert_eq!(in_flight(), 2);
+        for step in 0..20u64 {
+            service
+                .seek("cam-sd", 1_700_000_040_000 + step * 1_000, 1)
+                .expect("acknowledged seek");
+        }
+        assert_eq!(in_flight(), 2, "every superseded seek gave its slots back");
+
+        // Only the last seek's probes survive to record; afterwards the budget is exactly 0.
+        let recorded = wait_for_probe_lines(&lines, 2);
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        assert!(recorded.iter().all(|line| line.contains("op=seek")), "{recorded:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while in_flight() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(in_flight(), 0, "released slots must not be subtracted twice");
+    }
+
+    #[test]
     fn playback_probe_records_are_bounded_names_and_numbers() {
         // An engine that cannot answer the sample is recorded as a typed code, never text.
         let line = playback_probe_line(
@@ -1560,6 +1687,13 @@ mod tests {
         let minimal = parse_playback_status(br#"{"active":true}"#).expect("minimal document");
         assert_eq!(minimal, EnginePlaybackStatus { active: true, start_time: 0, timestamp: 0, speed: 0, is_playback: false, seeking: false });
         assert_eq!(playback_probe(&minimal).position_offset_s, None);
+        // C21-R11: a diagnostic field of an unexpected type falls back to its default; the
+        // activity answer and therefore the seek/live result never depend on it.
+        let odd = parse_playback_status(
+            br#"{"active":true,"start_time":"soon","ts":1700000012.5,"speed":300,"is_playback":"yes","seeking":null}"#,
+        )
+        .expect("a document with odd diagnostic fields still parses");
+        assert_eq!(odd, EnginePlaybackStatus { active: true, ..EnginePlaybackStatus::default() });
         let backwards = parse_playback_status(
             br#"{"active":true,"start_time":1700000100,"ts":1700000000,"speed":1,"is_playback":true,"seeking":false}"#,
         )

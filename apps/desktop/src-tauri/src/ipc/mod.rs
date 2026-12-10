@@ -474,7 +474,10 @@ pub fn dispatch(
         "events_poll" => serialized(core::events_poll(state, payload)),
         _ => Err(IpcError::invalid("command", "unknown")),
     };
-    if LOGGED_COMMANDS.contains(&command) {
+    // SD commands write their own richer records when they reach the SD service; one refused
+    // before that (expired session, unknown id, no SD integration) would leave no trace, so
+    // their refusals get the generic record too (C21-R05).
+    if command_is_logged(command, &outcome) {
         let elapsed = started.elapsed();
         crate::services::session_diagnostics::record_body(&outcome_line(
             command,
@@ -487,6 +490,11 @@ pub fn dispatch(
         Ok(data) => json!({ "ok": true, "data": data }).to_string(),
         Err(error) => json!({ "ok": false, "error": error }).to_string(),
     }
+}
+
+/// C21: whether `dispatch` writes an `ipc op` record for this command result.
+fn command_is_logged(command: &str, outcome: &IpcResult<Value>) -> bool {
+    LOGGED_COMMANDS.contains(&command) || (command.starts_with("sd_") && outcome.is_err())
 }
 
 /// C21: the names/numbers-only record of one device or camera operation.
@@ -706,6 +714,21 @@ mod tests {
         let control = FakeWindowControl::default();
         let raw = dispatch(&state, &control, command, &payload);
         serde_json::from_str(&raw).expect("valid envelope json")
+    }
+
+    #[test]
+    fn a_refused_sd_command_leaves_a_record_but_an_accepted_one_does_not_duplicate() {
+        // C21-R05: a call refused before the SD service (here: no SD integration in this
+        // state) is recorded with its typed code; an accepted one writes only the richer
+        // `sd` record of the service itself.
+        let state = state();
+        let control = FakeWindowControl::default();
+        let refused = dispatch(&state, &control, "sd_seek", &json!({"streamId": "cam-sd", "timestampMs": 1, "speed": 1}));
+        let envelope: Value = serde_json::from_str(&refused).unwrap();
+        assert_eq!(envelope["ok"], false, "{envelope}");
+        assert!(command_is_logged("sd_seek", &Err(IpcError::invalid("sd", "sd_unavailable"))));
+        assert!(!command_is_logged("sd_seek", &Ok(json!({}))));
+        assert!(command_is_logged("device_list", &Ok(json!({}))), "always-logged commands stay logged on success");
     }
 
     #[test]

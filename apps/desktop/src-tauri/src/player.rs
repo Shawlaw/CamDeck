@@ -785,17 +785,17 @@ impl DesktopPlayer {
             .collect()
     }
 
-    /// C17: logs the statistics transitions that make a frozen picture diagnosable.
-    ///
     /// C21: whether a make-before-break replacement attempt finished between two samples.
     ///
-    /// The renderer bumps `replacement_seq` once per attempt, so a changed counter is the
-    /// one signal that works for a failed swap too (a failure changes no tile phase).
+    /// The renderer bumps `replacement_seq` once per attempt, so an ADVANCED counter is the
+    /// one signal that works for a failed swap too (a failure changes no tile phase). Reports
+    /// are not serialised, so an older sample arriving late must not look like a new attempt
+    /// (C21-R06).
     fn replacement_finished(
         previous: Option<&PlayerStatsDto>,
         stats: &PlayerStatsDto,
     ) -> bool {
-        stats.replacement_seq != previous.map_or(0, |previous| previous.replacement_seq)
+        stats.replacement_seq > previous.map_or(0, |previous| previous.replacement_seq)
     }
 
     /// C21: the persisted record of one finished replacement attempt (closed vocabulary).
@@ -810,6 +810,7 @@ impl DesktopPlayer {
         };
         vec![
             ("tile", LogField::Num(u64::from(stats.tile))),
+            ("seq", LogField::Num(u64::from(stats.replacement_seq))),
             (
                 "result",
                 LogField::Text(stats.replacement_result.as_deref().unwrap_or("-")),
@@ -826,6 +827,8 @@ impl DesktopPlayer {
         ]
     }
 
+    /// C17: logs the statistics transitions that make a frozen picture diagnosable.
+    ///
     /// The renderer samples every 500 ms and reports every 2 s (and immediately on a phase
     /// change); this compares consecutive samples for one tile and writes one bounded,
     /// names/numbers-only record per transition:
@@ -2789,6 +2792,8 @@ mod diagnostics_tests {
         assert!(DesktopPlayer::replacement_finished(Some(&previous), &current));
         assert!(!DesktopPlayer::replacement_finished(Some(&current), &current));
         assert!(!DesktopPlayer::replacement_finished(Some(&previous), &previous));
+        // C21-R06: an older sample that arrives late must not be taken for a new attempt.
+        assert!(!DesktopPlayer::replacement_finished(Some(&current), &previous));
         let line = session_diagnostics::format_event(
             "player",
             "replacement",
@@ -2797,6 +2802,7 @@ mod diagnostics_tests {
         for expected in [
             "event=replacement",
             "tile=2",
+            "seq=5",
             "result=failed",
             "reason=no_frame",
             "replacements=3",

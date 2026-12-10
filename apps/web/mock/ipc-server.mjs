@@ -829,6 +829,9 @@ export function createMockBackend(options = {}) {
           }
         }
         if (stats.fallbackCount > 1) return invalid("stats.fallbackCount", "out_of_range");
+        for (const key of ["replacements", "replacementSeq"]) {
+          if (stats[key] > 1000000) return invalid(`stats.${key}`, "out_of_range");
+        }
         if (stats.replacementResult !== null && !["swapped", "failed", "refused", "skipped"].includes(stats.replacementResult)) {
           return invalid("stats.replacementResult", "unknown_variant");
         }

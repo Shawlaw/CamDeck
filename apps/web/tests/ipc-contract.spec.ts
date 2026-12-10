@@ -387,7 +387,10 @@ describe("Rust ↔ TypeScript IPC contract", () => {
     for (const [patch, path] of [
       [{ replacementResult: "enlarged" }, "$.stats.replacementResult"],
       [{ replacementReason: "No Frame" }, "$.stats.replacementReason"],
+      [{ replacementReason: "_leading" }, "$.stats.replacementReason"],
       [{ replacementReason: "x".repeat(40) }, "$.stats.replacementReason"],
+      [{ replacements: 1_000_001 }, "$.stats.replacements"],
+      [{ replacementSeq: 1_000_001 }, "$.stats.replacementSeq"],
     ] as const) {
       const stats = { ...sampleStats, ...patch };
       expect(() => playerStatsSchema(stats, "$.stats")).toThrow(path);

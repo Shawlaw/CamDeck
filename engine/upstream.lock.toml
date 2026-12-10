@@ -281,7 +281,7 @@ runtime_verified = true
 runtime_note = "C21 (layer 06-diagnostics): media matrix 9/9 and multi-consumer 23/23 re-run on this build; negative matrix 111/112 on the stock harness for an environment reason that also affects the pinned C10c binary (see [c21.diagnostics]); real-engine handshake + synthetic MISS camera shows the miss: dial / seek keyframe lines on the captured output"
 
 [test.minimal]
-test_command = "CGO_ENABLED=0 GOTOOLCHAIN=local go test -count=1 ./internal/camdeck/... ./internal/api/... ./internal/streams/... ./internal/mp4/... ./internal/mjpeg/... ./internal/webrtc/... ./internal/ffmpeg/... ./internal/rtsp/... ./internal/xiaomi/... ./internal/app/... ./pkg/core/... ./pkg/webrtc/... ./pkg/tcp/... ./pkg/rtsp/..."
+test_command = "CGO_ENABLED=0 GOTOOLCHAIN=local go test -count=1 ./internal/camdeck/... ./internal/api/... ./internal/streams/... ./internal/mp4/... ./internal/mjpeg/... ./internal/webrtc/... ./internal/ffmpeg/... ./internal/rtsp/... ./internal/xiaomi/... ./internal/app/... ./pkg/core/... ./pkg/webrtc/... ./pkg/tcp/... ./pkg/rtsp/... ./pkg/xiaomi/..."
 test_exit_code = 0
 vet_command = "go vet ./..."
 vet_exit_code = 1
