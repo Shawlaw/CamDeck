@@ -63,7 +63,7 @@ the pinned base commit, in this order. Each patch is verified against
 | 4 | `04-minimal.patch` | `b5a4deed43875578d183be4c05bd24d1a8f9be2bbf9b1fc243591f2785a00b6c` | 115,362 | Build only the product modules (app/api/streams/rtsp/webrtc/mp4/mjpeg/xiaomi/ffmpeg); drop HLS, WebSocket API, hardware/device capture, third-party camera modules, tunnels; trim ffmpeg to a snapshot helper and MJPEG to `/api/frame.jpeg`. C10c adds element-copy child snapshots in `pkg/core` (with the deterministic `RemoveChild`-during-`Input` regression test), the per-stream consumer cap (16) with explicit 503/RTSP refusal, and concurrent-attach tests. |
 | 5 | `05-integration.patch` | `489a9e6f5b524200fc95db3014a80a3ff4414f79e1ae96038bbd8e3783a6d03c` | 19,438 | `CAMDECK-PIPE/1` stdin bootstrap: session key + in-memory YAML, EOF-required, digest-checked; no config file, path or flag; handshake tests. |
 | 6 | `06-diagnostics.patch` | `c04da8c45e10ef527d7613c04a48576e5fdee60a98cf7cf21fffd08ce0bcdb91` | 76,521 | C21, pure additions (§12): the MISS producer's dial and SD-seek keyframe lines (module `miss`), and the config validator admits exactly `log.miss: info`. No existing media-path line changes. |
-| 7 | `07-init-from-keyframe.patch` | `76a76985fc25c06422e82c30b6c2ebfd2e307ec6f903fcb73834a296f1bf432a` | 52,065 | C22 (§13): the mp4 consumer builds its fMP4 init segment at its own first keyframe, from that keyframe's in-band VPS/SPS/PPS when they differ from the producer codec's sets, and sends `Content-Type` only once that init is resolved. No route, parameter or authentication change. |
+| 7 | `07-init-from-keyframe.patch` | `2e7eb16bb6a5cb235228b6a75b6fdc8cb56529f672751cfdf23648a8adf613e2` | 68,783 | C22 (§13): the mp4 consumer builds its fMP4 init segment at its own first keyframe, from that keyframe's in-band VPS/SPS/PPS when they differ from the producer codec's sets, and sends `Content-Type` only once that init is resolved. No route, parameter or authentication change. |
 
 Order, base SHA and per-patch hashes are pinned in `engine/upstream.lock.toml`
 (`[engine.patch.layers]`). `scripts/engine/build_engine.py` applies the layers by default
@@ -79,7 +79,7 @@ Evidence that the patch set is complete and reproducible:
   SHA-256 `424e5291b93dcb94ea4c9d3f8d778052017d3318775a6df541169f91dff04b16`
   (C10b's build was 13,947,904 B / `6542d25b…`; the hash changes because layer 04 now
   carries the C10c fan-out fix and cap). **Since C22 (§13) the shipped binary is the
-  seven-layer build: 13,995,520 B / `21c110b64d5313e511a89d5bef704b48d75957b29da73399892ff9b1a3b7024b`
+  seven-layer build: 13,996,032 B / `da2d9d87157ee1228d874d7ddd0f90ad73ee029422216d76d0633924d23e1d15`
   (the six-layer C21 build was 13,980,160 B / `29e5d130…`);**
   every earlier hash in this document is the historical record of its own step;
 - with only layers 01+02 applied the build still reproduces the C02 reference binary
@@ -526,7 +526,7 @@ out-of-scope items as done.
   frame. Upstream dials a dedicated playback stream per seek so go2rtc probes the codec from
   the recording; the minimised engine has no stream CRUD (§ threat-surface), so the init is
   taken from each consumer's own first keyframe instead. No camera session is added.
-- What the layer changes (`pkg/mp4`, `internal/mp4`; +1,353/−54):
+- What the layer changes (`pkg/mp4`, `internal/mp4`; +1,796/−54):
   - the consumer's fMP4 init segment (`ftyp`+`moov`: `hvcC`/`avcC`, `tkhd` size) is built when
     its **first accepted video keyframe** arrives, from the VPS/SPS/PPS that keyframe carries
     in-band when they differ from the codec's `sprop-*` sets (the track codec is rebuilt
@@ -546,25 +546,34 @@ out-of-scope items as done.
     structurally plausible (NAL type, payload after the header, RBSP stop bit present, SPS
     parseable with a plausible size, H.265 SPS at least three bytes past the shortest prefix the
     decoder accepts) — any failing set skips the whole replacement. Known limit: VPS/PPS have
-    no syntax decoder in this tree, so a truncation ending on a non-zero byte is not detected.
+    no syntax decoder in this tree, so a truncation ending on a non-zero byte is not detected;
+  - independent-review fix (revision 2, C22-R06): the init build now runs on the sender goroutine,
+    outside `net/http`'s panic recovery, so `writeInitLocked` contains a panic itself (deferred
+    recover inside the callee; the caller still releases the consumer mutex): the write buffer is
+    closed, no `OnInit` runs and the request aborts exactly as the six-layer code did when the
+    serving goroutine panicked; the *merged* sets (in-band where carried, cached otherwise) pass
+    the same structural validation before any override. A malformed cached parameter set from a
+    broken camera/SDP therefore no longer kills the shared engine process.
 - Renderer side (same change, C22 "codec from the stream"): the SourceBuffer MIME is the
   `Content-Type` of the media response itself — the engine answers only once its producer is
   up — and an unmeasured `stream_open` codec (`probed=false`, the 2 s probe) is no longer
   treated as H.264. That removed the owner's reconnect storm (10 s camera login → probe
   timeout → H.264 decoder on an H.265 stream → WebRTC fallback → camera re-login refused).
 - Pin: `windows/amd64` 13,991,424 B / SHA-256
-  `21c110b64d5313e511a89d5bef704b48d75957b29da73399892ff9b1a3b7024b` (+15,360 B vs C21);
+  `da2d9d87157ee1228d874d7ddd0f90ad73ee029422216d76d0633924d23e1d15` (+15,872 B vs C21);
   module dependencies unchanged.
 - Verification (`.agent-local/evidence/C22-engine/`, gitignored): `go test` exit 0 for
   `./pkg/mp4/... ./internal/mp4/...` (11 tests / 24 sub-tests: the in-band override for H.265
   and H.264 with the resulting `tkhd`/`stsd`/`hvcC` parsed, equal sets byte-identical, no
   in-band sets → codec's, malformed input never panics, nothing before the first keyframe) and
-  the lock's package set (15 tests / 40 sub-tests after the review fixes); `gofmt` clean;
+  the lock's package set (18 tests / 43 sub-tests after the review fixes, plus the
+  `internal/mp4` HTTP test that a malformed cached set ends only its own request and the next
+  healthy consumer is served); `gofmt` clean;
   `go vet` for the touched packages exit 0 and
   `go vet ./...` the same 8 pre-existing upstream findings; `media_matrix.py` 9/9,
   `multi_consumer.py` 23/23 and `c09b_product_probe.py` 25/25 (including the real fMP4
   recorder reading `/api/stream.mp4`) on this build; `negative_matrix.py` 111/112 for the
-  host issue recorded in §12. Eight builds from independent clean trees (four by the patch
+  host issue recorded in §12. Twelve builds from independent clean trees (four by the patch
   author, two through `scripts/engine/build_engine.py`, per revision) are byte-identical. A
   synthetic MISS camera end to end (`.agent-local/evidence/C22-engine-e2e/`): a new consumer's
   `hvcC` SPS is live → recorded → live across seek and return to live, while the previous

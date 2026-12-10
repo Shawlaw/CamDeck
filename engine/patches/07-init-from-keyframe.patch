@@ -37,8 +37,328 @@ index 9316ed6c..6b23e86b 100644
  	ctx := r.Context() // handle when the client drops the connection
  
  	if timeout := core.ParseDuration(query.Get("duration"), 0); timeout > 0 {
+diff --git a/internal/mp4/r06_init_panic_test.go b/internal/mp4/r06_init_panic_test.go
+new file mode 100644
+index 00000000..6cddfffa
+--- /dev/null
++++ b/internal/mp4/r06_init_panic_test.go
+@@ -0,0 +1,314 @@
++package mp4
++
++// Regression tests for C22-R06: a malformed CACHED parameter set must not kill the
++// engine. Muxer.GetInit can panic (h265.DecodeSPS slices nalu[2:], h264.EncodeConfig
++// slices sps[1:4]) while it runs on a sender goroutine, outside net/http's serving
++// goroutine and its recover. These tests drive the real handlerMP4 over httptest with a
++// synthetic producer, feed one keyframe, and then check that the malformed request ends,
++// the process survives and the next healthy consumer is served normally.
++//
++// The same test kills the test process on revision 1 (the unrecovered panic on the sender
++// goroutine); it is run there as a subprocess to record the exit code.
++
++import (
++	"bytes"
++	"context"
++	"encoding/base64"
++	"encoding/binary"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/internal/camdeck"
++	"github.com/AlexxIT/go2rtc/internal/streams"
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/h264"
++	"github.com/AlexxIT/go2rtc/pkg/h265"
++	"github.com/pion/rtp"
++	"github.com/rs/zerolog"
++)
++
++const (
++	r06VPS320 = "40010c01ffff01600000030090000003000003003c959409"
++	r06SPS320 = "42010101600000030090000003000003003ca00a080c1f3e595952930bc05a020000030002000003000a10"
++	r06PPS320 = "4401c073c189"
++
++	r06SPS264Base = "6742c00bdc1419f9f0110000030001000003000a0f142b80"
++	r06PPS264Base = "68ce0f2c80"
++	r06SPS264720  = "6764101facb80a00b760220000030002000003001408"
++	r06PPS264720  = "68ee0f2c8b"
++
++	r06IDR265 = "\x26\x01\xaf\xe5\x9a\xe2"
++	r06IDR264 = "\x65\x88\x84\x00"
++)
++
++type r06Producer struct{ core.Connection }
++
++func (*r06Producer) Start() error { return nil }
++
++func r06Hex(t *testing.T, s string) []byte {
++	t.Helper()
++	b, err := hex.DecodeString(s)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return b
++}
++
++func r06AVCC(nalus ...[]byte) []byte {
++	var out []byte
++	for _, nalu := range nalus {
++		n := len(nalu)
++		out = append(out, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
++		out = append(out, nalu...)
++	}
++	return out
++}
++
++var (
++	r06KeyOnce sync.Once
++	r06Key     camdeck.SessionKey
++	r06KeyOK   bool
++)
++
++// r06Token installs the isolated test session key once and returns a token minter.
++func r06Token(t *testing.T) func(stream string) string {
++	t.Helper()
++	r06KeyOnce.Do(func() {
++		for i := range r06Key {
++			r06Key[i] = byte(i + 7)
++		}
++		r06KeyOK = camdeck.InstallSessionKey(&r06Key)
++	})
++	if !r06KeyOK {
++		t.Fatal("could not install isolated test session key")
++	}
++	log = zerolog.Nop()
++	return func(stream string) string {
++		claims, err := json.Marshal(map[string]any{"v": 1, "s": stream, "e": time.Now().Unix() + 30, "o": camdeck.OpRead, "n": "0011223344556677"})
++		if err != nil {
++			t.Fatal(err)
++		}
++		body := base64.RawURLEncoding.EncodeToString(claims)
++		mac, err := hex.DecodeString(camdeck.SignHex(&r06Key, camdeck.DomainCapabilityToken, []byte(body)))
++		if err != nil {
++			t.Fatal(err)
++		}
++		return camdeck.TokenVersion + "." + body + "." + base64.RawURLEncoding.EncodeToString(mac)
++	}
++}
++
++// r06Stream registers a synthetic single-video-track producer and returns its receiver.
++func r06Stream(t *testing.T, id string, codec *core.Codec) *core.Receiver {
++	t.Helper()
++	media := &core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly, Codecs: []*core.Codec{codec}}
++	producer := &r06Producer{Connection: core.Connection{Medias: []*core.Media{media}}}
++	track, err := producer.GetTrack(media, codec)
++	if err != nil {
++		t.Fatal(err)
++	}
++	stream, err := streams.New(id)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { streams.Delete(id) })
++	stream.AddProducer(producer)
++	return track
++}
++
++func r06WaitSender(t *testing.T, track *core.Receiver, attached bool) {
++	t.Helper()
++	deadline := time.Now().Add(3 * time.Second)
++	for (len(track.Senders()) > 0) != attached {
++		if time.Now().After(deadline) {
++			t.Fatalf("sender attachment did not become %t", attached)
++		}
++		time.Sleep(time.Millisecond)
++	}
++}
++
++// r06ReadInitFragment reads until ftyp+moov followed by a moof header is complete.
++func r06ReadInitFragment(t *testing.T, body io.Reader) []byte {
++	t.Helper()
++	var wire []byte
++	buf := make([]byte, 64*1024)
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) {
++		n, err := body.Read(buf)
++		wire = append(wire, buf[:n]...)
++		if moov := bytes.Index(wire, []byte("moov")); moov >= 0 {
++			if moof := bytes.Index(wire[moov:], []byte("moof")); moof >= 8 {
++				return wire
++			}
++		}
++		if err != nil {
++			t.Fatalf("body ended before init+fragment (%d bytes): %v", len(wire), err)
++		}
++	}
++	t.Fatalf("no init+fragment within 3 s (%d bytes)", len(wire))
++	return nil
++}
++
++func r06Tkhd(t *testing.T, wire []byte) (width, height uint16) {
++	t.Helper()
++	i := bytes.Index(wire, []byte("tkhd"))
++	if i < 4 {
++		t.Fatal("no tkhd in the init segment")
++	}
++	start := i - 4
++	size := int(binary.BigEndian.Uint32(wire[start:]))
++	if size < 8 || start+size > len(wire) {
++		t.Fatalf("bad tkhd size %d", size)
++	}
++	end := start + size
++	return uint16(binary.BigEndian.Uint32(wire[end-8:]) >> 16), uint16(binary.BigEndian.Uint32(wire[end-4:]) >> 16)
++}
++
++type r06Result struct {
++	resp *http.Response
++	err  error
++}
++
++func r06Start(client *http.Client, ctx context.Context, url, capability string) chan r06Result {
++	result := make(chan r06Result, 1)
++	go func() {
++		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
++		req.Header.Set(camdeck.HeaderCapability, capability)
++		r, err := client.Do(req)
++		result <- r06Result{r, err}
++	}()
++	return result
++}
++
++// r06WaitAttachOrEnd waits until the track has a sender or the request already ended.
++// It reports whether the request ended first.
++func r06WaitAttachOrEnd(t *testing.T, track *core.Receiver, result chan r06Result) bool {
++	t.Helper()
++	deadline := time.Now().Add(3 * time.Second)
++	for len(track.Senders()) == 0 && time.Now().Before(deadline) {
++		select {
++		case early := <-result:
++			if early.resp != nil {
++				_ = early.resp.Body.Close()
++			}
++			t.Logf("RESULT malformed request ended before the attach was observed (err=%v)", early.err)
++			return true
++		default:
++			time.Sleep(time.Millisecond)
++		}
++	}
++	return false
++}
++
++// r06MalformedH265 builds an H.265 codec whose cached sprop-sps is one byte, so
++// h265.DecodeSPS (nalu[2:]) panics inside Muxer.GetInit.
++func r06MalformedH265(t *testing.T) *core.Codec {
++	codec := h265.AVCCToCodec(h264.JoinNALU(r06Hex(t, r06VPS320), r06Hex(t, r06PPS320)))
++	sps := r06Hex(t, r06SPS320)[:1]
++	codec.FmtpLine = "profile-id=1;sprop-vps=" + r06VPS320 +
++		";sprop-sps=" + base64.StdEncoding.EncodeToString(sps) +
++		";sprop-pps=" + r06PPS320
++	return codec
++}
++
++// r06MalformedH264 builds an H.264 codec whose cached sprop-parameter-sets SPS is
++// spsLen bytes (1..3), so h264.EncodeConfig (sps[1:4]) panics inside Muxer.GetInit.
++func r06MalformedH264(t *testing.T, spsLen int) *core.Codec {
++	codec := h264.AVCCToCodec(h264.JoinNALU(r06Hex(t, r06SPS264Base), r06Hex(t, r06PPS264Base)))
++	sps := r06Hex(t, r06SPS264720)[:spsLen]
++	codec.FmtpLine = "packetization-mode=1;profile-level-id=64001f;sprop-parameter-sets=" +
++		base64.StdEncoding.EncodeToString(sps) + "," + r06PPS264720
++	return codec
++}
++
++// TestInitPanicIsolationHTTP is the C22-R06 end-to-end regression: a malformed cached
++// parameter set must not take the engine down, the malformed request must end without
++// committing headers (no OnInit), and the next healthy consumer must still be served.
++func TestInitPanicIsolationHTTP(t *testing.T) {
++	token := r06Token(t)
++
++	server := httptest.NewServer(http.HandlerFunc(handlerMP4))
++	defer server.Close()
++	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
++	base := server.URL + "/api/stream.mp4?src="
++
++	cases := []struct {
++		name      string
++		malformed *core.Codec
++		keyframe  []byte
++	}{
++		{"h265_sps_1_byte", r06MalformedH265(t), r06AVCC([]byte(r06IDR265))},
++		{"h264_sps_1_byte", r06MalformedH264(t, 1), r06AVCC([]byte(r06IDR264))},
++		{"h264_sps_3_byte", r06MalformedH264(t, 3), r06AVCC([]byte(r06IDR264))},
++	}
++
++	for i, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			badID := fmt.Sprintf("r06_bad_%d", i)
++			track := r06Stream(t, badID, tc.malformed)
++
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			result := r06Start(client, ctx, base+badID, token(badID))
++			endedEarly := r06WaitAttachOrEnd(t, track, result)
++			if !endedEarly {
++				// The keyframe carries no sets; RepairAVCC prepends the cached (malformed) ones.
++				track.Input(&rtp.Packet{Payload: tc.keyframe})
++			}
++
++			select {
++			case r := <-result:
++				if r.resp != nil {
++					if ct := r.resp.Header.Get("Content-Type"); ct != "" {
++						_ = r.resp.Body.Close()
++						t.Fatalf("OnInit ran for a failed init (Content-Type %q)", ct)
++					}
++					_, _ = io.Copy(io.Discard, r.resp.Body)
++					_ = r.resp.Body.Close()
++				}
++				t.Logf("RESULT malformed request ended (err=%v); no headers committed", r.err)
++			case <-time.After(3 * time.Second):
++				t.Fatal("malformed request did not end: the init panic was not contained")
++			}
++			cancel()
++			r06WaitSender(t, track, false)
++
++			// The engine must still serve the next, healthy consumer.
++			healthyID := fmt.Sprintf("r06_healthy_%d", i)
++			healthy := h264.AVCCToCodec(h264.JoinNALU(r06Hex(t, r06SPS264720), r06Hex(t, r06PPS264720)))
++			healthyTrack := r06Stream(t, healthyID, healthy)
++
++			ctx2, cancel2 := context.WithCancel(context.Background())
++			defer cancel2()
++			result2 := r06Start(client, ctx2, base+healthyID, token(healthyID))
++			r06WaitSender(t, healthyTrack, true)
++			healthyTrack.Input(&rtp.Packet{Payload: r06AVCC(r06Hex(t, r06SPS264720), r06Hex(t, r06PPS264720), []byte(r06IDR264))})
++			r2 := <-result2
++			if r2.err != nil {
++				t.Fatalf("the healthy request failed after the malformed one: %v", r2.err)
++			}
++			wire := r06ReadInitFragment(t, r2.resp.Body)
++			cancel2()
++			_ = r2.resp.Body.Close()
++
++			if len(wire) < 12 || string(wire[4:8]) != "ftyp" {
++				t.Fatal("healthy stream produced no ftyp")
++			}
++			if w, h := r06Tkhd(t, wire); w != 1280 || h != 720 {
++				t.Fatalf("healthy init tkhd %dx%d, want 1280x720", w, h)
++			}
++			if ct := r2.resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, `video/mp4; codecs="avc1.`) {
++				t.Fatalf("healthy Content-Type %q", ct)
++			}
++			t.Logf("RESULT SURVIVED: process alive after the malformed cached set; healthy stream served (%d bytes, Content-Type %q)",
++				len(wire), r2.resp.Header.Get("Content-Type"))
++		})
++	}
++}
 diff --git a/pkg/mp4/consumer.go b/pkg/mp4/consumer.go
-index 34849863..9805786c 100644
+index 34849863..a1921df2 100644
 --- a/pkg/mp4/consumer.go
 +++ b/pkg/mp4/consumer.go
 @@ -1,6 +1,8 @@
@@ -146,7 +466,7 @@ index 34849863..9805786c 100644
  		}
  
  		switch track.Codec.Name {
-@@ -158,20 +142,79 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
+@@ -158,20 +142,94 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
  
  	c.muxer.AddTrack(codec)
  
@@ -217,6 +537,21 @@ index 34849863..9805786c 100644
 +		return
 +	}
 +
++	// A malformed *cached* parameter set can make Muxer.GetInit panic, for example
++	// h265.DecodeSPS slices its NAL header (nalu[2:]) or h264.EncodeConfig slices
++	// sps[1:4]. writeInitLocked runs on a sender goroutine (handleVideo via
++	// core.Sender.Start), outside net/http's serving goroutine and its recover, so the
++	// panic has to be contained here. The caller holds c.mu and must still unlock it:
++	// the deferred recover runs before this function returns, so control goes back to
++	// handleVideo normally. The stream then ends exactly like the pre-layer code when
++	// the serving goroutine panicked: the write buffer is closed, ready stays false and
++	// the request aborts; OnInit is never called for a failed init.
++	defer func() {
++		if recover() != nil {
++			_ = c.wr.Close()
++		}
++	}()
++
 +	c.refreshCodecLocked(trackID, codecName, keyframe)
 +
  	init, err := c.muxer.GetInit()
@@ -230,7 +565,7 @@ index 34849863..9805786c 100644
  	}
  
  	if c.Rotate != 0 {
-@@ -181,9 +224,372 @@ func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
+@@ -181,9 +239,375 @@ func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
  		PatchVideoScale(init, c.ScaleX, c.ScaleY)
  	}
  
@@ -274,18 +609,21 @@ index 34849863..9805786c 100644
 +		return
 +	}
 +
-+	// Never replace the cached sets with a truncated or header-only in-band set. All
-+	// carried sets have to be structurally plausible; if any is not, keep the codec
-+	// untouched rather than mixing a real set with a broken one.
-+	if !validParamSets(codecName, inBand) {
-+		return
-+	}
-+
++	// A cached set can be malformed too (a broken sprop-* in the probe/SDP). Validate
++	// the sets the override would actually use - in-band where carried, the cached set
++	// otherwise - and skip the whole replacement when any of them is implausible. A
++	// malformed cached set that the keyframe does not replace therefore keeps the codec
++	// untouched; GetInit is still attempted (and is panic-isolated by the caller), so
++	// behaviour for valid cached sets is unchanged.
 +	merged := paramSets{
 +		vps: firstNALU(inBand.vps, cached.vps),
 +		sps: firstNALU(inBand.sps, cached.sps),
 +		pps: firstNALU(inBand.pps, cached.pps),
 +	}
++	if !validParamSets(codecName, merged) {
++		return
++	}
++
 +	fmtp := buildFmtp(codecName, merged)
 +	if fmtp == "" {
 +		// Not enough parameter sets to describe a decodable track; keep the codec.
@@ -608,14 +946,15 @@ index 34849863..9805786c 100644
  }
 diff --git a/pkg/mp4/init_from_keyframe_test.go b/pkg/mp4/init_from_keyframe_test.go
 new file mode 100644
-index 00000000..392545d0
+index 00000000..cb56bbe1
 --- /dev/null
 +++ b/pkg/mp4/init_from_keyframe_test.go
-@@ -0,0 +1,878 @@
+@@ -0,0 +1,989 @@
 +package mp4
 +
 +import (
 +	"bytes"
++	"encoding/base64"
 +	"encoding/binary"
 +	"encoding/hex"
 +	"io"
@@ -1483,6 +1822,116 @@ index 00000000..392545d0
 +	m.SetCodec(0, &core.Codec{Name: core.CodecH264})
 +	m.SetCodec(3, &core.Codec{Name: core.CodecH265}) // must not panic
 +	m.SetCodec(255, nil)
++}
++
++// malformedCachedCodec builds a RAW video codec whose fmtp advertises a cached SPS that
++// is too short for the shared muxer. This is the C22-R06 shape: a broken sprop-* from a
++// malformed SDP/probe reaches Muxer.GetInit when the keyframe brings no replacement.
++func malformedCachedCodec(t *testing.T, codecName string, spsLen int) *core.Codec {
++	t.Helper()
++
++	switch codecName {
++	case core.CodecH265:
++		sps := mustHex(t, h265SPS320)[:spsLen]
++		codec := h265Codec(t, h265VPS320, h265SPS320, h265PPS320)
++		codec.FmtpLine = "profile-id=1;sprop-vps=" + h265VPS320 +
++			";sprop-sps=" + base64.StdEncoding.EncodeToString(sps) +
++			";sprop-pps=" + h265PPS320
++		return codec
++
++	case core.CodecH264:
++		sps := mustHex(t, h264SPS320High)[:spsLen]
++		codec := h264Codec(t, h264SPS320High, h264PPS320High)
++		codec.FmtpLine = "packetization-mode=1;sprop-parameter-sets=" +
++			base64.StdEncoding.EncodeToString(sps) + "," + h264PPS320High
++		return codec
++	}
++
++	t.Fatalf("unsupported codec %s", codecName)
++	return nil
++}
++
++// TestMalformedCachedSetPanicIsContained is the C22-R06 regression at the pkg level.
++// Muxer.GetInit panics on the malformed cached set, but the init build runs on the
++// sender goroutine, outside net/http's recover. The panic must be contained (this test
++// process dies on rev 1), the stream must end and OnInit must not be called.
++func TestMalformedCachedSetPanicIsContained(t *testing.T) {
++	cases := []struct {
++		name     string
++		codec    string
++		spsLen   int
++		keyframe []byte
++	}{
++		{"h265_sps_1_byte", core.CodecH265, 1, avccNALUs(idrH265)},
++		{"h264_sps_1_byte", core.CodecH264, 1, avccNALUs(idrH264)},
++		{"h264_sps_3_byte", core.CodecH264, 3, avccNALUs(idrH264)},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			codec := malformedCachedCodec(t, tc.codec, tc.spsLen)
++			consumer := newTestConsumer(t, codec)
++			consumer.beginWriting()
++			consumer.feed(0, tc.keyframe) // must not panic
++
++			if consumer.onInitCalls != 0 {
++				t.Fatalf("OnInit called %d times for a failed init", consumer.onInitCalls)
++			}
++			if wire := consumer.flush(t); len(wire) != 0 {
++				t.Fatalf("%d bytes written after the init panic", len(wire))
++			}
++		})
++	}
++}
++
++// TestImplausibleCachedSetSkipsOverride covers C22-R06 part 2: the cached sets are
++// validated with the same structural checks as the in-band ones. Here the cached SPS is
++// implausible and the keyframe only replaces the VPS, so the override must be skipped
++// (the codec keeps its fmtp) instead of mixing a valid in-band VPS with a broken cached
++// SPS; GetInit still runs and builds the init from the cached sets.
++func TestImplausibleCachedSetSkipsOverride(t *testing.T) {
++	codec := h265Codec(t, h265VPS320, h265SPS320, h265PPS320)
++	badSPS := mustHex(t, h265SPS2160)[:10] // long enough for hvcC, not a decodable SPS
++	codec.FmtpLine = "profile-id=1;sprop-vps=" + h265VPS320 +
++		";sprop-sps=" + base64.StdEncoding.EncodeToString(badSPS) +
++		";sprop-pps=" + h265PPS320
++	oldFmtp := codec.FmtpLine
++
++	consumer := newTestConsumer(t, codec)
++	consumer.beginWriting()
++	// A differing in-band VPS, but no SPS to replace the implausible cached one.
++	consumer.feed(0, avccNALUs(mustHex(t, h265VPS2160), idrH265))
++
++	if got := consumer.cons.Senders[0].Codec.FmtpLine; got != oldFmtp {
++		t.Fatalf("override mixed a valid in-band set with an implausible cached set:\ngot  %s\nwant %s", got, oldFmtp)
++	}
++	wire := consumer.flush(t)
++	if initLen := initLength(t, wire); initLen == 0 {
++		t.Fatal("no init was built from the cached sets")
++	}
++	if consumer.onInitCalls != 1 {
++		t.Fatalf("OnInit called %d times, want 1", consumer.onInitCalls)
++	}
++}
++
++// TestMalformedCachedSetReplacedByValidInBand is the positive counterpart: when the
++// keyframe does bring structurally valid replacements for every implausible cached set,
++// the override still happens and the init uses the in-band sets.
++func TestMalformedCachedSetReplacedByValidInBand(t *testing.T) {
++	codec := malformedCachedCodec(t, core.CodecH265, 1)
++	consumer := newTestConsumer(t, codec)
++	consumer.beginWriting()
++	consumer.feed(0, avccNALUs(mustHex(t, h265VPS2160), mustHex(t, h265SPS2160), mustHex(t, h265PPS2160), idrH265))
++
++	wire := consumer.flush(t)
++	initLen := initLength(t, wire)
++	if _, config, width, height := videoTrack(t, wire[:initLen]); width != 3840 || height != 2160 ||
++		!bytes.Equal(config, h265.EncodeConfig(mustHex(t, h265VPS2160), mustHex(t, h265SPS2160), mustHex(t, h265PPS2160))) {
++		t.Fatalf("init is not the in-band 3840x2160 config: %dx%d", width, height)
++	}
++	if consumer.onInitCalls != 1 {
++		t.Fatalf("OnInit called %d times, want 1", consumer.onInitCalls)
++	}
 +}
 +
 +type writerFunc func([]byte) (int, error)
