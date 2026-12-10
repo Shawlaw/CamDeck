@@ -470,6 +470,11 @@ pub fn expand_dual_lens(
             fixed.name = format!("{base_name} · fixed");
             fixed.capabilities.ptz = false;
             fixed.lens_count = 2;
+            // The primary lens of a dual-lens camera is the pan/tilt lens (upstream's
+            // assumption); keep that capability even when the profile table is incomplete.
+            let mut primary = slots[0].camera.clone();
+            primary.capabilities.ptz = true;
+            slots[0].camera = primary;
             slots.push(CameraSlot {
                 stream_id: format!("cam_{}_ch2", device.did),
                 channel: Some(2),

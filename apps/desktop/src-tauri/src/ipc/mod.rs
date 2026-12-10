@@ -584,6 +584,69 @@ mod tests {
     }
 
     #[test]
+    fn camera_control_commands_reject_disallowed_input() {
+        // Camera controls (#36): the legacy ptz_move shape stays, but only one finite
+        // single axis (or all zero = stop) is a direction. These are refused before any
+        // device/engine call, with the same typed errors the renderer localizes.
+        let state = state();
+        let control = FakeWindowControl::default();
+        let case = |payload: serde_json::Value, field: &str, reason: &str| {
+            let envelope: Value =
+                serde_json::from_str(&dispatch(&state, &control, "ptz_move", &payload)).unwrap();
+            assert_eq!(envelope["ok"], false, "{payload}");
+            assert_eq!(envelope["error"]["code"], "invalid_argument", "{payload}");
+            assert_eq!(
+                envelope["error"]["detail"],
+                json!({ "field": field, "reason": reason }),
+                "{payload}"
+            );
+        };
+        case(
+            json!({"streamId": "opaque", "pan": "left", "tilt": 0.0, "zoom": 0.0}),
+            "pan",
+            "expected_number",
+        );
+        case(
+            json!({"streamId": "opaque", "pan": 2.0, "tilt": 0.0, "zoom": 0.0}),
+            "pan",
+            "out_of_range",
+        );
+        case(
+            json!({"streamId": "opaque", "pan": 0.0, "tilt": 0.0, "zoom": 0.1}),
+            "zoom",
+            "unsupported_control",
+        );
+        case(
+            json!({"streamId": "opaque", "pan": 1.0, "tilt": -1.0, "zoom": 0.0}),
+            "pan",
+            "single_axis_required",
+        );
+
+        // Power: a strict boolean, a closed payload and a required opaque target.
+        for (payload, field, reason) in [
+            (json!({"deviceId": "opaque", "on": "true"}), "on", "invalid_type"),
+            (json!({"deviceId": "opaque", "on": 1}), "on", "invalid_type"),
+            (json!({"deviceId": "opaque"}), "on", "missing"),
+            (
+                json!({"deviceId": "opaque", "on": true, "extra": 1}),
+                "payload",
+                "unknown_field",
+            ),
+        ] {
+            let envelope: Value =
+                serde_json::from_str(&dispatch(&state, &control, "camera_power_set", &payload))
+                    .unwrap();
+            assert_eq!(envelope["ok"], false, "{payload}");
+            assert_eq!(envelope["error"]["code"], "invalid_argument", "{payload}");
+            assert_eq!(
+                envelope["error"]["detail"],
+                json!({ "field": field, "reason": reason }),
+                "{payload}"
+            );
+        }
+    }
+
+    #[test]
     fn layout_roundtrip_through_dispatch() {
         let state = state();
         let control = FakeWindowControl::default();
