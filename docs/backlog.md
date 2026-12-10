@@ -123,18 +123,27 @@ and an explicit decision to spend the engine re-pin.
 
 ## B3 — Real-device SD playback verification
 
-**Status:** implemented (C09b), **unverified against a real camera SD card**; the owner will verify
-manually once the current batch lands and explicitly asked that agents not intervene.
+**Status:** reachable for real account cameras since PR #38 (2026-12-10), **still unverified
+against a real camera SD card**; the owner will verify manually and asked that agents not
+intervene.
 
 What exists: `sd_timeline` / `sd_seek` / `sd_live` IPC commands, `SdDrawer.vue`, and calls to the
 engine's `/api/xiaomi/timeline` and `/api/xiaomi/playback`. Those engine routes were probed on the
 shipped binary and return **403 (present, unauthorised)** rather than 404 — so the minimisation did
 not remove them.
 
+How it behaves now: the entry comes from the accepted engine registration, not from the model
+profile; timeline and seek need an active stream for the exact registered lens, so playback works
+only while the tile is showing video; the position shown after a seek is the engine's accepted
+one; only 1x is offered, with 4x and 16x disabled and labelled unverified; closing the drawer
+returns the stream to live. Details and limits are in `docs/storage/recording-and-sd.md`.
+
 What is unproven: that a real camera answers the RDT timeline request, that timestamps map to real
-recordings, that 4x/16x speeds work (they are `deferred` in the UI rather than faked), and that the
-seek bounds match the device. Recorded as `C14` work. The manual procedure is in
-`docs/integration/real-account-smoke.md` §5.10.
+recordings, that a seek lands where it should, and what 4x/16x mean to the camera. Recorded as
+`C14` work. The manual procedure is in `docs/integration/real-account-smoke.md` §5.10.
+
+Residual: avoiding a second camera session is a core-side rule only. The pinned engine's timeline
+handler can fall back to dialling the camera when its in-place read fails.
 
 ---
 
@@ -149,3 +158,27 @@ No effect on the owner's four single-lens `chuangmi.camera.81ac1` cameras. It wo
 dual-lens camera whose model is neither in the 26-model list nor contains `dual`: its second lens
 (and `channel=2` stream) would be missing. The model list itself is byte-identical to upstream's
 (26 entries, verified by set comparison).
+
+---
+
+## B5 — Camera controls: what the independent review left open
+
+Camera PTZ directions and camera power landed in PR #39 (2026-12-10). The independent review
+passed with no findings and recorded three residual risks; the review of the follow-up that fixed
+two of them recorded two more, both outside app-reachable paths:
+
+| Residual | State |
+|---|---|
+| Two overlapping account transitions let waiting controls run instead of returning `busy` | **Fixed** in the controls follow-up. The transition flag now counts transitions that are active or queued, so the no-transition state returns only when none is pending. Pinned by a deterministic test and by the reviewer's 60-round overlap probe. |
+| A QR confirmation held across a logout still installed the account. Reachable only through concurrent control-API calls; the shipped UI serialises polls. | **Fixed** in the controls follow-up. A confirmation is bound to the login attempt that produced it; `start_qr`, `logout` and `switch_account` end the attempt, and a stale confirmation installs and persists nothing. |
+| Shared-device refusal is a model hook only | **Open.** `shared_from` is always `None` from the real cloud device list, so no shared device is produced today; Xiaomi's cloud remains the authoriser. |
+| A panic inside an account transition would poison the transition lock, and camera controls would then return `busy` until the app restarts | **Accepted.** It needs a bug-level panic, fails closed (no command can reach a device), later transitions still run, and the counter itself does not leak. |
+| At the `AccountSession` library boundary, a logout or account switch that completes during a login's awaited token refresh is undone by that login | **Accepted.** Unreachable through the app: the login confirmation, logout and account switch all serialise on the same transition lock. A caller that bypasses it must re-check the attempt after the refresh. |
+
+Also unverified on real hardware: motor motion and stop timing for the 180 ms step, which path a
+live camera prefers (local or cloud), and the real effect and latency of `set_power`.
+
+One consequence of the profile default: a model that is not in `device_profiles.json` is treated
+as PTZ-capable (`ptz_direction` defaults to `1`), so a fixed-lens camera with an unlisted model is
+offered directions that cannot move it. Adding a profile entry with `ptz_direction: 0` makes the
+core refuse them.
