@@ -292,6 +292,7 @@ function startSyntheticEngine({ media, port, originRef }) {
     });
     const write = () => {
       if (res.destroyed) return;
+      consumers.push({ id, streamId, mode, event: "first_bytes", active: nowActive, at: Date.now() });
       res.write(media[mode]);
     };
     if (mode === "playback" && args["playback-delay-ms"] > 0) {
@@ -1071,6 +1072,28 @@ async function main() {
       slots: playingState.slots,
       replacementSlots: playingState.replacementSlots,
       sampledSlots: [...new Set(samplesAfterSeek.map((sample) => sample.slots))],
+    },
+  );
+  check(
+    "after seek: the old consumer stayed attached until the replacement had received its media (decoder restart path)",
+    (() => {
+      const events = engineServer.eventsFor(liveStreamId);
+      const playbackOpen = events.find((entry) => entry.event === "open" && entry.mode === "playback");
+      const playbackBytes = events.find(
+        (entry) => entry.event === "first_bytes" && entry.mode === "playback",
+      );
+      const oldClose = events.find((entry) => entry.event === "close" && entry.mode === "live");
+      return Boolean(
+        playbackOpen && playbackBytes && oldClose &&
+          playbackOpen.at <= playbackBytes.at && playbackBytes.at <= oldClose.at,
+      );
+    })(),
+    {
+      events: engineServer.eventsFor(liveStreamId).map((entry) => ({
+        event: entry.event,
+        mode: entry.mode,
+        active: entry.active,
+      })),
     },
   );
   await screenshot("04_focus_playing_back");
