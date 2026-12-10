@@ -325,6 +325,18 @@ export class MseSession {
     return this.sessionMime ?? this.options?.mime ?? MSE_MIME;
   }
 
+  /**
+   * C22-R08: the exact MIME the media response **announced**, or `null` when it announced none.
+   *
+   * Unlike [`mime`], this never falls back to the declared/historical default: a caller that
+   * reports a *cause* (the controller's terminal codec decision) must be able to tell "the
+   * stream said hvc1" from "nobody said anything". The fallback MIME is still the name used by
+   * the `mime` getter for pre-response diagnostics only.
+   */
+  announcedMime(): string | null {
+    return this.sessionMime;
+  }
+
   get stats(): MseStats {
     const quality = this.video.getVideoPlaybackQuality?.();
     let bufferedSeconds = 0;

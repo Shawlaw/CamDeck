@@ -17,7 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TileController, type TilePlaybackPatch } from "../src/player/controller";
 import { ReconnectBudget, TimerBag, reconnectDelay } from "../src/player/retry";
-import { createFakeIpc, type FakeIpc } from "./helpers";
+import { createFakeIpc, mountApp, settle, type FakeIpc } from "./helpers";
 
 // --------------------------------------------------------------- synthetic fMP4 fixture
 
@@ -592,6 +592,52 @@ describe("codec from the stream response (C22)", () => {
       harness.patches.some((patch) => patch.phase === "reconnecting" || patch.phase === "error"),
     ).toBe(true);
     await harness.controller.close();
+  });
+});
+
+describe("a response without a Content-Type (C22-R08)", () => {
+  it("publishes no codec and the mounted tile says the stream carried none", async () => {
+    // The reviewer's real path: a 200 media response with NO Content-Type. Nothing was announced
+    // and nothing was measured. The terminal used to publish codec "h264" (the `MseSession.mime`
+    // default fallback) and the tile claimed the PC cannot decode H.264 — a codec the stream
+    // never claimed. Now the tile publishes no codec and shows the honest no-codec hint.
+    const harness = makeHarness({
+      streamId: "fixture-cam-noct",
+      tileIndex: 2,
+      ipc: unmeasuredCodecIpc("fixture-cam-noct"),
+      contentType: null,
+      supportedMimes: [H264_MIME],
+    });
+    await harness.controller.open();
+    await flush();
+
+    expect(harness.controller.isTerminated()).toBe(true);
+    const unsupported = harness.patches.find((patch) => patch.phase === "unsupported");
+    expect(unsupported).toBeDefined();
+    expect(unsupported?.errorCode).toBe("codec_unsupported");
+    // Neither the H.264 default nor the "unknown" placeholder is published as a codec.
+    expect(unsupported?.codec ?? null).toBeNull();
+    expect(harness.terminals).toEqual(["codec_unsupported"]);
+    // The response head itself was the failure: no MediaSource, one request, no reconnect.
+    expect(FakeMediaSource.instances).toHaveLength(0);
+    expect(harness.fetchMock).toHaveBeenCalledTimes(1);
+    expect(harness.ipc.callsFor("stream_open")).toHaveLength(1);
+    await harness.controller.close();
+
+    // A mounted CameraTile renders the honest hint for exactly that published patch.
+    const { wrapper, store } = await mountApp();
+    store.setTilePlayback(2, {
+      phase: "unsupported",
+      codec: unsupported?.codec ?? null,
+      errorCode: unsupported?.errorCode ?? "codec_unsupported",
+      playing: false,
+    });
+    await settle();
+    const hint = wrapper.find('[data-testid="tile-unsupported-hint-2"]').text();
+    expect(hint).toContain("Content-Type");
+    expect(hint).toContain("播放诊断");
+    expect(hint).not.toContain("H.264");
+    wrapper.unmount();
   });
 });
 

@@ -38,6 +38,11 @@ const mseMock = vi.hoisted(() => {
       return true;
     }
 
+    /** C22-R08: the fake session has no media response head to announce a MIME from. */
+    announcedMime(): string | null {
+      return null;
+    }
+
     readonly video: HTMLVideoElement;
     readonly hooks: (typeof sessions)[number]["hooks"];
     readonly stats = { presentedFrames: 0, decodedFrames: 0, droppedFrames: 0, width: 480, height: 270, firstFrameMs: 0, bufferedSeconds: 0 };

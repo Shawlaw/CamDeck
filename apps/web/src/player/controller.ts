@@ -845,9 +845,10 @@ export class TileController {
     this.video = staging;
     this.mse = session;
     this.replacementVideo = null;
-    // C22-R05: the promoted session's announced MIME is this tile's measurement now (the
-    // replacement may carry a different codec than the live session it replaces).
-    this.adoptStreamMime(announcedMime ?? session.mime);
+    // C22-R05/R08: adopt the promoted session's **announced** MIME (never the getter's default
+    // fallback — a promotion only happens after a successful start, so an announcement exists).
+    const announced = announcedMime ?? session.announcedMime();
+    if (announced) this.adoptStreamMime(announced);
     // Restart the stall watch for the new decoder's frame counter. Its first frame has
     // already arrived, so publish recovery if the previous picture was stalled.
     this.resetSessionWatch();
@@ -1315,8 +1316,11 @@ export class TileController {
     }
     // C22/C22-R05: the stream's announcement is the measurement of this attempt. It was already
     // adopted by the `onMime` hook when the response head was validated; this is the idempotent
-    // fallback for a session whose head was delivered through another path.
-    this.adoptStreamMime(session.mime);
+    // fallback for a session whose head was delivered through another path. C22-R08: only an
+    // actual announcement is adopted — `mime` would fall back to the historical H.264 default,
+    // which is a name this stream never claimed.
+    const announced = session.announcedMime();
+    if (announced) this.adoptStreamMime(announced);
     // C22-R04: the first-frame clock starts now, and it is armed for every attempt that has not
     // seen a frame (a previous session's frame must not suppress it).
     if (!this.sessionSawFrame) this.armFirstFrameWatchdog();
@@ -1500,17 +1504,23 @@ export class TileController {
    * `Content-Type`), even when `stream_open` could not measure the codec (`probed: false`,
    * exactly the owner's 10 s MISS login). That announcement *is* a measurement of the
    * payload, so it is classified like a probed codec — which is what keeps the honest,
-   * H.265-specific terminal message instead of a generic one. Only when nothing announced a
-   * codec does the decision fall back to what the core measured (or the default), and then the
-   * message stays generic on purpose.
+   * H.265-specific terminal message instead of a generic one.
+   *
+   * C22-R08: only an actual announcement counts. `MseSession.mime` falls back to the historical
+   * H.264 default when nothing was announced (that fallback is what opened the failed attempt),
+   * so reading it here used to blame H.264 for a response that carried no `Content-Type` at all.
+   * With nothing announced and nothing measured the decision stays `family: "unknown"` and the
+   * terminal publishes no codec, which is what makes the tile show the honest "no codec
+   * information" hint instead of inventing one.
    */
   private codecFailureDecision(failed: MseSession): Extract<CodecDecision, { kind: "unsupported" }> {
     if (this.decision?.kind === "unsupported") return this.decision;
-    const observed = streamCodecFromMime(failed.mime);
+    const announced = failed.announcedMime();
+    const observed = announced ? streamCodecFromMime(announced) : null;
     const negotiated = observed ? negotiateMime(observed) : null;
     if (negotiated?.kind === "unsupported") return negotiated;
     const family = observed?.family ?? this.codec?.family ?? "unknown";
-    const codecString = observed?.codecString ?? this.codec?.codecString ?? null;
+    const codecString = observed?.codecString ?? (announced ? null : this.codec?.codecString) ?? null;
     return {
       kind: "unsupported",
       mime: observed?.mseMime ?? this.decision?.mime ?? H264_BASELINE_MIME,
@@ -1567,8 +1577,10 @@ export class TileController {
       errorCode: code,
       playing: false,
       // C22: when the stream's own `Content-Type` named the codec, that is what the tile
-      // should say it cannot play; otherwise the core's measurement (or nothing) stays.
-      codec: decision.family === "unknown" ? (this.codec?.family ?? null) : decision.family,
+      // should say it cannot play. C22-R08: with nothing announced **and** nothing measured the
+      // tile publishes no codec at all (`null`), never the "unknown" placeholder and never the
+      // H.264 default — the no-codec hint is the honest message for that case.
+      codec: decision.family === "unknown" ? null : decision.family,
     });
     this.options.onTerminal(code);
     this.diagnostics();
