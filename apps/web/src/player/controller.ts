@@ -36,7 +36,9 @@ import {
 } from "./capabilities";
 import {
   MseSession,
+  acquireMseReplacementSlot,
   acquireMseSessionSlot,
+  releaseMseReplacementSlot,
   releaseMseSessionSlot,
 } from "./mse";
 import { ReconnectBudget, TimerBag, MAX_RECONNECT_CYCLES } from "./retry";
@@ -109,7 +111,23 @@ export type TileDiagnostics = {
   stallSeconds: number;
   /** C17: the renderer phase this controller last published. */
   phase: string;
+  /** C20: make-before-break media-session replacements performed for this tile. */
+  replacements: number;
+  /** C20: outcome of the most recent replacement (`null` before the first one). */
+  lastReplacement: SessionReplacementOutcome | null;
+  /** C20: a replacement session is currently attaching/staging. */
+  replacing: boolean;
 };
+
+/**
+ * C20: outcome of one make-before-break media-session replacement.
+ *
+ * `skipped` means there was no MSE session to replace (no controller, WebRTC transport, or a
+ * tile that never opened); `refused` means the temporary MSE budget exception was not
+ * granted; `failed` means the replacement never presented a frame and the old picture was
+ * kept. Only `swapped` changes which session the tile displays.
+ */
+export type SessionReplacementOutcome = "swapped" | "failed" | "refused" | "skipped";
 
 export type ControllerOptions = {
   ipc: IpcClient;
@@ -192,6 +210,16 @@ export const STALL_AFTER_MS = 12_000;
 /** How often the diagnostics counters are sampled (matches `startStats`). */
 const STATS_SAMPLE_MS = 500;
 
+/**
+ * C20: how long a replacement media session may take to present its first frame before the
+ * attempt is abandoned and the old picture is kept. The engine's measured worst first-keyframe
+ * delivery on a loaded grid is ~8 s (C08b), and a replacement reuses the already-connected
+ * camera, so a bounded 10 s wait is generous without ever leaving a tile blank.
+ */
+const REPLACEMENT_FIRST_FRAME_TIMEOUT_MS = 10_000;
+/** Poll cadence of the replacement's decode readiness fallback (rVFC may be throttled). */
+const REPLACEMENT_READY_POLL_MS = 100;
+
 export class TileController {
   private mse: MseSession | null = null;
   private rtc: WebRtcSession | null = null;
@@ -247,6 +275,16 @@ export class TileController {
   /** C17: the stall state and how long frames have not advanced. */
   private stalled = false;
   private stallSeconds = 0;
+  /** C20: replacement bookkeeping (make-before-break after an accepted SD seek/live). */
+  private replacementInFlight = false;
+  private replacements = 0;
+  private lastReplacement: SessionReplacementOutcome | null = null;
+  /** The staging `<video>` that receives the replacement session's frames. */
+  private replacementVideo: HTMLVideoElement | null = null;
+  /** The Vue-owned element the replacement temporarily covers (restored on teardown). */
+  private primaryVideo: HTMLVideoElement | null = null;
+  /** The tile currently displays a promoted replacement element instead of the Vue one. */
+  private promoted = false;
 
   constructor(private readonly options: ControllerOptions) {
     this.video = options.video;
@@ -332,6 +370,9 @@ export class TileController {
       stalled: this.stalled,
       stallSeconds: this.stallSeconds,
       phase: this.phase,
+      replacements: this.replacements,
+      lastReplacement: this.lastReplacement,
+      replacing: this.replacementInFlight,
     };
   }
 
@@ -385,6 +426,10 @@ export class TileController {
   rebindVideo(video: HTMLVideoElement): void {
     if (this.closed || this.video === video) return;
     const previous = this.video;
+    // C20: a promoted replacement element is not owned by Vue. Re-attaching the tile to the
+    // Vue-owned element first, then removing the staging element, keeps one visible video
+    // and one session (the MediaSource moves with `rebind`, no extra consumer is opened).
+    const promoted = this.detachPromotedVideo();
     if (this.rtcStream) {
       previous.srcObject = null;
       previous.pause();
@@ -399,7 +444,246 @@ export class TileController {
     // The MSE session owns its element hand-off: it detaches the previous element, reuses the
     // same MediaSource through a fresh object URL and restarts only the reader.
     void this.mse?.rebind(video);
+    if (promoted && promoted !== video) {
+      try {
+        promoted.remove();
+      } catch {
+        /* already detached */
+      }
+    }
     trace("rebind_video");
+  }
+
+  /** C20: whether a make-before-break replacement is currently in flight. */
+  isReplacing(): boolean {
+    return this.replacementInFlight;
+  }
+
+  /**
+   * C20: replaces this tile's media session **make-before-break** on the same stream.
+   *
+   * Why this exists: `sd_seek` switches the camera's already-connected session from live to a
+   * recording *in place*. The same MSE session/decoder then receives different content (the
+   * owner's "picture got enlarged", cured only by disconnect/reconnect). A fresh consumer gets
+   * a fresh init segment and decoder. But the engine tears the camera connection down when the
+   * **last** consumer leaves, so the old consumer must stay attached until the new one has
+   * presented a frame — never close-then-open.
+   *
+   * Sequence implemented here:
+   *  1. reserve the bounded MSE replacement exception (only for a tile already holding a
+   *     session; an unrelated sixth session is still refused by the normal budget);
+   *  2. mint a fresh playback capability and start a new `MseSession` on a staging `<video>`
+   *     that is composited over the stage at 1% opacity, so the old picture stays visible;
+   *  3. wait (bounded) for the new session to present/decode its first frame;
+   *  4. swap: promote the staging element, close the old session, release the exception;
+   *  5. on any failure: close the new session, remove the staging element, keep the old
+   *     picture displayed and report `failed` so the drawer can offer an honest retry.
+   */
+  async replaceSession(): Promise<SessionReplacementOutcome> {
+    if (this.closed || this.terminated) return "skipped";
+    if (this.replacementInFlight) return "refused";
+    if (this.transport !== "mse" || !this.mse || !this.mseSlotHeld || !this.mseSlotOrigin) {
+      // Only an MSE session can be replaced in place. A WebRTC tile has no in-place seek
+      // problem (the engine's playback switch only affects the already-connected MISS/MSE
+      // consumer), and a tile without a live session has nothing to preserve.
+      return "skipped";
+    }
+    const origin = this.mseSlotOrigin;
+    if (!acquireMseReplacementSlot(origin, true)) {
+      this.lastReplacement = "refused";
+      trace(`replace_refused tile=${this.options.tileIndex}`);
+      return "refused";
+    }
+    this.replacementInFlight = true;
+    trace(`replace_start tile=${this.options.tileIndex}`);
+    let session: MseSession | null = null;
+    let staging: HTMLVideoElement | null = null;
+    let keep = false;
+    try {
+      staging = this.createReplacementVideo();
+      if (!staging) {
+        this.lastReplacement = "failed";
+        return "failed";
+      }
+      const token = await this.mint("playback");
+      if (this.closed || this.terminated) {
+        this.lastReplacement = "skipped";
+        return "skipped";
+      }
+      let settleFirstFrame: ((outcome: "frame" | "error") => void) | null = null;
+      const firstFrame = new Promise<"frame" | "error">((resolve) => {
+        settleFirstFrame = resolve;
+      });
+      const candidate = new MseSession(staging, {
+        onFirstFrame: () => settleFirstFrame?.("frame"),
+        onError: () => settleFirstFrame?.("error"),
+        onMediaSourceCreated: () => {
+          this.mediaSourceCreations += 1;
+        },
+      });
+      session = candidate;
+      await candidate.start({
+        engineOrigin: origin,
+        streamId: this.options.streamId,
+        token,
+        mint: () => this.mint("playback"),
+        mime: this.decision?.mime ?? H264_BASELINE_MIME,
+      });
+      if (this.closed || this.terminated) {
+        this.lastReplacement = "skipped";
+        return "skipped";
+      }
+      const outcome = await this.waitForReplacementFrame(staging, firstFrame);
+      if (this.closed || this.terminated) {
+        this.lastReplacement = "skipped";
+        return "skipped";
+      }
+      if (outcome !== "frame") {
+        trace(`replace_no_frame tile=${this.options.tileIndex} outcome=${outcome}`);
+        this.lastReplacement = "failed";
+        return "failed";
+      }
+      keep = true;
+      this.promoteReplacement(staging, candidate);
+      this.lastReplacement = "swapped";
+      this.replacements += 1;
+      trace(`replace_swapped tile=${this.options.tileIndex}`);
+      return "swapped";
+    } catch {
+      trace(`replace_failed tile=${this.options.tileIndex}`);
+      this.lastReplacement = "failed";
+      return "failed";
+    } finally {
+      this.replacementInFlight = false;
+      releaseMseReplacementSlot(origin);
+      if (!keep) {
+        session?.close();
+        this.discardReplacementVideo(staging);
+        this.syncDiagnostics();
+      }
+    }
+  }
+
+  /**
+   * C20: waits for the replacement to present (or at least decode) its first frame.
+   *
+   * `requestVideoFrameCallback` is the primary signal; a ready-state/videoWidth poll covers a
+   * staging element the compositor may throttle while the old, fully opaque picture still
+   * covers it. A `ready` decode with a natural size is enough to swap, and the tile's own
+   * `videoWidth`/`videoHeight` diagnostics then show the recording's resolution.
+   */
+  private waitForReplacementFrame(
+    video: HTMLVideoElement,
+    firstFrame: Promise<"frame" | "error">,
+  ): Promise<"frame" | "error" | "timeout"> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (outcome: "frame" | "error" | "timeout"): void => {
+        if (settled) return;
+        settled = true;
+        clearInterval(poll);
+        clearTimeout(timer);
+        resolve(outcome);
+      };
+      const poll = setInterval(() => {
+        if (video.readyState >= 2 && video.videoWidth > 0) finish("frame");
+      }, REPLACEMENT_READY_POLL_MS);
+      const timer = setTimeout(() => finish("timeout"), REPLACEMENT_FIRST_FRAME_TIMEOUT_MS);
+      void firstFrame.then(finish);
+    });
+  }
+
+  /**
+   * C20: creates the staging element over the tile's stage.
+   *
+   * It is fully in the render tree (so the decoder really presents frames) but composited at
+   * 1% opacity above the old picture: the owner keeps seeing the old picture until the swap,
+   * while the new session is not an occluded/hidden video the compositor could throttle.
+   */
+  private createReplacementVideo(): HTMLVideoElement | null {
+    const stage = this.video.parentElement;
+    if (!stage) return null;
+    const replacement = document.createElement("video");
+    replacement.muted = true;
+    replacement.autoplay = true;
+    replacement.playsInline = true;
+    replacement.setAttribute("aria-hidden", "true");
+    replacement.className = "tile__video tile__video--replacement";
+    replacement.style.position = "absolute";
+    replacement.style.inset = "0";
+    replacement.style.width = "100%";
+    replacement.style.height = "100%";
+    replacement.style.objectFit = "contain";
+    replacement.style.background = "#000";
+    replacement.style.display = "block";
+    replacement.style.zIndex = "2";
+    replacement.style.opacity = "0.01";
+    stage.appendChild(replacement);
+    this.replacementVideo = replacement;
+    return replacement;
+  }
+
+  /** C20: removes a staging element that never became the tile's session. */
+  private discardReplacementVideo(video: HTMLVideoElement | null): void {
+    if (video) {
+      try {
+        video.remove();
+      } catch {
+        /* already detached */
+      }
+    }
+    if (this.replacementVideo === video) this.replacementVideo = null;
+  }
+
+  /**
+   * C20: promotes the staging element to the tile's visible session and closes the old one.
+   *
+   * The `data-testid` moves with the picture, so the tile keeps exactly one element that looks
+   * like its live video (`[data-testid="tile-video-<i>"]`); the closed Vue element is hidden
+   * until teardown. The old session is closed **last**, after the new one has a frame.
+   */
+  private promoteReplacement(staging: HTMLVideoElement, session: MseSession): void {
+    const previousSession = this.mse;
+    const primary = this.video;
+    staging.style.opacity = "1";
+    const testId = primary.getAttribute("data-testid");
+    if (testId) staging.setAttribute("data-testid", testId);
+    primary.removeAttribute("data-testid");
+    primary.style.display = "none";
+    this.primaryVideo = primary;
+    this.video = staging;
+    this.mse = session;
+    this.replacementVideo = null;
+    this.promoted = true;
+    // A replacement is a new decoder session: its frame counter starts at zero, so the stall
+    // watch must restart or a healthy swap would look frozen for 12 s.
+    this.resetSessionWatch();
+    previousSession?.close();
+  }
+
+  /**
+   * C20: returns the tile to the Vue-owned `<video>` element and removes a promoted staging
+   * element. Returns the element that must be detached (if any) so `rebindVideo` can remove
+   * it after the MediaSource move.
+   */
+  private detachPromotedVideo(): HTMLVideoElement | null {
+    const promotedElement = this.promoted ? this.video : null;
+    if (this.promoted) {
+      const primary = this.primaryVideo;
+      if (primary) {
+        primary.style.display = "";
+        primary.style.opacity = "";
+        primary.style.zIndex = "";
+        if (!primary.getAttribute("data-testid")) {
+          primary.setAttribute("data-testid", `tile-video-${this.options.tileIndex}`);
+        }
+        this.video = primary;
+      }
+      this.primaryVideo = null;
+      this.promoted = false;
+      this.replacementVideo = null;
+    }
+    return promotedElement;
   }
 
   async open(): Promise<void> {
@@ -536,6 +820,18 @@ export class TileController {
     this.stopStats();
     this.mse?.close();
     this.mse = null;
+    // C20: a promoted staging element is ours, not Vue's; remove it and restore the tile's
+    // own `<video>` so a later controller/tile never inherits a stale hidden element. An
+    // in-flight replacement is closed by its own `finally` (it observes `closed`).
+    const promoted = this.detachPromotedVideo();
+    if (promoted) {
+      try {
+        promoted.remove();
+      } catch {
+        /* already detached */
+      }
+    }
+    this.discardReplacementVideo(this.replacementVideo);
     this.rtc?.close();
     this.rtc = null;
     this.audioRtc?.close();
@@ -1108,6 +1404,11 @@ export class TileController {
       droppedFrames: mseStats?.droppedFrames ?? 0,
       width: rtcStats?.videoWidth || mseStats?.width || this.video.videoWidth || 0,
       height: rtcStats?.videoHeight || mseStats?.height || this.video.videoHeight || 0,
+      // C20: the element's own natural size, independent of the transport counters. The core
+      // logs a `video_size` event when this changes, which is what diagnoses an in-place SD
+      // seek that repaints a differently sized recording into the same decoder.
+      videoWidth: this.video.videoWidth,
+      videoHeight: this.video.videoHeight,
       audioState: this.muted ? "muted" : this.audioState,
       audioEnergy: rtcStats?.audioEnergy ?? 0,
       capabilityExpiresAtMs: this.capabilityExpiresAtMs,

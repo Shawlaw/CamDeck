@@ -822,7 +822,7 @@ export function createMockBackend(options = {}) {
         if (!stats || typeof stats !== "object" || Array.isArray(stats)) {
           return invalid("stats", "invalid_shape");
         }
-        const counters = ["presentedFrames", "decodedFrames", "droppedFrames", "width", "height", "fallbackCount"];
+        const counters = ["presentedFrames", "decodedFrames", "droppedFrames", "width", "height", "videoWidth", "videoHeight", "fallbackCount"];
         for (const key of counters) {
           if (!Number.isInteger(stats[key]) || stats[key] < 0) {
             return invalid(`stats.${key}`, "expected_integer");

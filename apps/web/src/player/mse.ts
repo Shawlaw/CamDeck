@@ -106,6 +106,15 @@ function trace(message: string): void {
  * tile frees its connection slot for the next one.
  */
 const mseSessionSlots = new Map<string, number>();
+/**
+ * Replacement reservations above the budget (C20).
+ *
+ * Replacing a tile's session after an SD seek is make-before-break: the new consumer must
+ * attach while the old one is still attached, so for a short window the tile holds **two**
+ * reservations. This map counts those temporary extras so only one replacement per origin
+ * can exist and the budget can never creep upward.
+ */
+const mseReplacementSlots = new Map<string, number>();
 
 /** Reserves one long-lived MSE connection for `origin` (false when the budget is exhausted). */
 export function acquireMseSessionSlot(origin: string): boolean {
@@ -122,9 +131,61 @@ export function releaseMseSessionSlot(origin: string): void {
   else mseSessionSlots.set(origin, active - 1);
 }
 
+/**
+ * C20: reserves the short-lived **replacement** slot for a tile that already holds a session
+ * on `origin` (make-before-break after an accepted SD seek / return to live).
+ *
+ * Rules:
+ *  * only a caller that already holds a session can use the exception (`holdsSession`);
+ *    an unrelated extra session is still refused by [`acquireMseSessionSlot`];
+ *  * at most **one** replacement above the budget exists per origin at a time, so the
+ *    temporary count is bounded by `MSE_MAX_SESSIONS_PER_ORIGIN + 1`;
+ *  * the caller must release the reservation exactly once after the swap (success or
+ *    failure), returning the count to its baseline.
+ */
+export function acquireMseReplacementSlot(origin: string, holdsSession: boolean): boolean {
+  if (!holdsSession) return false;
+  const active = mseSessionSlots.get(origin) ?? 0;
+  const reserved = mseReplacementSlots.get(origin) ?? 0;
+  // Only one replacement may exceed the normal budget; a second concurrent attempt (for
+  // another tile or a duplicate request) is refused instead of stacking.
+  if (reserved > 0 || active > MSE_MAX_SESSIONS_PER_ORIGIN) return false;
+  mseSessionSlots.set(origin, active + 1);
+  mseReplacementSlots.set(origin, reserved + 1);
+  return true;
+}
+
+/** Releases a replacement reservation obtained with [`acquireMseReplacementSlot`]. */
+export function releaseMseReplacementSlot(origin: string): void {
+  const reserved = mseReplacementSlots.get(origin) ?? 0;
+  if (reserved > 0) {
+    if (reserved <= 1) mseReplacementSlots.delete(origin);
+    else mseReplacementSlots.set(origin, reserved - 1);
+  }
+  releaseMseSessionSlot(origin);
+}
+
 /** Test/diagnostics only: number of live MSE connection reservations for an origin. */
 export function mseSessionSlotsInUse(origin: string): number {
   return mseSessionSlots.get(origin) ?? 0;
+}
+
+/** Test/diagnostics only: temporary replacement reservations above the budget. */
+export function mseReplacementSlotsInUse(origin: string): number {
+  return mseReplacementSlots.get(origin) ?? 0;
+}
+
+// Diagnostics-only read seam for the real-renderer harness: it needs to prove the budget
+// exception is bounded and returns to its baseline, without exposing any media or token.
+const diagnosticsScope = globalThis as unknown as {
+  __CAMDECK_MSE_SLOTS__?: (origin: string) => number;
+  __CAMDECK_MSE_REPLACEMENTS__?: (origin: string) => number;
+};
+if (diagnosticsScope.__CAMDECK_MSE_SLOTS__ === undefined) {
+  diagnosticsScope.__CAMDECK_MSE_SLOTS__ = mseSessionSlotsInUse;
+}
+if (diagnosticsScope.__CAMDECK_MSE_REPLACEMENTS__ === undefined) {
+  diagnosticsScope.__CAMDECK_MSE_REPLACEMENTS__ = mseReplacementSlotsInUse;
 }
 
 function waitForEvent(target: EventTarget, name: string, timeoutMs: number): Promise<boolean> {

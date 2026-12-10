@@ -17,8 +17,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MseSession, type MseHooks } from "../src/player/mse";
 import {
   MSE_MAX_SESSIONS_PER_ORIGIN,
+  acquireMseReplacementSlot,
   acquireMseSessionSlot,
+  mseReplacementSlotsInUse,
   mseSessionSlotsInUse,
+  releaseMseReplacementSlot,
   releaseMseSessionSlot,
 } from "../src/player/mse";
 
@@ -324,6 +327,53 @@ describe("MSE connection budget (C08b)", () => {
     }
     expect(mseSessionSlotsInUse(origin)).toBe(0);
     // Over-release is harmless (idempotent teardown paths).
+    releaseMseSessionSlot(origin);
+    expect(mseSessionSlotsInUse(origin)).toBe(0);
+  });
+});
+
+describe("MSE replacement budget exception (C20)", () => {
+  it("allows exactly one make-before-break replacement for a tile that already holds a slot", () => {
+    const origin = "http://127.0.0.1:7799";
+    for (let index = 0; index < MSE_MAX_SESSIONS_PER_ORIGIN; index += 1) {
+      expect(acquireMseSessionSlot(origin)).toBe(true);
+    }
+    expect(mseSessionSlotsInUse(origin)).toBe(MSE_MAX_SESSIONS_PER_ORIGIN);
+
+    // A replacement for a slot the caller already holds is allowed as a short-lived
+    // exception (make-before-break: old consumer stays attached until the new one has a frame).
+    expect(acquireMseReplacementSlot(origin, true)).toBe(true);
+    expect(mseSessionSlotsInUse(origin)).toBe(MSE_MAX_SESSIONS_PER_ORIGIN + 1);
+    expect(mseReplacementSlotsInUse(origin)).toBe(1);
+
+    // An unrelated *new* session is still refused at the raised count…
+    expect(acquireMseSessionSlot(origin)).toBe(false);
+    // …and a second replacement cannot stack a second exception.
+    expect(acquireMseReplacementSlot(origin, true)).toBe(false);
+
+    // After the swap the count returns to its baseline; the unrelated sixth session is
+    // refused again, not merely deferred.
+    releaseMseReplacementSlot(origin);
+    expect(mseSessionSlotsInUse(origin)).toBe(MSE_MAX_SESSIONS_PER_ORIGIN);
+    expect(mseReplacementSlotsInUse(origin)).toBe(0);
+    expect(acquireMseSessionSlot(origin)).toBe(false);
+
+    for (let index = 0; index < MSE_MAX_SESSIONS_PER_ORIGIN; index += 1) {
+      releaseMseSessionSlot(origin);
+    }
+    expect(mseSessionSlotsInUse(origin)).toBe(0);
+  });
+
+  it("refuses a replacement from a caller that holds no session on that origin", () => {
+    const origin = "http://127.0.0.1:7801";
+    expect(acquireMseReplacementSlot(origin, false)).toBe(false);
+    expect(mseSessionSlotsInUse(origin)).toBe(0);
+    // Below the budget a replacement still works and returns the count to its baseline.
+    expect(acquireMseSessionSlot(origin)).toBe(true);
+    expect(acquireMseReplacementSlot(origin, true)).toBe(true);
+    expect(mseSessionSlotsInUse(origin)).toBe(2);
+    releaseMseReplacementSlot(origin);
+    expect(mseSessionSlotsInUse(origin)).toBe(1);
     releaseMseSessionSlot(origin);
     expect(mseSessionSlotsInUse(origin)).toBe(0);
   });

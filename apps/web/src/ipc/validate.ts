@@ -377,6 +377,8 @@ export const playerStatsSchema: Schema<PlayerStats> = (value, path) => {
     droppedFrames: nonNegativeInteger,
     width: nonNegativeInteger,
     height: nonNegativeInteger,
+    videoWidth: nonNegativeInteger,
+    videoHeight: nonNegativeInteger,
     audioState: playerAudioState,
     audioEnergy: finiteNumber,
     capabilityExpiresAtMs: nullable(nonNegativeInteger),
@@ -392,6 +394,9 @@ export const playerStatsSchema: Schema<PlayerStats> = (value, path) => {
   }
   if (parsed.width > MAX_VIDEO_DIMENSION || parsed.height > MAX_VIDEO_DIMENSION) {
     fail(`${path}.width`, "out of range");
+  }
+  if (parsed.videoWidth > MAX_VIDEO_DIMENSION || parsed.videoHeight > MAX_VIDEO_DIMENSION) {
+    fail(`${path}.videoWidth`, "out of range");
   }
   if (!(parsed.audioEnergy >= 0 && parsed.audioEnergy <= 1)) {
     fail(`${path}.audioEnergy`, "out of range 0..1");

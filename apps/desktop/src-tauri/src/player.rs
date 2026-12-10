@@ -825,6 +825,33 @@ impl DesktopPlayer {
                     ),
                     ("transport", LogField::Text(transport)),
                     ("presented_frames", LogField::Num(stats.presented_frames)),
+                    // C20: the natural picture size at the first decoded frame. A stream
+                    // whose decoder restarts at a different size (SD seek) is visible here.
+                    ("width", LogField::Num(u64::from(stats.video_width))),
+                    ("height", LogField::Num(u64::from(stats.video_height))),
+                ],
+            );
+        }
+        // C20: one record per natural-size change. This is the diagnostic that answers
+        // "did the picture get enlarged after an in-place SD seek, and what did the
+        // decoder actually see?" — names and numbers only, no frame content.
+        if (previous.video_width, previous.video_height) != (stats.video_width, stats.video_height) {
+            record_event(
+                "player",
+                "video_size",
+                &[
+                    ("tile", tile),
+                    ("width", LogField::Num(u64::from(stats.video_width))),
+                    ("height", LogField::Num(u64::from(stats.video_height))),
+                    (
+                        "previous_width",
+                        LogField::Num(u64::from(previous.video_width)),
+                    ),
+                    (
+                        "previous_height",
+                        LogField::Num(u64::from(previous.video_height)),
+                    ),
+                    ("transport", LogField::Text(transport)),
                 ],
             );
         }
@@ -1495,6 +1522,10 @@ pub fn facade_stats_to_dto(stats: &FacadeStats) -> PlayerStatsDto {
         dropped_frames: stats.dropped_frames,
         width: stats.width,
         height: stats.height,
+        // C20: the facade has no `<video>` element context, so the measured frame size is
+        // the best available natural size (never a guess).
+        video_width: stats.width,
+        video_height: stats.height,
         audio_state: match stats.audio_state {
             FacadeAudioState::Muted => crate::ipc::types::PlayerAudioState::Muted,
             FacadeAudioState::Playing => crate::ipc::types::PlayerAudioState::Playing,
@@ -2679,6 +2710,8 @@ mod diagnostics_tests {
             dropped_frames: 0,
             width: 640,
             height: 360,
+            video_width: 640,
+            video_height: 360,
             audio_state: PlayerAudioState::Muted,
             audio_energy: 0.0,
             capability_expires_at_ms: None,

@@ -369,6 +369,8 @@
           "stalled": true,
           "tile": 3,
           "transport": "mse",
+          "videoHeight": 360,
+          "videoWidth": 640,
           "width": 640
         }
       ]
@@ -390,6 +392,8 @@
       "stalled": false,
       "tile": 0,
       "transport": "mse",
+      "videoHeight": 1080,
+      "videoWidth": 1920,
       "width": 1920
     },
     "playerStatsStalled": {
@@ -409,6 +413,8 @@
       "stalled": true,
       "tile": 3,
       "transport": "mse",
+      "videoHeight": 360,
+      "videoWidth": 640,
       "width": 640
     },
     "playerStatsWebRtc": {
@@ -428,6 +434,8 @@
       "stalled": false,
       "tile": 0,
       "transport": "webrtc",
+      "videoHeight": 360,
+      "videoWidth": 640,
       "width": 640
     },
     "ptzMoved": {

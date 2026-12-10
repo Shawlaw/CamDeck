@@ -160,6 +160,17 @@ export interface PlayerStats {
   droppedFrames: number;
   width: number;
   height: number;
+  /**
+   * Natural width of the renderer's `<video>` element (`videoWidth`), 0 before the first
+   * decoded frame (C20, additive).
+   *
+   * The core logs a `video_size` event when it changes: an in-place SD seek hands different
+   * content to the already-connected decoder, so the natural size is the diagnostic that
+   * shows whether the picture was repainted at the recording's resolution.
+   */
+  videoWidth: number;
+  /** Natural height of the renderer's `<video>` element (`videoHeight`), 0 when unknown. */
+  videoHeight: number;
   audioState: PlayerAudioState;
   audioEnergy: number;
   capabilityExpiresAtMs: number | null;
