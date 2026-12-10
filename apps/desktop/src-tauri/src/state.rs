@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::buildinfo;
@@ -55,10 +55,15 @@ struct AppStateInner {
     // Camera sends hold a shared guard through stop/acknowledgement. Transitions publish a
     // fresh engine registration set before another control can run.
     camera_session: RwLock<CameraSession>,
-    // Set for the whole account transition (including the wait for the write guard), so a
-    // control submitted while a transition is pending is refused promptly as `busy`
-    // instead of queueing behind it (and instead of barging ahead of the writer).
-    camera_transition: AtomicBool,
+    // Number of account transitions that are in flight **or queued** on the write guard.
+    //
+    // It is incremented before a transition starts waiting for the write guard and
+    // decremented only *after* that guard has been released, so the non-zero state covers
+    // the whole transition — including the moment between "the first transition released
+    // the lock" and "the queued transition acquired it". A control submitted while this is
+    // non-zero is refused promptly as `busy` instead of queueing behind, or barging ahead
+    // of, a writer. It stays non-zero until the last transition has finished.
+    camera_transition: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -69,23 +74,42 @@ struct CameraSession {
 
 /// Holds the account-transition write guard for the duration of a transition.
 ///
-/// Dropping it clears the transition flag and releases the write guard. Controls observe
-/// the flag before and after taking their read guard, so they either run wholly before the
-/// transition or are refused with a typed `busy` — never interleaved with the session swap.
+/// Dropping it releases the write guard **first** and only then decrements the
+/// active/queued transition counter. That order is the point: a second transition can be
+/// queued behind this one, and controls must keep observing `busy` until that queued
+/// transition has acquired the lock and finished in turn. Controls observe the counter
+/// before and after taking their read guard, so they either run wholly before the
+/// transition or are refused with a typed `busy` — never interleaved with the session
+/// swap and never barging ahead of a queued writer.
 struct CameraTransition<'a> {
     inner: &'a AppStateInner,
-    session: RwLockWriteGuard<'a, CameraSession>,
+    // An explicit `Option` so `Drop` can release the write guard before clearing the
+    // transition state (dropping the struct's fields happens only after `Drop::drop`).
+    session: Option<RwLockWriteGuard<'a, CameraSession>>,
 }
 
 impl CameraTransition<'_> {
+    fn session_mut(&mut self) -> &mut CameraSession {
+        self.session
+            .as_mut()
+            .expect("a transition holds the write guard until it is dropped")
+    }
+
     fn streams(&mut self) -> &mut BTreeSet<String> {
-        &mut self.session.streams
+        &mut self.session_mut().streams
+    }
+
+    fn mark_shutting_down(&mut self) {
+        self.session_mut().shutting_down = true;
     }
 }
 
 impl Drop for CameraTransition<'_> {
     fn drop(&mut self) {
-        self.inner.camera_transition.store(false, Ordering::SeqCst);
+        // Release the writer before publishing "no transition". A control can only start
+        // once the queue of transitions is empty, so the decrement must be the last step.
+        drop(self.session.take());
+        self.inner.camera_transition.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -135,7 +159,7 @@ impl AppState {
                 layout,
                 picked_dirs: Mutex::new(picked),
                 camera_session: RwLock::default(),
-                camera_transition: AtomicBool::new(false),
+                camera_transition: AtomicUsize::new(0),
             }),
         }
     }
@@ -545,7 +569,7 @@ impl AppState {
     /// Releases the engine and child processes. Idempotent; C08 replaces the placeholder.
     pub fn shutdown(&self) -> IpcResult<()> {
         let mut transition = self.begin_camera_transition();
-        transition.session.shutting_down = true;
+        transition.mark_shutting_down();
         // App exit path: finalize every recording (the sidecar records pp_exit) and
         // release player consumers before the engine process is torn down.
         self.inner
@@ -797,10 +821,14 @@ impl AppState {
         self.inner.sd.live(stream_id)
     }
 
-    /// Begins an account transition: from this point (flag set) every camera control is
-    /// refused as `busy`, and the write guard excludes a control that is already running.
+    /// Begins an account transition: from this point every camera control is refused as
+    /// `busy`, and the write guard excludes a control that is already running.
+    ///
+    /// The counter is incremented **before** the wait for the write guard, so a transition
+    /// that is queued behind another one is already visible to controls, and it is
+    /// decremented only after the guard has been released (see `CameraTransition::drop`).
     fn begin_camera_transition(&self) -> CameraTransition<'_> {
-        self.inner.camera_transition.store(true, Ordering::SeqCst);
+        self.inner.camera_transition.fetch_add(1, Ordering::SeqCst);
         let session = self
             .inner
             .camera_session
@@ -808,13 +836,14 @@ impl AppState {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         CameraTransition {
             inner: self.inner.as_ref(),
-            session,
+            session: Some(session),
         }
     }
 
-    /// Takes the shared control guard, refusing promptly while a transition is pending.
+    /// Takes the shared control guard, refusing promptly while a transition is active or
+    /// pending (including one queued behind another transition).
     fn camera_session(&self) -> IpcResult<RwLockReadGuard<'_, CameraSession>> {
-        if self.inner.camera_transition.load(Ordering::SeqCst) {
+        if self.inner.camera_transition.load(Ordering::SeqCst) != 0 {
             return Err(camera_controls::failure(CameraControlFailure::Busy));
         }
         // `try_read` also fails while a writer holds (or is queued on) the lock, so a
@@ -824,6 +853,13 @@ impl AppState {
             .camera_session
             .try_read()
             .map_err(|_| camera_controls::failure(CameraControlFailure::Busy))?;
+        // A transition may have started (and queued behind this read guard) between the
+        // check above and `try_read`; on some platforms a shared `try_read` can barge
+        // ahead of a queued writer. Re-check before doing any work, so that such a control
+        // still returns `busy` instead of running while the transition is pending.
+        if self.inner.camera_transition.load(Ordering::SeqCst) != 0 {
+            return Err(camera_controls::failure(CameraControlFailure::Busy));
+        }
         if session.shutting_down {
             return Err(camera_controls::failure(CameraControlFailure::Rejected));
         }
@@ -940,7 +976,7 @@ fn canonical_dir(field: &str, raw: &str) -> IpcResult<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{MockEngine, MockEngineScenario};
+    use crate::engine::{EngineLifecycle, MockEngine, MockEngineScenario};
     use crate::ipc::types::{
         CameraState, Component, EngineState, GridSize, Locale, OriginAllocation, Theme,
         UnavailableReason,
@@ -1138,20 +1174,16 @@ mod tests {
 
         // The transition flag is set before the writer waits, so the very next control is
         // refused without blocking on the in-flight send.
+        let mut worst = std::time::Duration::ZERO;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let started = std::time::Instant::now();
             let result = state.ptz_move("cam_demo", 1.0, 0.0, 0.0);
+            worst = worst.max(started.elapsed());
             match result {
                 Err(IpcError::CameraControl {
                     reason: CameraControlFailure::Busy,
-                }) => {
-                    assert!(
-                        started.elapsed() < std::time::Duration::from_secs(1),
-                        "a control must not wait for the transition"
-                    );
-                    break;
-                }
+                }) => break,
                 other => {
                     assert!(
                         std::time::Instant::now() < deadline,
@@ -1161,12 +1193,20 @@ mod tests {
                 }
             }
         }
-        // Power uses the same guard.
+        // Power uses the same guard, and must be refused just as promptly: a control must
+        // never wait behind (or be blocked by) a transition (measured: 4/4 under 100 ms in
+        // the review).
+        let started = std::time::Instant::now();
         assert_eq!(
             state.camera_power_set("demo-control-id", true),
             Err(IpcError::CameraControl {
                 reason: CameraControlFailure::Busy,
             })
+        );
+        worst = worst.max(started.elapsed());
+        assert!(
+            worst < std::time::Duration::from_millis(100),
+            "a control during a single transition must be refused promptly, worst = {worst:?}"
         );
 
         devices.release();
@@ -1182,6 +1222,383 @@ mod tests {
         state
             .ptz_move("cam_demo", 0.0, 1.0, 0.0)
             .expect("control after the transition");
+    }
+
+    // ------------------------------------------------- overlapping account transitions
+
+    /// A `(flag, condvar)` pair a fake service can hold open at a chosen point.
+    type Gate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+    fn wait_gate(gate: &Gate) {
+        let (lock, condvar) = &**gate;
+        let mut open = lock.lock().expect("gate lock");
+        while !*open {
+            open = condvar.wait(open).expect("gate wait");
+        }
+    }
+
+    fn open_gate(gate: &Gate) {
+        let (lock, condvar) = &**gate;
+        *lock.lock().expect("gate lock") = true;
+        condvar.notify_all();
+    }
+
+    fn is_gate_open(gate: &Gate) -> bool {
+        *gate.0.lock().expect("gate lock")
+    }
+
+    /// Reads the shell's "a transition is active or pending" state without hard-coding its
+    /// atomic representation.
+    ///
+    /// The regression test below must compile (and run) against both the pre-fix tree
+    /// (`AtomicBool`) and the fixed tree (`AtomicUsize`), so only the invariant is named
+    /// here: the state is boolean, however it is stored.
+    trait TransitionPending {
+        fn is_pending(&self) -> bool;
+    }
+
+    impl TransitionPending for bool {
+        fn is_pending(&self) -> bool {
+            *self
+        }
+    }
+
+    impl TransitionPending for usize {
+        fn is_pending(&self) -> bool {
+            *self != 0
+        }
+    }
+
+    /// Synthetic device service whose logout can be held open inside a transition.
+    #[derive(Default)]
+    struct SlowTransitionDevices {
+        logout_entered: Gate,
+        logout_release: Gate,
+        ptz_calls: AtomicUsize,
+        power_calls: AtomicUsize,
+    }
+
+    impl SlowTransitionDevices {
+        fn logout_entered(&self) -> Gate {
+            Arc::clone(&self.logout_entered)
+        }
+
+        fn logout_release(&self) -> Gate {
+            Arc::clone(&self.logout_release)
+        }
+    }
+
+    impl DeviceService for SlowTransitionDevices {
+        fn source(&self) -> DataSource {
+            DataSource::Mock
+        }
+
+        fn list(&self, _refresh: bool) -> IpcResult<DeviceList> {
+            Ok(DeviceList {
+                devices: Vec::new(),
+                account: crate::services::device::demo_account(crate::ipc::types::AuthState::Valid),
+                fetched_at_ms: 1,
+                source: DataSource::Mock,
+            })
+        }
+
+        fn reconnect(&self, device_id: &str) -> IpcResult<Device> {
+            crate::ipc::types::validate_id("deviceId", device_id)?;
+            Err(IpcError::unavailable(
+                Component::DeviceService,
+                UnavailableReason::NotIntegrated,
+            ))
+        }
+
+        fn switch_account(&self, account_id: &str) -> IpcResult<Account> {
+            crate::ipc::types::validate_id("accountId", account_id)?;
+            Ok(crate::services::device::demo_account(
+                crate::ipc::types::AuthState::Valid,
+            ))
+        }
+
+        fn logout(&self) -> IpcResult<Account> {
+            open_gate(&self.logout_entered);
+            wait_gate(&self.logout_release);
+            Ok(Account {
+                account_id: "signed-out".into(),
+                display_name: String::new(),
+                region: crate::ipc::types::Region::Cn,
+                shared_device_count: 0,
+                auth_state: crate::ipc::types::AuthState::SignedOut,
+            })
+        }
+
+        fn camera_ptz(
+            &self,
+            _target: &str,
+            _direction: camdeck_micloud::PtzDirection,
+            _local: Option<LocalPtz<'_>>,
+        ) -> IpcResult<()> {
+            self.ptz_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn camera_power(&self, _target: &str, _on: bool) -> IpcResult<()> {
+            self.power_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Engine whose first `stop` blocks, so one transition can hold the write guard while a
+    /// second transition queues behind it.
+    #[derive(Default)]
+    struct SlowStopEngine {
+        stop_entered: Gate,
+        stop_release: Gate,
+        stops: AtomicUsize,
+    }
+
+    impl SlowStopEngine {
+        fn stop_entered(&self) -> Gate {
+            Arc::clone(&self.stop_entered)
+        }
+
+        fn stop_release(&self) -> Gate {
+            Arc::clone(&self.stop_release)
+        }
+    }
+
+    impl EngineLifecycle for SlowStopEngine {
+        fn status(&self) -> EngineStatus {
+            EngineStatus {
+                state: EngineState::Ready,
+                reason: None,
+                port: None,
+            }
+        }
+
+        fn shutdown(&self) -> IpcResult<()> {
+            Ok(())
+        }
+    }
+
+    impl EngineControl for SlowStopEngine {
+        fn start(&self) -> IpcResult<EngineStatus> {
+            Ok(self.status())
+        }
+
+        fn stop(&self) -> IpcResult<EngineStatus> {
+            if self.stops.fetch_add(1, Ordering::SeqCst) == 0 {
+                open_gate(&self.stop_entered);
+                wait_gate(&self.stop_release);
+            }
+            Ok(EngineStatus {
+                state: EngineState::Stopped,
+                reason: None,
+                port: None,
+            })
+        }
+
+        fn origin(&self) -> Option<String> {
+            None
+        }
+
+        fn session_key(&self) -> Option<Arc<camdeck_security::SessionKey>> {
+            None
+        }
+
+        fn set_streams(&self, _streams: Vec<camdeck_engine::StreamRegistration>) -> IpcResult<()> {
+            Ok(())
+        }
+
+        fn configure_account(
+            &self,
+            _account: Option<crate::engine::EngineAccountConfig>,
+            _streams: Vec<camdeck_engine::StreamRegistration>,
+        ) -> IpcResult<()> {
+            Ok(())
+        }
+
+        fn supports_playback(&self) -> bool {
+            false
+        }
+    }
+
+    fn overlap_state(
+        devices: &Arc<SlowTransitionDevices>,
+        engine: &Arc<SlowStopEngine>,
+    ) -> AppState {
+        AppState::in_memory(
+            origin(),
+            Arc::clone(devices) as Arc<dyn DeviceService>,
+            Arc::clone(engine) as Arc<dyn EngineControl>,
+            Arc::new(crate::player::MockPlayer),
+        )
+    }
+
+    /// REGRESSION (independent review): with two account transitions overlapping, the first
+    /// one must not restore the "no transition" state while the second one is still active
+    /// or queued.
+    ///
+    /// Deterministic: the first transition (`engine_stop`) is held open inside a fake
+    /// engine, which keeps the write guard. The second transition (`account_logout`) is
+    /// started while that guard is held, so it can only be blocked in
+    /// `begin_camera_transition`; the main thread releases the first transition only after
+    /// the second thread has had ample time to queue. The fake device service then holds the
+    /// second transition open inside its critical section, so the assertions below run
+    /// while a transition is provably in flight. On the pre-fix tree the first transition's
+    /// `Drop` clears the flag *before* releasing the write guard, so the flag is already
+    /// `false` here and controls could run (or barge ahead of the queued writer).
+    #[test]
+    fn a_second_queued_transition_keeps_controls_busy_until_it_finishes() {
+        let devices = Arc::new(SlowTransitionDevices::default());
+        let engine = Arc::new(SlowStopEngine::default());
+        let state = overlap_state(&devices, &engine);
+
+        let stopping = {
+            let state = state.clone();
+            std::thread::spawn(move || state.engine_stop())
+        };
+        wait_gate(&engine.stop_entered());
+
+        let logging_out = {
+            let state = state.clone();
+            std::thread::spawn(move || state.account_logout())
+        };
+        // The first transition holds the write guard, so the second can only be blocked in
+        // `begin_camera_transition` (it does nothing else before that). 200 ms is ample for
+        // the thread to reach that point, which is what makes the overlap real rather than
+        // accidental.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        open_gate(&engine.stop_release());
+        wait_gate(&devices.logout_entered());
+
+        assert!(
+            state
+                .inner
+                .camera_transition
+                .load(Ordering::SeqCst)
+                .is_pending(),
+            "the no-transition state must not be restored while a queued transition is active"
+        );
+        // Both control paths use the same guard and stay refused while the second
+        // transition is in flight; neither reaches the device service.
+        for result in [
+            state.ptz_move("cam_demo", 1.0, 0.0, 0.0).map(|_| ()),
+            state.camera_power_set("demo-control-id", true).map(|_| ()),
+        ] {
+            assert_eq!(
+                result,
+                Err(IpcError::CameraControl {
+                    reason: CameraControlFailure::Busy,
+                })
+            );
+        }
+        assert_eq!(devices.ptz_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(devices.power_calls.load(Ordering::SeqCst), 0);
+
+        open_gate(&devices.logout_release());
+        stopping.join().expect("stop thread").expect("engine stop");
+        logging_out
+            .join()
+            .expect("logout thread")
+            .expect("account logout");
+        assert!(
+            !state
+                .inner
+                .camera_transition
+                .load(Ordering::SeqCst)
+                .is_pending(),
+            "after the last transition finishes controls must be allowed again"
+        );
+        state
+            .ptz_move("cam_demo", 0.0, 1.0, 0.0)
+            .expect("control after both transitions");
+        assert_eq!(devices.ptz_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// REGRESSION (independent review): the reviewer's overlapping-transition probe.
+    ///
+    /// Two transitions are made to overlap (`engine_stop` holds the write guard while
+    /// `account_logout` queues behind it) while three control threads hammer the PTZ path.
+    /// Every control submitted after the first transition has been released and before the
+    /// second has finished must be refused as `busy`: a control that executes there means
+    /// it barged ahead of a queued writer. The probe runs the documented 60 rounds; a
+    /// single non-busy control fails it (the reviewer measured 96 on the pre-fix tree).
+    #[test]
+    fn overlapping_transitions_never_let_a_control_execute() {
+        const ROUNDS: usize = 60;
+        let mut executed = 0usize;
+        for round in 0..ROUNDS {
+            let devices = Arc::new(SlowTransitionDevices::default());
+            let engine = Arc::new(SlowStopEngine::default());
+            let state = overlap_state(&devices, &engine);
+
+            let stopping = {
+                let state = state.clone();
+                std::thread::spawn(move || state.engine_stop())
+            };
+            wait_gate(&engine.stop_entered());
+
+            // The second transition queues behind the first.
+            let logging_out = {
+                let state = state.clone();
+                std::thread::spawn(move || state.account_logout())
+            };
+            // The first transition holds the guard; give the second time to queue on it.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+
+            let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let logout_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let executed_here = Arc::new(AtomicUsize::new(0));
+            let mut storm = Vec::new();
+            for _ in 0..3 {
+                let control_state = state.clone();
+                let thread_released = Arc::clone(&released);
+                let thread_done = Arc::clone(&logout_done);
+                let thread_executed = Arc::clone(&executed_here);
+                storm.push(std::thread::spawn(move || {
+                    while !thread_done.load(Ordering::SeqCst) {
+                        let result = control_state.ptz_move("cam_demo", 1.0, 0.0, 0.0);
+                        if thread_released.load(Ordering::SeqCst)
+                            && !thread_done.load(Ordering::SeqCst)
+                        {
+                            match result {
+                                Ok(_) => {
+                                    thread_executed.fetch_add(1, Ordering::SeqCst);
+                                }
+                                Err(IpcError::CameraControl {
+                                    reason: CameraControlFailure::Busy,
+                                }) => {}
+                                Err(other) => panic!("unexpected control error: {other:?}"),
+                            }
+                        }
+                    }
+                }));
+            }
+            released.store(true, Ordering::SeqCst);
+            open_gate(&engine.stop_release());
+            stopping.join().expect("stop thread").expect("engine stop");
+            // Wait until the queued logout owns the write guard (and is held inside it).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !is_gate_open(&devices.logout_entered) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the queued transition never started (round {round})"
+                );
+                std::thread::yield_now();
+            }
+            logout_done.store(true, Ordering::SeqCst);
+            for thread in storm {
+                thread.join().expect("storm thread");
+            }
+            executed += executed_here.load(Ordering::SeqCst);
+            open_gate(&devices.logout_release());
+            logging_out
+                .join()
+                .expect("logout thread")
+                .expect("account logout");
+        }
+        assert_eq!(
+            executed, 0,
+            "controls executed while a transition was active or queued"
+        );
     }
 
     /// Recording seam double that records tile-addressed finalization calls.
