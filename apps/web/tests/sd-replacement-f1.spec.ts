@@ -9,7 +9,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { TileController, type ControllerOptions, type TilePlaybackPatch } from "../src/player/controller";
+import { STALL_AFTER_MS, TileController, type ControllerOptions, type TilePlaybackPatch } from "../src/player/controller";
 import { mseReplacementSlotsInUse, mseSessionSlotsInUse } from "../src/player/mse";
 import { createFakeIpc } from "./helpers";
 
@@ -56,6 +56,7 @@ const mseMock = vi.hoisted(() => {
         closed: false,
         present: () => {
           ready(video, 480, 270);
+          this.stats.presentedFrames += 1;
           hooks.onFirstFrame?.(5);
         },
       };
@@ -197,6 +198,24 @@ describe("C20-F1: element bookkeeping survives repeated swaps", () => {
 });
 
 describe("MSE recovery across an SD session replacement", () => {
+  it("clears the stalled phase when a replacement decodes a frame", async () => {
+    vi.useFakeTimers();
+    const patches: TilePlaybackPatch[] = [];
+    const { controller } = createController({ onUpdate: (patch) => patches.push(patch) });
+    try {
+      await controller.open();
+      await vi.advanceTimersByTimeAsync(STALL_AFTER_MS + 1000);
+      expect(controller.diagnostics()).toMatchObject({ phase: "stalled", stalled: true });
+
+      expect(await controller.replaceSession()).toBe("swapped");
+      expect(controller.diagnostics()).toMatchObject({ phase: "ready", stalled: false, stallSeconds: 0 });
+      expect(patches.at(-1)).toMatchObject({ phase: "ready", playing: true, stallSeconds: 0 });
+    } finally {
+      await controller.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("uses the same fallback and slot cleanup for an error from the promoted session", async () => {
     const { controller, origin } = await openController();
     try {

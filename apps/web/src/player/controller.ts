@@ -768,9 +768,10 @@ export class TileController {
     this.video = staging;
     this.mse = session;
     this.replacementVideo = null;
-    // A replacement is a new decoder session: its frame counter starts at zero, so the stall
-    // watch must restart or a healthy swap would look frozen for 12 s.
+    // Restart the stall watch for the new decoder's frame counter. Its first frame has
+    // already arrived, so publish recovery if the previous picture was stalled.
     this.resetSessionWatch();
+    if (this.phase === "stalled") this.update({ phase: "ready", playing: true, stallSeconds: 0 });
     previousSession?.close();
   }
 
