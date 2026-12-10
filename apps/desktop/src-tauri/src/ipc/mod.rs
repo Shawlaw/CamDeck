@@ -15,6 +15,7 @@
 
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::time::Instant;
 
 use crate::ipc::types::{
     expect_closed_object, expect_no_args, optional_bool, required_str, required_typed, AboutInfo,
@@ -25,12 +26,36 @@ use crate::ipc::types::{
     StatsAccepted, StreamClosed, StreamOpened, StreamReconnect, WindowState,
 };
 pub use crate::ipc::types::{IpcError, IpcResult};
+use crate::services::session_diagnostics::{fingerprint, ipc_error_code, LogField};
 use crate::state::AppState;
 
 pub mod types;
 
 /// Command names as exposed by [`dispatch`] (must equal [`types::COMMANDS`]).
 pub const REGISTERED_COMMANDS: &[&str] = types::COMMANDS;
+
+/// C21: device and camera operations whose outcome is part of the main-flow record.
+///
+/// Each call leaves one names/numbers-only line (`source=ipc event=op`): the command, a
+/// fingerprinted target instead of the device/stream id, the typed result code and the
+/// elapsed time. Playback (`stream_*`), SD (`sd_*`) and statistics commands already write
+/// richer lifecycle records, and `account_qr_poll`/`issue_capability` repeat every few
+/// seconds, so none of them is repeated here.
+const LOGGED_COMMANDS: [&str; 13] = [
+    "device_list",
+    "device_reconnect",
+    "account_switch",
+    "account_logout",
+    "account_qr_start",
+    "engine_start",
+    "engine_stop",
+    "ptz_move",
+    "camera_power_set",
+    "dual_lens_switch",
+    "snapshot_take",
+    "recording_start",
+    "recording_stop",
+];
 
 /// Host-window operations the renderer can request through typed commands.
 pub trait WindowControl: Send + Sync + 'static {
@@ -404,6 +429,7 @@ pub fn dispatch(
     command: &str,
     payload: &Value,
 ) -> String {
+    let started = Instant::now();
     let outcome: IpcResult<Value> = match command {
         "app_origin" => serialized(core::app_origin(state)),
         "about_info" => serialized(core::about_info(state)),
@@ -448,12 +474,168 @@ pub fn dispatch(
         "events_poll" => serialized(core::events_poll(state, payload)),
         _ => Err(IpcError::invalid("command", "unknown")),
     };
+    // SD commands write their own richer records when they reach the SD service; one refused
+    // before that (expired session, unknown id, no SD integration) would leave no trace, so
+    // their refusals get the generic record too (C21-R05).
+    if command_is_logged(command, &outcome) {
+        let elapsed = started.elapsed();
+        crate::services::session_diagnostics::record_body(&outcome_line(
+            command,
+            payload,
+            &outcome,
+            elapsed,
+        ));
+    }
     match outcome {
         Ok(data) => json!({ "ok": true, "data": data }).to_string(),
         Err(error) => json!({ "ok": false, "error": error }).to_string(),
     }
 }
 
+/// C21: whether `dispatch` writes an `ipc op` record for this command result.
+fn command_is_logged(command: &str, outcome: &IpcResult<Value>) -> bool {
+    LOGGED_COMMANDS.contains(&command) || (command.starts_with("sd_") && outcome.is_err())
+}
+
+/// C21: the names/numbers-only record of one device or camera operation.
+///
+/// Ids are reduced to fingerprints, a device state to its closed vocabulary word, numbers are
+/// passed through and the failure to its typed code; no payload or response text is copied.
+fn outcome_line(
+    command: &str,
+    payload: &Value,
+    outcome: &IpcResult<Value>,
+    elapsed: std::time::Duration,
+) -> String {
+    let object = payload.as_object();
+    // Owned values that the fields borrow are computed first so every borrow outlives `fields`.
+    let target = |name: &str| {
+        object
+            .and_then(|object| object.get(name))
+            .and_then(Value::as_str)
+            .map(fingerprint)
+    };
+    let device = target("deviceId");
+    let stream = target("streamId");
+    let code = outcome.as_ref().err().map(ipc_error_code);
+    let mut fields: Vec<(&str, LogField<'_>)> = vec![
+        ("op", LogField::Text(command)),
+        (
+            "elapsed_ms",
+            LogField::Num(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
+        ),
+    ];
+    if let Some(device) = &device {
+        fields.push(("device", LogField::Text(device)));
+    }
+    if let Some(stream) = &stream {
+        fields.push(("stream", LogField::Text(stream)));
+    }
+    for name in ["pan", "tilt", "zoom"] {
+        // A relative move is -1.0..=1.0; the record carries hundredths.
+        if let Some(scaled) = object
+            .and_then(|object| object.get(name))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && value.abs() <= 1.0)
+            .map(|value| (value * 100.0).round() as i64)
+        {
+            fields.push((name, LogField::Signed(scaled)));
+        }
+    }
+    if let Some(on) = object
+        .and_then(|object| object.get("on"))
+        .and_then(Value::as_bool)
+    {
+        fields.push(("on", LogField::Bool(on)));
+    }
+    match outcome {
+        Ok(data) => {
+            fields.push(("result", LogField::Text("ok")));
+            if let Some(count) = data
+                .get("devices")
+                .and_then(Value::as_array)
+                .map(|devices| devices.len())
+            {
+                fields.push(("count", LogField::Num(count as u64)));
+            }
+            if let Some(state) = data.get("state").and_then(Value::as_str) {
+                fields.push(("state", LogField::Text(state)));
+            }
+            if let Some(bytes) = data.get("bytes").and_then(Value::as_u64) {
+                fields.push(("bytes", LogField::Num(bytes)));
+            }
+        }
+        Err(_) => {
+            fields.extend([
+                ("result", LogField::Text("error")),
+                ("code", LogField::Text(code.as_deref().unwrap_or("unknown"))),
+            ]);
+        }
+    }
+    crate::services::session_diagnostics::format_event("ipc", "op", &fields)
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+
+    #[test]
+    fn an_operation_record_names_the_command_and_never_the_id() {
+        // C21: success carries the fingerprinted target and the result counts.
+        let line = outcome_line(
+            "ptz_move",
+            &json!({"streamId": "cam_device-secret", "pan": 0.5, "tilt": -1.0, "zoom": 0.0}),
+            &Ok(json!({"moved": true})),
+            std::time::Duration::from_millis(42),
+        );
+        for expected in [
+            "source=ipc event=op",
+            "op=ptz_move",
+            "elapsed_ms=42",
+            "result=ok",
+            "pan=50",
+            "tilt=-100",
+            "zoom=0",
+        ] {
+            assert!(line.contains(expected), "{expected} missing from {line}");
+        }
+        assert!(line.contains(&format!("stream={}", fingerprint("cam_device-secret"))), "{line}");
+        assert!(!line.contains("device-secret"), "{line}");
+
+        let listed = outcome_line(
+            "device_list",
+            &json!({"refresh": true}),
+            &Ok(json!({"devices": [{"id": "a"}, {"id": "b"}, {"id": "c"}], "source": "live"})),
+            std::time::Duration::from_millis(9),
+        );
+        assert!(listed.contains("count=3"), "{listed}");
+        assert!(!listed.contains("source=live"), "response text is not copied: {listed}");
+    }
+
+    #[test]
+    fn a_refused_operation_record_carries_the_typed_code_only() {
+        let line = outcome_line(
+            "camera_power_set",
+            &json!({"deviceId": "device-secret", "on": true}),
+            &Err(IpcError::invalid("deviceId", "busy")),
+            std::time::Duration::from_millis(3),
+        );
+        for expected in [
+            "op=camera_power_set",
+            "on=true",
+            "result=error",
+            "code=invalid_argument:busy",
+        ] {
+            assert!(line.contains(expected), "{expected} missing from {line}");
+        }
+        assert!(!line.contains("device-secret"), "{line}");
+        // Unknown commands and unlogged commands produce no record at all.
+        assert!(!LOGGED_COMMANDS.contains(&"issue_capability"));
+        assert!(!LOGGED_COMMANDS.contains(&"account_qr_poll"));
+        assert!(!LOGGED_COMMANDS.contains(&"sd_seek"));
+        assert!(LOGGED_COMMANDS.iter().all(|command| REGISTERED_COMMANDS.contains(command)));
+    }
+}
 fn serialized<T: Serialize>(result: IpcResult<T>) -> IpcResult<Value> {
     let value = result?;
     serde_json::to_value(value).map_err(|_| IpcError::Internal {
@@ -532,6 +714,21 @@ mod tests {
         let control = FakeWindowControl::default();
         let raw = dispatch(&state, &control, command, &payload);
         serde_json::from_str(&raw).expect("valid envelope json")
+    }
+
+    #[test]
+    fn a_refused_sd_command_leaves_a_record_but_an_accepted_one_does_not_duplicate() {
+        // C21-R05: a call refused before the SD service (here: no SD integration in this
+        // state) is recorded with its typed code; an accepted one writes only the richer
+        // `sd` record of the service itself.
+        let state = state();
+        let control = FakeWindowControl::default();
+        let refused = dispatch(&state, &control, "sd_seek", &json!({"streamId": "cam-sd", "timestampMs": 1, "speed": 1}));
+        let envelope: Value = serde_json::from_str(&refused).unwrap();
+        assert_eq!(envelope["ok"], false, "{envelope}");
+        assert!(command_is_logged("sd_seek", &Err(IpcError::invalid("sd", "sd_unavailable"))));
+        assert!(!command_is_logged("sd_seek", &Ok(json!({}))));
+        assert!(command_is_logged("device_list", &Ok(json!({}))), "always-logged commands stay logged on success");
     }
 
     #[test]
@@ -816,7 +1013,11 @@ mod tests {
             "audioState": "muted",
             "audioEnergy": 0.0,
             "capabilityExpiresAtMs": null,
-            "fallbackCount": 0
+            "fallbackCount": 0,
+            "replacements": 1,
+            "replacementSeq": 2,
+            "replacementResult": "swapped",
+            "replacementReason": null
         });
         let accepted: Value = serde_json::from_str(&dispatch(
             &state,
@@ -826,6 +1027,25 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(accepted["data"]["accepted"], true);
+
+        // C21: an outcome outside the closed vocabulary or a reason that is not a code is
+        // refused at the boundary, like any other out-of-range statistics field.
+        for (field, value) in [
+            ("replacementResult", json!("enlarged")),
+            ("replacementReason", json!("No Frame")),
+        ] {
+            let mut closed = stats.clone();
+            closed[field] = value;
+            let rejected: Value = serde_json::from_str(&dispatch(
+                &state,
+                &control,
+                "report_player_stats",
+                &json!({"stats": closed}),
+            ))
+            .unwrap();
+            assert_eq!(rejected["ok"], false, "{closed}");
+            assert_eq!(rejected["error"]["code"], "invalid_argument", "{closed}");
+        }
 
         let mut invalid_stats = stats.clone();
         invalid_stats["fallbackCount"] = json!(2);

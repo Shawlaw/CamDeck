@@ -18,8 +18,9 @@ Security rules for everyone involved:
 ## 0. What you need
 
 * Windows 10/11 x64 with WebView2 (already present on current Windows).
-* The pinned engine binary. Its SHA-256 is the last `binary_sha256` in
-  `engine/upstream.lock.toml`; the try script verifies the hash. The engine is a local/CI
+* The pinned engine binary. Its SHA-256 is the `sha256` of the `windows/amd64` target in
+  `engine/upstream.lock.toml` (`scripts/try/engine-pin.ps1` reads it); the try script verifies
+  the hash. The engine is a local/CI
   artifact and is not committed — build it with `scripts/engine/build_engine.py` (it requires
   `--work` and `--output`; see its `--help`), e.g. from the repository root:
 
@@ -336,6 +337,13 @@ failing to return to live.
 **Capture only de-identified facts** - the command's typed error code, counts of segments/days, the
 requested versus reported timestamps, and the speed label. Do not send timestamps that identify
 your home, camera names, or any frame from the recording.
+
+The diagnostics file already holds the de-identified record of a seek: Settings → 播放诊断 →
+复制诊断 copies its last 200 lines. For each seek that misbehaved, keep the `source=sd
+event=seek` line, the two `event=playback` lines that follow it (the engine's playback state
+1.5 s and 6 s later), the tile's `event=replacement` line and the `source=engine` lines in
+between. They carry counts, durations, the in-file position and the camera's model, never an
+absolute recording time or a device id (`docs/operations/player-diagnostics.md` §2.1).
 
 ## 6. What this build can and cannot do (set expectations)
 

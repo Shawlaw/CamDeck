@@ -340,6 +340,8 @@ export const playerAudioState = oneOf(["muted", "playing", "unavailable"] as con
 
 const MAX_FRAME_COUNT = 10_000_000_000;
 const MAX_VIDEO_DIMENSION = 16_384;
+/** C21: the core's sanity bound for the per-tile replacement counters. */
+const MAX_REPLACEMENTS = 1_000_000;
 
 /** Renderer phases a statistics sample may name (C17 closed vocabulary). */
 export const playerPhase = oneOf([
@@ -352,6 +354,18 @@ export const playerPhase = oneOf([
   "stopped",
   "unsupported",
 ] as const);
+
+/** Outcomes a statistics sample may report for a session replacement (C21 closed vocabulary). */
+export const replacementResult = oneOf(["swapped", "failed", "refused", "skipped"] as const);
+
+/** A closed snake_case replacement reason (`no_frame`, `start_timeout`, …), never text. */
+const replacementReason: Schema<string | null> = (value, path) => {
+  const parsed = nullable(boundedText(32))(value, path);
+  if (parsed !== null && !/^[a-z][a-z_]*$/.test(parsed)) {
+    fail(path, "expected a code, not text");
+  }
+  return parsed;
+};
 
 /** A bounded player error/reason code (`mse_fetch_503`, `reconnect_exhausted`, …). */
 export const playerErrorCode: Schema<string | null> = (value, path) => {
@@ -383,6 +397,10 @@ export const playerStatsSchema: Schema<PlayerStats> = (value, path) => {
     audioEnergy: finiteNumber,
     capabilityExpiresAtMs: nullable(nonNegativeInteger),
     fallbackCount: nonNegativeInteger,
+    replacements: nonNegativeInteger,
+    replacementSeq: nonNegativeInteger,
+    replacementResult: nullable(replacementResult),
+    replacementReason,
   })(value, path);
   if (parsed.tile > 15) fail(`${path}.tile`, "out of range");
   for (const key of ["presentedFrames", "decodedFrames", "droppedFrames"] as const) {
@@ -402,6 +420,11 @@ export const playerStatsSchema: Schema<PlayerStats> = (value, path) => {
     fail(`${path}.audioEnergy`, "out of range 0..1");
   }
   if (parsed.fallbackCount > 1) fail(`${path}.fallbackCount`, "at most one fallback");
+  // C21-R04: the same bound the core enforces, so a renderer bug cannot post a counter the
+  // core would then refuse (and the sample would be dropped instead of recorded).
+  for (const key of ["replacements", "replacementSeq"] as const) {
+    if (parsed[key] > MAX_REPLACEMENTS) fail(`${path}.${key}`, "out of range");
+  }
   return parsed;
 };
 

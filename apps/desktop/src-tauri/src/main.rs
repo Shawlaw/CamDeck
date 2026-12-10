@@ -37,7 +37,7 @@ use camdeck_desktop::engine::{
     EngineControl, EngineLaunchConfig, SupervisorEngine, UnintegratedEngine,
 };
 use camdeck_desktop::ipc::types::{
-    AppOrigin, IpcError, IpcResult, Layout, PickKind, Settings, WindowState,
+    AppOrigin, DataSource, IpcError, IpcResult, Layout, PickKind, Settings, WindowState,
 };
 use camdeck_desktop::ipc::WindowControl;
 use camdeck_desktop::player::build_player_seam;
@@ -46,6 +46,7 @@ use camdeck_desktop::sd::{DesktopSd, SdControl};
 use camdeck_desktop::server::{BoundUiServer, QrImageProvider, SharedEngineOrigin, UiServer};
 use camdeck_desktop::services::account::CloudAccountService;
 use camdeck_desktop::services::device::DeviceService;
+use camdeck_desktop::services::session_diagnostics::{ipc_error_code, record_event, LogField};
 use camdeck_desktop::services::store::{state_file, JsonStore};
 use camdeck_desktop::state::{default_layout, AppState};
 
@@ -187,7 +188,29 @@ fn main() {
                 state = state.with_sd(sd);
             }
             if let Some(account) = &cloud_account {
-                match account.restore() {
+                let outcome = account.restore();
+                // C21: the restore result used to exist only on stderr, which a release build
+                // has no console for; the same fact now reaches the diagnostics record.
+                let (result, code) = match &outcome {
+                    Ok(Some(_)) => ("restored", None),
+                    Ok(None) => ("none", None),
+                    Err(error) => ("error", Some(ipc_error_code(error))),
+                };
+                record_event(
+                    "shell",
+                    "account_restore",
+                    &[
+                        ("result", LogField::Text(result)),
+                        (
+                            "code",
+                            match &code {
+                                Some(code) => LogField::Text(code),
+                                None => LogField::Text("-"),
+                            },
+                        ),
+                    ],
+                );
+                match outcome {
                     Ok(Some(_account)) => {
                         eprintln!("camdeck-desktop: restored a stored account session")
                     }
@@ -199,11 +222,28 @@ fn main() {
             // writer can open the directory (only stale `.part` files are touched).
             match state.recover_recordings() {
                 Ok(0) => {}
-                Ok(count) => eprintln!(
-                    "camdeck-desktop: recovered {count} interrupted recording(s) as incomplete"
-                ),
+                Ok(count) => {
+                    record_event(
+                        "shell",
+                        "recording_recovery",
+                        &[("recovered", LogField::Num(u64::from(count)))],
+                    );
+                    eprintln!(
+                        "camdeck-desktop: recovered {count} interrupted recording(s) as incomplete"
+                    );
+                }
                 Err(camdeck_desktop::ipc::types::IpcError::NotPicked { .. }) => {}
-                Err(error) => eprintln!("camdeck-desktop: recording recovery reported {error:?}"),
+                Err(error) => {
+                    record_event(
+                        "shell",
+                        "recording_recovery",
+                        &[
+                            ("recovered", LogField::Num(0)),
+                            ("code", LogField::Text(&ipc_error_code(&error))),
+                        ],
+                    );
+                    eprintln!("camdeck-desktop: recording recovery reported {error:?}");
+                }
             }
             let stream_ids = stream_ids_from_env();
             if !stream_ids.is_empty() {
@@ -257,6 +297,28 @@ fn main() {
                 state.data_source(),
                 camdeck_desktop::buildinfo::app_channel(),
                 state.registered_stream_count()
+            );
+            // C21: the same startup fact in the record (a release build has no console).
+            record_event(
+                "shell",
+                "data_source",
+                &[
+                    (
+                        "source",
+                        LogField::Text(match state.data_source() {
+                            DataSource::Live => "live",
+                            DataSource::Mock => "mock",
+                        }),
+                    ),
+                    (
+                        "channel",
+                        LogField::Text(camdeck_desktop::buildinfo::app_channel()),
+                    ),
+                    (
+                        "streams",
+                        LogField::Num(state.registered_stream_count() as u64),
+                    ),
+                ],
             );
 
             // 5. Serve assets + the same-origin control API + the same-origin QR image.
@@ -553,7 +615,6 @@ fn build_cloud_account(config_dir: Option<&std::path::Path>) -> Option<Arc<Cloud
 
 /// Builds the real engine supervisor, or the honest placeholder when no binary is found.
 fn build_engine(ui_origin: &str) -> Arc<dyn EngineControl> {
-    use camdeck_desktop::services::session_diagnostics::{record_event, LogField};
     match engine_launch_config(ui_origin) {
         Some(config) => {
             match SupervisorEngine::new(config) {

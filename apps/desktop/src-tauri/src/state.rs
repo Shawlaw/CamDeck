@@ -34,6 +34,26 @@ pub fn default_layout() -> Layout {
     Layout::default()
 }
 
+/// C21: a camera model that may be recorded in clear — a product code such as
+/// `chuangmi.camera.038a2`.
+///
+/// Only `[A-Za-z0-9._+-]`, at most 64 bytes, never a long purely numeric value and never
+/// three or more all-numeric dotted labels (an address is not a model). Anything else
+/// yields `None`, so the record shows `-` instead of free text (C21-R03).
+fn recordable_model(model: &str) -> Option<&str> {
+    let looks_like_code = !model.is_empty()
+        && model.len() <= 64
+        && model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+'));
+    looks_like_code.then_some(model).filter(|model| {
+        let numeric = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+        let all_digits = numeric(model);
+        let dotted_address = model.split('.').count() >= 3 && model.split('.').all(numeric);
+        !(dotted_address || (all_digits && model.len() > 4))
+    })
+}
+
 /// Handle to the desktop shell state.
 #[derive(Clone)]
 pub struct AppState {
@@ -344,6 +364,7 @@ impl AppState {
     /// with a failed engine start) must still let the owner sign in and see the device
     /// list. Invalid stream registrations are a programming error and are returned.
     fn sync_account_engine(&self, camera_streams: &mut BTreeSet<String>) {
+        use crate::services::session_diagnostics::{fingerprint, ipc_error_code, record_event, LogField};
         let _sync = self
             .inner
             .account_engine_sync
@@ -355,6 +376,14 @@ impl AppState {
             Ok(plan) => plan,
             Err(error) => {
                 eprintln!("camdeck-desktop: engine plan unavailable: {error:?}");
+                record_event(
+                    "shell",
+                    "stream_plan",
+                    &[
+                        ("result", LogField::Text("error")),
+                        ("code", LogField::Text(&ipc_error_code(&error))),
+                    ],
+                );
                 return;
             }
         };
@@ -366,6 +395,40 @@ impl AppState {
                 // cameras and why — so the next owner run never silently registers `streams=0`.
                 if let Some(diagnostics) = &plan.diagnostics {
                     eprintln!("camdeck-desktop: {}", diagnostics.diagnostic_line());
+                    // C21: the same counts in the diagnostics record (a release build has no
+                    // console, so the stderr line alone was never retrievable).
+                    record_event(
+                        "shell",
+                        "stream_plan",
+                        &[
+                            ("result", LogField::Text("ok")),
+                            ("total", LogField::Num(diagnostics.total_devices as u64)),
+                            ("filtered", LogField::Num(diagnostics.filtered as u64)),
+                            ("cameras", LogField::Num(diagnostics.cameras as u64)),
+                            ("built", LogField::Num(diagnostics.built as u64)),
+                            ("skipped", LogField::Num(diagnostics.skipped as u64)),
+                            (
+                                "cloud_only_cameras",
+                                LogField::Num(diagnostics.cloud_only_cameras as u64),
+                            ),
+                            (
+                                "unsafe_id",
+                                LogField::Num(diagnostics.skipped_unsafe_id as u64),
+                            ),
+                            (
+                                "unsafe_model",
+                                LogField::Num(diagnostics.skipped_unsafe_model as u64),
+                            ),
+                            (
+                                "non_numeric_uid",
+                                LogField::Num(diagnostics.skipped_non_numeric_uid as u64),
+                            ),
+                            (
+                                "unsafe_lan_host",
+                                LogField::Num(diagnostics.skipped_unsafe_lan_host as u64),
+                            ),
+                        ],
+                    );
                 }
                 let mut registrations = Vec::new();
                 let mut refused = 0usize;
@@ -379,7 +442,30 @@ impl AppState {
                         camdeck_engine::StreamRegistration::new(stream.stream_id, stream.source)
                     };
                     match registration {
-                        Ok(registration) => registrations.push(registration),
+                        Ok(registration) => {
+                            // C21: one record per registered stream ties the stream
+                            // fingerprint the playback records use to the camera's product
+                            // model and to whether it dials a LAN host (a hostless source is
+                            // the cloud-relay path). The stream id itself is never written.
+                            let (model, lan) = Self::registered_stream_facts(registration.source());
+                            record_event(
+                                "shell",
+                                "stream_registered",
+                                &[
+                                    ("stream", LogField::Text(&fingerprint(registration.stream_id()))),
+                                    ("model", LogField::Text(model.unwrap_or("-"))),
+                                    (
+                                        "lan",
+                                        match lan {
+                                            Some(true) => LogField::Bool(true),
+                                            Some(false) => LogField::Bool(false),
+                                            None => LogField::Text("-"),
+                                        },
+                                    ),
+                                ],
+                            );
+                            registrations.push(registration);
+                        }
                         Err(error) => {
                             refused = refused.saturating_add(1);
                             eprintln!(
@@ -394,6 +480,14 @@ impl AppState {
                     "camdeck-desktop: engine streams registered={} refused={}",
                     registrations.len(),
                     refused
+                );
+                record_event(
+                    "shell",
+                    "streams_registered",
+                    &[
+                        ("registered", LogField::Num(registrations.len() as u64)),
+                        ("refused", LogField::Num(refused as u64)),
+                    ],
                 );
                 let ids: Vec<_> = registrations
                     .iter()
@@ -416,10 +510,12 @@ impl AppState {
             .configure_account(account, streams.clone())
         {
             eprintln!("camdeck-desktop: engine account configuration failed: {error:?}");
+            Self::record_engine_step("configure", &error);
             return;
         }
         if let Err(error) = self.inner.lifecycle.set_streams(ids.clone()) {
             eprintln!("camdeck-desktop: player stream registration failed: {error:?}");
+            Self::record_engine_step("register", &error);
         }
         // The in-memory YAML is delivered at spawn, so the engine must be restarted for a
         // login/logout to take effect. Both calls are bounded; a failure keeps the app
@@ -427,6 +523,7 @@ impl AppState {
         let stopped = self.inner.engine.stop();
         if let Err(error) = &stopped {
             eprintln!("camdeck-desktop: engine stop after account change: {error:?}");
+            Self::record_engine_step("stop", error);
         }
         match self.inner.engine.start() {
             Ok(status) => {
@@ -442,7 +539,8 @@ impl AppState {
                 self.inner.lifecycle.note_engine_status(&status);
             }
             Err(error) => {
-                eprintln!("camdeck-desktop: engine restart after account change failed: {error:?}")
+                eprintln!("camdeck-desktop: engine restart after account change failed: {error:?}");
+                Self::record_engine_step("start", &error);
             }
         }
         // An old engine that failed to stop may still use the previous channel map.
@@ -454,6 +552,50 @@ impl AppState {
     /// Number of stream ids the installed player seam holds (startup diagnostic).
     pub fn registered_stream_count(&self) -> usize {
         self.inner.lifecycle.registered_stream_count()
+    }
+
+    /// C21: facts a registered `xiaomi://` source carries that are safe to record — the
+    /// camera's product model and whether it dials a LAN host (`None` when hostless, i.e.
+    /// the cloud-relay path). Non-Xiaomi sources report no model.
+    ///
+    /// The model is recorded only when it is shaped like a product code (C21-R03): the plan
+    /// builder already refuses models outside the engine-safe alphabet, but the record must
+    /// not depend on that, so an address-shaped or free-text value becomes `-` here too.
+    fn registered_stream_facts(source: &str) -> (Option<&str>, Option<bool>) {
+        if !source.starts_with("xiaomi://") {
+            return (None, None);
+        }
+        let Some((authority, query)) = source.split_once('?') else {
+            return (None, None);
+        };
+        let hostless = authority
+            .rsplit_once('@')
+            .map_or(true, |(_, host)| host.is_empty());
+        let model = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("model="))
+            .and_then(recordable_model);
+        (model, Some(!hostless))
+    }
+
+    /// C21: one failed step of applying the account to the engine (`source=shell
+    /// event=account_engine`). A successful restart is already recorded by the engine
+    /// lifecycle (`engine_running`), so only the failures need their own record.
+    fn record_engine_step(step: &'static str, error: &crate::ipc::types::IpcError) {
+        crate::services::session_diagnostics::record_event(
+            "shell",
+            "account_engine",
+            &[
+                ("step", crate::services::session_diagnostics::LogField::Text(step)),
+                ("result", crate::services::session_diagnostics::LogField::Text("error")),
+                (
+                    "code",
+                    crate::services::session_diagnostics::LogField::Text(
+                        &crate::services::session_diagnostics::ipc_error_code(error),
+                    ),
+                ),
+            ],
+        );
     }
 
     /// Current layout.
@@ -1865,6 +2007,58 @@ mod tests {
         assert!(state.device_reconnect("bad id").is_err());
         assert_eq!(stub.reconnect_calls.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn registered_stream_facts_report_the_model_and_the_dial_path_only() {
+        // C21: a LAN camera, a cloud-relay (hostless) camera, a second lens and a non-Xiaomi
+        // source. The stream id (which embeds the device id) is not part of the facts.
+        assert_eq!(
+            AppState::registered_stream_facts(
+                "xiaomi://12345:cn@192.168.1.50?did=device-secret&model=chuangmi.camera.038a2"
+            ),
+            (Some("chuangmi.camera.038a2"), Some(true))
+        );
+        assert_eq!(
+            AppState::registered_stream_facts(
+                "xiaomi://12345:cn@?did=device-secret&model=chuangmi.camera.038a2&channel=2"
+            ),
+            (Some("chuangmi.camera.038a2"), Some(false))
+        );
+        assert_eq!(
+            AppState::registered_stream_facts("rtsp://127.0.0.1:8554/h264"),
+            (None, None)
+        );
+        assert_eq!(
+            AppState::registered_stream_facts("xiaomi://12345:cn@192.168.1.50?did=device-secret"),
+            (None, Some(true))
+        );
+    }
+
+    #[test]
+    fn only_product_code_shaped_models_reach_the_record() {
+        // C21-R03: the plan builder already refuses unsafe models, but the record must not
+        // depend on it — an address, free text, a long number or an overlong value is `-`.
+        let model_of = |model: &str| {
+            AppState::registered_stream_facts(&format!(
+                "xiaomi://12345:cn@192.168.1.50?did=device-secret&model={model}"
+            ))
+            .0
+            .map(str::to_string)
+        };
+        assert_eq!(model_of("chuangmi.camera.038a2").as_deref(), Some("chuangmi.camera.038a2"));
+        assert_eq!(model_of("isa.camera.hlmax_v2+eu").as_deref(), Some("isa.camera.hlmax_v2+eu"));
+        for hostile in [
+            "192.168.1.5",
+            "10.0.0.1.254",
+            "My home address",
+            "user:pass@10.0.0.1",
+            "1234567890123",
+            "a".repeat(65).as_str(),
+            "",
+        ] {
+            assert_eq!(model_of(hostile), None, "{hostile:?}");
+        }
+        assert_eq!(recordable_model("1234"), Some("1234"), "a short number is a code");    }
 
     /// A restored, already-signed-in account whose plan carries one synthetic Xiaomi camera.
     ///

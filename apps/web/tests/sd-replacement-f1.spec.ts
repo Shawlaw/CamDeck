@@ -198,6 +198,50 @@ describe("C20-F1: element bookkeeping survives repeated swaps", () => {
 });
 
 describe("MSE recovery across an SD session replacement", () => {
+  it("reports every attempt's outcome to the core at once, successful or not", async () => {
+    // C21: the outcome used to live only in controller memory, so a seek whose picture never
+    // swapped left no record. Each attempt is reported as it finishes (not on the 2 s tick).
+    const ipc = createFakeIpc();
+    // The production bound is 10 s; the no-frame attempts below use the short test bound.
+    const { controller } = await openController({ ipc: ipc.client, replacementTimeoutMs: 350 });
+    try {
+      const samples = (): Array<Record<string, unknown>> =>
+        ipc.callsFor("report_player_stats").map((call) => (call as { stats: Record<string, unknown> }).stats);
+
+      mseMock.behaviors.push("noFrame");
+      expect(await controller.replaceSession()).toBe("failed");
+      await waitFor(() => samples().at(-1)?.replacementSeq === 1);
+      expect(samples().at(-1)).toMatchObject({
+        replacementSeq: 1,
+        replacements: 0,
+        replacementResult: "failed",
+        replacementReason: "no_frame",
+      });
+
+      expect(await controller.replaceSession()).toBe("swapped");
+      await waitFor(() => samples().at(-1)?.replacementSeq === 2);
+      expect(samples().at(-1)).toMatchObject({
+        replacementSeq: 2,
+        replacements: 1,
+        replacementResult: "swapped",
+        replacementReason: null,
+      });
+
+      // A refused attempt is an outcome the drawer shows (`sd.replaceBusy`), so it is reported too.
+      mseMock.behaviors.push("noFrame");
+      const pending = controller.replaceSession();
+      await waitFor(() => controller.isReplacing());
+      expect(await controller.replaceSession()).toBe("refused");
+      expect(await pending).toBe("failed");
+      await waitFor(() => samples().at(-1)?.replacementSeq === 4);
+      const refused = samples().find((sample) => sample.replacementResult === "refused");
+      expect(refused).toMatchObject({ replacementSeq: 3, replacementReason: "busy" });
+      expect(samples().at(-1)).toMatchObject({ replacementSeq: 4, replacementResult: "failed" });
+    } finally {
+      await controller.close();
+    }
+  });
+
   it("clears the stalled phase when a replacement decodes a frame", async () => {
     vi.useFakeTimers();
     const patches: TilePlaybackPatch[] = [];

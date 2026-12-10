@@ -196,6 +196,46 @@ pub fn record_event(source: &str, event: &str, fields: &[(&str, LogField<'_>)]) 
     append_event_to(path, now_ms(), source, event, fields);
 }
 
+/// Records one already-formatted event body (`source=… event=… k=v`) through the sink.
+///
+/// For a caller that must own its field values while formatting them (C21); the body is
+/// redacted and bounded again on the way in, exactly like [`record_event`].
+pub fn record_body(body: &str) {
+    let Some(path) = SINK_PATH.get() else {
+        return;
+    };
+    append_body_to(path, body, now_ms());
+}
+
+/// Short stable fingerprint of an opaque id (device, stream, control target).
+///
+/// The id itself (a device id reveals the camera; a stream id embeds it) never reaches a
+/// record, but two records for the same target can still be told apart within one run.
+pub fn fingerprint(id: &str) -> String {
+    camdeck_security::hashing::sha256_hex(id.as_bytes())
+        .chars()
+        .take(8)
+        .collect()
+}
+
+/// C21: the `code` of a typed IPC error, with its `reason`/`field` when the detail carries
+/// one (`invalid_argument:no_active_stream`).
+///
+/// Both parts come from the closed error enum vocabularies — never from engine or cloud
+/// response text — so the result is safe to persist next to any operation outcome.
+pub fn ipc_error_code(error: &crate::ipc::types::IpcError) -> String {
+    let value = serde_json::to_value(error).unwrap_or(serde_json::Value::Null);
+    let code = value.get("code").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+    let reason = value
+        .get("detail")
+        .and_then(|detail| detail.get("reason").or_else(|| detail.get("field")))
+        .and_then(serde_json::Value::as_str);
+    match reason {
+        Some(reason) if !reason.is_empty() => format!("{code}:{reason}"),
+        _ => code.to_string(),
+    }
+}
+
 /// Records one already-redacted engine line through the process-wide sink.
 fn record_engine_line(line: &str) {
     let Some(path) = SINK_PATH.get() else {
@@ -346,6 +386,13 @@ mod tests {
             ("stall_recovered", &[("transport", TOKEN_A)]),
             ("tile_error", &[("code", TOKEN_B)]),
             ("engine_observed", &[("state", TOKEN_C)]),
+            // C21 main-flow records.
+            ("replacement", &[("result", TOKEN_A), ("reason", URL_VALUE)]),
+            ("account_restore", &[("result", TOKEN_B), ("code", TOKEN_C)]),
+            ("stream_plan", &[("code", TOKEN_A)]),
+            ("stream_registered", &[("stream", TOKEN_B), ("model", URL_VALUE)]),
+            ("account_engine", &[("step", TOKEN_C), ("code", TOKEN_A)]),
+            ("ipc", &[("op", TOKEN_B), ("code", URL_VALUE), ("target", TOKEN_C)]),
         ];
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(SESSION_DIAGNOSTICS_FILE);
@@ -374,6 +421,12 @@ mod tests {
             "stall_recovered",
             "tile_error",
             "engine_observed",
+            "replacement",
+            "account_restore",
+            "stream_plan",
+            "stream_registered",
+            "account_engine",
+            "ipc",
         ] {
             assert!(text.contains(&format!("event={event}")), "{event} missing");
         }
@@ -404,6 +457,43 @@ mod tests {
         assert!(line.contains("presented_frames=900"), "{line}");
         assert!(line.contains("width=-1"), "{line}");
         assert!(line.contains("stalled=true"), "{line}");
+    }
+
+    #[test]
+    fn fingerprints_and_error_codes_never_carry_the_id_or_free_text() {
+        // C21: an opaque id is reduced to a stable short fingerprint ...
+        let first = fingerprint("cam_1234567890abcdef");
+        assert_eq!(first, fingerprint("cam_1234567890abcdef"));
+        assert_eq!(first.len(), 8);
+        assert!(first.chars().all(|character| character.is_ascii_hexdigit()));
+        assert_ne!(first, fingerprint("cam_1234567890abcdee"));
+        assert!(!first.contains("1234567890"));
+        // ... and an error code is built from the closed enum vocabularies only.
+        assert_eq!(
+            ipc_error_code(&crate::ipc::types::IpcError::invalid("sd", "no_active_stream")),
+            "invalid_argument:no_active_stream"
+        );
+        let unavailable = crate::ipc::types::IpcError::unavailable(
+            crate::ipc::types::Component::EngineSupervisor,
+            crate::ipc::types::UnavailableReason::Unreachable,
+        );
+        assert_eq!(ipc_error_code(&unavailable), "unavailable:unreachable");
+        // The value is sanitized like every text field when it is recorded.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SESSION_DIAGNOSTICS_FILE);
+        append_event_to(
+            &path,
+            1_765_000_000_000,
+            "shell",
+            "account_restore",
+            &[
+                ("result", LogField::Text("error")),
+                ("code", LogField::Text(&format!("{TOKEN_A}:x"))),
+            ],
+        );
+        let line = lines(&path).pop().expect("line");
+        assert!(!line.contains(TOKEN_A), "{line}");
+        assert!(line.contains("<redacted>"), "{line}");
     }
 
     #[test]

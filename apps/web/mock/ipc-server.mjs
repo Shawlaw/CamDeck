@@ -822,13 +822,22 @@ export function createMockBackend(options = {}) {
         if (!stats || typeof stats !== "object" || Array.isArray(stats)) {
           return invalid("stats", "invalid_shape");
         }
-        const counters = ["presentedFrames", "decodedFrames", "droppedFrames", "width", "height", "videoWidth", "videoHeight", "fallbackCount"];
+        const counters = ["presentedFrames", "decodedFrames", "droppedFrames", "width", "height", "videoWidth", "videoHeight", "fallbackCount", "replacements", "replacementSeq"];
         for (const key of counters) {
           if (!Number.isInteger(stats[key]) || stats[key] < 0) {
             return invalid(`stats.${key}`, "expected_integer");
           }
         }
         if (stats.fallbackCount > 1) return invalid("stats.fallbackCount", "out_of_range");
+        for (const key of ["replacements", "replacementSeq"]) {
+          if (stats[key] > 1000000) return invalid(`stats.${key}`, "out_of_range");
+        }
+        if (stats.replacementResult !== null && !["swapped", "failed", "refused", "skipped"].includes(stats.replacementResult)) {
+          return invalid("stats.replacementResult", "unknown_variant");
+        }
+        if (stats.replacementReason !== null && !(typeof stats.replacementReason === "string" && /^[a-z][a-z_]{0,31}$/.test(stats.replacementReason))) {
+          return invalid("stats.replacementReason", "invalid_characters");
+        }
         if (typeof stats.audioEnergy !== "number" || !(stats.audioEnergy >= 0 && stats.audioEnergy <= 1)) {
           return invalid("stats.audioEnergy", "out_of_range");
         }
