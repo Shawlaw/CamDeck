@@ -62,8 +62,8 @@ async function dropOn(event: DragEvent, device: Device): Promise<void> {
   const from = store.state.devices.findIndex((entry) => entry.id === dragged);
   const target = store.state.devices.findIndex((entry) => entry.id === device.id);
   if (from < 0 || target < 0 || from === target) return;
-  await store.moveDevice(dragged, target);
-  announcePosition(dragged);
+  const kept = await store.moveDevice(dragged, target);
+  if (kept) announcePosition(dragged);
 }
 
 /** Keyboard equivalent of dropping the row one place up or down. */
@@ -72,8 +72,8 @@ async function moveWithKeyboard(device: Device, delta: -1 | 1): Promise<void> {
   if (from < 0) return;
   const target = from + delta;
   if (target < 0 || target >= store.state.devices.length) return;
-  await store.moveDevice(device.id, target);
-  announcePosition(device.id);
+  const kept = await store.moveDevice(device.id, target);
+  if (kept) announcePosition(device.id);
 }
 
 /**

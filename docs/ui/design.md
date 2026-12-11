@@ -233,7 +233,10 @@ removed and not needed for the shipping path.
   saved ids that still exist in their saved order, then appends cameras the saved order
   does not know in the order the core returned them; the sorted list is what `syncTiles`,
   `reconcileCurrentLayout` and slot filling see. The first successful list is adopted and
-  saved as-is, and the saved order always wins over a later cloud order. A failed save
+  saved as-is, and the saved order always wins over a later cloud order. An empty successful
+  list only clears the rail; it never overwrites the saved order, so a temporarily empty
+  account does not lose the remembered list. Order saves are serialized (one in flight), so
+  the core receives them in UI order and the last save carries the final order. A failed save
   keeps that session's order in memory, leaves the stored order untouched and shows a
   toast. The user can reorder with the rail's drag handle (HTML5 drag and drop of the row)
   or with `ArrowUp`/`ArrowDown` while the handle is focused; the new position is announced

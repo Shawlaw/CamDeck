@@ -123,6 +123,32 @@ describe("device order (store)", () => {
     expect(lastSavedOrder(ipc)).toEqual(["fixture-cam-c", "fixture-cam-a"]);
   });
 
+  it("does not overwrite the saved order when a successful device_list is empty", async () => {
+    // C25/R1: a temporarily empty account (or an empty successful list) must not erase the
+    // remembered order — otherwise the next non-empty list is adopted in the cloud's order.
+    const saved = ["fixture-cam-c", "fixture-cam-a", "fixture-cam-b"];
+    const ipc = createFakeIpc({ settings: { ...fixtureSettings, deviceOrder: saved } });
+    const { store } = await mountApp(ipc);
+    const persisted = [...saved, "fixture-cam-d", "fixture-cam-e", "fixture-cam-f"];
+    expect(store.state.settings.deviceOrder).toEqual(persisted);
+    const savesBefore = ipc.callsFor("settings_set").length;
+
+    ipc.state.devices = [];
+    await store.refreshDevices();
+    await settle();
+    expect(store.state.devices).toEqual([]);
+    expect(store.state.settings.deviceOrder).toEqual(persisted);
+    expect(ipc.callsFor("settings_set")).toHaveLength(savesBefore);
+
+    // The list comes back in a different cloud order: the preserved order still wins.
+    ipc.state.devices = [...fixtureDevices].reverse();
+    await store.refreshDevices();
+    await settle();
+    expect(idsOf(store.state.devices)).toEqual(persisted);
+    expect(store.state.settings.deviceOrder).toEqual(persisted);
+    expect(ipc.callsFor("settings_set")).toHaveLength(savesBefore);
+  });
+
   it("keeps the in-memory order, leaves the stored order alone and toasts when the save fails", async () => {
     const received = idsOf(fixtureDevices);
     const ipc = createFakeIpc();
@@ -151,9 +177,8 @@ describe("device order (store)", () => {
     const layoutBefore = JSON.stringify(first.store.state.layout);
     expect(before[0]).toBe("fixture-cam-a");
 
-    await first.store.moveDevice("fixture-cam-f", 0);
-    await settle();
-    const moved = ["fixture-cam-f", "fixture-cam-a", "fixture-cam-b", "fixture-cam-c", "fixture-cam-d", "fixture-cam-e"];
+    expect(await first.store.moveDevice("fixture-cam-f", 0)).toBe(true);
+    await settle();    const moved = ["fixture-cam-f", "fixture-cam-a", "fixture-cam-b", "fixture-cam-c", "fixture-cam-d", "fixture-cam-e"];
     expect(idsOf(first.store.state.devices)).toEqual(moved);
     expect(first.store.state.settings.deviceOrder).toEqual(moved);
     expect(ipc.state.settings.deviceOrder).toEqual(moved);
@@ -179,12 +204,84 @@ describe("device order (store)", () => {
         detail: { operation: "save_settings" },
       }),
     );
-    await store.moveDevice("fixture-cam-a", 3);
+    expect(await store.moveDevice("fixture-cam-a", 3)).toBe(false);
     await settle();
     expect(idsOf(store.state.devices)).toEqual(before);
     expect(store.state.settings.deviceOrder).toEqual(before);
     expect(ipc.state.settings.deviceOrder).toEqual(before);
     expect(store.state.toasts.at(-1)?.message).toBe("摄像头顺序保存失败，已恢复原顺序");
+  });
+
+  it("serializes two reorders: the second save waits and the final order wins", async () => {
+    // C25/R2(a): keyboard auto-repeat issues several moves before the first save settles.
+    const ipc = createFakeIpc({
+      settings: { ...fixtureSettings, deviceOrder: idsOf(fixtureDevices) },
+    });
+    const { store } = await mountApp(ipc);
+    expect(ipc.callsFor("settings_set")).toHaveLength(0);
+    const gate = ipc.hold("settings_set");
+    const first = store.moveDevice("fixture-cam-a", 2);
+    const second = store.moveDevice("fixture-cam-f", 0);
+    await settle();
+
+    // The second save must not reach the core while the first one is in flight.
+    expect(ipc.callsFor("settings_set")).toHaveLength(1);
+    gate.release();
+    const [firstKept, secondKept] = await Promise.all([first, second]);
+    await settle();
+    expect(ipc.callsFor("settings_set")).toHaveLength(2);
+    // A superseded move is not reported as kept (so it is not announced).
+    expect(firstKept).toBe(false);
+    expect(secondKept).toBe(true);
+
+    const final = [
+      "fixture-cam-f",
+      "fixture-cam-b",
+      "fixture-cam-c",
+      "fixture-cam-a",
+      "fixture-cam-d",
+      "fixture-cam-e",
+    ];
+    expect(idsOf(store.state.devices)).toEqual(final);
+    expect(store.state.settings.deviceOrder).toEqual(final);
+    expect(ipc.state.settings.deviceOrder).toEqual(final);
+
+    // A later cloud order in a different order must not bounce the list back.
+    ipc.state.devices = [...ipc.state.devices].reverse();
+    await store.refreshDevices();
+    await settle();
+    expect(idsOf(store.state.devices)).toEqual(final);
+    expect(store.state.settings.deviceOrder).toEqual(final);
+  });
+
+  it("rolls two failed reorders back to the core-confirmed order with one toast", async () => {
+    // C25/R2(b): both saves fail; the rollback target is the last confirmed order, never the
+    // previous optimistic order.
+    const ipc = createFakeIpc();
+    const { store } = await mountApp(ipc);
+    const confirmed = idsOf(store.state.devices);
+    expect(ipc.state.settings.deviceOrder).toEqual(confirmed);
+    const failure = () =>
+      IpcFailure.fromUnknown({
+        code: "persistence",
+        detail: { operation: "save_settings" },
+      });
+    ipc.failNext("settings_set", failure());
+    ipc.failNext("settings_set", failure());
+
+    const first = store.moveDevice("fixture-cam-a", 2);
+    const second = store.moveDevice("fixture-cam-f", 0);
+    const [firstKept, secondKept] = await Promise.all([first, second]);
+    await settle();
+    expect(firstKept).toBe(false);
+    expect(secondKept).toBe(false);
+    expect(idsOf(store.state.devices)).toEqual(confirmed);
+    expect(store.state.settings.deviceOrder).toEqual(confirmed);
+    expect(ipc.state.settings.deviceOrder).toEqual(confirmed);
+    // Only the newest failed reorder reports; the superseded failure stays silent.
+    const errors = store.state.toasts.filter((toast) => toast.kind === "error");
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.message).toBe("摄像头顺序保存失败，已恢复原顺序");
   });
 });
 
@@ -241,6 +338,28 @@ describe("device order (rail)", () => {
       "已移到第 2 位，共 6 个",
     );
     expect(JSON.stringify(store.state.layout)).toBe(layoutBefore);
+    wrapper.unmount();
+  });
+
+  it("does not announce a reorder that was rolled back", async () => {
+    // C25/R4: moveDevice reports whether the new position stuck; only then is it announced.
+    const ipc = createFakeIpc();
+    const { wrapper, store } = await mountApp(ipc);
+    const before = idsOf(store.state.devices);
+    ipc.failNext(
+      "settings_set",
+      IpcFailure.fromUnknown({
+        code: "persistence",
+        detail: { operation: "save_settings" },
+      }),
+    );
+    await wrapper.find('[data-testid="device-drag-fixture-cam-a"]').trigger("keydown", {
+      key: "ArrowDown",
+    });
+    await settle();
+    expect(idsOf(store.state.devices)).toEqual(before);
+    expect(wrapper.find('[data-testid="device-order-announcement"]').text()).toBe("");
+    expect(store.state.toasts.at(-1)?.message).toBe("摄像头顺序保存失败，已恢复原顺序");
     wrapper.unmount();
   });
 
