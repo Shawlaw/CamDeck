@@ -8,3 +8,8 @@ engine/patches/** -text
 # Engine test harnesses are plain Python; keep one line ending on every platform.
 engine/tests/** text eol=lf
 
+# The Rust-generated IPC contract is compared byte for byte by
+# `apps/desktop/src-tauri/tests/ipc_contract.rs` (C25). A CRLF checkout would turn an
+# unchanged fixture into a false drift, so pin its bytes on every platform.
+apps/web/tests/fixtures/ipc_contract.json text eol=lf
+

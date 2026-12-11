@@ -80,6 +80,7 @@ describe("grid layout", () => {
         zoomPercent: 100,
         snapshotDir: null,
         recordingDir: null,
+        deviceOrder: [],
       },
     });
     const { wrapper, store } = await mountApp(ipc);
@@ -102,6 +103,7 @@ describe("grid layout", () => {
         zoomPercent: 100,
         snapshotDir: null,
         recordingDir: null,
+        deviceOrder: [],
       },
     });
     const { wrapper, store } = await mountApp(ipc);
@@ -136,6 +138,7 @@ describe("grid layout", () => {
         zoomPercent: 100,
         snapshotDir: null,
         recordingDir: null,
+        deviceOrder: [],
       },
     });
     const { wrapper, store } = await mountApp(ipc);
@@ -177,6 +180,7 @@ describe("grid layout", () => {
         zoomPercent: 100,
         snapshotDir: null,
         recordingDir: null,
+        deviceOrder: [],
       },
     });
     const { wrapper } = await mountApp(ipc);

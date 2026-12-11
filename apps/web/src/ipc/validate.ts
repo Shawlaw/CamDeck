@@ -166,6 +166,8 @@ export function looseObject<S extends Shape>(
 }
 
 export const ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+/** C25: the shell's bound for the remembered camera order (`MAX_DEVICE_ORDER` in Rust). */
+const MAX_DEVICE_ORDER = 64;
 
 export const opaqueId: Schema<string> = (value, path) => {
   const parsed = string(value, path);
@@ -293,9 +295,17 @@ export const settingsSchema: Schema<Settings> = (value, path) => {
     zoomPercent: integer,
     snapshotDir: nullable(string),
     recordingDir: nullable(string),
+    // C25: the persisted camera order is a closed list of opaque device ids, not a
+    // free-form array. The same rules as Rust: opaque id shape, no duplicates, at most 64.
+    deviceOrder: arrayOf(opaqueId, MAX_DEVICE_ORDER),
   })(value, path);
   if (parsed.zoomPercent < 80 || parsed.zoomPercent > 140) {
     fail(`${path}.zoomPercent`, "out of range 80..140");
+  }
+  const seen = new Set<string>();
+  for (const id of parsed.deviceOrder) {
+    if (seen.has(id)) fail(`${path}.deviceOrder`, "duplicate device id");
+    seen.add(id);
   }
   return parsed;
 };

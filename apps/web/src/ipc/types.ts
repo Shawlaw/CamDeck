@@ -77,6 +77,12 @@ export interface Settings {
   zoomPercent: number;
   snapshotDir: string | null;
   recordingDir: string | null;
+  /**
+   * C25: the camera order the user sees, by device id. The renderer remembers the first
+   * order it received and lets the user reorder it; the cloud's per-launch order is never
+   * authoritative once this list exists. Ids are opaque and unique, at most 64 entries.
+   */
+  deviceOrder: string[];
 }
 
 export interface EngineStatus {

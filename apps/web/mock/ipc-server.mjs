@@ -173,6 +173,8 @@ const DEFAULT_SETTINGS = {
   zoomPercent: 100,
   snapshotDir: null,
   recordingDir: null,
+  // C25: the persisted camera order. Empty on a fresh mock profile, like the real shell.
+  deviceOrder: [],
 };
 
 const DEFAULT_LAYOUT = {
@@ -232,6 +234,20 @@ function validateSettings(settings, pickedDirs, current) {
   }
   if (!Number.isInteger(settings.zoomPercent) || settings.zoomPercent < 80 || settings.zoomPercent > 140) {
     return invalid("settings.zoomPercent", "out_of_range");
+  }
+  // C25: same closed shape as Rust — opaque ids, unique, at most 64 entries. The reason
+  // strings mirror the shell (`invalid` / `duplicate` / `too_many`).
+  if (!Array.isArray(settings.deviceOrder)) {
+    return invalid("settings.deviceOrder", "invalid_shape");
+  }
+  if (settings.deviceOrder.length > 64) {
+    return invalid("settings.deviceOrder", "too_many");
+  }
+  const seenOrder = new Set();
+  for (const id of settings.deviceOrder) {
+    if (validateId("settings.deviceOrder", id)) return invalid("settings.deviceOrder", "invalid");
+    if (seenOrder.has(id)) return invalid("settings.deviceOrder", "duplicate");
+    seenOrder.add(id);
   }
   for (const [key, kind] of [
     ["snapshotDir", "snapshot"],
@@ -871,6 +887,25 @@ export function createMockBackend(options = {}) {
     /** C16d R1 harness hook: fail the next `count` device-list calls, keeping the data. */
     failNextDeviceLists(count = 1) {
       deviceListFailures = Math.max(0, count);
+    },
+    /**
+     * C25 harness hook: answer `device_list` in a different order (the cloud's ordering
+     * changes on every launch). Unknown ids are ignored and unlisted devices keep their
+     * relative position after the scripted ones.
+     */
+    setDeviceOrder(ids = []) {
+      const byId = new Map(state.devices.map((device) => [device.id, device]));
+      const ordered = [];
+      for (const id of ids) {
+        const device = byId.get(id);
+        if (!device) continue;
+        ordered.push(device);
+        byId.delete(id);
+      }
+      for (const device of state.devices) {
+        if (byId.has(device.id)) ordered.push(device);
+      }
+      state.devices = ordered;
     },
     /** C24 harness hook: script what `sd_playback_status` reports (a partial update). */
     setSdPlaybackStatus(next = {}) {

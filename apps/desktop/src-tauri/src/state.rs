@@ -1877,6 +1877,69 @@ mod tests {
     }
 
     #[test]
+    fn settings_device_order_persists_across_a_store_restart_and_legacy_files_load() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path = root.path().join("settings.json");
+        let first =
+            state_with_persisted_settings(Arc::new(StubDevices::default()), Some(path.clone()));
+        assert!(
+            first
+                .settings_get()
+                .expect("settings")
+                .device_order
+                .is_empty(),
+            "a fresh profile starts with no remembered order"
+        );
+        let mut settings = first.settings_get().expect("settings");
+        settings.device_order = vec!["demo-cam-02".into(), "demo-cam-01".into()];
+        let saved = first.settings_set(settings).expect("save the order");
+        assert_eq!(saved.device_order, vec!["demo-cam-02", "demo-cam-01"]);
+        // A refused order must not replace what is stored.
+        let mut duplicate = first.settings_get().expect("settings");
+        duplicate.device_order.push("demo-cam-01".into());
+        assert_eq!(
+            first.settings_set(duplicate).unwrap_err(),
+            IpcError::invalid("settings.deviceOrder", "duplicate")
+        );
+        assert_eq!(
+            first.settings_get().expect("settings").device_order,
+            vec!["demo-cam-02", "demo-cam-01"]
+        );
+        drop(first);
+
+        let restarted =
+            state_with_persisted_settings(Arc::new(StubDevices::default()), Some(path.clone()));
+        assert_eq!(
+            restarted.settings_get().expect("settings").device_order,
+            vec!["demo-cam-02", "demo-cam-01"],
+            "the order is restored by the same settings store after a restart"
+        );
+        drop(restarted);
+
+        // A file written before C25 has no `deviceOrder` key. It must load as a normal
+        // document (empty order) instead of being treated as corrupt and reset to defaults.
+        std::fs::write(
+            &path,
+            r#"{
+                "locale": "en_us",
+                "theme": "light",
+                "defaultMuted": false,
+                "rememberLayout": true,
+                "autoLayout": false,
+                "zoomPercent": 120,
+                "snapshotDir": null,
+                "recordingDir": null
+            }"#,
+        )
+        .expect("write legacy settings");
+        let legacy = state_with_persisted_settings(Arc::new(StubDevices::default()), Some(path));
+        let loaded = legacy.settings_get().expect("legacy settings load");
+        assert!(loaded.device_order.is_empty());
+        assert_eq!(loaded.locale, Locale::EnUs);
+        assert_eq!(loaded.zoom_percent, 120);
+    }
+
+    #[test]
     fn settings_reject_unpicked_directories_but_accept_picked_ones() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = state(Arc::new(StubDevices::default()));
