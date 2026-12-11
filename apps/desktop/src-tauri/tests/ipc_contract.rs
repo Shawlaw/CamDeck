@@ -24,9 +24,10 @@ use camdeck_desktop::ipc::types::{
     DualLensSwitched, EngineReason, EngineState, EngineStatus, GridSize, IpcError, Layout, Locale,
     OriginAllocation, PickKind, PickedDir, PlaybackTransport, PlayerAudioState, PlayerDiagnostics,
     PlayerStatsDto, PtzMoved, QrFailureReason, QrLoginState, RecordingActive, RecordingResult,
-    RecordingStarted, RecordingStatus, RecordingStopReason, Region, SdLive, SdPlayback, SdSegment,
-    SdTimeline, Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed,
-    StreamCodecDto, StreamOpened, StreamReconnect, Theme, WindowState, COMMANDS,
+    RecordingStarted, RecordingStatus, RecordingStopReason, Region, SdLive, SdPlayback,
+    SdPlaybackStatusDto, SdSegment, SdTimeline, Settings, ShutdownState, SnapshotTaken,
+    StatsAccepted, StreamClosed, StreamCodecDto, StreamOpened, StreamReconnect, Theme, WindowState,
+    COMMANDS,
 };
 
 fn fixture_path() -> PathBuf {
@@ -300,6 +301,18 @@ fn build_fixture() -> Value {
                 stream_id: "demo-cam-01".to_string(),
                 accepted: true,
             },
+            // C24: the read-only playback state the drawer consults after a failed picture swap.
+            // `positionOffsetMs` is bounded time since the accepted seek target (not the file
+            // start); absolute recording times never appear, and a numeric position is only
+            // emitted while playback is confirmed.
+            "sdPlaybackStatus": SdPlaybackStatusDto {
+                stream_id: "demo-cam-01".to_string(),
+                active: true,
+                playback: true,
+                seeking: false,
+                speed: 1,
+                position_offset_ms: Some(32_000),
+            },
             "ptzMoved": PtzMoved { stream_id: "demo-cam-01".to_string(), accepted: true },
             // Camera controls #36: a power acknowledgement is not a power state.
             "cameraPowerSet": camdeck_desktop::ipc::types::CameraPowerSet { accepted: true },
@@ -540,15 +553,17 @@ fn ipc_fixture_matches_the_committed_contract() {
 
 #[test]
 fn command_surface_is_explicit() {
-    // 35 frozen C07/C08/C09b/C16/C17 commands + the camera-controls inventory extension
-    // (#36): a physical power change is distinct from playback, so it gets its own command
-    // on the same control API (`camera_power_set`). PTZ keeps the existing `ptz_move` wire
-    // shape. See `docs/operations/camera-controls.md` for the authorization design.
-    assert_eq!(COMMANDS.len(), 36);
+    // 36 commands through the camera-controls extension (#36) plus the C24 read-only SD
+    // playback-status extension: a physical power change is distinct from playback, so it gets
+    // its own command on the same control API (`camera_power_set`). PTZ keeps the existing
+    // `ptz_move` wire shape. See `docs/operations/camera-controls.md` for the authorization
+    // design.
+    assert_eq!(COMMANDS.len(), 37);
     assert!(COMMANDS.contains(&"app_origin"));
     assert!(COMMANDS.contains(&"about_info"));
     assert!(COMMANDS.contains(&"player_diagnostics"));
     assert!(COMMANDS.contains(&"camera_power_set"));
+    assert!(COMMANDS.contains(&"sd_playback_status"));
     // C16 recorded inventory extension: QR login lives on the same control API.
     for command in [
         "account_qr_start",

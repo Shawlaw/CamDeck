@@ -60,6 +60,7 @@ pub const COMMANDS: &[&str] = &[
     "recording_stop",
     "report_player_stats",
     "sd_live",
+    "sd_playback_status",
     "sd_seek",
     "sd_timeline",
     "settings_get",
@@ -910,6 +911,36 @@ pub struct SdLive {
     pub accepted: bool,
 }
 
+/// `sd_playback_status` response (C24): what the engine's playback producer is really doing.
+///
+/// This is the read-only counterpart of `sd_seek`/`sd_live`: the renderer consults it after a
+/// failed picture swap to tell "the camera never started playback from the requested position"
+/// from "the recording is playing and only the picture swap failed". It carries no absolute
+/// recording times; `position_offset_ms` is the bounded time since the engine's playback start
+/// (the accepted seek target, `file_start + offset` — **not** the start of the recording file),
+/// reported only while playback is confirmed (`active`, `playback`, and not `seeking`).
+///
+/// This type is **output-only**: the core emits the response and the desktop never reads it
+/// back, so only `Serialize` is derived. That avoids accepting a positional JSON array or an
+/// unknown object field through an unused deserializer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdPlaybackStatusDto {
+    /// Engine stream id.
+    pub stream_id: String,
+    /// A producer exists for the stream.
+    pub active: bool,
+    /// The engine believes the camera is playing a recording.
+    pub playback: bool,
+    /// The engine is still waiting for the first recording keyframe (none arrived yet).
+    pub seeking: bool,
+    /// Playback speed (`0` = unknown, otherwise `1`, `4` or `16`).
+    pub speed: u8,
+    /// Milliseconds since the engine's playback start (the accepted seek target), when playback
+    /// is confirmed; never an absolute recording time and never the in-file start.
+    pub position_offset_ms: Option<u64>,
+}
+
 /// Result of `ptz_move` with the legacy field names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1529,6 +1560,37 @@ pub fn validate_engine_status(status: &EngineStatus) -> IpcResult<()> {
     Ok(())
 }
 
+/// Largest plausible in-file SD position (10,000,000 s), in milliseconds.
+///
+/// Mirrors the bound the SD service uses when it reduces the engine's playback document to an
+/// in-file position, so an implausible offset can never reach the renderer.
+const MAX_SD_POSITION_OFFSET_MS: u64 = 10_000_000 * 1000;
+
+/// Validates the playback-status result produced by an SD service (`sd_playback_status`).
+///
+/// `speed` is a closed vocabulary: `0` means "unknown" (an engine that omits it, or reports a
+/// speed this build does not define), and the three route speeds are the only others.
+/// A numeric position is only meaningful while playback is confirmed, so a DTO that carries one
+/// while inactive, not playing or still seeking is refused instead of reaching the drawer.
+pub fn validate_sd_playback_status(status: &SdPlaybackStatusDto) -> IpcResult<()> {
+    validate_id("streamId", &status.stream_id)?;
+    if !matches!(status.speed, 0 | 1 | 4 | 16) {
+        return Err(IpcError::invalid("speed", "unsupported"));
+    }
+    if status
+        .position_offset_ms
+        .is_some_and(|offset| offset > MAX_SD_POSITION_OFFSET_MS)
+    {
+        return Err(IpcError::invalid("positionOffsetMs", "out_of_range"));
+    }
+    if status.position_offset_ms.is_some()
+        && !(status.active && status.playback && !status.seeking)
+    {
+        return Err(IpcError::invalid("positionOffsetMs", "unconfirmed"));
+    }
+    Ok(())
+}
+
 /// Maximum width/height accepted in a playback statistics sample.
 const MAX_VIDEO_DIMENSION: u32 = 16_384;
 /// Maximum frames accepted in one statistics sample (sanity bound, not a product limit).
@@ -1648,11 +1710,12 @@ mod tests {
             );
         }
         // 25 frozen C07/C08 + 3 C16 account/login + 6 C09b recording/SD + 1 C17 read-only
-        // diagnostics command (`player_diagnostics`, recorded inventory extension #35).
+        // diagnostics command (`player_diagnostics`, recorded inventory extension #35) + 1
+        // camera-controls power command (#36) + 1 C24 read-only SD playback-status command.
         assert_eq!(
             COMMANDS.len(),
-            36,
-            "35 frozen commands + the camera-controls #36 power command"
+            37,
+            "36 commands + the C24 read-only SD playback-status extension"
         );
         for command in [
             "account_qr_start",
@@ -1660,6 +1723,7 @@ mod tests {
             "account_session_status",
             "player_diagnostics",
             "camera_power_set",
+            "sd_playback_status",
         ] {
             assert!(COMMANDS.contains(&command), "{command} missing");
         }
@@ -2033,6 +2097,82 @@ mod tests {
             serde_json::to_string(&PlaybackTransport::Mse).expect("serialize"),
             "\"mse\""
         );
+    }
+
+    #[test]
+    fn sd_playback_status_wire_shape_is_camel_case_and_speed_is_closed() {
+        // C24: the read-only status result has one closed wire shape. `positionOffsetMs` is the
+        // bounded time since the engine's playback start (the accepted seek target, not the
+        // recording file's start); absolute recording times never appear.
+        let status = SdPlaybackStatusDto {
+            stream_id: "demo-cam-01".to_string(),
+            active: true,
+            playback: true,
+            seeking: false,
+            speed: 4,
+            position_offset_ms: Some(32_000),
+        };
+        assert_eq!(
+            serde_json::to_value(&status).expect("serialize"),
+            json!({
+                "streamId": "demo-cam-01",
+                "active": true,
+                "playback": true,
+                "seeking": false,
+                "speed": 4,
+                "positionOffsetMs": 32_000u64
+            })
+        );
+        assert!(validate_sd_playback_status(&status).is_ok());
+
+        // Unknown speed (0), and no position, are both valid shapes.
+        let unknown = SdPlaybackStatusDto {
+            speed: 0,
+            position_offset_ms: None,
+            ..status.clone()
+        };
+        assert!(validate_sd_playback_status(&unknown).is_ok());
+        assert_eq!(
+            serde_json::to_value(&unknown).expect("serialize")["positionOffsetMs"],
+            Value::Null
+        );
+
+        // The speed vocabulary is closed to 0 (unknown) | 1 | 4 | 16.
+        for speed in [2, 3, 8, 30, u8::MAX] {
+            let invalid = SdPlaybackStatusDto { speed, ..status.clone() };
+            assert_eq!(
+                validate_sd_playback_status(&invalid),
+                Err(IpcError::invalid("speed", "unsupported")),
+                "speed {speed}"
+            );
+        }
+        // The inclusive position bound matches the renderer (C24-R01): the maximum is a valid
+        // value and only maximum + 1 is refused.
+        let maximum = SdPlaybackStatusDto {
+            position_offset_ms: Some(MAX_SD_POSITION_OFFSET_MS),
+            ..status.clone()
+        };
+        assert!(validate_sd_playback_status(&maximum).is_ok());
+        let implausible = SdPlaybackStatusDto {
+            position_offset_ms: Some(MAX_SD_POSITION_OFFSET_MS + 1),
+            ..status.clone()
+        };
+        assert_eq!(
+            validate_sd_playback_status(&implausible),
+            Err(IpcError::invalid("positionOffsetMs", "out_of_range"))
+        );
+        // A position is only meaningful while playback is confirmed (C24, lead's engine probe:
+        // while seeking the engine's ts-start_time is 0 and may be populated without frames).
+        for unconfirmed in [
+            SdPlaybackStatusDto { seeking: true, ..status.clone() },
+            SdPlaybackStatusDto { playback: false, ..status.clone() },
+            SdPlaybackStatusDto { active: false, ..status.clone() },
+        ] {
+            assert_eq!(
+                validate_sd_playback_status(&unconfirmed),
+                Err(IpcError::invalid("positionOffsetMs", "unconfirmed"))
+            );
+        }
     }
 
     #[test]

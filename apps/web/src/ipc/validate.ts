@@ -45,6 +45,7 @@ import {
   type RecordingStatus,
   type SdLive,
   type SdPlayback,
+  type SdPlaybackStatus,
   type SdSegment,
   type SdTimeline,
   type Settings,
@@ -136,7 +137,9 @@ export function object<S extends Shape>(
     }
     const record = value as Record<string, unknown>;
     for (const key of Object.keys(record)) {
-      if (!(key in shape)) fail(`${path}.${key}`, "unknown field");
+      // Own properties only: `key in shape` would also accept `constructor` and
+      // `__proto__`, silently stripping a field the contract never defined.
+      if (!Object.hasOwn(shape, key)) fail(`${path}.${key}`, "unknown field");
     }
     const out: Record<string, unknown> = {};
     for (const [key, schema] of Object.entries(shape)) {
@@ -585,6 +588,53 @@ export const sdLiveSchema: Schema<SdLive> = object({
   accepted: boolean,
 });
 
+/** C24: playback speeds the read-only status may report (`0` = unknown; 1/4/16 are the route). */
+export const sdPlaybackStatusSpeed: Schema<number> = (value, path) => {
+  const parsed = integer(value, path);
+  return parsed === 0 || parsed === 1 || parsed === 4 || parsed === 16
+    ? parsed
+    : fail(path, "expected one of 0|1|4|16");
+};
+
+/**
+ * C24: the position bound mirrors the Rust validator (`MAX_SD_POSITION_OFFSET_MS`,
+ * 10,000,000 s): the maximum is valid and only a larger value is rejected here instead of
+ * reaching the store.
+ */
+export const MAX_SD_POSITION_OFFSET_MS = 10_000_000_000;
+
+const sdPositionOffsetMs: Schema<number | null> = (value, path) => {
+  const parsed = nonNegativeInteger(value, path);
+  return parsed <= MAX_SD_POSITION_OFFSET_MS
+    ? parsed
+    : fail(path, "out of range");
+};
+
+/**
+ * C24: the read-only playback status. The shape is closed, so an absolute recording time
+ * added to the response (for example `timestamp`) fails here instead of reaching the store.
+ * `positionOffsetMs` is milliseconds since the engine's playback start (the accepted seek
+ * target, not the recording file's start) and is only accepted while playback is confirmed:
+ * while seeking (or inactive) the engine may populate `ts` without recording frames, and a
+ * number must not be presented as a position the user can rely on.
+ */
+const sdPlaybackStatusBase: Schema<SdPlaybackStatus> = object({
+  streamId: opaqueId,
+  active: boolean,
+  playback: boolean,
+  seeking: boolean,
+  speed: sdPlaybackStatusSpeed,
+  positionOffsetMs: nullable(sdPositionOffsetMs),
+});
+
+export const sdPlaybackStatusSchema: Schema<SdPlaybackStatus> = (value, path) => {
+  const parsed = sdPlaybackStatusBase(value, path);
+  if (parsed.positionOffsetMs !== null && !(parsed.active && parsed.playback && !parsed.seeking)) {
+    fail(`${path}.positionOffsetMs`, "unconfirmed");
+  }
+  return parsed;
+};
+
 export const ptzMovedSchema: Schema<PtzMoved> = object({
   streamId: opaqueId,
   accepted: boolean,
@@ -867,6 +917,7 @@ export const commandResultSchemas: Record<CommandName, Schema<unknown>> = {
   sd_timeline: sdTimelineSchema,
   sd_seek: sdPlaybackSchema,
   sd_live: sdLiveSchema,
+  sd_playback_status: sdPlaybackStatusSchema,
   ptz_move: ptzMovedSchema,
   camera_power_set: cameraPowerSetSchema,
   dual_lens_switch: dualLensSwitchedSchema,
@@ -917,6 +968,7 @@ export const commandArgSchemas: Record<CommandName, Schema<unknown>> = {
     speed: playbackSpeed,
   }),
   sd_live: object({ streamId: opaqueId }),
+  sd_playback_status: object({ streamId: opaqueId }),
   // Camera controls #36: the legacy `ptz_move` shape is kept, but only one finite axis at
   // a time (or all zero = stop) is a direction. Zoom and diagonal input are refused here
   // before a command leaves the renderer; the core refuses them again.

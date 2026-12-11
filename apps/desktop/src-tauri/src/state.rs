@@ -14,14 +14,14 @@ use crate::buildinfo;
 use crate::camera_controls::{self, LocalPtz};
 use crate::engine::{EngineAccountConfig, EngineControl};
 use crate::ipc::types::{
-    validate_layout, validate_player_stats, validate_settings_shape, AboutInfo, Account,
-    AccountQrPoll, AccountQrStart, AccountSessionStatus, AppOrigin, CameraControlFailure,
-    CameraPowerSet, CapabilityGrant, CapabilityScope, DataSource, Device, DeviceList,
-    DualLensSwitched, EngineState, EngineStatus, EventsPoll, IpcError, IpcResult, Layout,
+    validate_layout, validate_player_stats, validate_sd_playback_status, validate_settings_shape,
+    AboutInfo, Account, AccountQrPoll, AccountQrStart, AccountSessionStatus, AppOrigin,
+    CameraControlFailure, CameraPowerSet, CapabilityGrant, CapabilityScope, DataSource, Device,
+    DeviceList, DualLensSwitched, EngineState, EngineStatus, EventsPoll, IpcError, IpcResult, Layout,
     PersistOperation, PickKind, PickedDir, PlaybackTransport, PlayerDiagnostics, PlayerStatsDto,
     PtzMoved, QrLoginState, RecordingResult, RecordingStarted, RecordingStatus, SdLive, SdPlayback,
-    SdTimeline, Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed, StreamOpened,
-    StreamReconnect,
+    SdPlaybackStatusDto, SdTimeline, Settings, ShutdownState, SnapshotTaken, StatsAccepted,
+    StreamClosed, StreamOpened, StreamReconnect,
 };
 use crate::player::{PlayerBridge, PlayerLifecycle, UnintegratedPlayer};
 use crate::recording::{RecordingControl, UnavailableRecording};
@@ -961,6 +961,18 @@ impl AppState {
         // registration and scoped capability, even if the cloud session has expired.
         crate::ipc::types::validate_id("streamId", stream_id)?;
         self.inner.sd.live(stream_id)
+    }
+
+    /// Reads the engine's current playback state for one stream (C24).
+    ///
+    /// Read-only, and like [`Self::sd_live`] it needs only the still-valid engine registration:
+    /// the drawer consults it immediately after a failed picture swap, and its answer decides
+    /// whether the camera never started playback or only the swap failed.
+    pub fn sd_playback_status(&self, stream_id: &str) -> IpcResult<SdPlaybackStatusDto> {
+        crate::ipc::types::validate_id("streamId", stream_id)?;
+        let status = self.inner.sd.status(stream_id)?;
+        validate_sd_playback_status(&status)?;
+        Ok(status)
     }
 
     /// Begins an account transition: from this point every camera control is refused as

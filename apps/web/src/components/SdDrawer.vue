@@ -13,7 +13,8 @@
  *    accepted it and the replacement picture arrived; the slider is locked no longer than
  *    that;
  *  * a playhead sits at the accepted position and advances at 1x on a monotonic clock,
- *    re-anchored by every accepted seek and stopped outside playback;
+ *    re-anchored when a confirmed seek position is published (after the replacement picture is
+ *    promoted, or after the status confirms playback) and stopped outside playback;
  *  * clicking the track seeks there when a recording covers it, otherwise jumps to the next
  *    recording's start and says so; clicking a segment still seeks to its start;
  *  * keyboard: ←/→ 10 s, Shift+←/→ 60 s, Home/End first/last recording. Held keys
@@ -21,7 +22,8 @@
  *
  * Honest limits (kept in the copy, not only in code):
  * * The position shown as confirmed is the engine-acknowledged `fileStartMs + offsetMs`,
- *   never the requested slider value.
+ *   never the requested slider value; it is withheld until the swap or a status query proves
+ *   the picture/playback.
  * * 1x is the delivered speed; 4x/16x are shown as deferred until a real camera proves the
  *   MISS-side semantics, and no acknowledgement is presented as proof they took effect.
  * * Closing returns the stream to live first. If that fails the drawer stays open with a
@@ -343,9 +345,18 @@ const stateLabel = computed(() => {
   if (sd.value.closing && sd.value.needsLive) return store.t("sd.state.returning");
   if (sd.value.seeking) return store.t("sd.state.seeking");
   if (sd.value.liveReturned) return store.t("sd.state.live");
+  // C24: a null position no longer means "live". After an acknowledged seek whose picture swap
+  // failed, the drawer knows either that playback did not start or that it could not confirm
+  // the camera's state; both are distinct from live and must not claim a playback time.
+  if (sd.value.error === "sd.playbackNotStarted") return store.t("sd.state.playbackNotStarted");
+  if (sd.value.error === "sd.playbackUnknown") return store.t("sd.state.playbackUnknown");
   if (sd.value.positionMs !== null) {
     return store.t("sd.state.playing", { time: formatTime(sd.value.positionMs) });
   }
+  // C24: a drawer that still needs to unwind the engine to live must not claim live when no
+  // playback state was confirmed (for example a C24 classification later overwritten by a
+  // failed return-to-live). The unknown state is weaker than any specific diagnosis.
+  if (sd.value.needsLive) return store.t("sd.state.playbackUnknown");
   return store.t("sd.state.live");
 });
 

@@ -89,9 +89,9 @@ facts used to exist only on stderr.
 | player | `video_size` | `tile`, `width`, `height`, `previous_width`, `previous_height`, `transport` | the decoder's natural size changed |
 | player | `replacement` | `tile`, `seq`, `result` = `swapped`/`failed`/`refused`/`skipped`, `reason`, `replacements`, `transport` | one finished make-before-break session replacement (SD seek or return to live); `seq` is the tile's attempt counter; `reason` is a closed code such as `no_frame`, `start_timeout`, `mint_timeout`, `candidate_error`, `cancelled`, `busy` (another swap in flight), `budget` (MSE exception taken), `no_session` (WebRTC or stopped tile), `recovering`, `closed` |
 | sd | `timeline` | `stream`, `accepted`, `segments`, `days`, `elapsed_ms`, (`code`), `pre_active`, `pre_playback`, `pre_seeking`, `pre_speed` | timeline read; `pre_*` is the engine's playback state observed right before the request |
-| sd | `seek` | `stream`, `speed`, `elapsed_ms`, `accepted`, `reason`, `offset_seconds`, (`pre_*`) | seek acknowledged (`offset_seconds` is the in-file position the engine selected) or its typed code |
+| sd | `seek` | `stream`, `speed`, `elapsed_ms`, `accepted`, `reason`, `offset_seconds`, (`pre_*`) | seek acknowledged (`offset_seconds` is the in-file offset the engine selected for the recording file it snapped to) or its typed code |
 | sd | `live` | `stream`, `elapsed_ms`, `accepted`, (`code`), (`pre_*`) | return to live acknowledged or its typed code |
-| sd | `playback` | `stream`, `op` = `seek`/`live`, `since_ms`, `result` = `ok`/`error`, `active`, `playback`, `seeking`, `speed`, `position_offset_s`, (`code`) | the engine's playback state sampled 1.5 s and 6 s after an acknowledged seek, and 1.5 s after a return to live |
+| sd | `playback` | `stream`, `op` = `seek`/`live`, `since_ms`, `result` = `ok`/`error`, `active`, `playback`, `seeking`, `speed`, `position_offset_s`, (`code`) | the engine's playback state sampled 1.5 s and 6 s after an acknowledged seek, and 1.5 s after a return to live. `position_offset_s` is `ts − start_time`; the pinned engine sets `start_time` to the accepted seek target, so this is elapsed playback since that target, **not** an in-file offset |
 
 `account_qr_poll` and `issue_capability` repeat every few seconds and playback (`stream_*`),
 SD and statistics commands already write the richer records above, so none of them is repeated
@@ -108,22 +108,36 @@ Reading an SD seek that "does not work":
    its first recording keyframe six seconds later — the camera never started the recording.
    `seeking=false` with an advancing `position_offset_s` between the two samples means frames
    are flowing and any remaining problem is in the picture, not the command.
-3. `event=replacement result=failed reason=no_frame` is the tile's own decoder swap giving up;
-   the drawer then shows "跳转已生效，但画面切换失败".
+3. `event=replacement result=failed reason=no_frame` records a decoder replacement failure.
+   After a seek, the drawer also inspects the engine's playback state to identify whether the
+   camera delivered recording frames.
    A `replacement result=failed reason=start_timeout` that follows an acknowledged `event=live`
    while the tile was playing is benign for the return itself: the engine acknowledged live, the
    existing picture was kept and the drawer was already closed, so only the failed background
    decoder refresh is recorded. It does not by itself prove that live frames are flowing — a
    picture that stalls after the switch is reported by the C17 `stall` line and the tile's
    frozen-picture chip.
-4. `event=engine_output` lines from the `miss` module (next section) say what the engine saw
+4. After a failed picture swap for an acknowledged seek, the drawer reads `sd_playback_status`
+   once. Only a valid, matching, active producer with `playback=true` and `seeking=true` proves
+   no recording keyframe arrived and gives “回放未开始”. A valid active producer with
+   `playback=true` and `seeking=false` gives “摄像头已开始回放，但画面切换失败”. A missing
+   producer (`active=false`), `playback=false`, a failed read, a reply for a different stream,
+   or contradictory flags gives “回放状态未知”: the camera could have briefly played and stopped
+   before the read, so those samples cannot prove “not started”. The confirmed position remains
+   visible only when playback is confirmed; it is withheld while the swap or status read is still
+   pending. The status query is read-only, and any retry uses the selected time.
+   In the IPC response, `positionOffsetMs` is relative to the accepted seek target. The pinned
+   engine can report that target as `ts` while still waiting for a recording keyframe, so the
+   IPC returns `null` for the offset until playback is confirmed.
+5. `event=engine_output` lines from the `miss` module (next section) say what the engine saw
    in the stream itself: which keyframe was accepted or rejected after the seek, and whether
    the recording's parameter sets differ from the live ones.
 
 Absolute recording times are never recorded: the SD lines carry counts, durations and the
-in-file position only. Device and stream ids are reduced to the same 8-hex fingerprint used by
-the playback records, so `stream_registered` ties a camera's model to every later record
-about that stream.
+engine's bounded position since the accepted seek target (the seek line's `offset_seconds` is
+the in-file offset the engine selected). Device and stream ids are reduced to the same 8-hex
+fingerprint used by the playback records, so `stream_registered` ties a camera's model to every
+later record about that stream.
 
 ## 3. What a stalled stream looks like
 

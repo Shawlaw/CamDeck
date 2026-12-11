@@ -13,9 +13,11 @@ import {
   eventsPollSchema,
   ipcErrorSchema,
   layoutSchema,
+  MAX_SD_POSITION_OFFSET_MS,
   pickedDirSchema,
   playerDiagnosticsSchema,
   playerStatsSchema,
+  sdPlaybackStatusSchema,
   settingsSchema,
   shutdownStateSchema,
   statsAcceptedSchema,
@@ -66,14 +68,15 @@ const fixture = JSON.parse(
 };
 
 describe("Rust ↔ TypeScript IPC contract", () => {
-  it("exposes exactly the same 36 command names on both sides", () => {
+  it("exposes exactly the same 37 command names on both sides", () => {
     expect(fixture.schemaVersion).toBe(1);
     expect(fixture.commands).toEqual([...COMMAND_NAMES]);
     // 25 frozen C07/C08 commands + 3 C16 account/login commands + 6 C09b recording/SD
     // commands + 1 C17 read-only diagnostics command (`player_diagnostics`) + 1
-    // camera-controls power command (#36). The length and the name set are both asserted
-    // so a deletion or an accidental addition fails here.
-    expect(fixture.commands).toHaveLength(36);
+    // camera-controls power command (#36) + 1 C24 read-only SD playback-status command. The
+    // length and the name set are both asserted so a deletion or an accidental addition fails
+    // here.
+    expect(fixture.commands).toHaveLength(37);
     expect(new Set(fixture.commands)).toEqual(new Set([...COMMAND_NAMES]));
     for (const command of [
       "account_qr_start",
@@ -81,6 +84,7 @@ describe("Rust ↔ TypeScript IPC contract", () => {
       "account_session_status",
       "player_diagnostics",
       "camera_power_set",
+      "sd_playback_status",
     ] as const) {
       expect(fixture.commands).toContain(command);
     }
@@ -116,6 +120,76 @@ describe("Rust ↔ TypeScript IPC contract", () => {
     expect(diagnostics.lines[1]).toContain("stall_seconds=13");
     expect(JSON.stringify(diagnostics.lines)).not.toMatch(/https?:|rtsp:|token|ssecurity/);
     expect(eventsPollSchema(fixture.types.eventsPoll, "$.eventsPoll")).toBeTruthy();
+    // C24: the read-only playback status. The fixture proves the position crosses as bounded
+    // milliseconds since the accepted seek target (never an absolute recording time), and the
+    // shape is closed while the speed vocabulary is exactly 0 (unknown) | 1 | 4 | 16.
+    const playbackStatus = sdPlaybackStatusSchema(
+      fixture.types.sdPlaybackStatus,
+      "$.sdPlaybackStatus",
+    );
+    expect(playbackStatus).toMatchObject({
+      streamId: "demo-cam-01",
+      active: true,
+      playback: true,
+      seeking: false,
+      speed: 1,
+      positionOffsetMs: 32_000,
+    });
+    expect(JSON.stringify(fixture.types.sdPlaybackStatus)).not.toMatch(
+      /1700000000|1700000032|timestamp/i,
+    );
+    for (const bad of [
+      { ...playbackStatus, speed: 2 },
+      { ...playbackStatus, speed: null },
+      { ...playbackStatus, positionOffsetMs: -1 },
+      { ...playbackStatus, positionOffsetMs: MAX_SD_POSITION_OFFSET_MS + 1 },
+      { ...playbackStatus, timestamp: 1_700_000_000 },
+      // C24-R04: names inherited from Object.prototype are not declared fields. They must be
+      // refused as unknown, not accepted by `key in shape` and then stripped on projection.
+      { ...playbackStatus, constructor: "not-a-field" },
+      { ...playbackStatus, toString: "not-a-field" },
+      { ...playbackStatus, hasOwnProperty: "not-a-field" },
+      // A numeric position cannot be presented as confirmed while the engine is inactive,
+      // not playing or still waiting for the first recording keyframe.
+      { ...playbackStatus, seeking: true },
+      { ...playbackStatus, playback: false },
+      { ...playbackStatus, active: false },
+    ]) {
+      expect(() => sdPlaybackStatusSchema(bad, "$.sdPlaybackStatus")).toThrow();
+    }
+    // An own `__proto__` field is not a declared field either; JSON.parse creates it as an own
+    // data property, unlike an object literal.
+    const ownProto = JSON.parse(
+      `${JSON.stringify(fixture.types.sdPlaybackStatus).replace(/\}$/, ',"__proto__":"not-a-field"}')}`,
+    ) as unknown;
+    expect(() => sdPlaybackStatusSchema(ownProto, "$.sdPlaybackStatus")).toThrow(/__proto__/);
+    // C24-R01: the bound is inclusive. The maximum is a valid number; maximum + 1 is refused.
+    expect(
+      sdPlaybackStatusSchema(
+        { ...playbackStatus, positionOffsetMs: MAX_SD_POSITION_OFFSET_MS },
+        "$.sdPlaybackStatus",
+      ).positionOffsetMs,
+    ).toBe(MAX_SD_POSITION_OFFSET_MS);
+    expect(() =>
+      sdPlaybackStatusSchema(
+        { ...playbackStatus, positionOffsetMs: MAX_SD_POSITION_OFFSET_MS + 1 },
+        "$.sdPlaybackStatus",
+      ),
+    ).toThrow();
+    // `null` stays valid even when not playing (there is no number to present), but the key is
+    // required: Rust emits it for this output-only DTO and the TS nullable schema must not accept
+    // a document that simply omits it.
+    expect(
+      sdPlaybackStatusSchema(
+        { ...playbackStatus, active: false, playback: false, seeking: true, positionOffsetMs: null },
+        "$.sdPlaybackStatus",
+      ).positionOffsetMs,
+    ).toBeNull();
+    const withoutPosition = { ...playbackStatus } as Record<string, unknown>;
+    delete withoutPosition.positionOffsetMs;
+    expect(() => sdPlaybackStatusSchema(withoutPosition, "$.sdPlaybackStatus")).toThrow(
+      /positionOffsetMs/,
+    );
     expect(streamOpenedSchema(fixture.types.streamOpened, "$.streamOpened")).toBeTruthy();
     // C08-R07: the WebRTC transport value is part of the drift test in both directions.
     expect(fixture.types.streamOpenedWebRtc).toMatchObject({ transport: "webrtc" });
@@ -327,6 +401,7 @@ describe("Rust ↔ TypeScript IPC contract", () => {
       sd_timeline: { streamId: "demo-cam-01" },
       sd_seek: { streamId: "demo-cam-01", timestampMs: 1_700_000_000_000, speed: 1 },
       sd_live: { streamId: "demo-cam-01" },
+      sd_playback_status: { streamId: "demo-cam-01" },
       ptz_move: { streamId: "demo-control-demo-cam-01", pan: 1, tilt: 0, zoom: 0 },
       camera_power_set: { deviceId: "demo-control-demo-cam-01", on: true },
       dual_lens_switch: { streamId: "demo-cam-01", lens: 0 },

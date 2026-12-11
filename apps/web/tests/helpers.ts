@@ -21,6 +21,7 @@ import type {
   DeviceList,
   Layout,
   PickedDir,
+  SdPlaybackStatus,
   SdSegment,
   Settings,
   StreamCodec,
@@ -98,6 +99,20 @@ export interface FakeIpc {
       seekFileStartMs: number;
       seekOffsetMs: number;
       liveAccepted: boolean;
+      /**
+       * C24: what `sd_playback_status` reports. Default is the engine in live state
+       * (`playback=false`); a test sets this to model the camera's real behaviour after a
+       * seek (for example `seeking=true`, or `playback=true, seeking=false`).
+       */
+      playbackStatus: {
+        active: boolean;
+        playback: boolean;
+        seeking: boolean;
+        speed: number;
+        positionOffsetMs: number | null;
+      };
+      /** C24: return the status for this id instead of the requested one (mismatch probe). */
+      playbackStatusStreamId: string | null;
     };
   };
   failNext: (command: CommandName, error: IpcFailure) => void;
@@ -152,6 +167,14 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
       seekFileStartMs: 1_700_000_120_000,
       seekOffsetMs: 3_000,
       liveAccepted: true,
+      playbackStatus: {
+        active: true,
+        playback: false,
+        seeking: false,
+        speed: 1,
+        positionOffsetMs: null,
+      },
+      playbackStatusStreamId: null,
     },
   };
   const calls: RecordedCall[] = [];
@@ -442,6 +465,11 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
       }
       case "sd_live":
         return { streamId: String(args.streamId), accepted: state.sd.liveAccepted };
+      case "sd_playback_status":
+        return {
+          streamId: state.sd.playbackStatusStreamId ?? String(args.streamId),
+          ...state.sd.playbackStatus,
+        } satisfies SdPlaybackStatus;
       case "ptz_move": {
         // Camera controls (#36): the id is the opaque control target, never the playback
         // stream id, and only one finite single axis is a direction.

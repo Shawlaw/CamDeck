@@ -32,6 +32,13 @@
  * * The renderer's per-origin MSE session count returns to its baseline, the temporary
  *   replacement exception is bounded to +1, and an unrelated extra session is still refused
  *   (the budget unit test in `apps/web/tests/mse-session.spec.ts` proves the refusal).
+ * * C24: the two honest post-seek failures are driven end to end in the renderer. A synthetic
+ *   engine whose producer stays `seeking=true` (no recording frames) makes the drawer say
+ *   "回放未开始"; a producer that is playing while the renderer's replacement request is
+ *   rejected makes it say the camera started playback and only the picture swap failed. Each
+ *   run sends exactly one seek (never a fallback to a file start), keeps the old picture and
+ *   sends exactly one `sd_live` on close. The status reply is derived per stream from the
+ *   synthetic producer, never from one backend-wide flag.
  *
  * Usage:
  *   node scripts/ui/c20_sd_playback.mjs --web-dist apps/web/dist \
@@ -251,9 +258,27 @@ function startSyntheticEngine({ media, port, originRef }) {
   const modes = new Map();
   /** `stream:live|playback` → "hang" | "no-frame" | "reject" (review-round regressions). */
   const behaviors = new Map();
+  /**
+   * C24: the engine-side playback producer per stream — the state `GET /api/xiaomi/playback`
+   * serializes for the read-only status command. It is deliberately separate from the media
+   * transport below: `is_playback`/`seeking` describe what the camera fed the engine, while a
+   * /api/stream.mp4 request can fail on its own (the renderer's replacement transport).
+   */
+  const producers = new Map();
+  /**
+   * C24: how the synthetic camera answers an accepted seek: "playing" (a recording keyframe
+   * arrived, the engine clears `seeking`) or "seeking" (the owner's camera: the command was
+   * accepted but no recording frame ever arrived).
+   */
+  const seekOutcomes = new Map();
   const consumers = [];
   const active = new Map();
   let nextId = 1;
+  const liveProducer = () => ({ playback: false, seeking: false, speed: 1, positionOffsetMs: null });
+  const playbackProducer = (outcome) => {
+    const seeking = outcome === "seeking";
+    return { playback: true, seeking, speed: 1, positionOffsetMs: seeking ? null : 0 };
+  };
   const cors = () => ({
     "Access-Control-Allow-Origin": originRef.value ?? "null",
     "Access-Control-Allow-Methods": "GET, OPTIONS",
@@ -355,6 +380,25 @@ function startSyntheticEngine({ media, port, originRef }) {
         },
         modeOf(streamId) {
           return modes.get(streamId) ?? "live";
+        },
+        /** C24: script whether the synthetic camera supplies a recording keyframe after a seek. */
+        setSeekOutcome(streamId, outcome) {
+          seekOutcomes.set(streamId, outcome);
+        },
+        /** C24: the accepted seek entered playback (status is derived from this, never `mode`). */
+        beginPlayback(streamId) {
+          producers.set(streamId, playbackProducer(seekOutcomes.get(streamId) ?? "playing"));
+        },
+        /** C24: `sd_live` acknowledged; the producer is live again. */
+        endPlayback(streamId) {
+          producers.delete(streamId);
+        },
+        /** C24: the document `sd_playback_status` must report for one stream. */
+        playbackStateOf(streamId) {
+          return {
+            active: (active.get(streamId) ?? 0) > 0,
+            ...(producers.get(streamId) ?? liveProducer()),
+          };
         },
         activeOf(streamId) {
           return active.get(streamId) ?? 0;
@@ -519,7 +563,7 @@ const evidence = {
   engineOrigin: `http://127.0.0.1:${args["engine-port"]}`,
   screenshots: [],
   assertions: results,
-  console: { errors: [] },
+  console: { errors: [], expected: [] },
   network: { external: [], failures: [] },
   consumers: [],
 };
@@ -632,11 +676,21 @@ async function main() {
 
   // ---- mock IPC backend with synthetic devices and a synthetic timeline ---------------
   backend = createMockBackend({ scenario: "ready" });
-  const ipcCalls = { sd_seek: 0, sd_live: 0 };
+  const ipcCalls = {
+    sd_seek: 0,
+    sd_live: 0,
+    sd_playback_status: 0,
+    /** C24: requested seek targets in order, so "no automatic second/fallback seek" is provable. */
+    sdSeekTargets: [],
+  };
   const mockHandle = backend.handle.bind(backend);
   backend.handle = async (command, payload = {}) => {
-    if (command === "sd_seek") ipcCalls.sd_seek += 1;
+    if (command === "sd_seek") {
+      ipcCalls.sd_seek += 1;
+      ipcCalls.sdSeekTargets.push(Number(payload.timestampMs));
+    }
     if (command === "sd_live") ipcCalls.sd_live += 1;
+    if (command === "sd_playback_status") ipcCalls.sd_playback_status += 1;
     if (command === "device_list") {
       const answer = await mockHandle(command, payload);
       if (!answer?.ok) return answer;
@@ -681,6 +735,9 @@ async function main() {
       const answer = await mockHandle(command, payload);
       if (answer?.ok) {
         engineServer.setMode(payload.streamId, "playback");
+        // C24: the engine-side producer starts on the same acknowledgement. Whether the
+        // synthetic camera supplies the first recording keyframe is scripted per stream.
+        engineServer.beginPlayback(payload.streamId);
         return {
           ok: true,
           data: {
@@ -697,8 +754,18 @@ async function main() {
     if (command === "sd_live") {
       await sleep(500);
       const answer = await mockHandle(command, payload);
-      if (answer?.ok) engineServer.setMode(payload.streamId, "live");
+      if (answer?.ok) {
+        engineServer.setMode(payload.streamId, "live");
+        engineServer.endPlayback(payload.streamId);
+      }
       return answer;
+    }
+    if (command === "sd_playback_status") {
+      // C24-R03: derive the reply from the queried stream's own producer state. A single
+      // backend-wide status would let a seek on camera A flip camera B's answer. `mode` alone
+      // is not enough: case A below has an accepted seek with no recording frames (seeking),
+      // while case B has the engine's producer playing and a failing renderer transport.
+      backend.setSdPlaybackStatus(engineServer.playbackStateOf(payload.streamId));
     }
     return mockHandle(command, payload);
   };
@@ -1288,6 +1355,34 @@ async function main() {
       fourSamples.some((sample) => sample.slots === 5),
     { slots: fourState.slots, sampled: [...new Set(fourSamples.map((sample) => sample.slots))] },
   );
+  // C24-R03: the status adapter must answer from the queried stream's own producer state, not
+  // from one backend-wide value. A is playing back; B is still live in the same engine.
+  const perStreamStatusBefore = ipcCalls.sd_playback_status;
+  const statusPlaying = await backend.handle("sd_playback_status", { streamId: liveStreamId });
+  const statusLive = await backend.handle("sd_playback_status", { streamId: otherStreams[0] });
+  check(
+    "C24-R03: one sd_playback_status call describes the queried stream only (A playback, B live)",
+    perStreamStatusBefore + 2 === ipcCalls.sd_playback_status &&
+      statusPlaying.ok === true &&
+      statusPlaying.data?.streamId === liveStreamId &&
+      statusPlaying.data?.active === true &&
+      statusPlaying.data?.playback === true &&
+      statusPlaying.data?.seeking === false &&
+      statusPlaying.data?.positionOffsetMs === 0 &&
+      statusLive.ok === true &&
+      statusLive.data?.streamId === otherStreams[0] &&
+      statusLive.data?.active === true &&
+      statusLive.data?.playback === false &&
+      statusLive.data?.seeking === false &&
+      statusLive.data?.positionOffsetMs === null &&
+      engineServer.modeOf(liveStreamId) === "playback" &&
+      engineServer.modeOf(otherStreams[0]) === "live",
+    {
+      playing: statusPlaying,
+      live: statusLive,
+      modes: { [liveStreamId]: engineServer.modeOf(liveStreamId), [otherStreams[0]]: engineServer.modeOf(otherStreams[0]) },
+    },
+  );
   await screenshot("07_four_up_playing_back");
 
   await click('[data-testid="sd-live"]');
@@ -1339,13 +1434,36 @@ async function main() {
         seeking: Boolean(document.querySelector('[data-testid="sd-seeking"]')),
         closing: Boolean(document.querySelector('[data-testid="sd-closing"]')),
         status: (document.querySelector('[data-testid="sd-status"]')?.textContent ?? '').trim(),
+        message: (document.querySelector('[data-testid="sd-message"]')?.textContent ?? '').trim() || null,
+        accepted: (document.querySelector('[data-testid="sd-accepted"]')?.textContent ?? '').trim() || null,
         playhead: Boolean(document.querySelector('[data-testid="sd-playhead"]')),
+        liveButton: Boolean(document.querySelector('[data-testid="sd-live"]')),
+        seekDisabled: Boolean(document.querySelector('[data-testid="sd-seek"]')?.disabled),
         retrySwap: Boolean(document.querySelector('[data-testid="sd-retry-swap"]')),
         closeDisabled: Boolean(document.querySelector('[data-testid="sd-close"]')?.disabled),
       };
     })()`);
   const drawerGone = async (timeoutMs = 15000) =>
     waitPageSoft(cdp, `!document.querySelector('[data-testid="sd-drawer"]')`, timeoutMs, "drawer gone");
+  /** C24: waits for the replacement to settle and the drawer's one status query to finish. */
+  const waitSdFailureClassified = async (statusCallsBefore, timeoutMs = 25000) => {
+    const deadline = Date.now() + timeoutMs;
+    let ui = null;
+    while (Date.now() < deadline) {
+      ui = await drawerUiState();
+      if (
+        ui.open &&
+        !ui.seeking &&
+        !ui.closing &&
+        ui.message !== null &&
+        ipcCalls.sd_playback_status >= statusCallsBefore + 1
+      ) {
+        return ui;
+      }
+      await sleep(200);
+    }
+    return ui;
+  };
   const reopenOneTileDrawer = async () => {
     await click('[data-testid="tile-sd-0"]');
     return waitPageSoft(cdp, `Boolean(document.querySelector('[data-testid="sd-drawer"]'))`, 8000, "drawer open");
@@ -1512,6 +1630,165 @@ async function main() {
   );
   engineServer.clearBehaviors();
   await closeDrawerIfPossible();
+
+  // ================================================================ C24: two honest failures
+  // The earlier harness only proved successful playback. These two runs exercise the owner's
+  // failure paths end to end in the production renderer, with the synthetic engine's producer
+  // state and its media transport kept independent and explicit:
+  //  A. `sd_seek` accepted, the camera supplies no recording keyframe (`seeking=true`), the
+  //     replacement request hangs, and the drawer must say playback never started.
+  //  B. `sd_seek` accepted, the engine's recording producer is playing (`seeking=false`), but
+  //     the renderer's replacement request is rejected; the drawer must blame only the picture
+  //     swap. In both runs exactly one seek is sent and there is no fallback to a file start.
+
+  // ---- C24-A: acknowledged seek, but the engine is still seeking (no recording frames) ----
+  await reloadToOneTile();
+  engineServer.setSeekOutcome(liveStreamId, "seeking");
+  engineServer.setBehavior(liveStreamId, "playback", "hang");
+  const caseATarget = BASE + 660_000;
+  const caseAStatusBefore = ipcCalls.sd_playback_status;
+  const caseASeeksBefore = ipcCalls.sd_seek;
+  await reopenOneTileDrawer();
+  await dragSlider(caseATarget, true);
+  const caseAUi = await waitSdFailureClassified(caseAStatusBefore);
+  const caseAEngine = engineServer.playbackStateOf(liveStreamId);
+  const caseAAfter = await tileState();
+  const caseAFramesA = caseAAfter.diagnostics?.frames ?? 0;
+  await sleep(800);
+  const caseAFramesB = (await tileState()).diagnostics?.frames ?? 0;
+  check(
+    "C24-A: seeking=true is classified as 'playback not started', not as a picture-swap failure (one status query, old live picture kept)",
+    caseAUi?.open === true &&
+      caseAUi?.message?.includes("摄像头没有从该位置开始回放") === true &&
+      caseAUi?.message?.includes("摄像头已开始回放") === false &&
+      caseAUi?.status === "回放未开始" &&
+      caseAUi?.playhead === false &&
+      caseAUi?.accepted === "—" &&
+      caseAUi?.liveButton === true &&
+      caseAUi?.retrySwap === false &&
+      caseAUi?.closeDisabled === false &&
+      ipcCalls.sd_playback_status === caseAStatusBefore + 1 &&
+      ipcCalls.sd_seek === caseASeeksBefore + 1 &&
+      ipcCalls.sdSeekTargets[ipcCalls.sdSeekTargets.length - 1] === caseATarget &&
+      caseAEngine.active === true &&
+      caseAEngine.playback === true &&
+      caseAEngine.seeking === true &&
+      caseAEngine.positionOffsetMs === null &&
+      caseAAfter.displayed?.width === 320 &&
+      caseAAfter.diagnostics?.phase === "ready" &&
+      caseAFramesB > caseAFramesA,
+    {
+      ui: caseAUi,
+      engine: caseAEngine,
+      display: caseAAfter.displayed,
+      phase: caseAAfter.diagnostics?.phase,
+      frames: [caseAFramesA, caseAFramesB],
+      seeks: ipcCalls.sdSeekTargets.slice(caseASeeksBefore),
+      statusQueries: ipcCalls.sd_playback_status - caseAStatusBefore,
+    },
+  );
+  await screenshot("12_c24_seeking_not_started");
+  const caseALiveCallsBefore = ipcCalls.sd_live;
+  const caseALiveBefore = engineServer.modeOf(liveStreamId);
+  await click('[data-testid="sd-live"]');
+  const caseAClosed = await drawerGone(8000);
+  const caseAEngineLive = engineServer.playbackStateOf(liveStreamId);
+  check(
+    "C24-A: return-to-live stays armed and sends exactly one sd_live (the old live picture remains)",
+    caseAClosed &&
+      caseALiveBefore === "playback" &&
+      ipcCalls.sd_live === caseALiveCallsBefore + 1 &&
+      engineServer.modeOf(liveStreamId) === "live" &&
+      caseAEngineLive.playback === false &&
+      caseAEngineLive.positionOffsetMs === null,
+    { closed: caseAClosed, liveCalls: ipcCalls.sd_live - caseALiveCallsBefore, engine: caseAEngineLive },
+  );
+  engineServer.clearBehaviors();
+
+  // ---- C24-B: recording is playing, but the renderer's replacement request is rejected ----
+  await reloadToOneTile();
+  engineServer.setSeekOutcome(liveStreamId, "playing");
+  engineServer.setBehavior(liveStreamId, "playback", "reject");
+  const caseBTarget = BASE + 670_000;
+  const caseBConsumerStart = engineServer.eventsFor(liveStreamId).length;
+  const caseBConsoleBefore = evidence.console.errors.length;
+  const caseBStatusBefore = ipcCalls.sd_playback_status;
+  const caseBSeekBefore = ipcCalls.sd_seek;
+  await reopenOneTileDrawer();
+  await dragSlider(caseBTarget, true);
+  const caseBUi = await waitSdFailureClassified(caseBStatusBefore);
+  const caseBEngine = engineServer.playbackStateOf(liveStreamId);
+  const caseBAfter = await tileState();
+  const caseBFramesA = caseBAfter.diagnostics?.frames ?? 0;
+  await sleep(800);
+  const caseBFramesB = (await tileState()).diagnostics?.frames ?? 0;
+  // The renderer's rejected request must not have received a recorded frame: the producer is
+  // playing engine-side, but this consumer's transport was refused. That is the exact split
+  // C24-B models, and the status reply above reports only the producer.
+  const caseBMedia = engineServer.eventsFor(liveStreamId).slice(caseBConsumerStart);
+  check(
+    "C24-B: playback=true/seeking=false keeps the 'camera started playback, picture swap failed' copy and the confirmed position",
+    caseBUi?.open === true &&
+      caseBUi?.message?.includes("摄像头已开始回放，但画面切换失败") === true &&
+      caseBUi?.message?.includes("摄像头没有从该位置开始回放") === false &&
+      caseBUi?.status?.startsWith("回放中") === true &&
+      caseBUi?.playhead === true &&
+      caseBUi?.accepted !== null &&
+      caseBUi?.accepted !== "—" &&
+      caseBUi?.liveButton === true &&
+      caseBUi?.retrySwap === false &&
+      ipcCalls.sd_playback_status === caseBStatusBefore + 1 &&
+      ipcCalls.sd_seek === caseBSeekBefore + 1 &&
+      ipcCalls.sdSeekTargets[ipcCalls.sdSeekTargets.length - 1] === caseBTarget &&
+      caseBEngine.active === true &&
+      caseBEngine.playback === true &&
+      caseBEngine.seeking === false &&
+      caseBEngine.positionOffsetMs === 0 &&
+      caseBAfter.displayed?.width === 320 &&
+      caseBAfter.diagnostics?.phase === "ready" &&
+      caseBFramesB > caseBFramesA &&
+      caseBMedia.some((entry) => entry.event === "open" && entry.mode === "playback") &&
+      !caseBMedia.some((entry) => entry.event === "first_bytes" && entry.mode === "playback"),
+    {
+      ui: caseBUi,
+      engine: caseBEngine,
+      display: caseBAfter.displayed,
+      phase: caseBAfter.diagnostics?.phase,
+      frames: [caseBFramesA, caseBFramesB],
+      seeks: ipcCalls.sdSeekTargets.slice(caseBSeekBefore),
+      statusQueries: ipcCalls.sd_playback_status - caseBStatusBefore,
+      media: caseBMedia,
+    },
+  );
+  await screenshot("13_c24_playing_swap_failed");
+  const caseBLiveCallsBefore = ipcCalls.sd_live;
+  await click('[data-testid="sd-live"]');
+  const caseBClosed = await drawerGone(8000);
+  const caseBEngineLive = engineServer.playbackStateOf(liveStreamId);
+  check(
+    "C24-B: leaving the failed swap returns to live once and the engine producer is live again",
+    caseBClosed &&
+      ipcCalls.sd_live === caseBLiveCallsBefore + 1 &&
+      engineServer.modeOf(liveStreamId) === "live" &&
+      caseBEngineLive.playback === false &&
+      caseBEngineLive.positionOffsetMs === null,
+    { closed: caseBClosed, liveCalls: ipcCalls.sd_live - caseBLiveCallsBefore, engine: caseBEngineLive },
+  );
+  // The deliberately rejected replacement request makes Edge log one 503 resource error. It is
+  // part of C24-B's fixture, so move it to the expected list instead of hiding a broad class of
+  // failures; every other console error still fails the final check.
+  await sleep(500);
+  const caseBErrors = evidence.console.errors.splice(caseBConsoleBefore);
+  const expectedCaseBErrors = caseBErrors.filter((text) => /status of 503/.test(text));
+  const unexpectedCaseBErrors = caseBErrors.filter((text) => !/status of 503/.test(text));
+  evidence.console.errors.push(...unexpectedCaseBErrors);
+  evidence.console.expected.push(...expectedCaseBErrors);
+  check(
+    "C24-B: the deliberate replacement rejection is the only console error it caused",
+    expectedCaseBErrors.length === 1 && unexpectedCaseBErrors.length === 0,
+    { expected: expectedCaseBErrors, unexpected: unexpectedCaseBErrors },
+  );
+  engineServer.clearBehaviors();
 
   // ---- C23/R1: live acknowledged with a playing tile → drawer closes at once ------------
   // Owner's 2026-12-11 09:17 run: `sd live accepted`, the camera then sent no media on the
@@ -1704,8 +1981,8 @@ async function main() {
     evidence.network.external.length === 0,
     evidence.network.external,
   );
-  // The deliberate-503 return-to-live scenario was replaced by the C23 contract (the drawer
-  // closes at once, the refresh runs in the background), so no console error is expected.
+  // C24-B's deliberately rejected replacement request logs exactly one 503 resource error and
+  // was moved to `console.expected`; anything else here is unexpected.
   const unexpectedConsole = evidence.console.errors;
   check(
     "the renderer logged no unexpected console errors during the run",
