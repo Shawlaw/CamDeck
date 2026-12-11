@@ -18,7 +18,11 @@
   `06-diagnostics.patch` adds no surface: it logs from the MISS producer, and the config
   validator admits exactly one module key at `info` (`docs/engine/minimisation.md` §12). C22's
   `07-init-from-keyframe.patch` adds no surface either: it changes when the mp4 init segment is
-  built, not which routes or parameters exist (§13).
+  built, not which routes or parameters exist (§13). C25's `08-two-step-seek.patch` adds no
+  surface: the only route it touches is the existing `POST /api/xiaomi/playback?action=seek`,
+  whose success JSON is unchanged and which now answers 504/422 when the camera stays silent;
+  the two new log lines are numbers and short codes, the camera session is still the single
+  configured one, and no new parameter, token, URL or goroutine per packet is added (§14).
 - Scope statement: C10 minimises the **Go engine**. Several D-items are Python/desktop
   server-scope (`server.py`, `docker-compose.yml`) and are **not** claimed as fixed here;
   they stay open for the tasks that port or retire that surface. They are marked
