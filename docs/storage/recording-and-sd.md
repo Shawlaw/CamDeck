@@ -151,6 +151,20 @@ Limits (honest):
   and an acknowledged seek is followed by two deferred state samples (`source=sd
   event=playback`), so a camera that accepts the command but never delivers a recording is
   distinguishable from a renderer swap that failed. See `docs/operations/player-diagnostics.md` §2.1.
+  **An acknowledged seek can still mean the camera never started playback (C24).** The
+  acknowledgement only proves the command was written, so the drawer cannot blame the picture
+  swap when the recording never began. The read-only `sd_playback_status { streamId }` command
+  reports the engine's live playback state (`active`, `playback`, `seeking`, `speed`, and the
+  in-file `positionOffsetMs` — never absolute recording times) without changing anything or
+  starting a new operation. When the post-seek picture swap fails, the drawer makes exactly one
+  such query: `playback=false` or `seeking=true` means the camera never started playback from
+  the requested position, so the drawer says that, clears the confirmed position, keeps the old
+  picture and still sends the idempotent `sd_live` on close; `playback=true` with
+  `seeking=false` means the recording is playing and only the swap failed, so the existing
+  "seek applied, picture swap failed" copy is kept. If the query itself fails, the drawer keeps
+  the swap-failure wording because it observed nothing more. The owner's camera (run
+  2026-12-11 11:19) only plays from a recording file's start: mid-file seeks stay
+  `seeking=true`, file-start seeks deliver frames.
   Known limits, stated rather than hidden: **WebRTC-fallback tiles are skipped** (the engine's
   in-place switch only feeds the MSE/MISS consumer); the temporary sixth media connection at a
   full 5-MSE wall can transiently starve WebRTC signalling on the engine origin; and the playhead

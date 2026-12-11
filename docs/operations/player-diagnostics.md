@@ -116,7 +116,19 @@ Reading an SD seek that "does not work":
    decoder refresh is recorded. It does not by itself prove that live frames are flowing — a
    picture that stalls after the switch is reported by the C17 `stall` line and the tile's
    frozen-picture chip.
-4. `event=engine_output` lines from the `miss` module (next section) say what the engine saw
+4. **Which failure the drawer names (C24).** After an acknowledged seek whose picture swap
+   fails, one read-only `sd_playback_status` query decides between two different faults:
+   `event=playback … seeking=true` (or `playback=false`) together with
+   `event=replacement result=failed reason=start_timeout` means the camera did not start
+   playback from the requested position — the command was written, no recording frame arrived,
+   and the drawer says "摄像头没有从该位置开始回放…" instead of blaming the picture swap (the
+   owner's 2026-12-11 11:19 run: three accepted mid-file seeks, `seeking=true
+   position_offset_s=0` at 1.5 s and 6 s, no `miss: seek keyframe` line). `playback=true` with
+   `seeking=false` and a failed swap means the recording really is playing and only the
+   renderer's picture swap failed, so the drawer keeps "跳转已生效，但画面切换失败". If the
+   status query itself fails, the drawer falls back to the swap-failure wording; it never turns
+   a missing observation into the stronger "the camera did not start" claim.
+5. `event=engine_output` lines from the `miss` module (next section) say what the engine saw
    in the stream itself: which keyframe was accepted or rejected after the seek, and whether
    the recording's parameter sets differ from the live ones.
 

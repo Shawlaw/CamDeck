@@ -22,8 +22,8 @@ use crate::ipc::types::{
     Account, AppOrigin, CameraPowerSet, CapabilityGrant, CapabilityScope, Device, DeviceList,
     DualLensSwitched, EngineStatus, EventsPoll, Layout, PickKind, PickedDir, PlaybackTransport,
     PlayerDiagnostics, PlayerStatsDto, PtzMoved, RecordingResult, RecordingStarted,
-    RecordingStatus, SdLive, SdPlayback, SdTimeline, Settings, ShutdownState, SnapshotTaken,
-    StatsAccepted, StreamClosed, StreamOpened, StreamReconnect, WindowState,
+    RecordingStatus, SdLive, SdPlayback, SdPlaybackStatusDto, SdTimeline, Settings, ShutdownState,
+    SnapshotTaken, StatsAccepted, StreamClosed, StreamOpened, StreamReconnect, WindowState,
 };
 pub use crate::ipc::types::{IpcError, IpcResult};
 use crate::services::session_diagnostics::{fingerprint, ipc_error_code, LogField};
@@ -330,6 +330,18 @@ pub mod core {
         state.sd_live(required_str(map, "streamId")?)
     }
 
+    /// Reads the engine's current playback state; payload: `{ streamId: string }` (C24).
+    ///
+    /// Read-only: it never changes playback and never returns an absolute recording time. The
+    /// drawer uses it to tell a camera that never started playback from a failed picture swap.
+    pub fn sd_playback_status(
+        state: &AppState,
+        payload: &Value,
+    ) -> IpcResult<SdPlaybackStatusDto> {
+        let map = expect_closed_object(payload, &["streamId"])?;
+        state.sd_playback_status(required_str(map, "streamId")?)
+    }
+
     /// PTZ move; payload: `{ streamId: string, pan: f64, tilt: f64, zoom: f64 }`.
     pub fn ptz_move(state: &AppState, payload: &Value) -> IpcResult<PtzMoved> {
         let map = expect_closed_object(payload, &["streamId", "pan", "tilt", "zoom"])?;
@@ -468,6 +480,8 @@ pub fn dispatch(
         "sd_timeline" => serialized(core::sd_timeline(state, payload)),
         "sd_seek" => serialized(core::sd_seek(state, payload)),
         "sd_live" => serialized(core::sd_live(state, payload)),
+        // C24 recorded inventory extension: read-only playback state for the drawer.
+        "sd_playback_status" => serialized(core::sd_playback_status(state, payload)),
         "ptz_move" => serialized(core::ptz_move(state, payload)),
         "camera_power_set" => serialized(core::camera_power_set(state, payload)),
         "dual_lens_switch" => serialized(core::dual_lens_switch(state, payload)),
@@ -709,6 +723,36 @@ mod tests {
         }
     }
 
+    /// C24: a fixed SD seam so the read-only command's envelope can be asserted without an
+    /// engine or a registered stream.
+    #[derive(Default)]
+    struct FixedSd;
+
+    impl crate::sd::SdControl for FixedSd {
+        fn timeline(&self, _stream_id: &str) -> IpcResult<SdTimeline> {
+            Err(IpcError::invalid("sd", "unexpected"))
+        }
+
+        fn seek(&self, _stream_id: &str, _timestamp_ms: u64, _speed: u8) -> IpcResult<SdPlayback> {
+            Err(IpcError::invalid("sd", "unexpected"))
+        }
+
+        fn live(&self, _stream_id: &str) -> IpcResult<SdLive> {
+            Err(IpcError::invalid("sd", "unexpected"))
+        }
+
+        fn status(&self, stream_id: &str) -> IpcResult<SdPlaybackStatusDto> {
+            Ok(SdPlaybackStatusDto {
+                stream_id: stream_id.to_string(),
+                active: true,
+                playback: true,
+                seeking: false,
+                speed: 1,
+                position_offset_ms: Some(12_000),
+            })
+        }
+    }
+
     fn envelope_of(command: &str, payload: Value) -> Value {
         let state = state();
         let control = FakeWindowControl::default();
@@ -729,6 +773,60 @@ mod tests {
         assert!(command_is_logged("sd_seek", &Err(IpcError::invalid("sd", "sd_unavailable"))));
         assert!(!command_is_logged("sd_seek", &Ok(json!({}))));
         assert!(command_is_logged("device_list", &Ok(json!({}))), "always-logged commands stay logged on success");
+    }
+
+    #[test]
+    fn sd_playback_status_has_a_closed_payload_and_one_camel_case_result() {
+        // C24: read-only SD status on the same control API/envelope as the other SD commands.
+        let state = state().with_sd(Arc::new(FixedSd));
+        let control = FakeWindowControl::default();
+        let envelope: Value = serde_json::from_str(&dispatch(
+            &state,
+            &control,
+            "sd_playback_status",
+            &json!({"streamId": "cam-sd"}),
+        ))
+        .expect("valid envelope json");
+        assert_eq!(envelope["ok"], true, "{envelope}");
+        assert_eq!(
+            envelope["data"],
+            json!({
+                "streamId": "cam-sd",
+                "active": true,
+                "playback": true,
+                "seeking": false,
+                "speed": 1,
+                "positionOffsetMs": 12_000u64
+            })
+        );
+        assert!(envelope.get("error").is_none());
+        // The payload is closed: an extra field (for example an absolute timestamp) is refused
+        // before the SD service sees it.
+        let unknown: Value = serde_json::from_str(&dispatch(
+            &state,
+            &control,
+            "sd_playback_status",
+            &json!({"streamId": "cam-sd", "timestamp": 1_700_000_000u64}),
+        ))
+        .expect("valid envelope json");
+        assert_eq!(
+            unknown["error"],
+            json!({
+                "code": "invalid_argument",
+                "detail": {"field": "payload", "reason": "unknown_field"}
+            })
+        );
+        let missing: Value = serde_json::from_str(&dispatch(
+            &state,
+            &control,
+            "sd_playback_status",
+            &json!({}),
+        ))
+        .expect("valid envelope json");
+        assert_eq!(
+            missing["error"]["detail"],
+            json!({"field": "streamId", "reason": "missing"})
+        );
     }
 
     #[test]

@@ -24,6 +24,7 @@
     "recording_stop",
     "report_player_stats",
     "sd_live",
+    "sd_playback_status",
     "sd_seek",
     "sd_timeline",
     "settings_get",
@@ -510,6 +511,14 @@
       "speed": 4,
       "streamId": "demo-cam-01",
       "timestampMs": 1700000005000
+    },
+    "sdPlaybackStatus": {
+      "active": true,
+      "playback": true,
+      "positionOffsetMs": 32000,
+      "seeking": true,
+      "speed": 1,
+      "streamId": "demo-cam-01"
     },
     "sdTimeline": {
       "days": [

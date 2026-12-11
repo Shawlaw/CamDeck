@@ -681,6 +681,9 @@ async function main() {
       const answer = await mockHandle(command, payload);
       if (answer?.ok) {
         engineServer.setMode(payload.streamId, "playback");
+        // C24: the synthetic engine accepted the seek, so the read-only playback status the
+        // drawer queries after a failed picture swap must agree (the recording is playing).
+        backend.setSdPlaybackStatus({ active: true, playback: true, seeking: false, speed: 1, positionOffsetMs: 0 });
         return {
           ok: true,
           data: {
@@ -697,7 +700,10 @@ async function main() {
     if (command === "sd_live") {
       await sleep(500);
       const answer = await mockHandle(command, payload);
-      if (answer?.ok) engineServer.setMode(payload.streamId, "live");
+      if (answer?.ok) {
+        engineServer.setMode(payload.streamId, "live");
+        backend.setSdPlaybackStatus({ active: true, playback: false, seeking: false, speed: 1, positionOffsetMs: null });
+      }
       return answer;
     }
     return mockHandle(command, payload);

@@ -45,6 +45,7 @@ import {
   type RecordingStatus,
   type SdLive,
   type SdPlayback,
+  type SdPlaybackStatus,
   type SdSegment,
   type SdTimeline,
   type Settings,
@@ -585,6 +586,27 @@ export const sdLiveSchema: Schema<SdLive> = object({
   accepted: boolean,
 });
 
+/** C24: playback speeds the read-only status may report (`0` = unknown; 1/4/16 are the route). */
+export const sdPlaybackStatusSpeed: Schema<number> = (value, path) => {
+  const parsed = integer(value, path);
+  return parsed === 0 || parsed === 1 || parsed === 4 || parsed === 16
+    ? parsed
+    : fail(path, "expected one of 0|1|4|16");
+};
+
+/**
+ * C24: the read-only playback status. The shape is closed, so an absolute recording time
+ * added to the response (for example `timestamp`) fails here instead of reaching the store.
+ */
+export const sdPlaybackStatusSchema: Schema<SdPlaybackStatus> = object({
+  streamId: opaqueId,
+  active: boolean,
+  playback: boolean,
+  seeking: boolean,
+  speed: sdPlaybackStatusSpeed,
+  positionOffsetMs: nullable(nonNegativeInteger),
+});
+
 export const ptzMovedSchema: Schema<PtzMoved> = object({
   streamId: opaqueId,
   accepted: boolean,
@@ -867,6 +889,7 @@ export const commandResultSchemas: Record<CommandName, Schema<unknown>> = {
   sd_timeline: sdTimelineSchema,
   sd_seek: sdPlaybackSchema,
   sd_live: sdLiveSchema,
+  sd_playback_status: sdPlaybackStatusSchema,
   ptz_move: ptzMovedSchema,
   camera_power_set: cameraPowerSetSchema,
   dual_lens_switch: dualLensSwitchedSchema,
@@ -917,6 +940,7 @@ export const commandArgSchemas: Record<CommandName, Schema<unknown>> = {
     speed: playbackSpeed,
   }),
   sd_live: object({ streamId: opaqueId }),
+  sd_playback_status: object({ streamId: opaqueId }),
   // Camera controls #36: the legacy `ptz_move` shape is kept, but only one finite axis at
   // a time (or all zero = stop) is a direction. Zoom and diagonal input are refused here
   // before a command leaves the renderer; the core refuses them again.

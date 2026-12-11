@@ -27,7 +27,8 @@ use serde::Deserialize;
 
 use crate::engine::EngineControl;
 use crate::ipc::types::{
-    Component, IpcError, IpcResult, SdLive, SdPlayback, SdSegment, SdTimeline, UnavailableReason,
+    Component, IpcError, IpcResult, SdLive, SdPlayback, SdPlaybackStatusDto, SdSegment, SdTimeline,
+    UnavailableReason,
 };
 use crate::services::session_diagnostics::{format_event, record_body, LogField};
 
@@ -116,6 +117,16 @@ pub trait SdControl: Send + Sync {
     fn seek(&self, stream_id: &str, timestamp_ms: u64, speed: u8) -> IpcResult<SdPlayback>;
     /// Leaves SD playback and returns to live.
     fn live(&self, stream_id: &str) -> IpcResult<SdLive>;
+    /// Reads the engine's current playback state for one stream (read-only; C24).
+    ///
+    /// The default is the release/placeholder answer: a build without SD integration cannot
+    /// observe playback, and guessing would be worse than saying so.
+    fn status(&self, _stream_id: &str) -> IpcResult<SdPlaybackStatusDto> {
+        Err(IpcError::unavailable(
+            Component::EngineSupervisor,
+            UnavailableReason::NotIntegrated,
+        ))
+    }
 }
 
 /// Release/placeholder implementation: no SD integration in this build.
@@ -545,6 +556,36 @@ fn playback_probe(status: &EnginePlaybackStatus) -> PlaybackProbe {
     }
 }
 
+/// C24: reduces one playback-status document to the closed, read-only wire DTO.
+///
+/// The in-file position is `timestamp − file_start` in milliseconds and is only reported when
+/// both ends of that subtraction are known (non-zero), the position does not precede the file
+/// start, and the span is plausible ([`MAX_PLAYBACK_POSITION_S`]). Absolute recording times
+/// never leave this function.
+///
+/// `speed` is the closed vocabulary `0` (unknown) / `1` / `4` / `16`: an engine value this
+/// build does not define becomes "unknown" instead of failing a read-only diagnostic command.
+fn playback_status_dto(stream_id: &str, status: &EnginePlaybackStatus) -> SdPlaybackStatusDto {
+    let position_offset_ms = (status.start_time > 0
+        && status.timestamp > 0
+        && status.timestamp >= status.start_time)
+        .then(|| status.timestamp - status.start_time)
+        .filter(|offset| *offset <= MAX_PLAYBACK_POSITION_S)
+        .and_then(|seconds| seconds.checked_mul(1000));
+    SdPlaybackStatusDto {
+        stream_id: stream_id.to_string(),
+        active: status.active,
+        playback: status.is_playback,
+        seeking: status.seeking,
+        speed: if SUPPORTED_SPEEDS.contains(&status.speed) {
+            status.speed
+        } else {
+            0
+        },
+        position_offset_ms,
+    }
+}
+
 /// C21: names/numbers-only record of one sampled playback state.
 fn playback_probe_line(
     stream_id: &str,
@@ -760,6 +801,20 @@ impl SdControl for DesktopSd {
         })();
         log_live_outcome(stream_id, started, &result, pre_state.as_ref());
         result
+    }
+
+    fn status(&self, stream_id: &str) -> IpcResult<SdPlaybackStatusDto> {
+        // Read-only: unlike timeline/seek this never changes playback, so it neither starts an
+        // operation generation nor cancels the probes a recent seek queued (C21-R05). It uses
+        // the same validation, capability minting and error mapping as `seek`, with no new
+        // engine route: the existing GET document is sampled once.
+        crate::ipc::types::validate_id("streamId", stream_id)?;
+        let _control = self.playback_control.lock().expect("SD playback control");
+        let channel = self.channel_for(stream_id)?;
+        let path = playback_path(stream_id, channel);
+        let client = self.client(stream_id, PLAYBACK_TIMEOUT)?;
+        let status = self.playback_state(&client, &path)?;
+        Ok(playback_status_dto(stream_id, &status))
     }
 }
 
@@ -1708,6 +1763,195 @@ mod tests {
             PlaybackProbe { active: true, playback: true, seeking: false, speed: 4, position_offset_s: Some(59) }
         );
         assert!(parse_playback_status(b"not json").is_err());
+    }
+
+    #[test]
+    fn playback_status_reports_the_engine_state_and_never_absolute_times() {
+        // C24: the read-only status call samples the same playback document the seek/live
+        // activity check uses, and reports only the in-file position (never absolute times).
+        let fixture = SdFixture::start(FixtureMode::Healthy);
+        fixture.set_playback(FixturePlayback {
+            is_playback: true,
+            seeking: true,
+            start_time: 1_700_000_000,
+            ts: 1_700_000_032,
+            speed: 1,
+            ..FixturePlayback::default()
+        });
+        let status = fixture.service().status("cam-sd").expect("status");
+        assert_eq!(
+            status,
+            SdPlaybackStatusDto {
+                stream_id: "cam-sd".to_string(),
+                active: true,
+                playback: true,
+                seeking: true,
+                speed: 1,
+                position_offset_ms: Some(32_000),
+            }
+        );
+        // Exactly one GET: the read-only command never sends a state-changing request.
+        assert_eq!(
+            fixture.requests.lock().expect("requests").as_slice(),
+            ["GET /api/xiaomi/playback?src=cam-sd HTTP/1.1"]
+        );
+        let value = serde_json::to_value(&status).expect("serialize");
+        assert_eq!(value["positionOffsetMs"], 32_000u64);
+        let encoded = value.to_string();
+        for leaked in ["1700000000", "1700000032", "startTime", "timestamp", "\"ts\""] {
+            assert!(!encoded.contains(leaked), "{leaked} leaked into {encoded}");
+        }
+    }
+
+    #[test]
+    fn playback_status_position_is_none_when_unknown_before_the_file_start_or_implausible() {
+        let playing = EnginePlaybackStatus {
+            active: true,
+            start_time: 1_700_000_000,
+            timestamp: 1_700_000_012,
+            speed: 4,
+            is_playback: true,
+            seeking: false,
+        };
+        assert_eq!(
+            playback_status_dto("cam-sd", &playing).position_offset_ms,
+            Some(12_000)
+        );
+        // Either end unknown -> no position (a live engine reports zeroes).
+        for unknown in [
+            EnginePlaybackStatus { start_time: 0, ..playing },
+            EnginePlaybackStatus { timestamp: 0, ..playing },
+        ] {
+            assert_eq!(
+                playback_status_dto("cam-sd", &unknown).position_offset_ms,
+                None
+            );
+        }
+        // A position before the file start is not a position.
+        assert_eq!(
+            playback_status_dto(
+                "cam-sd",
+                &EnginePlaybackStatus { timestamp: 1_699_999_999, ..playing }
+            )
+            .position_offset_ms,
+            None
+        );
+        // The plausible-span bound is a hard ceiling, not a rounding rule.
+        assert_eq!(
+            playback_status_dto(
+                "cam-sd",
+                &EnginePlaybackStatus {
+                    start_time: 1,
+                    timestamp: MAX_PLAYBACK_POSITION_S + 2,
+                    ..playing
+                }
+            )
+            .position_offset_ms,
+            None
+        );
+        assert_eq!(
+            playback_status_dto(
+                "cam-sd",
+                &EnginePlaybackStatus {
+                    start_time: 1,
+                    timestamp: MAX_PLAYBACK_POSITION_S + 1,
+                    ..playing
+                }
+            )
+            .position_offset_ms,
+            Some(MAX_PLAYBACK_POSITION_S * 1000)
+        );
+        // The live/default document is all-zero and has no position.
+        assert_eq!(
+            playback_status_dto("cam-sd", &EnginePlaybackStatus::default()),
+            SdPlaybackStatusDto {
+                stream_id: "cam-sd".to_string(),
+                active: false,
+                playback: false,
+                seeking: false,
+                speed: 0,
+                position_offset_ms: None,
+            }
+        );
+    }
+
+    #[test]
+    fn playback_status_speed_is_a_closed_vocabulary_with_zero_meaning_unknown() {
+        let base = EnginePlaybackStatus {
+            active: true,
+            speed: 4,
+            ..EnginePlaybackStatus::default()
+        };
+        assert_eq!(playback_status_dto("cam-sd", &base).speed, 4);
+        // An engine value this build does not define is reported as unknown, never as a speed
+        // the UI could present as verified.
+        for undefined in [2, 3, 8, 30, u8::MAX] {
+            assert_eq!(
+                playback_status_dto(
+                    "cam-sd",
+                    &EnginePlaybackStatus { speed: undefined, ..base }
+                )
+                .speed,
+                0,
+                "speed {undefined}"
+            );
+        }
+    }
+
+    #[test]
+    fn playback_status_refuses_bad_or_unregistered_streams_without_reaching_the_engine() {
+        let fixture = SdFixture::start(FixtureMode::Healthy);
+        let service = fixture.service_with(&[]);
+        assert_eq!(
+            service.status("cam-sd"),
+            Err(IpcError::invalid("streamId", "sd_unavailable"))
+        );
+        assert_eq!(
+            service.status("cam sd"),
+            Err(IpcError::invalid("streamId", "invalid_characters"))
+        );
+        assert_eq!(
+            fixture.hits.load(Ordering::SeqCst),
+            0,
+            "a refused status call never mints a capability or reaches the engine"
+        );
+        // The placeholder build says it cannot observe playback instead of guessing.
+        assert_eq!(
+            UnavailableSd.status("cam-sd"),
+            Err(IpcError::unavailable(
+                Component::EngineSupervisor,
+                UnavailableReason::NotIntegrated
+            ))
+        );
+    }
+
+    #[test]
+    fn playback_status_is_read_only_and_does_not_cancel_the_seeks_pending_probes() {
+        let fixture = SdFixture::start(FixtureMode::Healthy);
+        let (sink, lines) = probe_sink();
+        let service = DesktopSd::new(fixture.engine())
+            .expect("sd service")
+            .with_playback_probe_delays(ProbeDelays {
+                seek: vec![Duration::from_millis(80)],
+                live: Vec::new(),
+            })
+            .with_playback_probe_sink(move |stream_id, op, delay, probe| {
+                sink(stream_id, op, delay, probe)
+            });
+        service.set_streams(&[register("cam-sd", "cam-sd", "")]);
+        service
+            .seek("cam-sd", 1_700_000_012_000, 1)
+            .expect("acknowledged seek");
+        assert_eq!(service.probes_in_flight.load(Ordering::SeqCst), 1);
+        service.status("cam-sd").expect("status");
+        assert_eq!(
+            service.probes_in_flight.load(Ordering::SeqCst),
+            1,
+            "a read-only status call must not supersede the seek's deferred probe"
+        );
+        let recorded = wait_for_probe_lines(&lines, 1);
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert!(recorded[0].contains("op=seek"), "{recorded:?}");
     }
 
     #[test]

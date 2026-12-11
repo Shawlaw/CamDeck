@@ -351,6 +351,22 @@ export interface SdLive {
   accepted: boolean;
 }
 
+/**
+ * `sd_playback_status` response (C24): what the engine's playback producer is really doing.
+ *
+ * Read-only counterpart of `sd_seek`/`sd_live`. `positionOffsetMs` is the in-file position
+ * (never an absolute recording time), or null when it is unknown/implausible. `speed` is the
+ * closed vocabulary `0` (unknown) | `1` | `4` | `16`.
+ */
+export interface SdPlaybackStatus {
+  streamId: string;
+  active: boolean;
+  playback: boolean;
+  seeking: boolean;
+  speed: number;
+  positionOffsetMs: number | null;
+}
+
 /** Physical power acknowledgement, independent of the device's online state. */
 export interface CameraPowerSet {
   accepted: boolean;
@@ -630,6 +646,9 @@ export interface IpcCommands {
   sd_timeline: { args: { streamId: string }; result: SdTimeline };
   sd_seek: { args: { streamId: string; timestampMs: number; speed: number }; result: SdPlayback };
   sd_live: { args: { streamId: string }; result: SdLive };
+  // C24 recorded inventory extension: read-only playback state for the drawer. It is the
+  // evidence behind "the camera never started playback" vs "the picture swap failed".
+  sd_playback_status: { args: { streamId: string }; result: SdPlaybackStatus };
   ptz_move: { args: { streamId: string; pan: number; tilt: number; zoom: number }; result: PtzMoved };
   // Camera controls #36: physical power on the same control API (`ptz_move` keeps its
   // legacy wire shape). The `deviceId` is the opaque control id, never a Xiaomi DID.
@@ -668,6 +687,7 @@ export const COMMAND_NAMES: readonly CommandName[] = [
   "recording_stop",
   "report_player_stats",
   "sd_live",
+  "sd_playback_status",
   "sd_seek",
   "sd_timeline",
   "settings_get",

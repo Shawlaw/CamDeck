@@ -273,6 +273,10 @@ export function createMockBackend(options = {}) {
     recordings: new Map(),
     lastRecording: null,
     sdSeeks: 0,
+    // C24: the read-only playback state `sd_playback_status` reports. The drawer queries it
+    // after a failed picture swap; a scenario/test can script it to model a camera that
+    // accepted a seek but never started the recording (`playback:false`/`seeking:true`).
+    sdPlaybackStatus: { active: true, playback: false, seeking: false, speed: 1, positionOffsetMs: null },
   };
 
   function applyScenario(name) {
@@ -395,6 +399,7 @@ export function createMockBackend(options = {}) {
     sd_timeline: ["streamId"],
     sd_seek: ["streamId", "timestampMs", "speed"],
     sd_live: ["streamId"],
+    sd_playback_status: ["streamId"],
     ptz_move: ["streamId", "pan", "tilt", "zoom"],
     camera_power_set: ["deviceId", "on"],
     dual_lens_switch: ["streamId", "lens"],
@@ -766,6 +771,14 @@ export function createMockBackend(options = {}) {
         if (failure) return failure;
         return { ok: true, data: { streamId: payload.streamId, accepted: true } };
       }
+      case "sd_playback_status": {
+        const failure = validateId("streamId", payload?.streamId);
+        if (failure) return failure;
+        return {
+          ok: true,
+          data: { streamId: payload.streamId, ...clone(state.sdPlaybackStatus) },
+        };
+      }
       case "ptz_move": {
         // Camera-controls #36: the id is the opaque control target, and only one finite
         // single axis is a direction (mirrors the Rust core, which refuses it again).
@@ -859,6 +872,10 @@ export function createMockBackend(options = {}) {
     failNextDeviceLists(count = 1) {
       deviceListFailures = Math.max(0, count);
     },
+    /** C24 harness hook: script what `sd_playback_status` reports (a partial update). */
+    setSdPlaybackStatus(next = {}) {
+      state.sdPlaybackStatus = { ...state.sdPlaybackStatus, ...next };
+    },
     getScenario() {
       return scenario;
     },
@@ -880,6 +897,7 @@ export function createMockBackend(options = {}) {
         fullscreen: state.fullscreen,
         shutdownCalls: state.shutdownCalls,
         statsSamples: state.statsSamples,
+        sdPlaybackStatus: clone(state.sdPlaybackStatus),
       };
     },
   };

@@ -1640,6 +1640,34 @@ export function createAppStore(options: StoreOptions): AppStore {
     }
   }
 
+  /**
+   * C24: the honest message for a picture swap that failed after an accepted seek.
+   *
+   * The engine's `sd_seek` acknowledgement only proves the command was written. One bounded
+   * read-only `sd_playback_status` query decides what actually happened:
+   *  * `playback=false` or `seeking=true` → the camera never started playback from the
+   *    requested position (`sd.playbackNotStarted`); the old picture stays and the seek was
+   *    not applied, so the confirmed position is cleared;
+   *  * `playback=true` and `seeking=false` → the recording is playing and only the swap failed
+   *    (`sd.replaceFailed`, the existing copy);
+   *  * the query itself failing → `sd.replaceFailed` (it cannot claim more than was observed).
+   *
+   * It never retries the query and never changes `needsLive`: closing must still send the
+   * (idempotent) `sd_live`, and the retry/return-to-live controls stay available.
+   */
+  async function classifySdSeekFailure(
+    sd: SdUiState,
+    streamId: string,
+  ): Promise<MessageKey> {
+    const status = await safeCall("sd_playback_status", { streamId });
+    // The drawer may have been closed, invalidated or replaced while the query was in flight.
+    if (state.sd !== sd) return "sd.replaceFailed";
+    if (!status.ok) return "sd.replaceFailed";
+    return !status.value.playback || status.value.seeking
+      ? "sd.playbackNotStarted"
+      : "sd.replaceFailed";
+  }
+
   async function seekSd(timestampMs: number): Promise<void> {
     const sd = state.sd;
     const { streamId } = sd;
@@ -1706,9 +1734,21 @@ export function createAppStore(options: StoreOptions): AppStore {
         if (state.sd !== sd) return;
         sd.replacing = false;
         if (outcome === "failed" || outcome === "refused") {
-          // The seek itself was accepted, so the position stays; only the picture swap failed
-          // and the previous picture is still displayed. Honest and retryable.
-          sd.error = outcome === "refused" ? "sd.replaceBusy" : "sd.replaceFailed";
+          if (outcome === "refused") {
+            // No status query: nothing ran, so nothing can have started.
+            sd.error = "sd.replaceBusy";
+          } else {
+            // The seek was accepted but the new picture never arrived. Ask the engine once
+            // whether the recording itself started; only then is the failure a swap failure.
+            sd.error = await classifySdSeekFailure(sd, streamId);
+            if (state.sd !== sd) return;
+            if (sd.error === "sd.playbackNotStarted") {
+              // The camera never started playback from the requested position: the requested
+              // (or previously confirmed) position must not be presented as playing. The old
+              // picture is still shown; closing still sends `sd_live` (idempotent).
+              sd.positionMs = null;
+            }
+          }
         }
       }
       sd.seeking = false;
