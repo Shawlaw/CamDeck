@@ -286,6 +286,21 @@ impl DesktopSd {
         self.runtime.block_on(request_json(client, path, post))
     }
 
+    /// Reads one bounded JSON document with a request-specific error mapping.
+    ///
+    /// Only the seek POST uses this: its two definite failures (504/422) must not be flattened
+    /// into the generic `sd_timeout`/`sd_engine_status` codes the other routes keep.
+    fn request_json_mapped(
+        &self,
+        client: &HttpClient,
+        path: &str,
+        post: bool,
+        map_error: fn(HttpClientError) -> IpcError,
+    ) -> IpcResult<Vec<u8>> {
+        self.runtime
+            .block_on(request_json_mapped(client, path, post, map_error))
+    }
+
     fn timeline_body(&self, client: &HttpClient, path: &str) -> IpcResult<Vec<u8>> {
         // Timeline JSON can arrive `Transfer-Encoding: chunked` (Go does not know the length
         // up front), which the bounded JSON client rejects. Use the streaming reader instead,
@@ -512,12 +527,22 @@ fn mint_client(
 
 /// One bounded JSON request to the engine (typed errors, never the engine's text).
 async fn request_json(client: &HttpClient, path: &str, post: bool) -> IpcResult<Vec<u8>> {
+    request_json_mapped(client, path, post, map_engine_error).await
+}
+
+/// [`request_json`] with a request-specific mapping for the engine's HTTP failures.
+async fn request_json_mapped(
+    client: &HttpClient,
+    path: &str,
+    post: bool,
+    map_error: fn(HttpClientError) -> IpcError,
+) -> IpcResult<Vec<u8>> {
     let response = if post {
         client.post(path).await
     } else {
         client.get(path).await
     };
-    let response = response.map_err(map_engine_error)?;
+    let response = response.map_err(map_error)?;
     if response.body.len() > SD_MAX_BODY_BYTES {
         return Err(response_too_large());
     }
@@ -755,7 +780,9 @@ impl SdControl for DesktopSd {
             }
             let timestamp_secs = timestamp_ms / 1000;
             let path = format!("{path}&action=seek&ts={timestamp_secs}&speed={speed}");
-            let body = self.request_json(&client, &path, true)?;
+            // C25: only this POST carries the two-step seek's definite failure statuses. The
+            // pre-seek activity check above and every other SD route keep `map_engine_error`.
+            let body = self.request_json_mapped(&client, &path, true, map_seek_engine_error)?;
             let ack: EngineSeek = serde_json::from_slice(&body).map_err(|_| protocol_error())?;
             if !ack.ok {
                 return Err(IpcError::invalid("sd", "seek_rejected"));
@@ -1137,6 +1164,27 @@ fn map_engine_error(error: HttpClientError) -> IpcError {
     }
 }
 
+/// C25: the two definite failures of the engine's bounded two-step seek.
+///
+/// The engine primes playback at the recording's start and only then seeks to the chosen
+/// position, answering once a recording keyframe at that position was dispatched:
+/// * `504` — the camera did not start playback even at the recording's start;
+/// * `422` — playback started, but the chosen position never delivered a frame.
+///
+/// In both cases the engine has already closed the camera client and restored the pre-seek live
+/// flags; go2rtc re-dials the camera inside the same stream while the consumer stays attached,
+/// so the tile keeps its frozen last frame until live frames return. The renderer must not start
+/// a decoder replacement or send a cleanup `sd_live`. Every other failure (including a client-side
+/// timeout, where the command may still have been applied) keeps the shared mapping and the
+/// existing cleanup behaviour.
+fn map_seek_engine_error(error: HttpClientError) -> IpcError {
+    match error {
+        HttpClientError::Status(504) => IpcError::invalid("sd", "playback_start_timeout"),
+        HttpClientError::Status(422) => IpcError::invalid("sd", "playback_position_timeout"),
+        other => map_engine_error(other),
+    }
+}
+
 #[derive(Deserialize)]
 struct EngineTimeline {
     segments: Vec<EngineSegment>,
@@ -1370,8 +1418,14 @@ mod tests {
         Gateway,
         /// The seek POST stalls before answering, so a second operation can race it.
         SlowSeek,
-        /// The seek POST answers 504 (the engine/device read deadline elapsed).
-        SeekTimeout,
+        /// C25: the engine's two-step seek could not start playback at the recording's start
+        /// (`504 playback_start_timeout`).
+        SeekStartTimeout,
+        /// C25: playback started, but the chosen position never delivered a frame
+        /// (`422 playback_position_timeout`).
+        SeekPositionTimeout,
+        /// The seek POST connection dies before any response (a lost acknowledgement).
+        DropSeek,
         RejectSeek,
         RejectLive,
         /// The engine's return-to-live handler fails with the device gateway status.
@@ -1558,7 +1612,9 @@ mod tests {
                 }
                 return match mode {
                     FixtureMode::RejectSeek => status(200, r#"{"ok":false}"#),
-                    FixtureMode::SeekTimeout => status(504, "seek timeout"),
+                    FixtureMode::SeekStartTimeout => status(504, "playback start timeout"),
+                    FixtureMode::SeekPositionTimeout => status(422, "playback position timeout"),
+                    FixtureMode::DropSeek => Vec::new(),
                     FixtureMode::MalformedAck => status(
                         200,
                         r#"{"ok":true,"file_start":1700000000,"offset":18446744073709551615}"#,
@@ -2547,15 +2603,15 @@ mod tests {
     }
 
     #[test]
-    fn a_timed_out_seek_is_followed_by_live_cleanup() {
-        // A lost seek acknowledgement is not proof the camera stayed live: the producer may
-        // already be in playback, so cleanup must still be attempted.
-        let fixture = SdFixture::start(FixtureMode::SeekTimeout);
+    fn a_lost_seek_acknowledgement_still_arms_live_cleanup() {
+        // A seek connection that dies before any response is not a definite failure: the command
+        // may already have been applied, so the renderer must still be able to return to live.
+        let fixture = SdFixture::start(FixtureMode::DropSeek);
         let service = fixture.service();
         assert_eq!(
             service.seek("cam-sd", 1_700_000_005_000, 1),
             Err(IpcError::Internal {
-                reason: "sd_timeout".to_string()
+                reason: "sd_engine_protocol".to_string()
             })
         );
         assert!(service.live("cam-sd").expect("cleanup").accepted);
@@ -2563,6 +2619,117 @@ mod tests {
         assert!(
             requests.iter().any(|line| line.contains("action=live")),
             "cleanup must POST live after a seek without a definite result: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn the_two_step_seek_failures_are_typed_definite_failures() {
+        // C25: the engine's bounded two-step seek answers 504 (not even the recording's start
+        // played) or 422 (playback started, the chosen position never delivered a frame). Both
+        // are definite: no acknowledgement, no core-side cleanup request, and a typed
+        // diagnostic record.
+        for (mode, reason) in [
+            (FixtureMode::SeekStartTimeout, "playback_start_timeout"),
+            (FixtureMode::SeekPositionTimeout, "playback_position_timeout"),
+        ] {
+            let fixture = SdFixture::start(mode);
+            let service = fixture.service();
+            let error = service
+                .seek("cam-sd", 1_700_000_005_000, 1)
+                .expect_err("the engine refused the seek");
+            assert_eq!(error, IpcError::invalid("sd", reason), "{mode:?}");
+            assert_eq!(
+                diagnostic_code(&error),
+                format!("invalid_argument:{reason}"),
+                "{mode:?}"
+            );
+
+            // No acknowledgement: only the pre-seek activity check and the seek POST ran.
+            // `seek()` never sends `sd_live` — the renderer decides that cleanup from
+            // `needsLive` — so this assertion is only a regression guard against a core-side
+            // cleanup request, not the place the cleanup policy lives.
+            let requests = fixture.requests.lock().expect("requests");
+            assert_eq!(requests.len(), 2, "{mode:?}: {requests:?}");
+            assert!(requests[0].starts_with("GET "), "{mode:?}: {requests:?}");
+            assert!(
+                requests[1].starts_with("POST ") && requests[1].contains("action=seek"),
+                "{mode:?}: {requests:?}"
+            );
+            assert!(
+                !requests.iter().any(|line| line.contains("action=live")),
+                "{mode:?}: {requests:?}"
+            );
+
+            // The outcome record names the typed reason and never claims acceptance.
+            let line = seek_outcome_line("cam-sd", 1, 42, &Err(error), None);
+            assert!(line.contains("event=seek"), "{line}");
+            assert!(line.contains("accepted=false"), "{line}");
+            assert!(
+                line.contains(&format!("reason=invalid_argument:{reason}")),
+                "{line}"
+            );
+            assert!(!line.contains("accepted=true"), "{line}");
+            // The raw stream id is never recorded, only its fingerprint.
+            assert!(!line.contains("cam-sd"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_timeout_before_the_seek_post_keeps_the_shared_mapping() {
+        // C25: the two-step mapping is attached to the seek POST only. When the pre-seek
+        // activity check itself answers 504, `seek` must still report the generic `sd_timeout`
+        // (not `playback_start_timeout`), and `live` keeps the same shared mapping.
+        let fixture = SdFixture::start(FixtureMode::Timeout);
+        let service = fixture.service();
+        assert_eq!(
+            service.seek("cam-sd", 1_700_000_005_000, 1),
+            Err(IpcError::Internal {
+                reason: "sd_timeout".to_string()
+            })
+        );
+        assert_eq!(
+            service.live("cam-sd"),
+            Err(IpcError::Internal {
+                reason: "sd_timeout".to_string()
+            })
+        );
+        let requests = fixture.requests.lock().expect("requests");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests.iter().all(|line| line.starts_with("GET ")),
+            "the state-changing request is never reached: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn only_the_seek_call_uses_the_two_step_error_mapping() {
+        // C25: the engine answers 504/422 with those exact HTTP statuses, so the control client
+        // surfaces `HttpClientError::Status`; the seek call maps only those two. Everything else
+        // (and the shared mapping used by timeline/live/status) stays unchanged.
+        assert_eq!(
+            map_seek_engine_error(HttpClientError::Status(504)),
+            IpcError::invalid("sd", "playback_start_timeout")
+        );
+        assert_eq!(
+            map_seek_engine_error(HttpClientError::Status(422)),
+            IpcError::invalid("sd", "playback_position_timeout")
+        );
+        for error in [
+            HttpClientError::Status(409),
+            HttpClientError::Status(500),
+            HttpClientError::Timeout,
+        ] {
+            assert_eq!(
+                map_seek_engine_error(error.clone()),
+                map_engine_error(error.clone()),
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            map_engine_error(HttpClientError::Status(504)),
+            IpcError::Internal {
+                reason: "sd_timeout".to_string()
+            }
         );
     }
 

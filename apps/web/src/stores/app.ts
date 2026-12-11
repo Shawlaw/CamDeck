@@ -221,6 +221,28 @@ function emptySd(): SdUiState {
   };
 }
 
+/**
+ * The drawer copy for a typed SD failure, or null when the generic copy is the honest one.
+ *
+ * C25 adds the engine's two definite two-step-seek failures: `playback_start_timeout` (the
+ * camera never started playback, not even at the recording's start) and
+ * `playback_position_timeout` (playback started, but the chosen position never delivered a
+ * frame). Both are engine-decided after it closed the camera client and restored the pre-seek
+ * live flags, so they get their own message; every other reason keeps the C24 wording.
+ */
+export function sdFailure(error: IpcFailure): MessageKey | null {
+  const reason = error.detail.reason;
+  if (reason === "playback_start_timeout") return "sd.playbackStartTimeout";
+  if (reason === "playback_position_timeout") return "sd.playbackPositionTimeout";
+  if (reason === "auth_required" || reason === "auth_expired" || reason === "forbidden") return "sd.auth";
+  if (reason === "sd_unavailable" || reason === "unknown_stream" || reason === "not_integrated") return "sd.unavailable";
+  if (reason === "sd_timeout" || reason === "timeout") return "sd.timeout";
+  if (reason === "no_active_stream") return "sd.noActive";
+  if (reason === "device_unreachable") return "sd.deviceUnavailable";
+  if (reason === "unreachable") return "sd.engineUnavailable";
+  return null;
+}
+
 /** One discrete PTZ direction the camera-controls panel can request (#36). */
 export type CameraDirection = "up" | "down" | "left" | "right" | "stop";
 
@@ -1738,17 +1760,6 @@ export function createAppStore(options: StoreOptions): AppStore {
     resetSd();
   }
 
-  function sdFailure(error: IpcFailure): MessageKey | null {
-    const reason = error.detail.reason;
-    if (reason === "auth_required" || reason === "auth_expired" || reason === "forbidden") return "sd.auth";
-    if (reason === "sd_unavailable" || reason === "unknown_stream" || reason === "not_integrated") return "sd.unavailable";
-    if (reason === "sd_timeout" || reason === "timeout") return "sd.timeout";
-    if (reason === "no_active_stream") return "sd.noActive";
-    if (reason === "device_unreachable") return "sd.deviceUnavailable";
-    if (reason === "unreachable") return "sd.engineUnavailable";
-    return null;
-  }
-
   /**
    * C20: replaces the drawer tile's media session make-before-break.
    *
@@ -1884,13 +1895,33 @@ export function createAppStore(options: StoreOptions): AppStore {
       // drawer's tile (`replaceSdSession()` reads the CURRENT slot).
       if (state.sd !== sd) return;
       if (!response.ok) {
+        const reason = String(response.error.detail.reason ?? "");
+        // C25: the engine's bounded two-step seek decided this failure itself. It primed
+        // playback at the recording's start and either could not start it (504) or could not
+        // reach the chosen position (422); in both cases it closed the camera client and
+        // restored the pre-seek live flags. go2rtc re-dials inside the same stream while the
+        // consumer stays attached, so the tile keeps its frozen last frame until live frames
+        // return. Starting a decoder replacement, querying the playback status or sending
+        // `sd_live` on close would therefore be wrong (and would hide the definite reason behind
+        // a second guess).
+        const engineDecidedTimeout =
+          response.error.code === "invalid_argument" &&
+          response.error.detail.field === "sd" &&
+          (reason === "playback_start_timeout" || reason === "playback_position_timeout");
         sd.error = sdFailure(response.error) ?? "sd.seekFailed";
-        const reason = response.error.detail.reason;
-        // A lost or malformed acknowledgement can follow a seek that actually applied.
-        // Keep the previous confirmed position and try live on close in that case.
-        const definiteRejection = response.error.code === "invalid_argument" &&
-          ["no_active_stream", "seek_rejected", "sd_unavailable", "forbidden", "unknown_stream", "out_of_range"].includes(String(reason));
-        if (!definiteRejection && sd.error !== "sd.auth") sd.needsLive = true;
+        if (engineDecidedTimeout) {
+          // No accepted position and no playhead: no recording frame was confirmed at the
+          // chosen position. The slider, the seek retry and close stay usable.
+          sd.positionMs = null;
+          sd.needsLive = false;
+          sd.liveReturned = false;
+        } else {
+          // A lost or malformed acknowledgement can follow a seek that actually applied.
+          // Keep the previous confirmed position and try live on close in that case.
+          const definiteRejection = response.error.code === "invalid_argument" &&
+            ["no_active_stream", "seek_rejected", "sd_unavailable", "forbidden", "unknown_stream", "out_of_range"].includes(reason);
+          if (!definiteRejection && sd.error !== "sd.auth") sd.needsLive = true;
+        }
       } else if (!response.value.accepted) {
         // The core never acknowledges a seek it did not apply, but a `false` here would
         // still mean "unknown state": keep cleanup armed rather than assuming live.

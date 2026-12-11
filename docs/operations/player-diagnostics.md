@@ -89,7 +89,7 @@ facts used to exist only on stderr.
 | player | `video_size` | `tile`, `width`, `height`, `previous_width`, `previous_height`, `transport` | the decoder's natural size changed |
 | player | `replacement` | `tile`, `seq`, `result` = `swapped`/`failed`/`refused`/`skipped`, `reason`, `replacements`, `transport` | one finished make-before-break session replacement (SD seek or return to live); `seq` is the tile's attempt counter; `reason` is a closed code such as `no_frame`, `start_timeout`, `mint_timeout`, `candidate_error`, `cancelled`, `busy` (another swap in flight), `budget` (MSE exception taken), `no_session` (WebRTC or stopped tile), `recovering`, `closed` |
 | sd | `timeline` | `stream`, `accepted`, `segments`, `days`, `elapsed_ms`, (`code`), `pre_active`, `pre_playback`, `pre_seeking`, `pre_speed` | timeline read; `pre_*` is the engine's playback state observed right before the request |
-| sd | `seek` | `stream`, `speed`, `elapsed_ms`, `accepted`, `reason`, `offset_seconds`, (`pre_*`) | seek acknowledged (`offset_seconds` is the in-file offset the engine selected for the recording file it snapped to) or its typed code |
+| sd | `seek` | `stream`, `speed`, `elapsed_ms`, `accepted`, `reason`, `offset_seconds`, (`pre_*`) | seek acknowledged (`offset_seconds` is the in-file offset the engine selected for the recording file it snapped to) or its typed code. Since C25, `accepted=false reason=invalid_argument:playback_start_timeout` means the camera did not start playback even at the recording's start; `…playback_position_timeout` means playback started there but the chosen position never delivered a frame. Both are definite engine decisions, not generic timeouts |
 | sd | `live` | `stream`, `elapsed_ms`, `accepted`, (`code`), (`pre_*`) | return to live acknowledged or its typed code |
 | sd | `playback` | `stream`, `op` = `seek`/`live`, `since_ms`, `result` = `ok`/`error`, `active`, `playback`, `seeking`, `speed`, `position_offset_s`, (`code`) | the engine's playback state sampled 1.5 s and 6 s after an acknowledged seek, and 1.5 s after a return to live. `position_offset_s` is `ts − start_time`; the pinned engine sets `start_time` to the accepted seek target, so this is elapsed playback since that target, **not** an in-file offset |
 
@@ -101,14 +101,53 @@ record; for a service-level refusal it accompanies the richer `sd` line, so that
 intentionally appears as two records (C21-R13). An accepted seek whose follow-up request is
 refused also supersedes the pending playback samples of the previous seek.
 
+C25 note on the seek records: the engine now switches from live to a non-zero offset in two
+bounded steps (prime playback at the recording's start, then seek to the chosen position) and
+acknowledges only after a recording keyframe at that position was dispatched. A successful seek's
+`elapsed_ms` is therefore no longer a sub-100 ms acknowledgement: on the final engine build's
+synthetic camera the prime keyframe arrived at about +47 ms and the position keyframe at about
++0.40 s (another harness measured a 0.40–0.50 s successful answer); the roughly
+1–2 s product expectation is a design target, not measured on a real camera. The renderer's picture
+swap starts only afterwards (it may need one more recording keyframe before the new picture
+appears).
+
+The two definite failures are `event=seek accepted=false` with
+`reason=invalid_argument:playback_start_timeout` / `…playback_position_timeout`. On the
+TCP/loopback synthetic camera their `elapsed_ms` is about 4000–4050 ms for a 504 and about
+4400–8400 ms for a 422 (prime immediate vs the 4 + 0.4 + 4 s budget). Those are measurements and
+design budgets, **not hard upper bounds**: on UDP the CS2 write ACK wait can extend them (engine
+`docs/engine/minimisation.md` §14); the hard bound is the core's 50 s request deadline. Because
+the seek was not acknowledged they produce **no** `event=playback` samples, and the renderer
+neither starts a replacement nor queries `sd_playback_status`. The engine closes the camera
+client and then restores the pre-seek playback flags; go2rtc dials the camera again inside the
+same stream, the consumer stays attached and the tile keeps its frozen last frame until live
+frames return (on the synthetic camera, live frames had resumed within the 1.5 s sample after
+the failure; possibly the C17 stall chip if the freeze crosses 12 s). Closing the drawer sends no
+`sd_live`.
+
 Reading an SD seek that "does not work":
 
 1. `event=seek accepted=true` only proves the command was written to the camera.
-2. `event=playback op=seek since_ms=6000 seeking=true` means the engine is still waiting for
+2. `event=seek accepted=false reason=invalid_argument:playback_start_timeout` and
+   `…playback_position_timeout` are the engine's two-step seek deciding the failure itself:
+   the camera did not start playback even at the recording's start, or playback started there
+   but the chosen position never delivered a recording keyframe. In both cases the engine
+   closed the camera client and then restored the pre-seek playback flags when it answered.
+   There is no `event=playback` follow-up (the seek was not acknowledged), the renderer makes no
+   `sd_playback_status` query and starts no decoder replacement, and closing the drawer sends no
+   `sd_live`. On the TCP/loopback synthetic camera expect `elapsed_ms` around 4000–4050 for a 504
+   and 4400–8400 for a 422; on UDP the write-ACK wait can exceed that (engine
+   `docs/engine/minimisation.md` §14), with the core's 50 s request deadline as the hard bound.
+   go2rtc re-dials the camera inside the same stream: the consumer stays attached and the tile
+   keeps its frozen last frame until live frames return (on the synthetic camera, within the
+   1.5 s sample after the failure); if the freeze crosses 12 s, the C17 `stall` line/chip appears
+   and clears when frames resume. These are definite; a lost acknowledgement or a client timeout
+   is not.
+3. `event=playback op=seek since_ms=6000 seeking=true` means the engine is still waiting for
    its first recording keyframe six seconds later — the camera never started the recording.
    `seeking=false` with an advancing `position_offset_s` between the two samples means frames
    are flowing and any remaining problem is in the picture, not the command.
-3. `event=replacement result=failed reason=no_frame` records a decoder replacement failure.
+4. `event=replacement result=failed reason=no_frame` records a decoder replacement failure.
    After a seek, the drawer also inspects the engine's playback state to identify whether the
    camera delivered recording frames.
    A `replacement result=failed reason=start_timeout` that follows an acknowledged `event=live`
@@ -117,7 +156,8 @@ Reading an SD seek that "does not work":
    decoder refresh is recorded. It does not by itself prove that live frames are flowing — a
    picture that stalls after the switch is reported by the C17 `stall` line and the tile's
    frozen-picture chip.
-4. After a failed picture swap for an acknowledged seek, the drawer reads `sd_playback_status`
+5. After a failed picture swap for an **acknowledged** seek (and only then — the two C25 reasons
+   above are already definite and never query), the drawer reads `sd_playback_status`
    once. Only a valid, matching, active producer with `playback=true` and `seeking=true` proves
    no recording keyframe arrived and gives “回放未开始”. A valid active producer with
    `playback=true` and `seeking=false` gives “摄像头已开始回放，但画面切换失败”. A missing
@@ -129,7 +169,7 @@ Reading an SD seek that "does not work":
    In the IPC response, `positionOffsetMs` is relative to the accepted seek target. The pinned
    engine can report that target as `ts` while still waiting for a recording keyframe, so the
    IPC returns `null` for the offset until playback is confirmed.
-5. `event=engine_output` lines from the `miss` module (next section) say what the engine saw
+6. `event=engine_output` lines from the `miss` module (next section) say what the engine saw
    in the stream itself: which keyframe was accepted or rejected after the seek, and whether
    the recording's parameter sets differ from the live ones.
 

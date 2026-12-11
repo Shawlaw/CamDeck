@@ -289,6 +289,10 @@ export function createMockBackend(options = {}) {
     recordings: new Map(),
     lastRecording: null,
     sdSeeks: 0,
+    // C25: a scripted typed failure the next `sd_seek` calls answer until it is cleared. The
+    // harness uses it to model the engine's definite two-step-seek statuses without changing
+    // the normal path.
+    sdSeekFailure: null,
     // C24: the read-only playback state `sd_playback_status` reports. The drawer queries it
     // after a failed picture swap; a scenario/test can script it to model a camera that
     // accepted a seek but never started the recording (`playback:false`/`seeking:true`).
@@ -769,6 +773,9 @@ export function createMockBackend(options = {}) {
         if (!Number.isInteger(payload?.timestampMs) || payload.timestampMs <= 0) {
           return invalid("timestampMs", "out_of_range");
         }
+        // C25: the harness can script the engine's definite two-step-seek failure. It answers
+        // every seek until cleared; the normal acknowledgement is unchanged when null.
+        if (state.sdSeekFailure) return { ok: false, error: clone(state.sdSeekFailure) };
         state.sdSeeks += 1;
         return {
           ok: true,
@@ -911,6 +918,13 @@ export function createMockBackend(options = {}) {
     setSdPlaybackStatus(next = {}) {
       state.sdPlaybackStatus = { ...state.sdPlaybackStatus, ...next };
     },
+    /**
+     * C25 harness hook: answer every `sd_seek` with this typed failure until cleared.
+     * Pass a `{ code, detail }` object (the IPC error payload) or `null` to clear it.
+     */
+    setSdSeekFailure(failure = null) {
+      state.sdSeekFailure = failure ? clone(failure) : null;
+    },
     getScenario() {
       return scenario;
     },
@@ -933,6 +947,7 @@ export function createMockBackend(options = {}) {
         shutdownCalls: state.shutdownCalls,
         statsSamples: state.statsSamples,
         sdPlaybackStatus: clone(state.sdPlaybackStatus),
+        sdSeekFailure: clone(state.sdSeekFailure),
       };
     },
   };

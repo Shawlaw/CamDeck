@@ -4,7 +4,9 @@ Status: **implemented for recording/snapshot; SD timeline, seek at 1x and return
 wired for real account cameras and verified with synthetic engine responses only — no real
 camera's SD card has been tested yet** (see
 [feature disposition](feature-disposition-c09b.md) and
-`.agent-local/evidence/C09b/`).
+`.agent-local/evidence/C09b/`). C25 turns a switch from live to a non-zero offset into a bounded
+two-step seek; its definite failures are verified against a synthetic engine and the synthetic
+browser harness only (see [C25 status](#c25-two-step-seek-on-a-real-camera) below).
 
 This document describes the product wiring, not the storage crate internals (C09 owns
 those; see `crates/storage`). Every write goes through that crate: it is the only code in
@@ -79,13 +81,14 @@ atomic write and a validated sidecar.
 
 ## SD playback (device SD card)
 
-The shipped minimal engine keeps three capability-gated Xiaomi routes (verified in
-`.agent-local/evidence/C09b/99_product_probe.json`):
+The shipped minimal engine keeps three capability-gated Xiaomi routes (capability gating
+verified in `.agent-local/evidence/C09b/99_product_probe.json`; the seek two-step is per the C25
+engine change and was not exercised by that probe):
 
 | Route | Behaviour |
 |---|---|
 | `GET /api/xiaomi/timeline?src=<streamId>` | Registered **Xiaomi** stream only; returns `segments` (start/end/duration/type in seconds) + `days`. A non-Xiaomi stream is `400 stream is not a xiaomi stream`; no capability is `401`. |
-| `POST /api/xiaomi/playback?src=<streamId>&action=seek&ts=<unix s>&speed=<n>` | Seeks the active MISS SD playback; `ok:file_start/offset/speed`. Same gating. |
+| `POST /api/xiaomi/playback?src=<streamId>&action=seek&ts=<unix s>&speed=<n>` | Seeks the active MISS SD playback. **From live to a non-zero offset** the C25 engine does a bounded **two-step** (prime playback at the recording's start, wait for its keyframe, settle 400 ms, then send the chosen position and answer once a keyframe there was dispatched); from an established playback or for offset 0 it stays the previous single-command path, whose failures answer `502`, not `504`/`422`. `504` = priming did not start playback even at the recording's start; `422` = playback started there but the chosen position delivered no frame; success is `ok:file_start/offset/speed`. Same gating. **This behaviour is shipped by the C25 engine change `engine/patches/08-two-step-seek.patch` (same release).** |
 | `POST /api/xiaomi/playback?src=<streamId>&action=live` | Returns to live. |
 
 Control API: `sd_timeline { streamId }`, `sd_seek { streamId, timestampMs, speed }`
@@ -113,8 +116,20 @@ Limits (honest):
   playhead is absent) until the replacement picture is promoted, a legacy/stopped tile skips the
   replacement, or a failed replacement's status explicitly confirms playback.
 * Closing the drawer, switching to another camera or removing the tile returns the stream to
-  live first. A seek that times out is treated as possibly active, so that cleanup still runs,
-  and a failed return to live stays retryable.
+  live first. A seek that ends without a definite result (lost/malformed acknowledgement, client
+  timeout) is treated as possibly active, so that cleanup still runs and a failed return to live
+  stays retryable. The two engine-decided seek failures (504/422, below) are the exception: the
+  engine has already closed the camera client and restored the live flags, so closing sends no
+  `sd_live`. Closing while a seek is in flight waits for the seek's outcome. On the two-step path
+  the engine's budget is the measured/designed TCP-loopback figure: a 504 answers in about 4.0 s
+  and a 422 in about 4.4–8.4 s. That is **not a hard upper bound**: on UDP a CS2 write waits up to
+  5 × 1 s for an ACK and the prime write also blocks while `ctrlMu` is held
+  (`docs/engine/minimisation.md` §14). The hard bound is the core's 50 s request deadline. An
+  accepted seek additionally awaits the decoder replacement (at most 10 s) and, if that
+  replacement fails, one status read of at most 5 s, before `sd_live` is decided. While the
+  tile is in playback, or for an offset-0 seek, the engine takes the single-command path, so the
+  engine's answer is the ordinary seek response (no two-step budget); the replacement wait above
+  applies to an accepted seek on either path.
 * One absolute 90 s deadline covers the timeline request and its body; a slow card can keep the
   drawer loading for that long and there is no cancel. The timeline document is bounded at 4 MiB.
 * **"No second camera session" is a core-side rule, not an end-to-end guarantee.** The pinned
@@ -153,12 +168,71 @@ Limits (honest):
   and an acknowledged seek is followed by two deferred state samples (`source=sd
   event=playback`), so a camera that accepts the command but never delivers a recording is
   distinguishable from a renderer swap that failed. See `docs/operations/player-diagnostics.md` §2.1.
+
+  **Switching from live to a non-zero offset is a bounded two-step seek (C25).** The owner's
+  camera (`chuangmi.camera.81ac1`) stays silent when an established live session is switched in
+  place to a mid-file position: six acknowledged seeks produced no recording frame and repeated
+  `cs2: read udp4 … i/o timeout` lines. An in-place switch at offset 0 does deliver frames, and
+  in-place seeks inside an already-established playback delivered frames at non-zero offsets.
+  The engine therefore (1) primes playback at the recording's start, waits for a recording
+  keyframe, settles 400 ms, (2) sends the chosen position and answers only when a recording
+  keyframe at that position was dispatched. This two-step path is only taken for the
+  live → non-zero offset transition; an established playback and an offset-0 seek keep the
+  single-command path. On the final engine build's synthetic camera the prime keyframe arrived at
+  about +47 ms and the position keyframe at about +0.40 s (another harness measured a
+  0.40–0.50 s successful answer). The real success latency is a design target of roughly one to
+  two seconds per answer, not measured on a camera. The renderer starts its make-before-break
+  picture swap only after that acknowledgement, so the new picture may wait one more recording
+  keyframe before it appears. **By design there is no automatic jump to the recording's start**:
+  if the chosen position cannot be reached, the drawer reports that and the user can retry the
+  same time or choose another one. The engine has a known limitation for small target offsets
+  (about 11 s or less at 1x), where the still-playing primed stream's own next keyframe can fall
+  inside the acceptance window and produce a success before the camera switches; see Not proven
+  below. On success the seek route opens no second camera session; on a
+  failure the engine closes the camera client and go2rtc's same-stream re-dial is the only new
+  camera dial (below). Upstream's Windows path is different — it tears the direct SD source down
+  and registers a fresh go2rtc stream on every seek, which makes go2rtc dial the camera again.
+
+  When either step yields no frame, the engine closes the camera client and then restores the
+  pre-seek playback flags. go2rtc dials the camera again **inside the same stream**: the
+  existing consumer's `/api/stream.mp4` response does not end and its connection stays attached;
+  the sampled tail of the resumed stream carries only `moof`/`mdat` boxes and live SPS is received
+  again. The tile therefore keeps its **frozen last frame** (not a black picture) until live frames
+  flow again — inferred from the engine evidence and the MSE reader code, not observed in a
+  browser. On the synthetic camera, live frames had resumed within the 1.5 s sample after the
+  failure; this is not measured on a real camera (the owner's camera previously took about 10 s to
+  log in). If the freeze crosses 12 s, the tile shows the C17 “画面卡住 · N 秒” chip and clears it
+  when frames resume. The engine's two-step budget is the TCP/loopback synthetic-camera figure:
+  about 4.0 s for a `504` and about 4.4–8.4 s for a `422` (4 + 0.4 + 4; 4.4 s when priming
+  succeeded immediately). It is **not a hard upper bound**: on UDP the CS2 write ACK wait (up to
+  5 × 1 s) and the blocking prime write can extend the total (`docs/engine/minimisation.md` §14);
+  the only hard bound is the core's 50 s request deadline. The engine therefore fails within a
+  bounded time, but not necessarily within 8.4 s. The core maps only the seek POST's statuses to
+  their own typed reasons (`map_engine_error` and the pre-seek activity check are unchanged):
+
+  | Engine answer | IPC reason | Meaning |
+  |---|---|---|
+  | `504` | `invalid_argument:playback_start_timeout` | The camera did not start playback, even at the start of this recording. |
+  | `422` | `invalid_argument:playback_position_timeout` | Playback started at the recording's start, but the chosen position never delivered a frame. |
+
+  Both are **definite** failures: the drawer shows the specific message (including that the
+  picture may take a few seconds to return), publishes no accepted position and no playhead,
+  starts no decoder replacement, makes no `sd_playback_status` query, and closing it sends no
+  `sd_live` — the engine already closed the camera client and restored the live flags, so there
+  is nothing for the drawer to unwind. The seek slider, the seek retry (which uses the selected
+  time) and close stay usable. Because the engine is already live, the drawer offers neither a
+  “retry picture swap” nor a “return to live” action; a picture that stays broken is handled by
+  the tile's reconnect. The diagnostic record is `event=seek accepted=false
+  reason=invalid_argument:playback_start_timeout` (or `…position_timeout`).
+
   **An acknowledged seek confirms that the engine wrote the command.** When the subsequent
-  picture swap fails, the drawer calls `sd_playback_status { streamId }` once. This read-only
-  command has a 5 s read budget and returns the stream identifier, playback flags, speed, and
-  a bounded `positionOffsetMs`. The offset is measured from the engine's playback start
-  (`file_start + offset` for a seek), and is `null` until the engine confirms playback.
-  The command returns relative positions only.
+  picture swap fails — for every seek failure the engine did not decide itself — the drawer
+  calls `sd_playback_status { streamId }` once. This read-only command has a 5 s read budget and
+  returns the stream identifier, playback flags, speed, and a bounded `positionOffsetMs`. The
+  offset is measured from the engine's playback start (`file_start + offset` for a seek), and is
+  `null` until the engine confirms playback. The command returns relative positions only. The two
+  C25 definite failures never reach this classification: they have their own message and make no
+  status query.
 
   An active producer that is playing but still waiting for the first recording keyframe
   (`active=true`, `playback=true`, `seeking=true`) yields “回放未开始” and clears the confirmed
@@ -174,6 +248,70 @@ Limits (honest):
   is anchored to the confirmed accepted position when it is published (after the swap or the
   status observation), so it no longer leads the replacement picture.
 
+### C25 two-step seek on a real camera
+
+Proven (synthetic + automated only):
+
+* The Rust core maps a seek POST's `504`/`422` to the two typed reasons above, returns no
+  acknowledgement, and writes the `accepted=false reason=…` record (fixture server; `cargo test`
+  in `apps/desktop/src-tauri`). `seek()` itself never sends `sd_live`; the renderer's
+  `needsLive` decides that, and these reasons set it false.
+* The renderer shows the two messages, starts no decoder replacement, makes zero
+  `sd_playback_status` calls, publishes no position/playhead, and closes without `sd_live`
+  (store tests plus the headless-Edge C20 harness).
+* The engine side is independently evidenced on engine branch head
+  `ad1d7c41a5b1b256cb0534372be041e38295de33`: the lead's own synthetic-camera check
+  (`.agent-local/evidence/C25-lead/engine-check/final-ad1d7c4/`; its `commands.json` reports
+  `failed_cases: 0`, with the per-case `summary-*.json`), the engine implementer's four-scenario
+  harness replayed on the lead's independent rebuild
+  (`.agent-local/evidence/C25-lead/engine-e2e/head-ad1d7c4/`), and two independent rebuilds
+  matching the pinned binary (`.agent-local/evidence/C25-lead/engine-rebuild/head-ad1d7c4/hash.json`).
+  These are gitignored local evidence directories, like the C09b evidence referenced above.
+* In the C20 harness only: because the scripted failure is answered at the IPC layer and does not
+  close the synthetic engine's media stream, its frames keep advancing there. That is **not**
+  evidence that the real picture keeps flowing — on the real engine the camera client is closed,
+  go2rtc re-dials inside the same stream, and the tile keeps its frozen last frame until live
+  frames return.
+* The pre-seek activity check and every other engine-error mapping are unchanged.
+
+Not proven, and not claimed:
+
+* **No real camera has run the two-step seek.** The only real-device observation is the
+  de-identified C25 owner retest of the *old* in-place path: on that camera an in-place
+  live → non-zero offset switch stayed silent (zero recording frames, CS2 read timeouts) while
+  offset 0 and in-place seeks inside an established playback delivered frames. Whether the
+  priming step makes this camera start playback, whether the subsequent seek reaches the chosen
+  position, and the real answer latency therefore remain unproven.
+* The success latency is not a real-camera measurement: on the final engine build's synthetic
+  camera the prime keyframe arrived at about +47 ms and the position keyframe at about +0.40 s
+  (another harness measured a 0.40–0.50 s successful answer); the 1–2 s figure is the engine's
+  design target. The failure answers are also synthetic TCP-loopback measurements: 504 at about
+  4.0 s, 422 at about 4.4–8.4 s. They are design/measurement budgets, not hard bounds: on UDP a
+  CS2 write ACK wait can extend the total (engine `docs/engine/minimisation.md` §14); the hard
+  bound is the core's 50 s request deadline.
+* How long the real tile is frozen while go2rtc re-dials the camera after the client is closed is
+  not measured; the owner's camera previously took about 10 s to log in, which is why the copy
+  says “a few seconds” and the C17 stall chip may appear.
+* The engine documents a known lower-bound limit in `docs/engine/minimisation.md` §14: for a
+  small target offset (roughly 11 s or less at 1x, 13–14 s at 4x and 21–28 s at 16x, plus the
+  400 ms settle and the switch latency), the still-playing primed stream's own next keyframe
+  falling inside the acceptance window can let the engine answer success before the camera has
+  actually switched. Two outcomes: **(a)** if the camera keeps playing the primed position,
+  frames keep arriving and the read timeout does not fire, so the drawer shows the selected
+  position while the picture stays at the recording's start until the file ends or the user acts
+  — this is the known “stuck at the file start” case for small offsets; **(b)** if the camera
+  falls silent at the chosen position, the result is still a `200` followed by a read-timeout
+  re-dial, not a `422`.
+* PTZ and the two-step seek share the engine's control lock (`ctrlMu`). A PTZ command issued
+  while a compound seek is running is queued behind it (normally 0.4–2 s, up to the two-step
+  budget, and possibly longer on UDP), while the shell's PTZ request budget is 2.5 s
+  (`apps/desktop/src-tauri/src/camera_controls.rs`). The tile can therefore report a timeout or
+  `unconfirmed` first while the engine still executes the queued step after the seek: do not send
+  PTZ during a seek, and treat a PTZ timeout as possibly executed.
+* The engine's own 504/422 implementation lives in the separate engine-layer change
+  `engine/patches/08-two-step-seek.patch` (same release); this document and the renderer tests
+  treat those statuses as the contract.
+
 ## Verification entry points
 
 ```powershell
@@ -183,6 +321,10 @@ cd apps/desktop/src-tauri; cargo test --lib
 
 # UI: recording indicator, budget, SD drawer, closed wire schemas
 cd apps/web; npm run typecheck; npm test
+
+# Headless-Edge SD playback harness (success paths + C24/C25 failures)
+node scripts/ui/c20_sd_playback.mjs --web-dist apps/web/dist --engine-port <free port> `
+  --outdir <evidence>/c20 --media-dir <evidence>/c20-media --label c25
 
 # End-to-end product probe against the shipped engine (synthetic media only)
 py -3 scripts/integration/c09b_product_probe.py
