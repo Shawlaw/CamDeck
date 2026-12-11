@@ -127,6 +127,7 @@ export const fixtureSettings: Settings = {
   zoomPercent: 100,
   snapshotDir: null,
   recordingDir: null,
+  deviceOrder: [],
 };
 
 export const fixtureEngine: EngineStatus = {

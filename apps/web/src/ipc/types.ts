@@ -68,6 +68,12 @@ export interface Layout {
   fullscreenSlot: number | null;
 }
 
+/**
+ * C25: the shell's bound for the remembered camera order (`MAX_DEVICE_ORDER` in Rust).
+ * A longer effective order is shown for the session but is never sent to `settings_set`.
+ */
+export const MAX_DEVICE_ORDER = 64;
+
 export interface Settings {
   locale: Locale;
   theme: Theme;
@@ -77,6 +83,12 @@ export interface Settings {
   zoomPercent: number;
   snapshotDir: string | null;
   recordingDir: string | null;
+  /**
+   * C25: the camera order the user sees, by device id. The renderer remembers the first
+   * order it received and lets the user reorder it; the cloud's per-launch order is never
+   * authoritative once this list exists. Ids are opaque and unique, at most 64 entries.
+   */
+  deviceOrder: string[];
 }
 
 export interface EngineStatus {

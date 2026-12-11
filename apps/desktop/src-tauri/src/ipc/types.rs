@@ -24,6 +24,9 @@ use serde_json::{Map, Value};
 const MAX_ID_LEN: usize = 128;
 /// Maximum length of a directory path accepted from a picker.
 const MAX_PATH_LEN: usize = 1024;
+/// C25: maximum number of remembered camera ids. A larger list is refused rather than
+/// silently truncated, so the persisted order is always the whole order.
+const MAX_DEVICE_ORDER: usize = 64;
 
 // --------------------------------------------------------------------------- commands
 
@@ -311,6 +314,16 @@ pub struct Settings {
     pub snapshot_dir: Option<String>,
     /// Recording directory (only a path returned by the native picker).
     pub recording_dir: Option<String>,
+    /// C25: the camera order the user sees, by device id.
+    ///
+    /// The renderer remembers the first list it saw and lets the user reorder it; this field
+    /// is that order, so the cloud's per-launch ordering never reaches the rail or the grid.
+    /// An older `settings.json` has no such key and must still load: `default` yields the
+    /// empty list, which the renderer treats as "first run, adopt the received order".
+    /// Ids are validated by [`validate_settings_shape`]; the order is global to this
+    /// installation, not per account.
+    #[serde(default)]
+    pub device_order: Vec<String>,
 }
 
 impl Default for Settings {
@@ -324,6 +337,7 @@ impl Default for Settings {
             zoom_percent: 100,
             snapshot_dir: None,
             recording_dir: None,
+            device_order: Vec::new(),
         }
     }
 }
@@ -1514,11 +1528,35 @@ pub fn validate_layout(layout: &Layout) -> IpcResult<()> {
     Ok(())
 }
 
+/// Validates the remembered camera order (C25).
+///
+/// The list is a closed shape, not a free-form array: every entry must satisfy the same
+/// opaque-id rule as `deviceId` / layout slots, ids are unique, and the list is bounded.
+/// A duplicate or an invalid id is reported with one field/reason pair
+/// (`settings.deviceOrder` + `duplicate` / `invalid`) so the renderer can explain the
+/// rejection without echoing a device id it never proved.
+pub fn validate_device_order(ids: &[String]) -> IpcResult<()> {
+    if ids.len() > MAX_DEVICE_ORDER {
+        return Err(IpcError::invalid("settings.deviceOrder", "too_many"));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    for id in ids {
+        if validate_id("settings.deviceOrder", id).is_err() {
+            return Err(IpcError::invalid("settings.deviceOrder", "invalid"));
+        }
+        if !seen.insert(id) {
+            return Err(IpcError::invalid("settings.deviceOrder", "duplicate"));
+        }
+    }
+    Ok(())
+}
+
 /// Validates the settings values that do not need filesystem/session context.
 pub fn validate_settings_shape(settings: &Settings) -> IpcResult<()> {
     if !(80..=140).contains(&settings.zoom_percent) {
         return Err(IpcError::invalid("settings.zoomPercent", "out_of_range"));
     }
+    validate_device_order(&settings.device_order)?;
     if let Some(path) = &settings.snapshot_dir {
         validate_path_shape("settings.snapshotDir", path)?;
     }
@@ -1986,6 +2024,77 @@ mod tests {
         assert!(validate_settings_shape(&settings).is_ok());
     }
 
+    /// C25: the order is new, so both the default and an older `settings.json` (no
+    /// `deviceOrder` key) must yield the empty list without losing the other settings.
+    #[test]
+    fn settings_default_and_legacy_files_have_an_empty_device_order() {
+        assert!(Settings::default().device_order.is_empty());
+        let legacy = json!({
+            "locale": "en_us",
+            "theme": "light",
+            "defaultMuted": false,
+            "rememberLayout": false,
+            "autoLayout": false,
+            "zoomPercent": 120,
+            "snapshotDir": null,
+            "recordingDir": null
+        });
+        let parsed: Settings = serde_json::from_value(legacy).expect("legacy settings load");
+        assert!(parsed.device_order.is_empty());
+        // The rest of the file is not thrown away by the missing key.
+        assert_eq!(parsed.locale, Locale::EnUs);
+        assert_eq!(parsed.theme, Theme::Light);
+        assert_eq!(parsed.zoom_percent, 120);
+        // The wire name is camelCase, and an empty order is an empty array (not omitted).
+        let value = serde_json::to_value(Settings::default()).expect("serialize");
+        assert_eq!(value["deviceOrder"], json!([]));
+    }
+
+    /// C25: closed shape — opaque ids only, no duplicates, bounded at 64 entries.
+    #[test]
+    fn settings_device_order_is_closed_and_bounded() {
+        let with_order = |order: Vec<String>| Settings {
+            device_order: order,
+            ..Settings::default()
+        };
+        assert!(validate_settings_shape(&with_order(Vec::new())).is_ok());
+        assert!(validate_settings_shape(&with_order(vec![
+            "demo-cam-02".into(),
+            "demo-cam-01".into()
+        ]))
+        .is_ok());
+        assert_eq!(
+            validate_settings_shape(&with_order(vec![
+                "demo-cam-01".into(),
+                "demo-cam-01".into()
+            ])),
+            Err(IpcError::invalid("settings.deviceOrder", "duplicate"))
+        );
+        for bad in ["", "has space", "new\nline", "摄像头", "semi;colon"] {
+            assert_eq!(
+                validate_settings_shape(&with_order(vec![bad.into()])),
+                Err(IpcError::invalid("settings.deviceOrder", "invalid")),
+                "{bad:?} must be refused"
+            );
+        }
+        assert_eq!(
+            validate_settings_shape(&with_order(vec!["x".repeat(MAX_ID_LEN + 1)])),
+            Err(IpcError::invalid("settings.deviceOrder", "invalid"))
+        );
+        // Exactly the bound is accepted; one more is not.
+        let at_bound: Vec<String> = (0..MAX_DEVICE_ORDER)
+            .map(|index| format!("demo-cam-{index:02}"))
+            .collect();
+        assert!(validate_settings_shape(&with_order(at_bound)).is_ok());
+        let too_many: Vec<String> = (0..=MAX_DEVICE_ORDER)
+            .map(|index| format!("demo-cam-{index:02}"))
+            .collect();
+        assert_eq!(
+            validate_settings_shape(&with_order(too_many)),
+            Err(IpcError::invalid("settings.deviceOrder", "too_many"))
+        );
+    }
+
     #[test]
     fn settings_paths_must_be_absolute_and_plain() {
         // C17 gate: build each case from `..Default::default()` (the base commit's
@@ -2014,6 +2123,7 @@ mod tests {
                 "zoomPercent": 100,
                 "snapshotDir": null,
                 "recordingDir": null,
+                "deviceOrder": [],
                 "unexpected": 1
             }
         });

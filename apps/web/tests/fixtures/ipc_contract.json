@@ -543,6 +543,10 @@
     "settings": {
       "autoLayout": true,
       "defaultMuted": true,
+      "deviceOrder": [
+        "demo-cam-02",
+        "demo-cam-01"
+      ],
       "locale": "zh_cn",
       "recordingDir": "C:\\CamDeckDemo\\recordings",
       "rememberLayout": true,

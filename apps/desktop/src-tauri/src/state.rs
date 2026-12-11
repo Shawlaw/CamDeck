@@ -14,14 +14,15 @@ use crate::buildinfo;
 use crate::camera_controls::{self, LocalPtz};
 use crate::engine::{EngineAccountConfig, EngineControl};
 use crate::ipc::types::{
-    validate_layout, validate_player_stats, validate_sd_playback_status, validate_settings_shape,
-    AboutInfo, Account, AccountQrPoll, AccountQrStart, AccountSessionStatus, AppOrigin,
-    CameraControlFailure, CameraPowerSet, CapabilityGrant, CapabilityScope, DataSource, Device,
-    DeviceList, DualLensSwitched, EngineState, EngineStatus, EventsPoll, IpcError, IpcResult, Layout,
-    PersistOperation, PickKind, PickedDir, PlaybackTransport, PlayerDiagnostics, PlayerStatsDto,
-    PtzMoved, QrLoginState, RecordingResult, RecordingStarted, RecordingStatus, SdLive, SdPlayback,
-    SdPlaybackStatusDto, SdTimeline, Settings, ShutdownState, SnapshotTaken, StatsAccepted,
-    StreamClosed, StreamOpened, StreamReconnect,
+    validate_device_order, validate_layout, validate_player_stats, validate_sd_playback_status,
+    validate_settings_shape, AboutInfo, Account, AccountQrPoll, AccountQrStart,
+    AccountSessionStatus, AppOrigin, CameraControlFailure, CameraPowerSet, CapabilityGrant,
+    CapabilityScope, DataSource, Device, DeviceList, DualLensSwitched, EngineState, EngineStatus,
+    EventsPoll, IpcError, IpcResult, Layout, PersistOperation, PickKind, PickedDir,
+    PlaybackTransport, PlayerDiagnostics, PlayerStatsDto, PtzMoved, QrLoginState, RecordingResult,
+    RecordingStarted, RecordingStatus, SdLive, SdPlayback, SdPlaybackStatusDto, SdTimeline,
+    Settings, ShutdownState, SnapshotTaken, StatsAccepted, StreamClosed, StreamOpened,
+    StreamReconnect,
 };
 use crate::player::{PlayerBridge, PlayerLifecycle, UnintegratedPlayer};
 use crate::recording::{RecordingControl, UnavailableRecording};
@@ -143,6 +144,16 @@ impl AppState {
         settings: JsonStore<Settings>,
         layout: JsonStore<Layout>,
     ) -> Self {
+        // C25/O2: a hand-edited `settings.json` can carry an invalid device order (duplicate
+        // ids, invalid characters, or more than the 64-id bound). Reset only the order when
+        // *that* field fails validation and persist the repair; leaving it would make every
+        // `settings_get` fail, and the renderer would silently run on defaults and later
+        // overwrite the whole document. Unrelated invalid settings must not cost the order.
+        let mut loaded_settings = settings.get();
+        if validate_device_order(&loaded_settings.device_order).is_err() {
+            loaded_settings.device_order.clear();
+            let _ = settings.set(loaded_settings, PersistOperation::SaveSettings);
+        }
         // A directory persisted from an earlier session was chosen through the native
         // picker then; re-allow it at startup so snapshots/settings keep working without a
         // new pick. C09B-R02: trust is bound to the *pick-time* canonical path — a
@@ -1874,6 +1885,153 @@ mod tests {
         let saved = state.settings_set(settings).expect("save settings");
         assert_eq!(saved.locale, Locale::EnUs);
         assert_eq!(state.settings_get().expect("reload").zoom_percent, 120);
+    }
+
+    #[test]
+    fn settings_device_order_persists_across_a_store_restart_and_legacy_files_load() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path = root.path().join("settings.json");
+        let first =
+            state_with_persisted_settings(Arc::new(StubDevices::default()), Some(path.clone()));
+        assert!(
+            first
+                .settings_get()
+                .expect("settings")
+                .device_order
+                .is_empty(),
+            "a fresh profile starts with no remembered order"
+        );
+        let mut settings = first.settings_get().expect("settings");
+        settings.device_order = vec!["demo-cam-02".into(), "demo-cam-01".into()];
+        let saved = first.settings_set(settings).expect("save the order");
+        assert_eq!(saved.device_order, vec!["demo-cam-02", "demo-cam-01"]);
+        // A refused order must not replace what is stored.
+        let mut duplicate = first.settings_get().expect("settings");
+        duplicate.device_order.push("demo-cam-01".into());
+        assert_eq!(
+            first.settings_set(duplicate).unwrap_err(),
+            IpcError::invalid("settings.deviceOrder", "duplicate")
+        );
+        assert_eq!(
+            first.settings_get().expect("settings").device_order,
+            vec!["demo-cam-02", "demo-cam-01"]
+        );
+        drop(first);
+
+        let restarted =
+            state_with_persisted_settings(Arc::new(StubDevices::default()), Some(path.clone()));
+        assert_eq!(
+            restarted.settings_get().expect("settings").device_order,
+            vec!["demo-cam-02", "demo-cam-01"],
+            "the order is restored by the same settings store after a restart"
+        );
+        drop(restarted);
+
+        // A file written before C25 has no `deviceOrder` key. It must load as a normal
+        // document (empty order) instead of being treated as corrupt and reset to defaults.
+        std::fs::write(
+            &path,
+            r#"{
+                "locale": "en_us",
+                "theme": "light",
+                "defaultMuted": false,
+                "rememberLayout": true,
+                "autoLayout": false,
+                "zoomPercent": 120,
+                "snapshotDir": null,
+                "recordingDir": null
+            }"#,
+        )
+        .expect("write legacy settings");
+        let legacy = state_with_persisted_settings(Arc::new(StubDevices::default()), Some(path));
+        let loaded = legacy.settings_get().expect("legacy settings load");
+        assert!(loaded.device_order.is_empty());
+        assert_eq!(loaded.locale, Locale::EnUs);
+        assert_eq!(loaded.zoom_percent, 120);
+    }
+
+    /// C25/O2: an invalid persisted order is repaired at startup, not left for
+    /// `settings_get` to reject forever. Only the order is reset; other values survive, and
+    /// the repair is written back so the next launch starts clean.
+    #[test]
+    fn startup_repairs_an_invalid_persisted_device_order_and_keeps_other_settings() {
+        use serde_json::json;
+        let cases = [
+            (
+                vec!["demo-cam-01".to_string(), "demo-cam-01".to_string()],
+                "duplicate",
+            ),
+            (vec!["bad id".to_string()], "invalid characters"),
+            (
+                (0..=64)
+                    .map(|index| format!("demo-cam-{index:02}"))
+                    .collect::<Vec<String>>(),
+                "more than 64",
+            ),
+        ];
+        for (order, label) in cases {
+            let root = tempfile::tempdir().expect("tempdir");
+            let path = root.path().join("settings.json");
+            let raw = json!({
+                "locale": "en_us",
+                "theme": "light",
+                "defaultMuted": false,
+                "rememberLayout": true,
+                "autoLayout": false,
+                "zoomPercent": 120,
+                "snapshotDir": null,
+                "recordingDir": null,
+                "deviceOrder": order,
+            });
+            std::fs::write(&path, serde_json::to_vec_pretty(&raw).expect("json"))
+                .expect("write settings");
+            let state =
+                state_with_persisted_settings(Arc::new(StubDevices::default()), Some(path.clone()));
+            let loaded = state.settings_get().expect("repaired settings must load");
+            assert!(loaded.device_order.is_empty(), "{label}");
+            // Every other setting is preserved, not reset with the order.
+            assert_eq!(loaded.locale, Locale::EnUs, "{label}");
+            assert_eq!(loaded.theme, Theme::Light, "{label}");
+            assert_eq!(loaded.zoom_percent, 120, "{label}");
+            assert!(!loaded.auto_layout, "{label}");
+            // The repair is on disk, so a restart does not need to repeat it.
+            let stored: Settings = serde_json::from_slice(&std::fs::read(&path).expect("read"))
+                .expect("stored settings");
+            assert!(stored.device_order.is_empty(), "{label}");
+            assert_eq!(stored.locale, Locale::EnUs, "{label}");
+        }
+    }
+
+    /// C25/P2: the startup repair must key on the order field only. An unrelated invalid
+    /// setting (zoom out of range) must not cost a valid remembered order, and the file stays
+    /// untouched so the invalid setting is still visible to `settings_get`.
+    #[test]
+    fn startup_keeps_a_valid_device_order_when_another_setting_is_invalid() {
+        use serde_json::json;
+        let root = tempfile::tempdir().expect("tempdir");
+        let path = root.path().join("settings.json");
+        let raw = json!({
+            "locale": "en_us",
+            "theme": "light",
+            "defaultMuted": false,
+            "rememberLayout": true,
+            "autoLayout": false,
+            "zoomPercent": 10,
+            "snapshotDir": null,
+            "recordingDir": null,
+            "deviceOrder": ["demo-cam-02", "demo-cam-01"],
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&raw).expect("json"))
+            .expect("write settings");
+        let state =
+            state_with_persisted_settings(Arc::new(StubDevices::default()), Some(path.clone()));
+        // The unrelated invalid zoom still fails the shape check...
+        assert!(state.settings_get().is_err());
+        // ...but the valid order was not cleared or rewritten.
+        let stored: Settings = serde_json::from_slice(&std::fs::read(&path).expect("read"))
+            .expect("stored settings");
+        assert_eq!(stored.device_order, vec!["demo-cam-02", "demo-cam-01"]);
+        assert_eq!(stored.zoom_percent, 10);
     }
 
     #[test]

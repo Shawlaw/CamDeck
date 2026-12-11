@@ -95,6 +95,12 @@ describe("Rust ↔ TypeScript IPC contract", () => {
     expect(deviceListSchema(fixture.types.deviceList, "$.deviceList")).toBeTruthy();
     expect(layoutSchema(fixture.types.layout, "$.layout")).toBeTruthy();
     expect(settingsSchema(fixture.types.settings, "$.settings")).toBeTruthy();
+    // C25: the remembered camera order is part of the wire contract, and the fixture shows a
+    // user order (not the device-list order) so a rename or an omission fails here.
+    expect(settingsSchema(fixture.types.settings, "$.settings").deviceOrder).toEqual([
+      "demo-cam-02",
+      "demo-cam-01",
+    ]);
     expect(engineStatusSchema(fixture.types.engineStatus, "$.engineStatus")).toBeTruthy();
     expect(aboutInfoSchema(fixture.types.aboutInfo, "$.aboutInfo")).toBeTruthy();
     expect(pickedDirSchema(fixture.types.pickedDir, "$.pickedDir")).toBeTruthy();
@@ -417,6 +423,71 @@ describe("Rust ↔ TypeScript IPC contract", () => {
       expect(envelope.ok, `${command} should succeed`).toBe(true);
       commandResultSchemas[command](envelope.data, `$.${command}`);
     }
+  });
+
+  it("validates the remembered camera order as a closed, bounded id list", async () => {
+    const base = fixtureSettings;
+    expect(settingsSchema({ ...base, deviceOrder: [] }, "$.settings").deviceOrder).toEqual([]);
+    expect(
+      settingsSchema({ ...base, deviceOrder: ["demo-cam-02", "demo-cam-01"] }, "$.settings")
+        .deviceOrder,
+    ).toEqual(["demo-cam-02", "demo-cam-01"]);
+    for (const order of [
+      ["demo-cam-01", "demo-cam-01"],
+      ["bad id"],
+      [""],
+      Array.from({ length: 65 }, (_, index) => `demo-cam-${index}`),
+    ]) {
+      expect(() => settingsSchema({ ...base, deviceOrder: order }, "$.settings")).toThrow(
+        "$.settings.deviceOrder",
+      );
+    }
+    // The bound is inclusive: 64 unique ids are valid.
+    const atBound = Array.from({ length: 64 }, (_, index) => `demo-cam-${index}`);
+    expect(
+      settingsSchema({ ...base, deviceOrder: atBound }, "$.settings").deviceOrder,
+    ).toHaveLength(64);
+
+    // The mock round-trips the field through `settings_set`/`settings_get`.
+    const backend = createMockBackend();
+    const order = ["demo-cam-02", "demo-cam-01"];
+    const saved = (await backend.handle("settings_set", {
+      settings: { ...base, deviceOrder: order },
+    })) as { ok: boolean; data: unknown };
+    expect(saved.ok).toBe(true);
+    expect(settingsSchema(saved.data, "$.settings").deviceOrder).toEqual(order);
+    const reloaded = (await backend.handle("settings_get", {})) as {
+      ok: boolean;
+      data: unknown;
+    };
+    expect(settingsSchema(reloaded.data, "$.settings").deviceOrder).toEqual(order);
+
+    // The mock mirrors the shell's exact reasons and field.
+    for (const [deviceOrder, reason] of [
+      [["demo-cam-01", "demo-cam-01"], "duplicate"],
+      [["bad id"], "invalid"],
+      [Array.from({ length: 65 }, (_, index) => `demo-cam-${index}`), "too_many"],
+    ] as const) {
+      expect(
+        await backend.handle("settings_set", {
+          settings: { ...base, deviceOrder: [...deviceOrder] },
+        }),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "invalid_argument", detail: { field: "settings.deviceOrder", reason } },
+      });
+    }
+
+    // C25: a different cloud order is only a different `device_list` answer.
+    backend.setDeviceOrder(["demo-cam-03", "demo-cam-01"]);
+    const list = (await backend.handle("device_list", {})) as {
+      ok: boolean;
+      data: { devices: { id: string }[] };
+    };
+    expect(list.data.devices.slice(0, 2).map((device) => device.id)).toEqual([
+      "demo-cam-03",
+      "demo-cam-01",
+    ]);
   });
 
   it("mirrors the Rust validation rules and typed errors", async () => {

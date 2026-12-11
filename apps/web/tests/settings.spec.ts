@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 
+import { IpcFailure } from "../src/ipc/client";
 import type { Settings } from "../src/ipc/types";
-import { fixtureAbout } from "./fixtures";
+import { fixtureAbout, fixtureDevices, fixtureSettings } from "./fixtures";
 import { createFakeIpc, mountApp, settle } from "./helpers";
 
 afterEach(() => {
@@ -9,6 +10,13 @@ afterEach(() => {
 });
 
 type SettingsCall = { settings: Settings };
+
+/** Fake with a saved camera order that already matches the device list (no bootstrap save). */
+function fakeWithSavedOrder() {
+  return createFakeIpc({
+    settings: { ...fixtureSettings, deviceOrder: fixtureDevices.map((device) => device.id) },
+  });
+}
 
 async function openSettings(): Promise<Awaited<ReturnType<typeof mountApp>>> {
   const mounted = await mountApp(createFakeIpc());
@@ -121,5 +129,56 @@ describe("settings", () => {
     expect(text).toContain("只用于小米账户服务");
     expect(text).not.toContain("演示构建使用合成数据");
     wrapper.unmount();
+  });
+
+  it("keeps both in-flight settings changes and reports one save", async () => {
+    // C25/P1: the second change must not be silently dropped when the first save is still
+    // in flight, and only the newest call may report success.
+    const ipc = fakeWithSavedOrder();
+    const { store } = await mountApp(ipc);
+    const gate = ipc.hold("settings_set");
+    const first = store.updateSettings({ theme: "light" });
+    await settle();
+    const second = store.updateSettings({ zoomPercent: 90 });
+    await settle();
+    expect(ipc.callsFor("settings_set")).toHaveLength(1);
+    gate.release();
+    await Promise.all([first, second]);
+    await settle();
+
+    expect(ipc.callsFor("settings_set")).toHaveLength(2);
+    expect(store.state.settings.theme).toBe("light");
+    expect(store.state.settings.zoomPercent).toBe(90);
+    expect(ipc.state.settings.theme).toBe("light");
+    expect(ipc.state.settings.zoomPercent).toBe(90);
+    const saved = store.state.toasts.filter((toast) => toast.message === "设置已保存");
+    expect(saved).toHaveLength(1);
+  });
+
+  it("does not roll back a superseded failed settings save", async () => {
+    // C25/P1: the older call fails, but the newer payload already carries its fields; the
+    // late failure must neither revert nor toast.
+    const ipc = fakeWithSavedOrder();
+    const { store } = await mountApp(ipc);
+    const gate = ipc.hold("settings_set");
+    const first = store.updateSettings({ theme: "light" });
+    await settle();
+    const second = store.updateSettings({ zoomPercent: 90 });
+    await settle();
+    gate.fail(
+      IpcFailure.fromUnknown({
+        code: "persistence",
+        detail: { operation: "save_settings" },
+      }),
+    );
+    await Promise.all([first, second]);
+    await settle();
+
+    expect(store.state.settings.theme).toBe("light");
+    expect(store.state.settings.zoomPercent).toBe(90);
+    expect(ipc.state.settings.theme).toBe("light");
+    expect(ipc.state.settings.zoomPercent).toBe(90);
+    expect(store.state.toasts.filter((toast) => toast.kind === "error")).toHaveLength(0);
+    expect(store.state.toasts.filter((toast) => toast.message === "设置已保存")).toHaveLength(1);
   });
 });

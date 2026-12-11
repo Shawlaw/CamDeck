@@ -21,7 +21,7 @@ import { computed, reactive, type ComputedRef } from "vue";
 import { IpcFailure, isTauriShell, type IpcClient } from "../ipc/client";
 import {
   GRID_CAPACITY,
-
+  MAX_DEVICE_ORDER,
   type AboutInfo,
   type AccountQrPoll,
   type AccountQrStart,
@@ -294,6 +294,8 @@ export const DEFAULT_SETTINGS: Settings = {
   zoomPercent: 100,
   snapshotDir: null,
   recordingDir: null,
+  // C25: no remembered order yet; the first successful `device_list` is adopted as-is.
+  deviceOrder: [],
 };
 
 export const DEFAULT_ENGINE: EngineStatus = {
@@ -382,6 +384,12 @@ export interface AppStore {
   toggleShortcuts: () => void;
   addDevice: (deviceId: string) => Promise<void>;
   removeDevice: (slot: number) => Promise<void>;
+  /**
+   * C25: move a camera in the device list to `targetIndex` (the final position). The tile
+   * layout is untouched; the optimistic order is persisted and reverted on failure. Returns
+   * whether the reorder was retained, so the rail only announces a position that stuck.
+   */
+  moveDevice: (deviceId: string, targetIndex: number) => Promise<boolean>;
   setGrid: (grid: GridSize) => Promise<void>;
   setAutoLayout: (enabled: boolean) => Promise<void>;
   setTileFullscreen: (slot: number | null) => void;
@@ -941,6 +949,139 @@ export function createAppStore(options: StoreOptions): AppStore {
     applyLayout(capacity, slots);
   }
 
+  function sameIdOrder(left: readonly string[], right: readonly string[]): boolean {
+    return left.length === right.length && left.every((id, index) => id === right[index]);
+  }
+
+  /**
+   * C25/R2: the order the core last confirmed — the `settings_get` value loaded at bootstrap
+   * or the result of the most recent successful `settings_set`. A failed reorder rolls back
+   * to this order, never to an older optimistic one.
+   */
+  let confirmedDeviceOrder: string[] = [];
+  /**
+   * C25/R2: every change of the intended order (a manual move or an automatic list sync)
+   * gets a new revision. Only the newest revision's save may write back to `state.settings`
+   * or roll the list back; responses for older revisions are ignored.
+   */
+  let deviceOrderRevision = 0;
+  /**
+   * C25/P1: `persistSettings` calls are serialized but their optimistic values accumulate.
+   * Only the newest call may write its whole response back or roll back a failure; older
+   * calls were already carried by the newer payload.
+   */
+  let settingsSaveRevision = 0;
+  /**
+   * C25/R2: serializes camera-order saves. The next save only starts when the previous
+   * `settings_set` has settled, so the core receives the user's order in UI order and the
+   * last save carries the final order.
+   */
+  let orderSaveTail: Promise<void> = Promise.resolve();
+
+  /**
+   * C25: orders `received` by `saved`.
+   *
+   * The ids in `saved` come first, in that order, but only while the camera still exists;
+   * cameras `saved` does not know (first run, a newly added camera) follow in the order the
+   * core returned them. This is the whole ordering rule: the cloud's per-launch order can
+   * never reshuffle a camera that is already in the saved list.
+   */
+  function orderDevicesById(
+    received: Device[],
+    saved: readonly string[],
+  ): { devices: Device[]; effective: string[] } {
+    const byId = new Map(received.map((device) => [device.id, device]));
+    const effective: string[] = [];
+    const seen = new Set<string>();
+    for (const id of saved) {
+      if (!byId.has(id) || seen.has(id)) continue;
+      effective.push(id);
+      seen.add(id);
+    }
+    for (const device of received) {
+      if (seen.has(device.id)) continue;
+      effective.push(device.id);
+      seen.add(device.id);
+    }
+    return { devices: effective.map((id) => byId.get(id) as Device), effective };
+  }
+
+  function orderReceivedDevices(received: Device[]): { devices: Device[]; effective: string[] } {
+    return orderDevicesById(received, state.settings.deviceOrder);
+  }
+
+  /**
+   * C25/R2: queues one `settings_set` for the camera order and returns its outcome.
+   *
+   * The payload is read when the save actually runs, not when it was queued, so a queued
+   * save always carries the latest intended order (the same order the rail shows). Only the
+   * newest revision may write back to `state.settings`; an older response is ignored. A
+   * successful response becomes the new confirmed order, regardless of revision, because
+   * responses settle in send order.
+   */
+  function enqueueDeviceOrderSave(
+    revision: number,
+  ): Promise<{ revision: number; saved: boolean }> {
+    const run = orderSaveTail.then(async () => {
+      const response = await safeCall("settings_set", { settings: { ...state.settings } });
+      if (!response.ok) return { revision, saved: false };
+      confirmedDeviceOrder = [...response.value.deviceOrder];
+      if (revision === deviceOrderRevision) {
+        // Restore only the order field: writing the whole response back would overwrite a
+        // settings change made while this save was in flight.
+        state.settings = { ...state.settings, deviceOrder: [...confirmedDeviceOrder] };
+      }
+      return { revision, saved: true };
+    });
+    // Keep the chain alive even if a save rejects unexpectedly, so one failure cannot block
+    // every later save.
+    orderSaveTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /**
+   * C25: persists the effective order after a `device_list`.
+   *
+   * On failure the in-memory order is kept (this session still shows what the list said),
+   * the stored order returns to the last confirmed one and the session-only toast is shown.
+   * A save superseded by a newer order change is ignored.
+   */
+  async function persistDeviceOrder(effective: string[]): Promise<boolean> {
+    state.settings = { ...state.settings, deviceOrder: [...effective] };
+    const revision = ++deviceOrderRevision;
+    const result = await enqueueDeviceOrderSave(revision);
+    if (result.revision !== deviceOrderRevision) return false;
+    if (result.saved) return true;
+    state.settings = { ...state.settings, deviceOrder: [...confirmedDeviceOrder] };
+    pushToast("error", t("toast.deviceOrderSyncFailed"));
+    return false;
+  }
+
+  /**
+   * Sorts a fresh core list by the saved order and remembers any change (C25).
+   *
+   * C25/R1: a successful but empty list only clears the rail. Persisting the empty effective
+   * order would erase the remembered order, and the next non-empty list would be adopted
+   * again in the cloud's random order — exactly the shuffle this feature exists to prevent.
+   * C25/O3: the shell refuses more than 64 ids. A larger account keeps that order for the
+   * session but skips the save silently; trying anyway would only toast on every list.
+   * C25/O4: the save is fire-and-forget so a slow write never delays the wall hydration;
+   * the order is applied synchronously before this returns.
+   */
+  function applyReceivedDeviceOrder(received: Device[]): void {
+    const ordered = orderReceivedDevices(received);
+    state.devices = ordered.devices;
+    if (received.length === 0) return;
+    if (sameIdOrder(ordered.effective, state.settings.deviceOrder)) return;
+    if (ordered.effective.length > MAX_DEVICE_ORDER) return;
+    // C25/O4: never delay the wall on the write; C25/P4: a rejected future must not surface
+    // as an unhandled rejection (the store itself already handles typed failures).
+    void persistDeviceOrder(ordered.effective).catch(() => undefined);
+  }
+
   async function loadDevices(refresh: boolean): Promise<void> {
     state.devicePhase = "loading";
     const response = await safeCall("device_list", { refresh });
@@ -953,7 +1094,6 @@ export function createAppStore(options: StoreOptions): AppStore {
       // controller (`stream_close`) and blanks a working camera wall.
       return;
     }
-    state.devices = response.value.devices;
     state.account = response.value.account;
     state.devicePhase = "ready";
     state.deviceError = null;
@@ -961,6 +1101,8 @@ export function createAppStore(options: StoreOptions): AppStore {
     // A successful load re-arms the dismissible refresh-failure banner (a new problem must
     // never be hidden by a dismissal from an earlier one).
     state.deviceBannerDismissed = false;
+    // C25: the saved order is applied before `syncTiles()`/slot filling see the list.
+    applyReceivedDeviceOrder(response.value.devices);
     knownDeviceCount = state.devices.length;
     syncTiles();
   }
@@ -976,12 +1118,13 @@ export function createAppStore(options: StoreOptions): AppStore {
       // by the dismissible banner on top of the grid (see `banners`).
       return;
     }
-    state.devices = response.value.devices;
     state.account = response.value.account;
     state.devicePhase = "ready";
     state.deviceError = null;
     state.deviceFailure = null;
     state.deviceBannerDismissed = false;
+    // C25: sort before `reconcileCurrentLayout()` fills the slots.
+    applyReceivedDeviceOrder(response.value.devices);
     reconcileCurrentLayout();
   }
 
@@ -1260,13 +1403,43 @@ export function createAppStore(options: StoreOptions): AppStore {
     const previous = state.settings;
     const optimistic: Settings = { ...previous, ...patch };
     state.settings = optimistic;
-    const response = await safeCall("settings_set", { settings: optimistic });
-    if (!response.ok) {
-      state.settings = previous;
-      pushToast("error", describeFailure(response.error));
+    // C25/O1: settings changes share the camera-order save chain. Otherwise this request
+    // could overtake an in-flight reorder and its response/failure would write an older
+    // `deviceOrder` back over the order the rail already shows.
+    const orderRevision = deviceOrderRevision;
+    const sequence = ++settingsSaveRevision;
+    const run = orderSaveTail.then(async () => {
+      // C25/P1: send this call's cumulative optimistic values, not the live settings (a
+      // previous response may have written back already). The order field still follows the
+      // order chain so a queued reorder is not overwritten by a stale order.
+      const response = await safeCall("settings_set", {
+        settings: { ...optimistic, deviceOrder: state.settings.deviceOrder },
+      });
+      if (!response.ok) return { ok: false as const, error: response.error };
+      confirmedDeviceOrder = [...response.value.deviceOrder];
+      return { ok: true as const, value: response.value };
+    });
+    orderSaveTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    const result = await run;
+    // C25/P1: a superseded call is silent — the newer call's payload already contains its
+    // fields, so writing back or rolling back here would undo the newer optimistic state.
+    if (sequence !== settingsSaveRevision) return;
+    const orderUnchanged = orderRevision === deviceOrderRevision;
+    if (!result.ok) {
+      // C25/R2: when the order changed while this save was queued, keep the order field the
+      // order chain owns and restore only the non-order settings.
+      state.settings = orderUnchanged
+        ? previous
+        : { ...previous, deviceOrder: state.settings.deviceOrder };
+      pushToast("error", describeFailure(result.error));
       return;
     }
-    state.settings = response.value;
+    state.settings = orderUnchanged
+      ? result.value
+      : { ...result.value, deviceOrder: state.settings.deviceOrder };
     if (notify) pushToast("success", t("toast.settingsSaved"));
   }
 
@@ -1979,6 +2152,8 @@ export function createAppStore(options: StoreOptions): AppStore {
       try {
         const settings = await safeCall("settings_get", {});
         if (settings.ok) state.settings = settings.value;
+        // C25/R2: the stored order is the baseline a failed reorder rolls back to.
+        confirmedDeviceOrder = [...state.settings.deviceOrder];
         const [layoutResult, engineResult, originResult, aboutResult] = await Promise.all([
           safeCall("layout_get", {}),
           safeCall("engine_status", {}),
@@ -2092,6 +2267,35 @@ export function createAppStore(options: StoreOptions): AppStore {
     },
     toggleShortcuts() {
       state.shortcutsVisible = !state.shortcutsVisible;
+    },
+    async moveDevice(deviceId, targetIndex) {
+      const from = state.devices.findIndex((device) => device.id === deviceId);
+      if (from < 0 || !Number.isInteger(targetIndex)) return false;
+      const target = Math.max(0, Math.min(targetIndex, state.devices.length - 1));
+      if (target === from) return false;
+      // Optimistic: the rail follows the pointer/keyboard immediately. The tile layout is
+      // deliberately not touched — slots keep their cameras when the list is reordered.
+      const next = [...state.devices];
+      const [moved] = next.splice(from, 1);
+      next.splice(target, 0, moved);
+      state.devices = next;
+      const order = next.map((device) => device.id);
+      // C25/O3: the shell refuses more than 64 remembered ids. Keep the session order
+      // visible, skip the impossible save and stay silent (the persisted order is unchanged).
+      if (order.length > MAX_DEVICE_ORDER) return true;
+      state.settings = { ...state.settings, deviceOrder: order };
+      const revision = ++deviceOrderRevision;
+      // C25/R2: serialized save; if a newer reorder happened while this one was in flight,
+      // its response wins and this older move is not announced or rolled back.
+      const result = await enqueueDeviceOrderSave(revision);
+      if (result.revision !== deviceOrderRevision) return false;
+      if (result.saved) return true;
+      // Latest reorder failed: roll back to the core-confirmed order, not the optimistic
+      // one, and restore only the order field (other settings may have changed meanwhile).
+      state.settings = { ...state.settings, deviceOrder: [...confirmedDeviceOrder] };
+      state.devices = orderDevicesById(state.devices, confirmedDeviceOrder).devices;
+      pushToast("error", t("toast.deviceOrderSaveFailed"));
+      return false;
     },
     async addDevice(deviceId) {
       if (inGrid.value.has(deviceId)) {

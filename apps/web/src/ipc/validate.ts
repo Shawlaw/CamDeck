@@ -14,6 +14,7 @@
 import {
   COMMAND_NAMES,
   GRID_CAPACITY,
+  MAX_DEVICE_ORDER,
   type AboutInfo,
   type Account,
   type AccountQrPoll,
@@ -293,9 +294,17 @@ export const settingsSchema: Schema<Settings> = (value, path) => {
     zoomPercent: integer,
     snapshotDir: nullable(string),
     recordingDir: nullable(string),
+    // C25: the persisted camera order is a closed list of opaque device ids, not a
+    // free-form array. The same rules as Rust: opaque id shape, no duplicates, at most 64.
+    deviceOrder: arrayOf(opaqueId, MAX_DEVICE_ORDER),
   })(value, path);
   if (parsed.zoomPercent < 80 || parsed.zoomPercent > 140) {
     fail(`${path}.zoomPercent`, "out of range 80..140");
+  }
+  const seen = new Set<string>();
+  for (const id of parsed.deviceOrder) {
+    if (seen.has(id)) fail(`${path}.deviceOrder`, "duplicate device id");
+    seen.add(id);
   }
   return parsed;
 };
