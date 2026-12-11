@@ -44,10 +44,10 @@
  *   reports them (504/422). The drawer shows the specific message (including that the picture
  *   may take a few seconds to return), starts no decoder replacement, makes no
  *   `sd_playback_status` query, shows no accepted position or playhead, and closing sends no
- *   `sd_live`. On the real engine the failure also closes the camera client, so the tile's
- *   consumer re-dials and its picture is interrupted; this synthetic engine does not model that
- *   close, so the harness proves only the renderer's decisions and requests, not that a real
- *   picture stays up.
+ *   `sd_live`. On the real engine the failure closes the camera client; go2rtc re-dials inside
+ *   the same stream while the consumer stays attached, so the tile keeps its frozen last frame
+ *   until live frames return. This synthetic engine does not model that close, so its frames keep
+ *   advancing; the harness proves only the renderer's decisions and requests.
  *
  * Usage:
  *   node scripts/ui/c20_sd_playback.mjs --web-dist apps/web/dist \
@@ -1821,10 +1821,12 @@ async function main() {
   //  * 422 `playback_position_timeout` — playback started, but the chosen position never
   //    delivered a recording keyframe.
   // The drawer must name the reason, make no status guess, start no decoder replacement, and
-  // close without sending a cleanup `sd_live`. The real picture is interrupted while the tile's
-  // consumer re-dials the camera (C17 stall chip if it crosses 12 s). This synthetic engine does
-  // not close its media stream on the scripted IPC failure, so the checks below only prove that
-  // the renderer issues no extra request — not that a real picture stays up.
+  // close without sending a cleanup `sd_live`. On the real engine the camera client is closed and
+  // go2rtc re-dials inside the same stream: the consumer response does not end, no new
+  // ftyp/moov arrives and the tile keeps its frozen last frame until live frames return (C17
+  // stall chip if the freeze crosses 12 s). This synthetic engine does not close its media stream
+  // on the scripted IPC failure, so its frames keep advancing; the checks below therefore only
+  // prove that the renderer issues no extra request, not how a real tile recovers.
   const runDefiniteSeekFailure = async ({ reason, expected, forbidden, screenshotName, target }) => {
     await reloadToOneTile();
     await reopenOneTileDrawer();
@@ -1842,7 +1844,7 @@ async function main() {
     await sleep(800);
     const framesB = (await tileState()).diagnostics?.frames ?? 0;
     check(
-      `C25: ${reason} is a definite failure with its own message, no status query, no replacement, and the harness media stream is not interrupted`,
+      `C25: ${reason} is a definite failure with its own message, no status query, no replacement, and the harness does not model the post-failure camera re-dial (frames keep advancing)`,
       ui?.open === true &&
         ui?.message?.includes(expected) === true &&
         ui?.message?.includes("画面恢复可能需要几秒") === true &&

@@ -81,8 +81,9 @@ atomic write and a validated sidecar.
 
 ## SD playback (device SD card)
 
-The shipped minimal engine keeps three capability-gated Xiaomi routes (verified in
-`.agent-local/evidence/C09b/99_product_probe.json`):
+The shipped minimal engine keeps three capability-gated Xiaomi routes (capability gating
+verified in `.agent-local/evidence/C09b/99_product_probe.json`; the seek two-step is per the C25
+engine change and was not exercised by that probe):
 
 | Route | Behaviour |
 |---|---|
@@ -119,8 +120,12 @@ Limits (honest):
   timeout) is treated as possibly active, so that cleanup still runs and a failed return to live
   stays retryable. The two engine-decided seek failures (504/422, below) are the exception: the
   engine has already restored the live flags and closed the camera client, so closing sends no
-  `sd_live`. Closing while a seek is still in flight waits for the engine's answer — bounded by
-  the two-step budget, at most about 8.5 s — before deciding whether that cleanup call is needed.
+  `sd_live`. Closing while a seek is in flight waits for the seek's outcome: on the two-step path
+  the engine answers within about 8.4 s (a lost answer is bounded by the core's 50 s request
+  deadline); an accepted seek additionally awaits the decoder replacement (at most 10 s) and, if
+  that replacement fails, one status read of at most 5 s, before `sd_live` is decided. While the
+  tile is in playback, or for an offset-0 seek, the engine takes the single-command path, so that
+  wait is the ordinary seek response only.
 * One absolute 90 s deadline covers the timeline request and its body; a slow card can keep the
   drawer loading for that long and there is no cancel. The timeline document is bounded at 4 MiB.
 * **"No second camera session" is a core-side rule, not an end-to-end guarantee.** The pinned
@@ -176,19 +181,21 @@ Limits (honest):
   keyframe before it appears. There is **no automatic jump to the recording's start**: if the
   chosen position cannot be reached, the drawer reports that and the user can retry the same
   time or choose another one. On success the seek route opens no second camera session; on a
-  failure the engine closes the camera client and the consumer's re-dial is the only new dial
-  (below). Upstream's Windows path is different — it tears the direct SD source down and
-  registers a fresh go2rtc stream on every seek, which makes go2rtc dial the camera again.
+  failure the engine closes the camera client and go2rtc's same-stream re-dial is the only new
+  camera dial (below). Upstream's Windows path is different — it tears the direct SD source down
+  and registers a fresh go2rtc stream on every seek, which makes go2rtc dial the camera again.
 
   When either step yields no frame, the engine restores the pre-seek playback flags and then
-  **closes the camera client**. The tile's existing consumer sees its stream end and re-dials,
-  so go2rtc dials the camera again for live; the picture is therefore **interrupted for one
-  camera dial** (not measured on a real camera; the owner's camera previously took about 10 s to
-  log in). If the gap crosses 12 s, the tile briefly shows the C17 “画面卡住 · N 秒” chip and
-  returns to `ready` when frames resume. The engine's answer is bounded: about 4 s for a `504`,
-  about 4.4 s for a `422` when priming succeeded immediately, at most about 8.4 s
-  (4 + 0.4 + 4) in the worst case. It is therefore not instant, but it fails within a bounded
-  time. The core maps only the seek POST's statuses to their own typed reasons
+  **closes the camera client**. go2rtc dials the camera again **inside the same stream**: the
+  existing consumer's `/api/stream.mp4` response does not end and its connection stays attached;
+  no new `ftyp`/`moov` is sent, and the same stream resumes with live `moof`/`mdat` and live SPS.
+  The tile therefore keeps its **frozen last frame** (not a black picture) until live frames flow
+  again — about 1 s after the failure on the synthetic camera; not measured on a real camera (the
+  owner's camera previously took about 10 s to log in). If the freeze crosses 12 s, the tile shows
+  the C17 “画面卡住 · N 秒” chip and clears it when frames resume. The engine's answer is bounded:
+  about 4 s for a `504`, about 4.4 s for a `422` when priming succeeded immediately, at most about
+  8.4 s (4 + 0.4 + 4) in the worst case. It is therefore not instant, but it fails within a
+  bounded time. The core maps only the seek POST's statuses to their own typed reasons
   (`map_engine_error` and the pre-seek activity check are unchanged):
 
   | Engine answer | IPC reason | Meaning |
@@ -227,10 +234,7 @@ Limits (honest):
   in-place switch only feeds the MSE/MISS consumer); the temporary sixth media connection at a
   full 5-MSE wall can transiently starve WebRTC signalling on the engine origin; and the playhead
   is anchored to the confirmed accepted position when it is published (after the swap or the
-  status observation), so it no longer leads the replacement picture. After an engine-decided
-  two-step failure the drawer intentionally offers no picture-swap retry and no return-to-live
-  action (the engine is already live); a picture that stays broken is recovered from the tile's
-  reconnect.
+  status observation), so it no longer leads the replacement picture.
 
 ### C25 two-step seek on a real camera
 
@@ -244,9 +248,10 @@ Proven (synthetic + automated only):
   `sd_playback_status` calls, publishes no position/playhead, and closes without `sd_live`
   (store tests plus the headless-Edge C20 harness).
 * In the C20 harness only: because the scripted failure is answered at the IPC layer and does not
-  close the synthetic engine's media stream, its picture keeps running there. That is **not**
-  evidence that the real picture stays up — on the real engine the camera client is closed and
-  the tile must re-dial.
+  close the synthetic engine's media stream, its frames keep advancing there. That is **not**
+  evidence that the real picture keeps flowing — on the real engine the camera client is closed,
+  go2rtc re-dials inside the same stream, and the tile keeps its frozen last frame until live
+  frames return.
 * The pre-seek activity check and every other engine-error mapping are unchanged.
 
 Not proven, and not claimed:
@@ -261,9 +266,9 @@ Not proven, and not claimed:
   keyframe arrived at +60 ms and the position keyframe at +0.46 s; the 1–2 s figure is the
   engine's design target. The failure answers are also synthetic-camera measurements: 504 at
   about 4.0 s, 422 at about 4.4 s (prime immediate) to at most about 8.4 s.
-* How long the real tile is blank while it re-dials after the camera client is closed is not
-  measured; the owner's camera previously took about 10 s to log in, which is why the copy says
-  “a few seconds” and the C17 stall chip may appear.
+* How long the real tile is frozen while go2rtc re-dials the camera after the client is closed is
+  not measured; the owner's camera previously took about 10 s to log in, which is why the copy
+  says “a few seconds” and the C17 stall chip may appear.
 * The engine's own 504/422 implementation lives in the separate engine-layer change
   `engine/patches/08-two-step-seek.patch` (same release); this document and the renderer tests
   treat those statuses as the contract.
