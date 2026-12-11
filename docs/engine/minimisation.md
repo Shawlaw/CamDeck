@@ -739,9 +739,8 @@ out-of-scope items as done.
   camera with an unusually long GOP is unverified.
 - Known limit, lower bound (not covered by the 422 guarantee): the position window's lower
   bound is a fixed 10 s before the target, but the primed playback advances at the requested
-  speed, so
-  the offset below which the primed playback's own next keyframe already satisfies the
-  window grows with speed: roughly 11 s at 1x, 13–14 s at 4x and 21–28 s at 16x (plus the
+  speed, so the offset below which the primed playback's own next keyframe already satisfies
+  the window grows with speed: roughly 11 s at 1x, 13–14 s at 4x and 21–28 s at 16x (plus the
   400 ms settle and the switch latency). A seek below that offset can be acknowledged with
   200 before the camera switches. If the camera then **keeps playing the primed position**,
   frames keep arriving, the read timeout does not fire, and the tile shows that position
