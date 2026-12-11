@@ -225,6 +225,22 @@ removed and not needed for the shipping path.
 * **Persistence:** layout changes call `layout_set` only when `remember_layout` is on;
   settings always persist. Manual grid choice persists the exact slot list (capacity
   checked server-side).
+* **Camera order (C25):** the cloud's `device_list_page` returns the cameras in a different
+  order at every launch, so the rail, the auto-filled slots and single-tile switching must
+  not follow it. The order is persisted as `settings.deviceOrder` (Rust
+  `device_order: Vec<String>`, camelCase on the wire, empty by default so an older
+  `settings.json` still loads). After every successful `device_list` the renderer keeps the
+  saved ids that still exist in their saved order, then appends cameras the saved order
+  does not know in the order the core returned them; the sorted list is what `syncTiles`,
+  `reconcileCurrentLayout` and slot filling see. The first successful list is adopted and
+  saved as-is, and the saved order always wins over a later cloud order. A failed save
+  keeps that session's order in memory, leaves the stored order untouched and shows a
+  toast. The user can reorder with the rail's drag handle (HTML5 drag and drop of the row)
+  or with `ArrowUp`/`ArrowDown` while the handle is focused; the new position is announced
+  through an `aria-live="polite"` region and saved through `settings_set`. Reordering never
+  changes the tile layout: slots keep their cameras. **Known limitation:** the order is
+  stored once per installation, not per account, so switching accounts rewrites the
+  remembered list with the new account's cameras.
 * **Empty slots** are dashed “从左侧设备列表加入摄像头” tiles. Clicking a device row adds it
   to the first free slot (growing the grid when needed, or reporting “布局已满” on the
   exposed capacity — nine by default, sixteen only with the flag); clicking it again
