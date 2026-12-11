@@ -148,6 +148,15 @@ impl AppState {
         // new pick. C09B-R02: trust is bound to the *pick-time* canonical path — a
         // persisted directory replaced by a junction/symlink between sessions is refused
         // (a fresh pick is required) instead of silently trusting the new target.
+        // C25/O2: a hand-edited `settings.json` can carry an invalid device order (duplicate
+        // ids, invalid characters, or more than the 64-id bound). Reset only the order and
+        // persist the repair; leaving it would make every `settings_get` fail, and the
+        // renderer would silently run on defaults and later overwrite the whole document.
+        let mut loaded_settings = settings.get();
+        if validate_settings_shape(&loaded_settings).is_err() {
+            loaded_settings.device_order.clear();
+            let _ = settings.set(loaded_settings, PersistOperation::SaveSettings);
+        }
         let persisted = settings.get();
         let mut picked = BTreeSet::new();
         for (field, raw) in [
@@ -1937,6 +1946,58 @@ mod tests {
         assert!(loaded.device_order.is_empty());
         assert_eq!(loaded.locale, Locale::EnUs);
         assert_eq!(loaded.zoom_percent, 120);
+    }
+
+    /// C25/O2: an invalid persisted order is repaired at startup, not left for
+    /// `settings_get` to reject forever. Only the order is reset; other values survive, and
+    /// the repair is written back so the next launch starts clean.
+    #[test]
+    fn startup_repairs_an_invalid_persisted_device_order_and_keeps_other_settings() {
+        use serde_json::json;
+        let cases = [
+            (
+                vec!["demo-cam-01".to_string(), "demo-cam-01".to_string()],
+                "duplicate",
+            ),
+            (vec!["bad id".to_string()], "invalid characters"),
+            (
+                (0..=64)
+                    .map(|index| format!("demo-cam-{index:02}"))
+                    .collect::<Vec<String>>(),
+                "more than 64",
+            ),
+        ];
+        for (order, label) in cases {
+            let root = tempfile::tempdir().expect("tempdir");
+            let path = root.path().join("settings.json");
+            let raw = json!({
+                "locale": "en_us",
+                "theme": "light",
+                "defaultMuted": false,
+                "rememberLayout": true,
+                "autoLayout": false,
+                "zoomPercent": 120,
+                "snapshotDir": null,
+                "recordingDir": null,
+                "deviceOrder": order,
+            });
+            std::fs::write(&path, serde_json::to_vec_pretty(&raw).expect("json"))
+                .expect("write settings");
+            let state =
+                state_with_persisted_settings(Arc::new(StubDevices::default()), Some(path.clone()));
+            let loaded = state.settings_get().expect("repaired settings must load");
+            assert!(loaded.device_order.is_empty(), "{label}");
+            // Every other setting is preserved, not reset with the order.
+            assert_eq!(loaded.locale, Locale::EnUs, "{label}");
+            assert_eq!(loaded.theme, Theme::Light, "{label}");
+            assert_eq!(loaded.zoom_percent, 120, "{label}");
+            assert!(!loaded.auto_layout, "{label}");
+            // The repair is on disk, so a restart does not need to repeat it.
+            let stored: Settings = serde_json::from_slice(&std::fs::read(&path).expect("read"))
+                .expect("stored settings");
+            assert!(stored.device_order.is_empty(), "{label}");
+            assert_eq!(stored.locale, Locale::EnUs, "{label}");
+        }
     }
 
     #[test]
