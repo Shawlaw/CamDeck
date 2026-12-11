@@ -13,6 +13,7 @@ import {
   eventsPollSchema,
   ipcErrorSchema,
   layoutSchema,
+  MAX_SD_POSITION_OFFSET_MS,
   pickedDirSchema,
   playerDiagnosticsSchema,
   playerStatsSchema,
@@ -119,9 +120,9 @@ describe("Rust ↔ TypeScript IPC contract", () => {
     expect(diagnostics.lines[1]).toContain("stall_seconds=13");
     expect(JSON.stringify(diagnostics.lines)).not.toMatch(/https?:|rtsp:|token|ssecurity/);
     expect(eventsPollSchema(fixture.types.eventsPoll, "$.eventsPoll")).toBeTruthy();
-    // C24: the read-only playback status. The fixture proves the in-file position crosses as
-    // milliseconds (never an absolute recording time), and the shape is closed while the speed
-    // vocabulary is exactly 0 (unknown) | 1 | 4 | 16.
+    // C24: the read-only playback status. The fixture proves the position crosses as bounded
+    // milliseconds since the accepted seek target (never an absolute recording time), and the
+    // shape is closed while the speed vocabulary is exactly 0 (unknown) | 1 | 4 | 16.
     const playbackStatus = sdPlaybackStatusSchema(
       fixture.types.sdPlaybackStatus,
       "$.sdPlaybackStatus",
@@ -130,7 +131,7 @@ describe("Rust ↔ TypeScript IPC contract", () => {
       streamId: "demo-cam-01",
       active: true,
       playback: true,
-      seeking: true,
+      seeking: false,
       speed: 1,
       positionOffsetMs: 32_000,
     });
@@ -141,10 +142,47 @@ describe("Rust ↔ TypeScript IPC contract", () => {
       { ...playbackStatus, speed: 2 },
       { ...playbackStatus, speed: null },
       { ...playbackStatus, positionOffsetMs: -1 },
+      { ...playbackStatus, positionOffsetMs: MAX_SD_POSITION_OFFSET_MS + 1 },
       { ...playbackStatus, timestamp: 1_700_000_000 },
+      // C24-R04: names inherited from Object.prototype are not declared fields. They must be
+      // refused as unknown, not accepted by `key in shape` and then stripped on projection.
+      { ...playbackStatus, constructor: "not-a-field" },
+      { ...playbackStatus, toString: "not-a-field" },
+      { ...playbackStatus, hasOwnProperty: "not-a-field" },
+      // A numeric position cannot be presented as confirmed while the engine is inactive,
+      // not playing or still waiting for the first recording keyframe.
+      { ...playbackStatus, seeking: true },
+      { ...playbackStatus, playback: false },
+      { ...playbackStatus, active: false },
     ]) {
       expect(() => sdPlaybackStatusSchema(bad, "$.sdPlaybackStatus")).toThrow();
     }
+    // An own `__proto__` field is not a declared field either; JSON.parse creates it as an own
+    // data property, unlike an object literal.
+    const ownProto = JSON.parse(
+      `${JSON.stringify(fixture.types.sdPlaybackStatus).replace(/\}$/, ',"__proto__":"not-a-field"}')}`,
+    ) as unknown;
+    expect(() => sdPlaybackStatusSchema(ownProto, "$.sdPlaybackStatus")).toThrow(/__proto__/);
+    // C24-R01: the bound is inclusive. The maximum is a valid number; maximum + 1 is refused.
+    expect(
+      sdPlaybackStatusSchema(
+        { ...playbackStatus, positionOffsetMs: MAX_SD_POSITION_OFFSET_MS },
+        "$.sdPlaybackStatus",
+      ).positionOffsetMs,
+    ).toBe(MAX_SD_POSITION_OFFSET_MS);
+    expect(() =>
+      sdPlaybackStatusSchema(
+        { ...playbackStatus, positionOffsetMs: MAX_SD_POSITION_OFFSET_MS + 1 },
+        "$.sdPlaybackStatus",
+      ),
+    ).toThrow();
+    // `null` stays valid even when not playing (there is no number to present).
+    expect(
+      sdPlaybackStatusSchema(
+        { ...playbackStatus, active: false, playback: false, seeking: true, positionOffsetMs: null },
+        "$.sdPlaybackStatus",
+      ).positionOffsetMs,
+    ).toBeNull();
     expect(streamOpenedSchema(fixture.types.streamOpened, "$.streamOpened")).toBeTruthy();
     // C08-R07: the WebRTC transport value is part of the drift test in both directions.
     expect(fixture.types.streamOpenedWebRtc).toMatchObject({ transport: "webrtc" });

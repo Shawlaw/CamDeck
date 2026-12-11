@@ -151,20 +151,19 @@ Limits (honest):
   and an acknowledged seek is followed by two deferred state samples (`source=sd
   event=playback`), so a camera that accepts the command but never delivers a recording is
   distinguishable from a renderer swap that failed. See `docs/operations/player-diagnostics.md` §2.1.
-  **An acknowledged seek can still mean the camera never started playback (C24).** The
-  acknowledgement only proves the command was written, so the drawer cannot blame the picture
-  swap when the recording never began. The read-only `sd_playback_status { streamId }` command
-  reports the engine's live playback state (`active`, `playback`, `seeking`, `speed`, and the
-  in-file `positionOffsetMs` — never absolute recording times) without changing anything or
-  starting a new operation. When the post-seek picture swap fails, the drawer makes exactly one
-  such query: `playback=false` or `seeking=true` means the camera never started playback from
-  the requested position, so the drawer says that, clears the confirmed position, keeps the old
-  picture and still sends the idempotent `sd_live` on close; `playback=true` with
-  `seeking=false` means the recording is playing and only the swap failed, so the existing
-  "seek applied, picture swap failed" copy is kept. If the query itself fails, the drawer keeps
-  the swap-failure wording because it observed nothing more. The owner's camera (run
-  2026-12-11 11:19) only plays from a recording file's start: mid-file seeks stay
-  `seeking=true`, file-start seeks deliver frames.
+  **An acknowledged seek confirms that the engine wrote the command.** When the subsequent
+  picture swap fails, the drawer calls `sd_playback_status { streamId }` once. This read-only
+  command has a 5 s read budget and returns the stream identifier, playback flags, speed, and
+  a bounded `positionOffsetMs`. The offset is measured from the engine's playback start
+  (`file_start + offset` for a seek), and is `null` until the engine confirms playback.
+  The command returns relative positions only.
+
+  An engine waiting for the first recording keyframe or reporting that playback is inactive
+  yields “回放未开始” and clears the confirmed position and playhead. An active producer that
+  reports playback with seeking complete yields “摄像头已开始回放，但画面切换失败” and keeps
+  the confirmed position. If the engine status is unavailable, invalid, or for another stream,
+  the drawer reports “回放状态未知” and clears the position. Retry uses the selected time, and
+  returning to live or closing the drawer still sends `sd_live`.
   Known limits, stated rather than hidden: **WebRTC-fallback tiles are skipped** (the engine's
   in-place switch only feeds the MSE/MISS consumer); the temporary sixth media connection at a
   full 5-MSE wall can transiently starve WebRTC signalling on the engine origin; and the playhead

@@ -111,6 +111,8 @@ export interface FakeIpc {
         speed: number;
         positionOffsetMs: number | null;
       };
+      /** C24: return the status for this id instead of the requested one (mismatch probe). */
+      playbackStatusStreamId: string | null;
     };
   };
   failNext: (command: CommandName, error: IpcFailure) => void;
@@ -172,6 +174,7 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
         speed: 1,
         positionOffsetMs: null,
       },
+      playbackStatusStreamId: null,
     },
   };
   const calls: RecordedCall[] = [];
@@ -464,7 +467,7 @@ export function createFakeIpc(options: FakeIpcOptions = {}): FakeIpc {
         return { streamId: String(args.streamId), accepted: state.sd.liveAccepted };
       case "sd_playback_status":
         return {
-          streamId: String(args.streamId),
+          streamId: state.sd.playbackStatusStreamId ?? String(args.streamId),
           ...state.sd.playbackStatus,
         } satisfies SdPlaybackStatus;
       case "ptz_move": {

@@ -343,9 +343,18 @@ const stateLabel = computed(() => {
   if (sd.value.closing && sd.value.needsLive) return store.t("sd.state.returning");
   if (sd.value.seeking) return store.t("sd.state.seeking");
   if (sd.value.liveReturned) return store.t("sd.state.live");
+  // C24: a null position no longer means "live". After an acknowledged seek whose picture swap
+  // failed, the drawer knows either that playback did not start or that it could not confirm
+  // the camera's state; both are distinct from live and must not claim a playback time.
+  if (sd.value.error === "sd.playbackNotStarted") return store.t("sd.state.playbackNotStarted");
+  if (sd.value.error === "sd.playbackUnknown") return store.t("sd.state.playbackUnknown");
   if (sd.value.positionMs !== null) {
     return store.t("sd.state.playing", { time: formatTime(sd.value.positionMs) });
   }
+  // C24: a drawer that still needs to unwind the engine to live must not claim live when no
+  // playback state was confirmed (for example a C24 classification later overwritten by a
+  // failed return-to-live). The unknown state is weaker than any specific diagnosis.
+  if (sd.value.needsLive) return store.t("sd.state.playbackUnknown");
   return store.t("sd.state.live");
 });
 

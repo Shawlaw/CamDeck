@@ -1645,25 +1645,29 @@ export function createAppStore(options: StoreOptions): AppStore {
    *
    * The engine's `sd_seek` acknowledgement only proves the command was written. One bounded
    * read-only `sd_playback_status` query decides what actually happened:
-   *  * `playback=false` or `seeking=true` → the camera never started playback from the
-   *    requested position (`sd.playbackNotStarted`); the old picture stays and the seek was
-   *    not applied, so the confirmed position is cleared;
-   *  * `playback=true` and `seeking=false` → the recording is playing and only the swap failed
-   *    (`sd.replaceFailed`, the existing copy);
-   *  * the query itself failing → `sd.replaceFailed` (it cannot claim more than was observed).
+   *  * a response for another stream, a failed query, or contradictory flags → the state is
+   *    **unconfirmed** (`sd.playbackUnknown`); the drawer must not claim either outcome;
+   *  * no producer (`active=false`), `playback=false` or `seeking=true` → the camera never
+   *    started playback from the requested position (`sd.playbackNotStarted`);
+   *  * `active=true`, `playback=true` and `seeking=false` → the recording is playing and only
+   *    the swap failed (`sd.replaceFailed`, the existing copy).
    *
    * It never retries the query and never changes `needsLive`: closing must still send the
    * (idempotent) `sd_live`, and the retry/return-to-live controls stay available.
    */
-  async function classifySdSeekFailure(
-    sd: SdUiState,
-    streamId: string,
-  ): Promise<MessageKey> {
+  async function classifySdSeekFailure(streamId: string): Promise<MessageKey> {
     const status = await safeCall("sd_playback_status", { streamId });
-    // The drawer may have been closed, invalidated or replaced while the query was in flight.
-    if (state.sd !== sd) return "sd.replaceFailed";
-    if (!status.ok) return "sd.replaceFailed";
-    return !status.value.playback || status.value.seeking
+    if (!status.ok) return "sd.playbackUnknown";
+    const observed = status.value;
+    // The read-only command answers about the requested id. A response for another stream
+    // proves nothing about this seek, so it is neutral rather than a swap-vs-playback claim.
+    if (observed.streamId !== streamId) return "sd.playbackUnknown";
+    // An inactive producer with playback still set is contradictory; do not turn it into the
+    // stronger "not started" claim.
+    if (!observed.active) {
+      return observed.playback ? "sd.playbackUnknown" : "sd.playbackNotStarted";
+    }
+    return !observed.playback || observed.seeking
       ? "sd.playbackNotStarted"
       : "sd.replaceFailed";
   }
@@ -1740,12 +1744,15 @@ export function createAppStore(options: StoreOptions): AppStore {
           } else {
             // The seek was accepted but the new picture never arrived. Ask the engine once
             // whether the recording itself started; only then is the failure a swap failure.
-            sd.error = await classifySdSeekFailure(sd, streamId);
+            const classification = await classifySdSeekFailure(streamId);
+            // The drawer may have been closed, invalidated or replaced while the query was in
+            // flight; a late answer must not be written to a stale drawer.
             if (state.sd !== sd) return;
-            if (sd.error === "sd.playbackNotStarted") {
-              // The camera never started playback from the requested position: the requested
-              // (or previously confirmed) position must not be presented as playing. The old
-              // picture is still shown; closing still sends `sd_live` (idempotent).
+            sd.error = classification;
+            if (classification === "sd.playbackNotStarted" || classification === "sd.playbackUnknown") {
+              // Playback is not confirmed (or the state could not be observed), so the
+              // requested (or previously confirmed) position must not be presented as playing.
+              // The old picture is still shown; closing still sends `sd_live` (idempotent).
               sd.positionMs = null;
             }
           }

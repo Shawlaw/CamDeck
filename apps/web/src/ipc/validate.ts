@@ -137,7 +137,9 @@ export function object<S extends Shape>(
     }
     const record = value as Record<string, unknown>;
     for (const key of Object.keys(record)) {
-      if (!(key in shape)) fail(`${path}.${key}`, "unknown field");
+      // Own properties only: `key in shape` would also accept `constructor` and
+      // `__proto__`, silently stripping a field the contract never defined.
+      if (!Object.hasOwn(shape, key)) fail(`${path}.${key}`, "unknown field");
     }
     const out: Record<string, unknown> = {};
     for (const [key, schema] of Object.entries(shape)) {
@@ -595,17 +597,43 @@ export const sdPlaybackStatusSpeed: Schema<number> = (value, path) => {
 };
 
 /**
+ * C24: the position bound mirrors the Rust validator (`MAX_SD_POSITION_OFFSET_MS`,
+ * 10,000,000 s): the maximum is valid and only a larger value is rejected here instead of
+ * reaching the store.
+ */
+export const MAX_SD_POSITION_OFFSET_MS = 10_000_000_000;
+
+const sdPositionOffsetMs: Schema<number | null> = (value, path) => {
+  const parsed = nonNegativeInteger(value, path);
+  return parsed <= MAX_SD_POSITION_OFFSET_MS
+    ? parsed
+    : fail(path, "out of range");
+};
+
+/**
  * C24: the read-only playback status. The shape is closed, so an absolute recording time
  * added to the response (for example `timestamp`) fails here instead of reaching the store.
+ * `positionOffsetMs` is milliseconds since the engine's playback start (the accepted seek
+ * target, not the recording file's start) and is only accepted while playback is confirmed:
+ * while seeking (or inactive) the engine may populate `ts` without recording frames, and a
+ * number must not be presented as a position the user can rely on.
  */
-export const sdPlaybackStatusSchema: Schema<SdPlaybackStatus> = object({
+const sdPlaybackStatusBase: Schema<SdPlaybackStatus> = object({
   streamId: opaqueId,
   active: boolean,
   playback: boolean,
   seeking: boolean,
   speed: sdPlaybackStatusSpeed,
-  positionOffsetMs: nullable(nonNegativeInteger),
+  positionOffsetMs: nullable(sdPositionOffsetMs),
 });
+
+export const sdPlaybackStatusSchema: Schema<SdPlaybackStatus> = (value, path) => {
+  const parsed = sdPlaybackStatusBase(value, path);
+  if (parsed.positionOffsetMs !== null && !(parsed.active && parsed.playback && !parsed.seeking)) {
+    fail(`${path}.positionOffsetMs`, "unconfirmed");
+  }
+  return parsed;
+};
 
 export const ptzMovedSchema: Schema<PtzMoved> = object({
   streamId: opaqueId,

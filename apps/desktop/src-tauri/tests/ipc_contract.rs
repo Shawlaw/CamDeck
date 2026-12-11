@@ -302,12 +302,14 @@ fn build_fixture() -> Value {
                 accepted: true,
             },
             // C24: the read-only playback state the drawer consults after a failed picture swap.
-            // `positionOffsetMs` is the in-file position; absolute recording times never appear.
+            // `positionOffsetMs` is bounded time since the accepted seek target (not the file
+            // start); absolute recording times never appear, and a numeric position is only
+            // emitted while playback is confirmed.
             "sdPlaybackStatus": SdPlaybackStatusDto {
                 stream_id: "demo-cam-01".to_string(),
                 active: true,
                 playback: true,
-                seeking: true,
+                seeking: false,
                 speed: 1,
                 position_offset_ms: Some(32_000),
             },

@@ -516,7 +516,7 @@
       "active": true,
       "playback": true,
       "positionOffsetMs": 32000,
-      "seeking": true,
+      "seeking": false,
       "speed": 1,
       "streamId": "demo-cam-01"
     },

@@ -916,9 +916,11 @@ pub struct SdLive {
 /// This is the read-only counterpart of `sd_seek`/`sd_live`: the renderer consults it after a
 /// failed picture swap to tell "the camera never started playback from the requested position"
 /// from "the recording is playing and only the picture swap failed". It carries no absolute
-/// recording times; `position_offset_ms` is the in-file position only (timestamp − file start).
+/// recording times; `position_offset_ms` is the bounded time since the engine's playback start
+/// (the accepted seek target, `file_start + offset` — **not** the start of the recording file),
+/// reported only while playback is confirmed (`active`, `playback`, and not `seeking`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SdPlaybackStatusDto {
     /// Engine stream id.
     pub stream_id: String,
@@ -930,8 +932,8 @@ pub struct SdPlaybackStatusDto {
     pub seeking: bool,
     /// Playback speed (`0` = unknown, otherwise `1`, `4` or `16`).
     pub speed: u8,
-    /// In-file position in milliseconds, when both ends of the subtraction are known and the
-    /// span is plausible; never an absolute recording time.
+    /// Milliseconds since the engine's playback start (the accepted seek target), when playback
+    /// is confirmed; never an absolute recording time and never the in-file start.
     pub position_offset_ms: Option<u64>,
 }
 
@@ -1564,6 +1566,8 @@ const MAX_SD_POSITION_OFFSET_MS: u64 = 10_000_000 * 1000;
 ///
 /// `speed` is a closed vocabulary: `0` means "unknown" (an engine that omits it, or reports a
 /// speed this build does not define), and the three route speeds are the only others.
+/// A numeric position is only meaningful while playback is confirmed, so a DTO that carries one
+/// while inactive, not playing or still seeking is refused instead of reaching the drawer.
 pub fn validate_sd_playback_status(status: &SdPlaybackStatusDto) -> IpcResult<()> {
     validate_id("streamId", &status.stream_id)?;
     if !matches!(status.speed, 0 | 1 | 4 | 16) {
@@ -1574,6 +1578,11 @@ pub fn validate_sd_playback_status(status: &SdPlaybackStatusDto) -> IpcResult<()
         .is_some_and(|offset| offset > MAX_SD_POSITION_OFFSET_MS)
     {
         return Err(IpcError::invalid("positionOffsetMs", "out_of_range"));
+    }
+    if status.position_offset_ms.is_some()
+        && !(status.active && status.playback && !status.seeking)
+    {
+        return Err(IpcError::invalid("positionOffsetMs", "unconfirmed"));
     }
     Ok(())
 }
@@ -2088,13 +2097,14 @@ mod tests {
 
     #[test]
     fn sd_playback_status_wire_shape_is_camel_case_and_speed_is_closed() {
-        // C24: the read-only status result has one closed wire shape. `positionOffsetMs` is an
-        // in-file position in milliseconds (or null); absolute recording times never appear.
+        // C24: the read-only status result has one closed wire shape. `positionOffsetMs` is the
+        // bounded time since the engine's playback start (the accepted seek target, not the
+        // recording file's start); absolute recording times never appear.
         let status = SdPlaybackStatusDto {
             stream_id: "demo-cam-01".to_string(),
             active: true,
             playback: true,
-            seeking: true,
+            seeking: false,
             speed: 4,
             position_offset_ms: Some(32_000),
         };
@@ -2104,7 +2114,7 @@ mod tests {
                 "streamId": "demo-cam-01",
                 "active": true,
                 "playback": true,
-                "seeking": true,
+                "seeking": false,
                 "speed": 4,
                 "positionOffsetMs": 32_000u64
             })
@@ -2132,14 +2142,60 @@ mod tests {
                 "speed {speed}"
             );
         }
-        // An implausible in-file position is refused too (the service already bounds it).
+        // The inclusive position bound matches the renderer (C24-R01): the maximum is a valid
+        // value and only maximum + 1 is refused.
+        let maximum = SdPlaybackStatusDto {
+            position_offset_ms: Some(MAX_SD_POSITION_OFFSET_MS),
+            ..status.clone()
+        };
+        assert!(validate_sd_playback_status(&maximum).is_ok());
         let implausible = SdPlaybackStatusDto {
             position_offset_ms: Some(MAX_SD_POSITION_OFFSET_MS + 1),
-            ..status
+            ..status.clone()
         };
         assert_eq!(
             validate_sd_playback_status(&implausible),
             Err(IpcError::invalid("positionOffsetMs", "out_of_range"))
+        );
+        // A position is only meaningful while playback is confirmed (C24, lead's engine probe:
+        // while seeking the engine's ts-start_time is 0 and may be populated without frames).
+        for unconfirmed in [
+            SdPlaybackStatusDto { seeking: true, ..status.clone() },
+            SdPlaybackStatusDto { playback: false, ..status.clone() },
+            SdPlaybackStatusDto { active: false, ..status.clone() },
+        ] {
+            assert_eq!(
+                validate_sd_playback_status(&unconfirmed),
+                Err(IpcError::invalid("positionOffsetMs", "unconfirmed"))
+            );
+        }
+
+        // C24-R02: Deserialize is closed too, so an absolute field added to the document is
+        // refused rather than silently dropped.
+        let valid = json!({
+            "streamId": "demo-cam-01",
+            "active": true,
+            "playback": true,
+            "seeking": false,
+            "speed": 1,
+            "positionOffsetMs": null
+        });
+        assert_eq!(
+            serde_json::from_value::<SdPlaybackStatusDto>(valid.clone()).expect("valid status"),
+            SdPlaybackStatusDto {
+                stream_id: "demo-cam-01".to_string(),
+                active: true,
+                playback: true,
+                seeking: false,
+                speed: 1,
+                position_offset_ms: None,
+            }
+        );
+        let mut with_timestamp = valid;
+        with_timestamp["timestamp"] = json!(1_700_000_000u64);
+        assert!(
+            serde_json::from_value::<SdPlaybackStatusDto>(with_timestamp).is_err(),
+            "an unknown field must not deserialize"
         );
     }
 

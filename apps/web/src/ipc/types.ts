@@ -354,9 +354,12 @@ export interface SdLive {
 /**
  * `sd_playback_status` response (C24): what the engine's playback producer is really doing.
  *
- * Read-only counterpart of `sd_seek`/`sd_live`. `positionOffsetMs` is the in-file position
- * (never an absolute recording time), or null when it is unknown/implausible. `speed` is the
- * closed vocabulary `0` (unknown) | `1` | `4` | `16`.
+ * Read-only counterpart of `sd_seek`/`sd_live`. `positionOffsetMs` is the bounded time since
+ * the engine's playback start (the accepted seek target, `fileStartMs + offsetMs` — not the
+ * recording file's start), and is null unless `active && playback && !seeking`: while still
+ * seeking the engine may carry a timestamp without having received a recording frame. `speed`
+ * is the closed vocabulary `0` (unknown) | `1` | `4` | `16`. Absolute recording times are never
+ * part of this shape.
  */
 export interface SdPlaybackStatus {
   streamId: string;
