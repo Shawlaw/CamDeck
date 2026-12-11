@@ -6,12 +6,12 @@ reference script.
 
 Two patch modes exist:
 
-* **layered (default, C10)** - the seven reviewable patches in ``engine/patches/`` are
+* **layered (default, C10)** - the eight reviewable patches in ``engine/patches/`` are
   applied in order (``01-camdeck``, ``02-compat``, ``03-security``, ``04-minimal``,
-  ``05-integration``, ``06-diagnostics``,
-  ``07-init-from-keyframe``). Each patch's SHA-256, order and the base commit
-  are checked against ``engine/upstream.lock.toml`` first; ``git apply --check`` runs before
-  every ``git apply`` and both exit codes are recorded. This is how the shipped engine is
+  ``05-integration``, ``06-diagnostics``, ``07-init-from-keyframe``,
+  ``08-two-step-seek``). Each patch's SHA-256, order and the base commit are checked
+  against ``engine/upstream.lock.toml`` first; ``git apply --check`` runs before every
+  ``git apply`` and both exit codes are recorded. This is how the shipped engine is
   built.
 * **reference (legacy, C02)** - the frozen upstream ``engine_patch/go2rtc_camdeck.patch``
   plus ``engine_patch/new_files/``. Kept only to re-prove the C02 reference build; pass
@@ -109,6 +109,7 @@ LAYER_ORDER = (
     "05-integration",
     "06-diagnostics",
     "07-init-from-keyframe",
+    "08-two-step-seek",
 )
 DEFAULT_PATCH_ROOT = REPO_ROOT / "engine" / "patches"
 DEFAULT_ENGINE_LOCK = REPO_ROOT / "engine" / "upstream.lock.toml"

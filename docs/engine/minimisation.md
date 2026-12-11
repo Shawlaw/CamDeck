@@ -50,7 +50,7 @@ remains reproducible (`build_engine.py --reference-patch`).
 
 ## 1. Layered patches
 
-The engine source is produced by applying seven reviewable diffs to a pristine checkout of
+The engine source is produced by applying eight reviewable diffs to a pristine checkout of
 the pinned base commit, in this order. Each patch is verified against
 `engine/upstream.lock.toml` before `git apply --check`, and the check must pass before
 `git apply` is run. There is no fuzzy application.
@@ -64,6 +64,7 @@ the pinned base commit, in this order. Each patch is verified against
 | 5 | `05-integration.patch` | `489a9e6f5b524200fc95db3014a80a3ff4414f79e1ae96038bbd8e3783a6d03c` | 19,438 | `CAMDECK-PIPE/1` stdin bootstrap: session key + in-memory YAML, EOF-required, digest-checked; no config file, path or flag; handshake tests. |
 | 6 | `06-diagnostics.patch` | `c04da8c45e10ef527d7613c04a48576e5fdee60a98cf7cf21fffd08ce0bcdb91` | 76,521 | C21, pure additions (§12): the MISS producer's dial and SD-seek keyframe lines (module `miss`), and the config validator admits exactly `log.miss: info`. No existing media-path line changes. |
 | 7 | `07-init-from-keyframe.patch` | `2e7eb16bb6a5cb235228b6a75b6fdc8cb56529f672751cfdf23648a8adf613e2` | 68,783 | C22 (§13): the mp4 consumer builds its fMP4 init segment at its own first keyframe, from that keyframe's in-band VPS/SPS/PPS when they differ from the producer codec's sets, and sends `Content-Type` only once that init is resolved. No route, parameter or authentication change. |
+| 8 | `08-two-step-seek.patch` | `5fbac609d3e257f97df66b5cb4de52ff90376366c0883a6245b4c39b415c5faa` | 69,000 | C25 (§14): a seek from live to a non-zero in-file offset is primed at the recording's start and only then moved to the requested position; nothing is forwarded before the position keyframe, a silent prime/position fails with 504/422 and re-dials live, and a live switch is a no-op on an already-live producer. No new route, token or second camera session. |
 
 Order, base SHA and per-patch hashes are pinned in `engine/upstream.lock.toml`
 (`[engine.patch.layers]`). `scripts/engine/build_engine.py` applies the layers by default
@@ -71,16 +72,21 @@ and only falls back to the C02 reference patch with `--reference-patch`.
 
 Evidence that the patch set is complete and reproducible:
 
-- `10_layer_apply.txt`: all five `git apply --check`/`git apply` exits are 0 on a pristine
-  `e220416` tree; the resulting tree (579 tracked files + 26 patch-added files = 605 files
-  compared, 0 differences) is byte-identical to the development tree;
+- `10_layer_apply.txt` is the C10 evidence for layers 01–05 on a pristine `e220416` tree
+  (579 tracked files + 26 patch-added files = 605 files compared, 0 differences against the
+  C10 development tree). It does not cover layers 06–08: for every build, each layer's
+  `git apply --check`/`git apply` exit code (and the applied order, base commit and patch
+  SHA-256) is recorded in that build's provenance JSON (`patch.applied_in_order`,
+  `patch.git_status_after_patches`), which is how C25's eight-layer tree is proven;
 - `11_build_a.json` / `12_build_b.json` (re-run by C10c): two independent clean source
   trees built by the builder produce the **same** binary, `windows/amd64` 13,954,048 B,
   SHA-256 `424e5291b93dcb94ea4c9d3f8d778052017d3318775a6df541169f91dff04b16`
   (C10b's build was 13,947,904 B / `6542d25b…`; the hash changes because layer 04 now
-  carries the C10c fan-out fix and cap). **Since C22 (§13) the shipped binary is the
-  seven-layer build: 13,996,032 B / `da2d9d87157ee1228d874d7ddd0f90ad73ee029422216d76d0633924d23e1d15`
-  (the six-layer C21 build was 13,980,160 B / `29e5d130…`);**
+  carries the C10c fan-out fix and cap). **Since C25 (§14) the shipped binary is the
+  eight-layer build: 14,008,832 B /
+  `aba8d92856b0f20df6d3609020260cc460ff37dd04d09a1374f6bf7dcf1a1957` (the seven-layer C22
+  build was 13,996,032 B / `da2d9d87157ee1228d874d7ddd0f90ad73ee029422216d76d0633924d23e1d15`,
+  the six-layer C21 build 13,980,160 B / `29e5d130…`);**
   every earlier hash in this document is the historical record of its own step;
 - with only layers 01+02 applied the build still reproduces the C02 reference binary
   21,406,720 B / SHA-256 `9baef1a3…` exactly.
@@ -594,3 +600,156 @@ out-of-scope items as done.
 - Not proven: an in-place seek on a real camera with this build. The owner's 4K-recording
   camera is the acceptance test: after a seek the tile's `video_size` record should change to
   the recording's size and the picture should show the full frame.
+
+
+---
+
+## 14. C25 — two-step in-place SD seek (`08-two-step-seek.patch`)
+
+- Date: 2026-12-11
+- Why: the owner's 4K-recording camera (`e0ffaa8c`, `chuangmi.camera.81ac1`) is silent after an
+  in-place switch **from live** to playback at a non-zero in-file offset: six seeks at 25–53 s
+  were acknowledged in a few milliseconds, no recording frame arrived, and the pending 10 s read
+  timeout re-dialled the camera (`C25-owner-retest/ANALYSIS.md`). The same camera plays an
+  in-place playback command at offset 0 (5/5) and switches position **inside an established
+  playback** (2/2, offsets 57 and 27). Upstream avoids the problem on Windows by dialling a
+  dedicated playback stream per seek; the fork keeps one camera session (no second session, no
+  stream CRUD), so the seek is split into two commands on the same connection.
+- What the layer changes (`pkg/xiaomi/miss` `producer.go`/`producer_diag.go`,
+  `internal/xiaomi/xiaomi.go`):
+  - `Producer.SeekPlayback` keeps the existing target resolution and the existing **single**
+    command when the producer is already in playback or the resolved offset is 0. From live to
+    `offset > 0` it now primes `StartPlayback(fileStart, 0, 0, speed, channel)`, consumes and
+    drops the first playback keyframe, waits `seekPrimeSettle` (400 ms), sends
+    `StartPlayback(fileStart, 0, offset, speed, channel)` and accepts only a recording
+    keyframe inside a camera-clock window (prime `fileStart−10 s … target+10 s`, position
+    `target ± 10 s`). Success is returned only after that keyframe was dispatched to the
+    senders; nothing is forwarded to any consumer between the prime command and it.
+  - One atomic stage (`none → prime → settling → position`, plus a cleanup-only `failing`
+    stage) is the only arbiter; every **deciding** transition is a compare-and-swap, so the
+    waiting `SeekPlayback`, the reader goroutine and the settle goroutine can never both
+    decide a seek. Entering `prime` (under `ctrlMu`, before `seeking` is published) and the
+    final cleanup are plain stores. The wait is bounded by `seekPrimeTimeout` +
+    `seekPrimeSettle` + `seekPositionTimeout` (4 + 0.4 + 4 s), and each deadline starts at the
+    monotonic time its command was written, so a wall-clock change during a seek cannot
+    extend it. Timeouts and tolerance are named package-level variables (overridable in
+    tests).
+  - Every failure of the compound path — a silent prime, a silent position, **or a playback
+    command that could not be written** — closes the camera client after restoring nothing
+    else: on UDP a failed write does not prove the camera did not receive the command, so a
+    producer whose flags say "live" while the camera may be in playback is exactly the state
+    this layer exists to avoid, and a re-dial is the only state indistinguishable from a
+    working live producer. The client is closed before the pre-seek flags are restored (under
+    `dispatchMu`, so a frame already read is dropped), one
+    `WRN miss: seek failed stage=prime|position waited_ms=<n>` line is written, and go2rtc
+    re-dials at once instead of waiting out the 10 s read timeout. The single-command path
+    (a seek inside playback or at offset 0) keeps the previous restore-and-report behaviour.
+  - Both stages judge a keyframe only against the recording's own timeline, never against the
+    host clock: prime accepts `fileStart−10 s … target+10 s`, position accepts `target ± 10 s`
+    (an earlier frame that still lies inside the file counts as the stale tail). Live video —
+    camera uptime seconds, `ts == 0`, or a Unix wall clock that is not near the target —
+    therefore cannot prime the seek or satisfy the position, even when the camera RTC is
+    minutes or hours away from the host clock. Residual: when the target itself is within one
+    window of the camera's "now", a live frame and a recording frame are indistinguishable by
+    timestamp.
+  - Stale keyframes of the primed playback are dropped and counted; the accepted keyframe line
+    gains `tail_keyframes=<n>` (reset at every seek and live switch) and a new
+    `INF miss: seek primed offset_seconds=<n>` line marks the primed keyframe. Both stay
+    numbers/short codes: no id, URL, host or absolute time.
+  - `Producer.SwitchToLive` returns without sending anything when the producer is neither in
+    playback nor seeking. Restarting an already-live stream is silent for the read timeout on
+    the owner's camera, and closing the drawer after a failed seek used to run it every time
+    (the 11:19 run: `sd live accepted` with `pre_playback=false`, then the producer vanished).
+  - `POST /api/xiaomi/playback?action=seek` maps `miss: playback start timeout` to HTTP **504**
+    and `miss: playback position timeout` to **422**; every other error keeps 502. For a seek
+    **from live to a non-zero offset** the success JSON is unchanged and is returned only after
+    the position keyframe was dispatched. A seek inside playback or at offset 0 is still one
+    command that is acknowledged after the write, with no position/timeout protection
+    (unchanged since C22). The Rust core maps 504 → `playback_start_timeout`, 422 →
+    `playback_position_timeout`.
+- Timing facts the caller must know: the 4 s position budget starts when the command is
+  written, so on UDP (where the CS2 write waits up to 5 × 1 s for an ACK) it includes that ACK
+  wait — a write that takes long enough leaves little of the budget for the frame. The prime
+  write itself can block too (the same ACK wait on UDP; on TCP it is bounded by the socket
+  write deadline), and it is issued while `ctrlMu` is held, so the route's worst total can
+  exceed the 8.4 s bound — the same class of behaviour the single-command path already has.
+  PTZ shares `ctrlMu` with the seek, so a PTZ command issued during a compound seek is
+  delayed by up to that bound.
+- Wire format: unchanged — same MISS/CS2 commands and `StartPlayback` JSON, no new route,
+  parameter, token, goroutine per packet or second camera session; the only new goroutine is
+  the one settle goroutine per compound seek (400 ms).
+- Pin: `windows/amd64` 14,008,832 B / SHA-256
+  `aba8d92856b0f20df6d3609020260cc460ff37dd04d09a1374f6bf7dcf1a1957` (+12,800 B vs C22);
+  supersedes the seven-layer build 13,996,032 B /
+  `da2d9d87157ee1228d874d7ddd0f90ad73ee029422216d76d0633924d23e1d15`. Module dependencies
+  unchanged.
+- Verification (`.agent-local/evidence/C25-engine-implementation/`, gitignored):
+  - `go test` with the lock's package set exit 0, including 19 new tests / 48 sub-tests
+    (`pkg/xiaomi/miss/producer_seek_test.go`, `internal/xiaomi/playback_status_test.go`):
+    prime-then-position with only the target keyframe forwarded, both timeouts (flags
+    restored, camera client closed exactly once), stale-tail dropping inside the window,
+    one-command seeks from playback and at offset 0, nothing written to a consumer during
+    prime/settling, `SwitchToLive` no-op when live, still switching from playback, serialised
+    behind a compound seek and a no-op after a failed one, both write errors closing the
+    session, live frames ignored at both stages (Unix now, ±300 s RTC drift, `ts == 0`,
+    uptime seconds) with the `classifySeekFrame` boundary table
+    (`TestClassifySeekFrameBoundaries`: `fileStart−10`, `target−10`, `target+10` accepted;
+    `fileStart−11`, `target+11` rejected), the per-seek tail reset, the 504/422 mapping incl.
+    wrapped errors, and a real `apiPlayback` httptest over a registered stream + capability
+    token that asserts the 504/422/502 status codes and the unchanged success JSON.
+    Two of the three round-3 regression tests are deterministic: the settle goroutine's job
+    identity, and the failing stage dropping frames with the client closed before the flags
+    are restored. The third, `TestSeekDeadlineOnlyFailsItsOwnStage`, is a behavioural test:
+    it holds for the current implementation but does not deterministically recreate the old
+    defect, which only triggers when a stage migration falls between the deadline read and
+    the expiry check of the same loop iteration; it is therefore not counted as regression
+    coverage for that defect;
+  - `gofmt` clean for all seven touched files (LF-normalised; the layer also removes the two
+    pre-existing top-level spacing deviations in `internal/xiaomi/xiaomi.go`); `go vet` for
+    the touched packages exit 0 and `go vet ./...` the same 8 pre-existing upstream findings;
+  - synthetic MISS camera end to end on the real binaries (fixture
+    `.agent-local/build/c25/fixture/fake_camera.go` models the owner's camera: live + playback
+    at offset 0 plays, live + playback at offset > 0 is acknowledged and silent, in-playback
+    commands switch position; real x265 1080p live and 4K recording vectors):
+    the **previous pinned binary** (`da2d9d87…`) reproduces the owner's failure — HTTP 200 ack,
+    `is_playback=true seeking=true`, no keyframe line, nothing at the consumer, the pending
+    read timeout at **10.0 s**, one re-dial, stream live again; the new binary seeks the same
+    target with the prime keyframe at +47 ms, the position keyframe (`ts_delta=0`,
+    `frame_w=3840`, `ps_changed=true`, `tail_keyframes=0`) at +0.40 s, zero media boxes
+    forwarded before it, no re-dial, and a fresh consumer whose `hvcC` is the 4K recording's
+    SPS; a camera silent even at offset 0 → **504** at 4.00 s
+    (`seek failed stage=prime waited_ms=4000`), a camera that plays the start but never
+    switches → **422** at 4.40 s (`seek failed stage=position waited_ms=4000`), both with zero
+    media boxes between the prime command and the recovery, the stream live again and the
+    existing consumer resumed;
+  - re-run on this build: `media_matrix.py` 9/9, `multi_consumer.py` 23/23, `c09b_product_probe.py`
+    25/25, `negative_matrix.py` 111/112 (the host socket-classification issue recorded in §12);
+  - two builds from independent clean trees through `scripts/engine/build_engine.py` are
+    byte-identical and equal the pin; the previous binary `da2d9d87…` is recorded as
+    superseded.
+- Not proven: a real camera. The owner's retest is the acceptance test: an in-place seek from
+  live to a non-zero offset should now show the recording at that position, and a camera that
+  stays silent at the start or at the position should produce the 504/422 failure instead of a
+  frozen tile.
+- Known limit, upper bound (not covered by the 422 guarantee): a position keyframe more than
+  10 s **after** the target is rejected as outside the window, so the seek fails with a
+  false **422** and re-dials. This happens when the switched stream does not start on an
+  IDR within 10 s, for example a GOP longer than 10 s; typical camera GOPs are 1–2 s, so the
+  risk is low, but it is a new source of 422. Only synthetic streams exercise it; a real
+  camera with an unusually long GOP is unverified.
+- Known limit, lower bound (not covered by the 422 guarantee): the position window's lower
+  bound is a fixed 10 s before the target, but the primed playback advances at the requested
+  speed, so the offset below which the primed playback's own next keyframe already satisfies
+  the window grows with speed: roughly 11 s at 1x, 13–14 s at 4x and 21–28 s at 16x (plus the
+  400 ms settle and the switch latency). A seek below that offset can be acknowledged with
+  200 before the camera switches. If the camera then **keeps playing the primed position**,
+  frames keep arriving, the read timeout does not fire, and the tile shows that position
+  until the file ends or the user acts; only if the camera **falls silent** does the 15 s
+  playback read timeout re-dial. A mitigation would be to tighten the lower bound for small
+  offsets, or to re-dial when no new frame arrives shortly after the ack; both are left for
+  a follow-up rather than added here.
+- Follow-ups recorded by the review, deliberately not changed here: the source comment that
+  narrates the review history ("seekLooksLive was replaced by classifySeekFrame") should be
+  reduced to a plain statement of the current rule; and `classifySeekFrame`'s default branch
+  returns Accepted for an unknown stage (every call site guards the stage first), which a
+  future refactor could tighten.

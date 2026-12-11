@@ -1,0 +1,1813 @@
+diff --git a/internal/xiaomi/playback_status_test.go b/internal/xiaomi/playback_status_test.go
+new file mode 100644
+index 00000000..0e56e2b0
+--- /dev/null
++++ b/internal/xiaomi/playback_status_test.go
+@@ -0,0 +1,189 @@
++package xiaomi
++
++// C25: the seek route's HTTP contract. A camera that does not start playback even at
++// the recording's start is a gateway timeout (504); a camera that starts playback but
++// never delivers the requested position is an unprocessable recording request (422).
++// Everything else keeps the existing 502 mapping.
++//
++// The second test drives the REAL apiPlayback handler over httptest with a registered
++// stream, a real c1 capability token and a stubbed seek call, so the status codes and the
++// unchanged success JSON are pinned in CI (the end-to-end harness that checks the same
++// route lives under .agent-local/ and is not part of the repository).
++
++import (
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/internal/camdeck"
++	"github.com/AlexxIT/go2rtc/internal/streams"
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/xiaomi/miss"
++)
++
++func TestPlaybackSeekStatusMapping(t *testing.T) {
++	cases := []struct {
++		name string
++		err  error
++		want int
++	}{
++		{"playback_start_timeout", miss.ErrPlaybackStartTimeout, http.StatusGatewayTimeout},
++		{"playback_start_timeout_wrapped", fmt.Errorf("seek: %w", miss.ErrPlaybackStartTimeout),
++			http.StatusGatewayTimeout},
++		{"playback_position_timeout", miss.ErrPlaybackPositionTimeout,
++			http.StatusUnprocessableEntity},
++		{"playback_position_timeout_wrapped",
++			fmt.Errorf("xiaomi: %w", miss.ErrPlaybackPositionTimeout),
++			http.StatusUnprocessableEntity},
++		{"no_active_stream", errors.New("miss: no active stream for did 1"),
++			http.StatusBadGateway},
++		{"write_error", errors.New("miss: write: broken pipe"), http.StatusBadGateway},
++		{"sd_card_empty", errors.New("miss: SD card has no recordings"), http.StatusBadGateway},
++		{"nil", nil, http.StatusBadGateway},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := playbackSeekStatus(tc.err); got != tc.want {
++				t.Fatalf("playbackSeekStatus(%v) = %d, want %d", tc.err, got, tc.want)
++			}
++		})
++	}
++}
++
++// The two failures must stay distinguishable: 504 means "the camera never started
++// playback", 422 means "playback started, the position never came". A route that mapped
++// both to the same code would hide which half of the two-step seek failed.
++func TestPlaybackSeekStatusTimesOutDifferently(t *testing.T) {
++	start := playbackSeekStatus(miss.ErrPlaybackStartTimeout)
++	position := playbackSeekStatus(miss.ErrPlaybackPositionTimeout)
++	if start == position {
++		t.Fatalf("both seek timeouts map to HTTP %d", start)
++	}
++}
++
++// routeSessionKey is installed once per test binary. InstallSessionKey refuses to
++// replace an existing key, so every test that needs one uses this fixed value.
++var routeSessionKey = func() *camdeck.SessionKey {
++	var key camdeck.SessionKey
++	for i := range key {
++		key[i] = byte(i + 7)
++	}
++	return &key
++}()
++
++// mintCapability mints a token exactly like crates/security/src/token.rs::issue:
++// compact JSON claims, base64url without padding, HMAC over the claims text with the
++// capability-token domain.
++func mintCapability(t *testing.T, key *camdeck.SessionKey, stream string,
++	ops camdeck.CapabilityOp, expires uint64) string {
++	t.Helper()
++	claimsJSON, err := json.Marshal(struct {
++		V uint8  `json:"v"`
++		S string `json:"s"`
++		E uint64 `json:"e"`
++		O uint8  `json:"o"`
++		N string `json:"n"`
++	}{1, stream, expires, uint8(ops), "0011223344556677"})
++	if err != nil {
++		t.Fatalf("marshal claims: %v", err)
++	}
++	claimsB64 := base64.RawURLEncoding.EncodeToString(claimsJSON)
++	mac, err := hex.DecodeString(camdeck.SignHex(key, camdeck.DomainCapabilityToken, []byte(claimsB64)))
++	if err != nil {
++		t.Fatalf("decode mac: %v", err)
++	}
++	return camdeck.TokenVersion + "." + claimsB64 + "." + base64.RawURLEncoding.EncodeToString(mac)
++}
++
++// TestPlaybackSeekRouteStatusCodes calls the real handler: resolveCamera (capability
++// token + registered xiaomi stream) must pass, and the status/JSON must be the contract
++// the Rust core maps to playback_start_timeout / playback_position_timeout.
++func TestPlaybackSeekRouteStatusCodes(t *testing.T) {
++	if !camdeck.InstallSessionKey(routeSessionKey) {
++		t.Fatal("could not install the route test session key")
++	}
++	streams.HandleFunc("xiaomi", func(string) (core.Producer, error) {
++		return nil, errors.New("route test: no camera")
++	})
++	const streamID = "c25-route-test"
++	if _, err := streams.New(streamID,
++		"xiaomi://127.0.0.1:9?vendor=cs2&did=123456789012&sign=synthetic"); err != nil {
++		t.Fatalf("register stream: %v", err)
++	}
++	t.Cleanup(func() { streams.Delete(streamID) })
++
++	previous := seekActive
++	t.Cleanup(func() { seekActive = previous })
++	token := mintCapability(t, routeSessionKey, streamID, camdeck.OpRead,
++		uint64(time.Now().Add(time.Hour).Unix()))
++
++	run := func(t *testing.T, seekErr error, fileStart, offset int) *httptest.ResponseRecorder {
++		t.Helper()
++		seekActive = func(string, int, int, ...string) (int, int, error) {
++			return fileStart, offset, seekErr
++		}
++		request := httptest.NewRequest(http.MethodPost,
++			"/api/xiaomi/playback?src="+streamID+"&action=seek&ts=1700000000&speed=1", nil)
++		request.Header.Set("Origin", "http://127.0.0.1:4712")
++		request.Header.Set("X-CamDeck-Capability", token)
++		recorder := httptest.NewRecorder()
++		apiPlayback(recorder, request)
++		return recorder
++	}
++
++	t.Run("start_timeout_is_504", func(t *testing.T) {
++		recorder := run(t, miss.ErrPlaybackStartTimeout, 0, 0)
++		if recorder.Code != http.StatusGatewayTimeout {
++			t.Fatalf("status = %d, want 504", recorder.Code)
++		}
++		if body := recorder.Body.String(); !strings.Contains(body, "miss: playback start timeout") {
++			t.Fatalf("body = %q, want the start-timeout text", body)
++		}
++	})
++
++	t.Run("position_timeout_is_422", func(t *testing.T) {
++		recorder := run(t, miss.ErrPlaybackPositionTimeout, 0, 0)
++		if recorder.Code != http.StatusUnprocessableEntity {
++			t.Fatalf("status = %d, want 422", recorder.Code)
++		}
++		if body := recorder.Body.String(); !strings.Contains(body, "miss: playback position timeout") {
++			t.Fatalf("body = %q, want the position-timeout text", body)
++		}
++	})
++
++	t.Run("other_error_stays_502", func(t *testing.T) {
++		recorder := run(t, errors.New("miss: playback: write failed"), 0, 0)
++		if recorder.Code != http.StatusBadGateway {
++			t.Fatalf("status = %d, want 502", recorder.Code)
++		}
++	})
++
++	t.Run("success_json_unchanged", func(t *testing.T) {
++		recorder := run(t, nil, 1_700_000_000, 25)
++		if recorder.Code != http.StatusOK {
++			t.Fatalf("status = %d, want 200", recorder.Code)
++		}
++		var payload map[string]any
++		if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
++			t.Fatalf("body is not JSON: %v (%q)", err, recorder.Body.String())
++		}
++		for key, want := range map[string]any{
++			"ok": true, "did": "123456789012", "channel": "",
++			"file_start": float64(1_700_000_000), "offset": float64(25), "speed": float64(1),
++		} {
++			if got := payload[key]; got != want {
++				t.Fatalf("JSON[%q] = %v, want %v (body %s)", key, got, want, recorder.Body.String())
++			}
++		}
++		if len(payload) != 6 {
++			t.Fatalf("success JSON has %d keys, want exactly 6: %s", len(payload), recorder.Body.String())
++		}
++	})
++}
+diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
+index 15991170..a2b9c3a3 100644
+--- a/internal/xiaomi/xiaomi.go
++++ b/internal/xiaomi/xiaomi.go
+@@ -3,6 +3,7 @@ package xiaomi
+ import (
+ 	"encoding/hex"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"net/http"
+ 	"net/url"
+@@ -249,7 +250,6 @@ func wakeUpCamera(url *url.URL) error {
+ 	return err
+ }
+ 
+-
+ // resolveCamera maps a capability-gated request to a *registered* Xiaomi stream.
+ //
+ // The client never supplies a URL: `src` must be an id from the supervisor's in-memory
+@@ -287,6 +287,7 @@ type timelineRun struct {
+ 	Duration uint32 `json:"duration"`
+ 	Type     uint8  `json:"type"`
+ }
++
+ func apiTimeline(w http.ResponseWriter, r *http.Request) {
+ 	source, did, _, ok := resolveCamera(w, r, camdeck.OpRead)
+ 	if !ok {
+@@ -384,6 +385,11 @@ func apiTimeline(w http.ResponseWriter, r *http.Request) {
+ 	})
+ }
+ 
++// seekActive is the engine's in-place SD seek entry point. It is a variable so the route
++// test can drive the real apiPlayback handler with the two typed failures without a
++// camera session; production always calls miss.SeekActive.
++var seekActive = miss.SeekActive
++
+ func apiPlayback(w http.ResponseWriter, r *http.Request) {
+ 	_, did, _, ok := resolveCamera(w, r, camdeck.OpRead)
+ 	if !ok {
+@@ -405,9 +411,9 @@ func apiPlayback(w http.ResponseWriter, r *http.Request) {
+ 			if s, e := strconv.Atoi(q.Get("speed")); e == nil && s > 0 {
+ 				speed = s
+ 			}
+-			fileStart, offset, err := miss.SeekActive(did, ts, speed, channel)
++			fileStart, offset, err := seekActive(did, ts, speed, channel)
+ 			if err != nil {
+-				http.Error(w, err.Error(), http.StatusBadGateway)
++				http.Error(w, err.Error(), playbackSeekStatus(err))
+ 				return
+ 			}
+ 			api.ResponseJSON(w, map[string]any{
+@@ -435,6 +441,21 @@ func apiPlayback(w http.ResponseWriter, r *http.Request) {
+ 	api.ResponseJSON(w, miss.GetPlaybackPos(did, channel))
+ }
+ 
++// playbackSeekStatus maps a seek failure onto the engine's HTTP contract. 504 means the
++// camera did not start playback even at the recording's start; 422 means playback
++// started but the requested position never delivered a frame. Everything else (no active
++// stream, a write error, ...) keeps the existing 502 mapping.
++func playbackSeekStatus(err error) int {
++	switch {
++	case errors.Is(err, miss.ErrPlaybackStartTimeout):
++		return http.StatusGatewayTimeout
++	case errors.Is(err, miss.ErrPlaybackPositionTimeout):
++		return http.StatusUnprocessableEntity
++	default:
++		return http.StatusBadGateway
++	}
++}
++
+ func apiPTZ(w http.ResponseWriter, r *http.Request) {
+ 	_, did, _, ok := resolveCamera(w, r, camdeck.OpPtz)
+ 	if !ok {
+diff --git a/pkg/xiaomi/miss/producer.go b/pkg/xiaomi/miss/producer.go
+index 5d861a70..bfddcae6 100644
+--- a/pkg/xiaomi/miss/producer.go
++++ b/pkg/xiaomi/miss/producer.go
+@@ -1,6 +1,7 @@
+ package miss
+ 
+ import (
++	"errors"
+ 	"fmt"
+ 	"math"
+ 	"net/url"
+@@ -38,6 +39,13 @@ type Producer struct {
+ 	diagRejected   atomic.Uint32 // diagnostics only (C21): reject reasons already logged for the current seek
+ 	ctrlMu         sync.Mutex
+ 
++	// Two-step in-place seek (C25). seekStage is the single arbiter of a compound seek:
++	// every transition is a compare-and-swap, so a reader keyframe and the waiting
++	// SeekPlayback can never both complete it. seek points at the seek in flight.
++	seekStage atomic.Int32
++	seekTail  atomic.Int32
++	seek      atomic.Pointer[seekJob]
++
+ 	initPkts []*Packet
+ 
+ 	// Continuous monotonic output RTP timeline across live <-> playback <-> seek transitions
+@@ -71,6 +79,155 @@ type PlaybackPos struct {
+ 	Seeking    bool   `json:"seeking"`
+ }
+ 
++// Two-step in-place SD seek (C25).
++//
++// On the owner's camera (chuangmi.camera.81ac1) one in-place playback command at a
++// non-zero in-file offset is acknowledged and then never delivers a frame, while the
++// same command at the recording's start plays and a second command inside an established
++// playback switches position. A seek from live therefore primes playback at the file
++// start, consumes its first keyframe, and only then asks for the real position. If
++// either step stays silent the seek fails honestly (HTTP 504 / 422) instead of showing
++// the file start or opening a second camera session.
++const (
++	seekStageNone     int32 = iota
++	seekStagePrime          // the offset-0 command was sent, waiting for its first keyframe
++	seekStageSettling       // primed; the position command follows after seekPrimeSettle
++	seekStagePosition       // the position command was sent, waiting for a keyframe at the target
++	// seekStageFailing is the cleanup stage of a decided failure: every frame is dropped
++	// (including the one the reader may still hold when the camera client is closed) until
++	// the waiting SeekPlayback restored the pre-seek flags. It is not a decision state.
++	seekStageFailing
++)
++
++// seekPrimeSlackS, seekTailToleranceS and seekPositionAheadS bound which recording
++// keyframe may prime the seek or satisfy the position. Both windows are expressed in the
++// CAMERA's clock: the target and the frame timestamp are read from the same recording
++// timeline, so the checks do not depend on the host wall clock and cannot be fooled by a
++// camera RTC that drifts from it by minutes or hours. Live frames (camera uptime seconds,
++// ts == 0, or a Unix wall clock that is not near the recording target) fall outside the
++// windows. Residual: when the target itself is within one window of the camera's "now",
++// a live frame and a recording frame are indistinguishable by timestamp.
++const (
++	// seekPrimeSlackS is the slack around the recording's start and the target for the
++	// keyframe that proves the primed playback started.
++	seekPrimeSlackS = 10
++	// seekTailToleranceS is how far before the requested position a recording keyframe
++	// may sit and still count as the target (its known limitation for small offsets).
++	seekTailToleranceS = 10
++	// seekPositionAheadS is how far past the requested position a recording keyframe may
++	// sit and still count as the target.
++	seekPositionAheadS = 10
++)
++
++// seekFrameClass is how a keyframe timestamp relates to the compound seek's current stage.
++type seekFrameClass int
++
++const (
++	seekFrameOutside   seekFrameClass = iota // not a recording frame of this seek
++	seekFrameStaleTail                       // primed playback before the target; count it
++	seekFrameAccepted                        // fits the stage's window
++)
++
++// classifySeekFrame decides whether a keyframe can belong to the recording position the
++// stage is waiting for, using only the camera clock:
++//
++//   - prime accepts the recording from its start (minus slack) through the target (plus
++//     slack): the primed playback starts at fileStart and may already have advanced;
++//   - position accepts target ± 10 s; an earlier frame that still lies inside the file is
++//     a stale tail of the primed playback.
++//
++// ts == 0 is never a recording frame. This replaces a host-clock comparison: the
++// camera's RTC may be minutes or hours away from the host, while every recording frame
++// is on the same timeline as the target.
++func classifySeekFrame(stage int32, job *seekJob, ts uint32) seekFrameClass {
++	if ts == 0 {
++		return seekFrameOutside
++	}
++	value := int64(ts)
++	recordingLow := int64(job.fileStart) - seekPrimeSlackS
++
++	switch stage {
++	case seekStagePrime:
++		if value >= recordingLow && value <= int64(job.target)+seekPrimeSlackS {
++			return seekFrameAccepted
++		}
++		return seekFrameOutside
++	case seekStagePosition:
++		if value < int64(job.target)-seekTailToleranceS {
++			if value >= recordingLow {
++				return seekFrameStaleTail
++			}
++			return seekFrameOutside
++		}
++		if value <= int64(job.target)+seekPositionAheadS {
++			return seekFrameAccepted
++		}
++		return seekFrameOutside
++	}
++	return seekFrameAccepted
++}
++
++// Named package-level bounds (overridable in tests): how long the camera may take to
++// start the primed playback, how long to let the primed stream settle before the
++// position command, and how long it may take to deliver a keyframe at the position.
++var (
++	seekPrimeTimeout    = 4 * time.Second
++	seekPrimeSettle     = 400 * time.Millisecond
++	seekPositionTimeout = 4 * time.Second
++)
++
++// Stable errors of the two-step seek. The API maps them onto HTTP 504 and 422.
++var (
++	ErrPlaybackStartTimeout    = errors.New("miss: playback start timeout")
++	ErrPlaybackPositionTimeout = errors.New("miss: playback position timeout")
++)
++
++// seekClock is the monotonic reference for the compound seek's deadlines. Storing a
++// duration since this reference (instead of a wall-clock nanosecond value) keeps every
++// deadline on the monotonic clock if the host clock is adjusted while a seek holds
++// ctrlMu. The values are opaque outside seekNow/seekTime.
++var seekClock = time.Now()
++
++func seekNow() int64 { return int64(time.Since(seekClock)) }
++
++func seekTime(nanos int64) time.Time { return seekClock.Add(time.Duration(nanos)) }
++
++// seekJob is one compound seek in flight.
++type seekJob struct {
++	fileStart int
++	offset    int
++	speed     int
++	target    uint32
++
++	done   chan seekOutcome
++	notify chan struct{} // one non-blocking wake-up per stage transition
++
++	primeAt atomic.Int64 // monotonic reading when the prime command was written (0 = unset)
++	armedAt atomic.Int64 // monotonic reading when the position command was written (0 = unset)
++}
++
++// publish delivers the outcome to the waiting SeekPlayback. It never blocks: a seek is
++// decided exactly once, but a goroutine that lost a race may still publish an outcome
++// nobody is waiting for.
++func (j *seekJob) publish(out seekOutcome) {
++	select {
++	case j.done <- out:
++	default:
++	}
++}
++
++// seekOutcome is what the reader goroutine, the settle goroutine or the waiting
++// SeekPlayback publishes once the seek is decided. Every failure of a compound seek
++// closes the camera client: on UDP a failed write cannot prove that the command did not
++// reach the camera, and a producer whose flags say "live" while the camera is in playback
++// is exactly the broken state this layer exists to avoid. A live re-dial is the only
++// state that is indistinguishable from a working live producer.
++type seekOutcome struct {
++	ok    bool
++	err   error
++	stage int32
++}
++
+ var (
+ 	sessionMu      sync.RWMutex
+ 	activeSessions = map[string]*Producer{}
+@@ -354,6 +511,18 @@ func (p *Producer) SeekPlayback(targetTS, speed int) (int, int, error) {
+ 	prevTS := p.currentTS.Load()
+ 
+ 	p.diagSeekStart()
++	p.seekTail.Store(0)
++
++	// Compound path: live -> a non-zero in-file offset. One command at that offset is
++	// acknowledged and then silent on the owner's camera, so prime at the file start
++	// first and seek from inside the established playback. It publishes the seek state
++	// itself, in the order that keeps the reader from ever seeing a seeking producer
++	// without a stage.
++	if !prevPB && offset > 0 {
++		return p.primeSeekLocked(fileStart, offset, speed, actualTS,
++			prevPB, prevSpd, prevStart, prevTS)
++	}
++
+ 	p.seeking.Store(true)
+ 	p.isPlayback.Store(true)
+ 	p.speed.Store(int32(speed))
+@@ -362,17 +531,229 @@ func (p *Producer) SeekPlayback(targetTS, speed int) (int, int, error) {
+ 	p.resetFastForwardCache()
+ 
+ 	if err := p.client.StartPlayback(fileStart, 0, offset, speed, p.channel); err != nil {
+-		p.isPlayback.Store(prevPB)
+-		p.speed.Store(prevSpd)
+-		p.startTime.Store(prevStart)
+-		p.currentTS.Store(prevTS)
+-		p.seeking.Store(false)
++		p.restoreSeekState(prevPB, prevSpd, prevStart, prevTS)
++		return 0, 0, err
++	}
++	p.wakeFastForward()
++	return fileStart, offset, nil
++}
++
++// primeSeekLocked runs the two-step seek with ctrlMu held: prime the recording at its
++// start, wait for the primed keyframe (the caller's goroutine, via dispatchPacket), then
++// let settleSeek send the position command and wait for a keyframe at the target.
++// It returns only after the caller may attach a consumer: a keyframe at the requested
++// position was dispatched, or the seek failed and the camera session was dropped.
++func (p *Producer) primeSeekLocked(fileStart, offset, speed, target int,
++	prevPB bool, prevSpd int32, prevStart int64, prevTS uint32) (int, int, error) {
++
++	job := &seekJob{
++		fileStart: fileStart,
++		offset:    offset,
++		speed:     speed,
++		target:    uint32(target),
++		done:      make(chan seekOutcome, 1),
++		notify:    make(chan struct{}, 1),
++	}
++
++	// Publish job and stage BEFORE seeking becomes visible: dispatchPacket must never
++	// observe seeking=true with no compound stage and take the single-command path.
++	p.seek.Store(job)
++	p.seekStage.Store(seekStagePrime)
++	p.seeking.Store(true)
++	p.isPlayback.Store(true)
++	p.speed.Store(int32(speed))
++	p.startTime.Store(int64(target))
++	p.currentTS.Store(uint32(target))
++	p.resetFastForwardCache()
++	job.primeAt.Store(seekNow())
++
++	if err := p.client.StartPlayback(fileStart, 0, 0, speed, p.channel); err != nil {
++		// The prime command could not be written. On UDP that does not prove the camera
++		// did not receive it, so the session is dropped like every other compound failure
++		// (see seekOutcome): go2rtc re-dials a live stream, the only state this producer
++		// can honestly return to.
++		p.finishSeekFailure(job, seekOutcome{stage: seekStagePrime, err: err},
++			prevPB, prevSpd, prevStart, prevTS)
+ 		return 0, 0, err
+ 	}
+ 	p.wakeFastForward()
++
++	out := p.awaitSeek(job)
++	if !out.ok {
++		p.finishSeekFailure(job, out, prevPB, prevSpd, prevStart, prevTS)
++		return 0, 0, out.err
++	}
++	p.seek.Store(nil)
+ 	return fileStart, offset, nil
+ }
+ 
++// awaitSeek blocks until the seek is decided: the position keyframe was accepted (the
++// reader publishes success), the settle goroutine could not write the position command,
++// or one of the two deadlines expired (which this function decides itself). Every
++// decision is a compare-and-swap on seekStage, so exactly one party wins.
++//
++// The bound is seekPrimeTimeout + seekPrimeSettle + seekPositionTimeout (8.4 s with the
++// production values); the stage is re-read on every wake-up, so a deadline that expires
++// while the reader wins the race is discarded instead of reported.
++func (p *Producer) awaitSeek(job *seekJob) seekOutcome {
++	const stride = 20 * time.Millisecond
++
++	for {
++		select {
++		case out := <-job.done:
++			return out
++		default:
++		}
++
++		stage := p.seekStage.Load()
++		var deadline time.Time
++		switch stage {
++		case seekStageNone, seekStageFailing:
++			// The reader (success) or the settle goroutine (write error) already moved
++			// the stage and is about to publish the outcome. WriteRTP never blocks, so
++			// the publisher is not stuck behind a slow consumer.
++			return <-job.done
++		case seekStagePrime:
++			deadline = seekTime(job.primeAt.Load()).Add(seekPrimeTimeout)
++		case seekStageSettling:
++			// the settle delay and the position command are still ahead
++			deadline = seekTime(job.primeAt.Load()).Add(
++				seekPrimeTimeout + seekPrimeSettle + seekPositionTimeout)
++		case seekStagePosition:
++			armed := seekTime(job.armedAt.Load())
++			if prime := seekTime(job.primeAt.Load()); armed.Before(prime) {
++				armed = prime
++			}
++			deadline = armed.Add(seekPositionTimeout)
++		}
++
++		if !time.Now().Before(deadline) {
++			// Only fail the stage this deadline was computed for. If the stage moved in
++			// the meantime (prime -> settling, or settling -> position), the new stage has
++			// its own deadline: re-read it instead of reporting a stale timeout.
++			if p.seekStage.Load() != stage {
++				continue
++			}
++			if out, won := p.failSeek(job, stage); won {
++				return out
++			}
++			continue // the reader or the settle goroutine won the race
++		}
++
++		wait := time.Until(deadline)
++		if wait > stride {
++			wait = stride
++		}
++		timer := time.NewTimer(wait)
++		select {
++		case out := <-job.done:
++			timer.Stop()
++			return out
++		case <-job.notify:
++			timer.Stop()
++		case <-timer.C:
++		}
++	}
++}
++
++// failSeek decides a deadline expiry. It only wins when the stage is still the one it
++// observed; a concurrent reader keyframe or settle transition makes the CAS fail and the
++// caller re-reads the state instead of failing a seek that just completed.
++func (p *Producer) failSeek(job *seekJob, stage int32) (seekOutcome, bool) {
++	if !p.seekStage.CompareAndSwap(stage, seekStageFailing) {
++		return seekOutcome{}, false
++	}
++	out := seekOutcome{stage: seekStagePrime, err: ErrPlaybackStartTimeout}
++	if stage != seekStagePrime {
++		out.stage, out.err = seekStagePosition, ErrPlaybackPositionTimeout
++	}
++	job.publish(out)
++	return out, true
++}
++
++// finishSeekFailure drops the camera session, restores the pre-seek flags and reports the
++// failure once. The client is closed BEFORE the flags flip and the flip happens under
++// dispatchMu, so a frame the reader already holds is dropped by the failing stage rather
++// than forwarded as live video. The window is not mathematically empty: the CS2 media
++// channel may already hold packets that were queued before Close and are read afterwards;
++// they are dispatched once, with the restored flags, and the re-dial replaces the
++// producer. The synthetic end-to-end run counted zero boxes in that window, but the
++// guarantee is "practically none", not "impossible" - a draining flag that would drop
++// those packets unconditionally was considered and is not required by this layer.
++func (p *Producer) finishSeekFailure(job *seekJob, out seekOutcome,
++	prevPB bool, prevSpd int32, prevStart int64, prevTS uint32) {
++
++	p.seekStage.Store(seekStageFailing)
++	_ = p.client.Close()
++
++	from := job.primeAt.Load()
++	if out.stage == seekStagePosition && job.armedAt.Load() != 0 {
++		from = job.armedAt.Load()
++	}
++	waited := int64(0)
++	if from != 0 {
++		waited = time.Since(seekTime(from)).Milliseconds()
++	}
++	p.diagSeekFailed(out.stage, waited)
++
++	// dispatchPacket never takes ctrlMu, so taking dispatchMu here (with ctrlMu held) is
++	// ordered. It serialises the flag restore against a frame already in flight.
++	p.dispatchMu.Lock()
++	p.seek.Store(nil)
++	p.restoreSeekState(prevPB, prevSpd, prevStart, prevTS)
++	p.dispatchMu.Unlock()
++}
++
++// seekLooksLive was replaced by classifySeekFrame: the compound seek now compares the
++// frame timestamp with the recording target on the camera's own timeline, so a drifting
++// camera RTC or a live frame with ts == 0 cannot pass for a recording keyframe.
++
++// settleSeek sits between the primed keyframe and the position command. It runs outside
++// ctrlMu (SeekPlayback holds that while waiting) and outside dispatchMu (it is started
++// from the reader goroutine), so it must only touch atomics and the camera connection.
++func (p *Producer) settleSeek(job *seekJob) {
++	if job == nil || p.seek.Load() != job || p.seekStage.Load() != seekStageSettling {
++		return
++	}
++	time.Sleep(seekPrimeSettle)
++
++	// Re-check both: a stale goroutine from a previous seek must never send its old
++	// target on the current job, and a seek that failed while settling must not move the
++	// camera at all.
++	if p.seek.Load() != job || p.seekStage.Load() != seekStageSettling {
++		return
++	}
++	job.armedAt.Store(seekNow())
++	if err := p.client.StartPlayback(job.fileStart, 0, job.offset, job.speed, p.channel); err != nil {
++		if p.seekStage.CompareAndSwap(seekStageSettling, seekStageFailing) {
++			job.publish(seekOutcome{stage: seekStagePosition, err: err})
++		}
++		return
++	}
++	if p.seekStage.CompareAndSwap(seekStageSettling, seekStagePosition) {
++		p.notifySeekStep(job)
++	}
++}
++
++func (p *Producer) notifySeekStep(job *seekJob) {
++	select {
++	case job.notify <- struct{}{}:
++	default:
++	}
++}
++
++// restoreSeekState puts the pre-seek flags back and clears any leftover stage. A failed
++// seek must leave the producer indistinguishable from the state before the call, so the
++// live switch after a failed seek is a no-op rather than a silent stream restart.
++func (p *Producer) restoreSeekState(prevPB bool, prevSpd int32, prevStart int64, prevTS uint32) {
++	p.isPlayback.Store(prevPB)
++	p.speed.Store(prevSpd)
++	p.startTime.Store(prevStart)
++	p.currentTS.Store(prevTS)
++	p.seeking.Store(false)
++	p.seekStage.Store(seekStageNone)
++}
++
+ func (p *Producer) wakeFastForward() {
+ 	p.dispatchMu.Lock()
+ 	ch := p.ffWake
+@@ -389,12 +770,22 @@ func (p *Producer) SwitchToLive() error {
+ 	p.ctrlMu.Lock()
+ 	defer p.ctrlMu.Unlock()
+ 
++	// C25: a live stream needs no switch. On the owner's camera an in-place stop+restart
++	// of an already-live stream is acknowledged and then silent for the read timeout and
++	// forces a re-dial - and this runs every time the drawer is closed after a failed
++	// seek, which used to make the producer vanish. Nothing to send when the producer is
++	// live and no seek is in flight.
++	if !p.isPlayback.Load() && !p.seeking.Load() {
++		return nil
++	}
++
+ 	prevPB := p.isPlayback.Load()
+ 	prevSpd := p.speed.Load()
+ 	prevStart := p.startTime.Load()
+ 	prevTS := p.currentTS.Load()
+ 
+ 	p.diagSeekStart()
++	p.seekTail.Store(0)
+ 	p.seeking.Store(true)
+ 	p.isPlayback.Store(false)
+ 	p.speed.Store(1)
+@@ -903,6 +1294,7 @@ func (p *Producer) dispatchPacket(pkt *Packet, audioTS *uint32) {
+ 
+ 	var name string
+ 	var pkt2 *core.Packet
++	var seekDone *seekJob
+ 
+ 	switch pkt.CodecID {
+ 	case codecH264, codecH265:
+@@ -952,6 +1344,47 @@ func (p *Producer) dispatchPacket(pkt *Packet, audioTS *uint32) {
+ 					}
+ 				}
+ 			}
++
++			// Two-step seek (C25): the prime keyframe proves the camera started playback
++			// but is never forwarded; the position stage accepts the first recording
++			// keyframe at the target and drops the stale tail of the primed playback.
++			// Both stages only look at the camera clock (see classifySeekFrame), so live
++			// video cannot prime the seek or satisfy the position even when the camera's
++			// RTC is far from the host clock or a live frame carries ts == 0.
++			stage := p.seekStage.Load()
++			job := p.seek.Load()
++			if job != nil && (stage == seekStagePrime || stage == seekStagePosition) {
++				switch classifySeekFrame(stage, job, pkt.TimestampS) {
++				case seekFrameOutside:
++					return
++				case seekFrameStaleTail:
++					p.seekTail.Add(1)
++					return
++				}
++			}
++			switch stage {
++			case seekStagePrime:
++				if job == nil || !p.seekStage.CompareAndSwap(seekStagePrime, seekStageSettling) {
++					return // the seek already failed: nothing may be forwarded
++				}
++				p.diagSeekPrimed(job.offset)
++				p.notifySeekStep(job)
++				go p.settleSeek(job)
++				return
++			case seekStageSettling, seekStageFailing:
++				// between the two commands, or closing a failed seek: drop keyframes
++				// and P-frames alike
++				return
++			case seekStagePosition:
++				if job == nil {
++					return
++				}
++				if !p.seekStage.CompareAndSwap(seekStagePosition, seekStageNone) {
++					return // the waiter's deadline won; the seek already failed
++				}
++				seekDone = job
++			}
++
+ 			// Diagnostics only (C21): the keyframe passed every filter; log it while the
+ 			// seek is still marked active, right before the state below is cleared.
+ 			p.diagSeekKeyframe(name, isPB, pkt.TimestampS, now, avcc)
+@@ -1085,6 +1518,11 @@ func (p *Producer) dispatchPacket(pkt *Packet, audioTS *uint32) {
+ 		}
+ 
+ 		p.writeVideoLocked(name, avcc)
++		if seekDone != nil {
++			// Publish success only after the keyframe was handed to the senders: the
++			// acknowledged seek always has its first frame on the way to consumers.
++			seekDone.publish(seekOutcome{ok: true})
++		}
+ 		return
+ 	case codecPCMA:
+ 		if p.did != "" && !p.audioCached.Load() {
+diff --git a/pkg/xiaomi/miss/producer_diag.go b/pkg/xiaomi/miss/producer_diag.go
+index 327fc111..c8ea3dd3 100644
+--- a/pkg/xiaomi/miss/producer_diag.go
++++ b/pkg/xiaomi/miss/producer_diag.go
+@@ -13,12 +13,15 @@ package miss
+ //	INF miss: dial model=... channel=... protocol=... hostless=... quality=...
+ //	INF miss: seek keyframe mode=... codec=... ts_delta=... cached_w=... cached_h=...
+ //	    cached_crop=... frame_ps=... frame_w=... frame_h=... frame_crop=... ps_changed=...
++//	    tail_keyframes=...
+ //	WRN miss: seek keyframe rejected reason=... mode=... ts_delta=...
++//	INF miss: seek primed offset_seconds=...
++//	WRN miss: seek failed stage=prime|position waited_ms=...
+ //
+-// Levels: Info for normal events, Warn for rejected keyframes. Fields are numbers,
+-// booleans and short codes plus the camera model. A line never contains a device id,
+-// URL, host, IP, user id, token or absolute Unix timestamp (ts_delta is a clamped
+-// difference).
++// Levels: Info for normal events, Warn for rejected keyframes and failed seeks. Fields
++// are numbers, booleans and short codes plus the camera model. A line never contains a
++// device id, URL, host, IP, user id, token or absolute Unix timestamp (ts_delta is a
++// clamped difference).
+ 
+ import (
+ 	"bytes"
+@@ -41,6 +44,8 @@ const (
+ 	msgDial         = "miss: dial"
+ 	msgSeekKeyframe = "miss: seek keyframe"
+ 	msgSeekRejected = "miss: seek keyframe rejected"
++	msgSeekPrimed   = "miss: seek primed"
++	msgSeekFailed   = "miss: seek failed"
+ )
+ 
+ // log is the package-level "miss" logger. `log: {level: warn, miss: info}` in the
+@@ -131,9 +136,39 @@ func (p *Producer) diagSeekKeyframe(codecName string, isPB bool, ts uint32, now
+ 		Int("frame_h", frame.geom.height).
+ 		Str("frame_crop", frame.geom.cropCode()).
+ 		Bool("ps_changed", cached.changedFrom(frame)).
++		Int("tail_keyframes", int(p.seekTail.Load())).
+ 		Msg(msgSeekKeyframe)
+ }
+ 
++// diagSeekPrimed logs the keyframe that proved the primed playback started. That
++// keyframe is not forwarded to any consumer; the line records the final in-file offset
++// only (a number), never a position or a timestamp.
++func (p *Producer) diagSeekPrimed(offset int) {
++	evt := logger().Info()
++	if !evt.Enabled() {
++		return
++	}
++
++	evt.Int("offset_seconds", offset).Msg(msgSeekPrimed)
++}
++
++// diagSeekFailed logs a compound seek that did not reach its position: a silent prime, a
++// silent position, or a playback command that could not be written. stage is "prime" or
++// "position"; waited_ms is measured from the command that did not produce a frame, so a
++// write failure reports a few milliseconds and the two timeouts report their bound.
++func (p *Producer) diagSeekFailed(stage int32, waitedMS int64) {
++	evt := logger().Warn()
++	if !evt.Enabled() {
++		return
++	}
++
++	name := "position"
++	if stage == seekStagePrime {
++		name = "prime"
++	}
++	evt.Str("stage", name).Int64("waited_ms", waitedMS).Msg(msgSeekFailed)
++}
++
+ // diagDial logs one line per successful Dial: the camera model, quality and channel
+ // that were requested, the transport that came up, and whether the source URL had a
+ // host at all (false only for host-less sources such as cloud relays).
+diff --git a/pkg/xiaomi/miss/producer_diag_test.go b/pkg/xiaomi/miss/producer_diag_test.go
+index 66fcd0e0..9a83a24e 100644
+--- a/pkg/xiaomi/miss/producer_diag_test.go
++++ b/pkg/xiaomi/miss/producer_diag_test.go
+@@ -1001,6 +1001,10 @@ func TestDiagSeekRejectLimitResetsPerSeek(t *testing.T) {
+ 
+ 	p := &Producer{client: client, did: did, channel: "", quality: "sd"}
+ 	p.speed.Store(1)
++	// C25: a seek from live to a non-zero offset primes at the file start and waits for
++	// the camera; this test starts from an established playback so the seek stays the
++	// single playback command whose reject limit is measured here.
++	p.isPlayback.Store(true)
+ 	var audioTS uint32
+ 	idr := annexbNALUs([]byte(diagTestIDR))
+ 
+diff --git a/pkg/xiaomi/miss/producer_seek_test.go b/pkg/xiaomi/miss/producer_seek_test.go
+new file mode 100644
+index 00000000..1731fcb1
+--- /dev/null
++++ b/pkg/xiaomi/miss/producer_seek_test.go
+@@ -0,0 +1,894 @@
++package miss
++
++// C25: two-step in-place SD seek.
++//
++// The owner's camera acknowledges one playback command at a non-zero in-file offset and
++// then sends nothing, while the same command at the recording's start plays and a second
++// command inside the established playback switches position. SeekPlayback therefore
++// primes at the file start, waits for that keyframe, sends the position command and only
++// reports success after a keyframe at the target was dispatched. These tests drive the
++// real Producer/dispatchPacket pair with a recording fake camera connection: no camera,
++// no network, no wall-clock sleeps longer than one deadline.
++
++import (
++	"encoding/binary"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/h265"
++	"github.com/AlexxIT/go2rtc/pkg/xiaomi/crypto"
++)
++
++// seekTestBase is the start of the synthetic 60 s recording: one hour before the run,
++// so the tests never depend on a hard-coded date. It is an int because the seek API
++// takes int timestamps; seekTS converts an in-file offset into a packet timestamp on
++// the camera's recording timeline.
++var seekTestBase = int(time.Now().Add(-time.Hour).Unix())
++
++func seekTS(offset int) uint32 { return uint32(seekTestBase + offset) }
++
++type recordedCommand struct {
++	cmd     uint32
++	payload string
++}
++
++// seekTestConn records every command the producer writes and counts Close calls, so a
++// test can assert exactly which playback commands were sent and whether the session was
++// dropped.
++type seekTestConn struct {
++	fakeConn
++
++	key      []byte
++	mu       sync.Mutex
++	commands []recordedCommand
++	writeErr error
++	onClose  func() // sampled while Close runs, before the producer restores its flags
++	closes   atomic.Int32
++}
++
++func (c *seekTestConn) WriteCommand(_ uint32, data []byte) error {
++	c.mu.Lock()
++	writeErr := c.writeErr
++	c.mu.Unlock()
++	if writeErr != nil {
++		return writeErr
++	}
++	plain, err := crypto.Decode(data, c.key)
++	if err != nil || len(plain) < 4 {
++		return fmt.Errorf("seekTestConn: undecodable command")
++	}
++	c.mu.Lock()
++	c.commands = append(c.commands, recordedCommand{
++		cmd:     binary.BigEndian.Uint32(plain[:4]),
++		payload: string(plain[4:]),
++	})
++	c.mu.Unlock()
++	return nil
++}
++
++func (c *seekTestConn) Close() error {
++	c.closes.Add(1)
++	c.mu.Lock()
++	hook := c.onClose
++	c.mu.Unlock()
++	if hook != nil {
++		hook()
++	}
++	return nil
++}
++
++func (c *seekTestConn) recorded() []recordedCommand {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return append([]recordedCommand(nil), c.commands...)
++}
++
++type playbackRequest struct {
++	StartTime int `json:"starttime"`
++	EndTime   int `json:"endtime"`
++	Offset    int `json:"offset"`
++	Speed     int `json:"speed"`
++}
++
++// playbackRequests decodes the cmdPlaybackReq commands in order.
++func (c *seekTestConn) playbackRequests(t *testing.T) []playbackRequest {
++	t.Helper()
++	var out []playbackRequest
++	for _, command := range c.recorded() {
++		if command.cmd != cmdPlaybackReq {
++			continue
++		}
++		var request playbackRequest
++		if err := json.Unmarshal([]byte(command.payload), &request); err != nil {
++			t.Fatalf("playback command payload %q: %v", command.payload, err)
++		}
++		out = append(out, request)
++	}
++	return out
++}
++
++func (c *seekTestConn) count(cmd uint32) int {
++	n := 0
++	for _, command := range c.recorded() {
++		if command.cmd == cmd {
++			n++
++		}
++	}
++	return n
++}
++
++func withSeekTimings(t *testing.T, prime, settle, position time.Duration) {
++	t.Helper()
++	oldPrime, oldSettle, oldPosition := seekPrimeTimeout, seekPrimeSettle, seekPositionTimeout
++	seekPrimeTimeout, seekPrimeSettle, seekPositionTimeout = prime, settle, position
++	t.Cleanup(func() {
++		seekPrimeTimeout, seekPrimeSettle, seekPositionTimeout = oldPrime, oldSettle, oldPosition
++	})
++}
++
++func newSeekTestConn() (*seekTestConn, *Client) {
++	key := make([]byte, 32)
++	for i := range key {
++		key[i] = byte(i + 1)
++	}
++	conn := &seekTestConn{key: key}
++	return conn, &Client{Conn: conn, key: key, model: "chuangmi.camera.81ac1"}
++}
++
++// newSeekProducer builds a live producer whose SD timeline holds one 60 s file.
++func newSeekProducer(t *testing.T) (*Producer, *seekTestConn) {
++	t.Helper()
++	conn, client := newSeekTestConn()
++	did := "c25_" + fmt.Sprintf("%d", time.Now().UnixNano())
++	CacheSDTimeline(did, []SDRecordSegment{{Start: uint32(seekTestBase), Duration: 60}})
++	p := &Producer{
++		Connection: core.Connection{},
++		client:     client,
++		did:        did,
++	}
++	p.speed.Store(1)
++	t.Cleanup(func() {
++		sessionMu.Lock()
++		delete(activeSessions, sessionKey(did, ""))
++		sessionMu.Unlock()
++	})
++	return p, conn
++}
++
++func h265Key(tsS uint32, ts uint64) *Packet {
++	return &Packet{
++		CodecID:    codecH265,
++		Payload:    []byte{0, 0, 0, 1, h265.NALUTypeIFrame << 1, 1, 0x80},
++		TimestampS: tsS,
++		Timestamp:  ts,
++	}
++}
++
++func h265P(tsS uint32, ts uint64) *Packet {
++	return &Packet{
++		CodecID:    codecH265,
++		Payload:    []byte{0, 0, 0, 1, 1 << 1, 1, 0xAA},
++		TimestampS: tsS,
++		Timestamp:  ts,
++	}
++}
++
++type seekCall struct {
++	fileStart int
++	offset    int
++	err       error
++}
++
++func startSeek(p *Producer, target int) <-chan seekCall {
++	done := make(chan seekCall, 1)
++	go func() {
++		fileStart, offset, err := p.SeekPlayback(target, 1)
++		done <- seekCall{fileStart: fileStart, offset: offset, err: err}
++	}()
++	return done
++}
++
++func waitFor(t *testing.T, what string, timeout time.Duration, condition func() bool) {
++	t.Helper()
++	deadline := time.Now().Add(timeout)
++	for time.Now().Before(deadline) {
++		if condition() {
++			return
++		}
++		time.Sleep(time.Millisecond)
++	}
++	t.Fatalf("timed out waiting for %s", what)
++}
++
++func waitForStage(t *testing.T, p *Producer, stage int32) {
++	t.Helper()
++	waitFor(t, fmt.Sprintf("seek stage %d", stage), 2*time.Second, func() bool {
++		return p.seekStage.Load() == stage
++	})
++}
++
++func receiveSeek(t *testing.T, done <-chan seekCall, timeout time.Duration) seekCall {
++	t.Helper()
++	select {
++	case call := <-done:
++		return call
++	case <-time.After(timeout):
++		t.Fatal("SeekPlayback did not return within its bound")
++		return seekCall{}
++	}
++}
++
++// (a) live -> offset > 0 sends the prime command first, then the position command, and
++// forwards only the target keyframe.
++func TestTwoStepSeekPrimesThenSeeksPosition(t *testing.T) {
++	withSeekTimings(t, 2*time.Second, 10*time.Millisecond, 2*time.Second)
++	p, conn := newSeekProducer(t)
++
++	done := startSeek(p, seekTestBase+25)
++	waitFor(t, "prime command", time.Second, func() bool {
++		return len(conn.playbackRequests(t)) == 1
++	})
++	prime := conn.playbackRequests(t)[0]
++	if prime.StartTime != seekTestBase || prime.Offset != 0 {
++		t.Fatalf("prime command = %+v, want starttime=%d offset=0", prime, seekTestBase)
++	}
++
++	var audioTS uint32
++	p.dispatchPacket(h265Key(seekTS(0), 1000), &audioTS) // primed keyframe: not forwarded
++	waitFor(t, "position command", 2*time.Second, func() bool {
++		return len(conn.playbackRequests(t)) == 2
++	})
++	waitForStage(t, p, seekStagePosition)
++	position := conn.playbackRequests(t)[1]
++	if position.StartTime != seekTestBase || position.Offset != 25 {
++		t.Fatalf("position command = %+v, want starttime=%d offset=25", position, seekTestBase)
++	}
++	if !p.seeking.Load() {
++		t.Fatal("the seek ended before the position keyframe arrived")
++	}
++	if p.videoSeq != 0 {
++		t.Fatalf("the prime forwarded %d video packets", p.videoSeq)
++	}
++
++	p.dispatchPacket(h265P(seekTS(25), 1040), &audioTS) // still pending: dropped
++	if p.videoSeq != 0 {
++		t.Fatalf("a P-frame was forwarded before the position keyframe")
++	}
++
++	p.dispatchPacket(h265Key(seekTS(25), 1080), &audioTS)
++	call := receiveSeek(t, done, 2*time.Second)
++	if call.err != nil || call.fileStart != seekTestBase || call.offset != 25 {
++		t.Fatalf("SeekPlayback = (%d, %d, %v), want (%d, 25, nil)",
++			call.fileStart, call.offset, call.err, seekTestBase)
++	}
++	if p.seeking.Load() {
++		t.Fatal("seeking is still set after the position keyframe")
++	}
++	if p.videoSeq != 1 {
++		t.Fatalf("forwarded %d video packets, want exactly the position keyframe", p.videoSeq)
++	}
++	if got := p.currentTS.Load(); got != uint32(seekTestBase+25) {
++		t.Fatalf("currentTS = %d, want %d", got, seekTestBase+25)
++	}
++	if conn.closes.Load() != 0 {
++		t.Fatalf("a successful seek closed the camera client %d times", conn.closes.Load())
++	}
++}
++
++// (b) a silent prime fails with the start timeout, restores the flags and drops the
++// camera session.
++func TestTwoStepSeekPrimeTimeoutRestoresAndCloses(t *testing.T) {
++	withSeekTimings(t, 30*time.Millisecond, 5*time.Millisecond, 30*time.Millisecond)
++	p, conn := newSeekProducer(t)
++	p.startTime.Store(int64(seekTestBase - 120))
++	p.currentTS.Store(uint32(seekTestBase - 120))
++
++	done := startSeek(p, seekTestBase+25)
++	call := receiveSeek(t, done, 2*time.Second)
++	if !errors.Is(call.err, ErrPlaybackStartTimeout) {
++		t.Fatalf("err = %v, want ErrPlaybackStartTimeout", call.err)
++	}
++	if call.fileStart != 0 || call.offset != 0 {
++		t.Fatalf("failed seek returned (%d, %d), want (0, 0)", call.fileStart, call.offset)
++	}
++	if conn.closes.Load() != 1 {
++		t.Fatalf("camera client closed %d times, want exactly once", conn.closes.Load())
++	}
++	if requests := conn.playbackRequests(t); len(requests) != 1 || requests[0].Offset != 0 {
++		t.Fatalf("playback commands = %+v, want only the offset-0 prime", requests)
++	}
++	if p.isPlayback.Load() || p.seeking.Load() {
++		t.Fatal("a failed prime left playback/seeking set")
++	}
++	if p.speed.Load() != 1 || p.startTime.Load() != int64(seekTestBase-120) ||
++		p.currentTS.Load() != uint32(seekTestBase-120) {
++		t.Fatalf("flags not restored: speed=%d start=%d ts=%d",
++			p.speed.Load(), p.startTime.Load(), p.currentTS.Load())
++	}
++	if stage := p.seekStage.Load(); stage != seekStageNone {
++		t.Fatalf("seek stage = %d after a failed prime, want none", stage)
++	}
++}
++
++// (c) a camera that plays the prime but never switches position fails with the position
++// timeout and drops the session.
++func TestTwoStepSeekPositionTimeoutRestoresAndCloses(t *testing.T) {
++	withSeekTimings(t, time.Second, 5*time.Millisecond, 200*time.Millisecond)
++	p, conn := newSeekProducer(t)
++
++	done := startSeek(p, seekTestBase+25)
++	waitFor(t, "prime command", time.Second, func() bool {
++		return len(conn.playbackRequests(t)) == 1
++	})
++	var audioTS uint32
++	p.dispatchPacket(h265Key(seekTS(0), 1000), &audioTS)
++	waitFor(t, "position command", time.Second, func() bool {
++		return len(conn.playbackRequests(t)) == 2
++	})
++	waitForStage(t, p, seekStagePosition)
++
++	// the primed playback keeps delivering frames at the primed position: every one of
++	// them is a stale tail and must not end the seek
++	for i := 0; i < 3; i++ {
++		p.dispatchPacket(h265Key(seekTS(i), uint64(1040+i*40)), &audioTS)
++	}
++
++	call := receiveSeek(t, done, 2*time.Second)
++	if !errors.Is(call.err, ErrPlaybackPositionTimeout) {
++		t.Fatalf("err = %v, want ErrPlaybackPositionTimeout", call.err)
++	}
++	if conn.closes.Load() != 1 {
++		t.Fatalf("camera client closed %d times, want exactly once", conn.closes.Load())
++	}
++	if requests := conn.playbackRequests(t); len(requests) != 2 {
++		t.Fatalf("playback commands = %+v, want the prime and the position", requests)
++	}
++	if p.isPlayback.Load() || p.seeking.Load() || p.seekStage.Load() != seekStageNone {
++		t.Fatal("a failed position left playback/seeking/stage set")
++	}
++	if p.videoSeq != 0 {
++		t.Fatalf("forwarded %d video packets during a failed seek", p.videoSeq)
++	}
++	if tail := p.seekTail.Load(); tail < 3 {
++		t.Fatalf("tail_keyframes = %d, want at least the 3 primed keyframes", tail)
++	}
++}
++
++// (d) keyframes of the primed playback before the target are dropped and counted, the
++// first keyframe at (target - tolerance) is accepted.
++func TestTwoStepSeekDropsStaleTailUntilTarget(t *testing.T) {
++	withSeekTimings(t, 2*time.Second, 5*time.Millisecond, 2*time.Second)
++	p, conn := newSeekProducer(t)
++
++	done := startSeek(p, seekTestBase+25)
++	waitFor(t, "prime command", time.Second, func() bool {
++		return len(conn.playbackRequests(t)) == 1
++	})
++	var audioTS uint32
++	p.dispatchPacket(h265Key(seekTS(0), 1000), &audioTS)
++	waitFor(t, "position command", time.Second, func() bool {
++		return len(conn.playbackRequests(t)) == 2
++	})
++	waitForStage(t, p, seekStagePosition)
++
++	// 24 is still outside (target 25 - tolerance 10 = 15); 14 and 15 are the boundary
++	for _, ts := range []uint32{seekTS(1), seekTS(2), seekTS(14)} {
++		p.dispatchPacket(h265Key(ts, uint64(1040)), &audioTS)
++	}
++	if got := p.seekTail.Load(); got != 3 {
++		t.Fatalf("tail_keyframes = %d, want 3", got)
++	}
++	if p.videoSeq != 0 || !p.seeking.Load() {
++		t.Fatalf("a stale tail keyframe ended the seek (videoSeq=%d seeking=%v)",
++			p.videoSeq, p.seeking.Load())
++	}
++
++	p.dispatchPacket(h265Key(seekTS(15), 1080), &audioTS) // target - 10: accepted
++	call := receiveSeek(t, done, 2*time.Second)
++	if call.err != nil {
++		t.Fatalf("SeekPlayback failed on the boundary keyframe: %v", call.err)
++	}
++	if p.videoSeq != 1 {
++		t.Fatalf("forwarded %d video packets, want only the accepted keyframe", p.videoSeq)
++	}
++	if tail := p.seekTail.Load(); tail != 3 {
++		t.Fatalf("tail_keyframes = %d after acceptance, want 3", tail)
++	}
++}
++
++// (e) a seek inside an established playback and a seek at offset 0 each send exactly one
++// command: no prime step where the camera does not need one.
++func TestSingleCommandSeekFromPlaybackAndAtOffsetZero(t *testing.T) {
++	t.Run("from_playback", func(t *testing.T) {
++		withSeekTimings(t, time.Second, 5*time.Millisecond, time.Second)
++		p, conn := newSeekProducer(t)
++		p.isPlayback.Store(true)
++		p.startTime.Store(int64(seekTestBase))
++		p.currentTS.Store(uint32(seekTestBase))
++
++		call := receiveSeek(t, startSeek(p, seekTestBase+25), time.Second)
++		if call.err != nil || call.offset != 25 {
++			t.Fatalf("SeekPlayback = %+v, want the target offset", call)
++		}
++		requests := conn.playbackRequests(t)
++		if len(requests) != 1 || requests[0].Offset != 25 {
++			t.Fatalf("playback commands = %+v, want exactly one at offset 25", requests)
++		}
++		if !p.seeking.Load() {
++			t.Fatal("an in-playback seek must wait for its keyframe")
++		}
++		var audioTS uint32
++		p.dispatchPacket(h265Key(seekTS(25), 1000), &audioTS)
++		if p.seeking.Load() || p.videoSeq != 1 {
++			t.Fatalf("keyframe not accepted: seeking=%v videoSeq=%d", p.seeking.Load(), p.videoSeq)
++		}
++	})
++
++	t.Run("offset_zero_from_live", func(t *testing.T) {
++		withSeekTimings(t, time.Second, 5*time.Millisecond, time.Second)
++		p, conn := newSeekProducer(t)
++
++		call := receiveSeek(t, startSeek(p, seekTestBase), time.Second)
++		if call.err != nil || call.fileStart != seekTestBase || call.offset != 0 {
++			t.Fatalf("SeekPlayback = %+v, want (%d, 0)", call, seekTestBase)
++		}
++		requests := conn.playbackRequests(t)
++		if len(requests) != 1 || requests[0].Offset != 0 {
++			t.Fatalf("playback commands = %+v, want exactly one at offset 0", requests)
++		}
++		if !p.seeking.Load() {
++			t.Fatal("the seek must wait for its keyframe")
++		}
++	})
++}
++
++// (f) nothing is written to a receiver between the prime command and the target
++// keyframe.
++func TestTwoStepSeekForwardsNothingBeforeTheTarget(t *testing.T) {
++	withSeekTimings(t, 2*time.Second, 10*time.Millisecond, 2*time.Second)
++
++	codec := &core.Codec{Name: core.CodecH265, ClockRate: 90000}
++	media := &core.Media{Kind: core.KindVideo, Codecs: []*core.Codec{codec}}
++	receiver := core.NewReceiver(media, codec)
++	var ready atomic.Bool
++	ready.Store(true)
++	var received atomic.Int32
++	sender := core.NewSender(media, codec)
++	sender.Ready = ready.Load
++	sender.Handler = func(*core.Packet) { received.Add(1) }
++	sender.Bind(receiver)
++	sender.Start()
++	t.Cleanup(sender.Close)
++
++	conn, client := newSeekTestConn()
++	did := "c25_forward_" + fmt.Sprintf("%d", time.Now().UnixNano())
++	CacheSDTimeline(did, []SDRecordSegment{{Start: uint32(seekTestBase), Duration: 60}})
++	p := &Producer{
++		Connection: core.Connection{Receivers: []*core.Receiver{receiver}},
++		client:     client,
++		did:        did,
++	}
++	p.speed.Store(1)
++
++	done := startSeek(p, seekTestBase+25)
++	waitFor(t, "prime command", time.Second, func() bool {
++		return len(conn.playbackRequests(t)) == 1
++	})
++	var audioTS uint32
++	p.dispatchPacket(h265Key(seekTS(0), 1000), &audioTS)
++	waitFor(t, "position command", time.Second, func() bool {
++		return len(conn.playbackRequests(t)) == 2
++	})
++	waitForStage(t, p, seekStagePosition)
++
++	// while the position command is pending: P-frames and primed keyframes are dropped
++	p.dispatchPacket(h265P(seekTS(0), 1040), &audioTS)
++	p.dispatchPacket(h265Key(seekTS(1), 1080), &audioTS)
++	time.Sleep(50 * time.Millisecond)
++	if got := received.Load(); got != 0 {
++		t.Fatalf("a consumer received %d packets before the target keyframe", got)
++	}
++
++	p.dispatchPacket(h265Key(seekTS(25), 1120), &audioTS)
++	call := receiveSeek(t, done, 2*time.Second)
++	if call.err != nil {
++		t.Fatalf("SeekPlayback failed: %v", call.err)
++	}
++	waitFor(t, "the target keyframe at the consumer", time.Second, func() bool {
++		return received.Load() == 1
++	})
++	if got := received.Load(); got != 1 {
++		t.Fatalf("consumer received %d packets, want exactly the target keyframe", got)
++	}
++}
++
++// (g) the live switch is a no-op on an already-live producer and still switches from
++// playback.
++func TestSwitchToLiveIsNoOpWhenLive(t *testing.T) {
++	t.Run("live", func(t *testing.T) {
++		p, conn := newSeekProducer(t)
++		if err := p.SwitchToLive(); err != nil {
++			t.Fatalf("SwitchToLive on a live producer: %v", err)
++		}
++		if commands := conn.recorded(); len(commands) != 0 {
++			t.Fatalf("a live stream was restarted: %+v", commands)
++		}
++	})
++
++	t.Run("playback", func(t *testing.T) {
++		p, conn := newSeekProducer(t)
++		p.isPlayback.Store(true)
++		p.startTime.Store(int64(seekTestBase))
++		p.currentTS.Store(uint32(seekTestBase))
++		if err := p.SwitchToLive(); err != nil {
++			t.Fatalf("SwitchToLive from playback: %v", err)
++		}
++		if conn.count(cmdVideoStop) != 1 || conn.count(cmdVideoStart) != 1 {
++			t.Fatalf("playback switch sent stop=%d start=%d commands, want 1/1",
++				conn.count(cmdVideoStop), conn.count(cmdVideoStart))
++		}
++		if p.isPlayback.Load() || !p.seeking.Load() {
++			t.Fatal("a live switch must clear playback and wait for the live keyframe")
++		}
++	})
++
++	t.Run("seeking", func(t *testing.T) {
++		p, conn := newSeekProducer(t)
++		p.seeking.Store(true) // a compound seek has not decided yet
++		if err := p.SwitchToLive(); err != nil {
++			t.Fatalf("SwitchToLive while seeking: %v", err)
++		}
++		if conn.count(cmdVideoStop) != 1 || conn.count(cmdVideoStart) != 1 {
++			t.Fatalf("a seek-driven live switch sent stop=%d start=%d, want 1/1",
++				conn.count(cmdVideoStop), conn.count(cmdVideoStart))
++		}
++	})
++}
++
++// (b2) a prime command that cannot be written drops the session: on UDP a failed write
++// cannot prove the camera did not receive the command, and a producer whose flags say
++// "live" over a camera that may be in playback is the broken state this layer avoids.
++func TestTwoStepSeekPrimeWriteErrorClosesSession(t *testing.T) {
++	withSeekTimings(t, 30*time.Millisecond, 5*time.Millisecond, 30*time.Millisecond)
++	p, conn := newSeekProducer(t)
++	conn.writeErr = io.ErrClosedPipe
++
++	call := receiveSeek(t, startSeek(p, seekTestBase+25), time.Second)
++	if !errors.Is(call.err, io.ErrClosedPipe) {
++		t.Fatalf("err = %v, want the write error", call.err)
++	}
++	if conn.closes.Load() != 1 {
++		t.Fatalf("camera client closed %d times, want exactly once", conn.closes.Load())
++	}
++	if p.isPlayback.Load() || p.seeking.Load() || p.seekStage.Load() != seekStageNone {
++		t.Fatal("a write error left playback/seeking/stage set")
++	}
++}
++
++// (c2) a position command that cannot be written drops the session too: the prime was
++// already acknowledged, so the camera is in playback and the flags must not claim live.
++func TestTwoStepSeekPositionWriteErrorClosesSession(t *testing.T) {
++	withSeekTimings(t, 2*time.Second, 5*time.Millisecond, 2*time.Second)
++	p, conn := newSeekProducer(t)
++
++	done := startSeek(p, seekTestBase+25)
++	waitFor(t, "prime command", time.Second, func() bool {
++		return len(conn.playbackRequests(t)) == 1
++	})
++	conn.mu.Lock()
++	conn.writeErr = io.ErrClosedPipe
++	conn.mu.Unlock()
++
++	var audioTS uint32
++	p.dispatchPacket(h265Key(seekTS(0), 1000), &audioTS)
++
++	call := receiveSeek(t, done, 2*time.Second)
++	if !errors.Is(call.err, io.ErrClosedPipe) {
++		t.Fatalf("err = %v, want the write error", call.err)
++	}
++	if conn.closes.Load() != 1 {
++		t.Fatalf("camera client closed %d times, want exactly once", conn.closes.Load())
++	}
++	if p.isPlayback.Load() || p.seeking.Load() || p.seekStage.Load() != seekStageNone {
++		t.Fatal("a write error left playback/seeking/stage set")
++	}
++}
++
++// (G1) Live video must not be mistaken for the prime or the position keyframe. The
++// decision is camera-clock relative, so it also holds when the camera's RTC is minutes or
++// hours away from the host clock, and for live frames with ts == 0 or uptime seconds.
++func TestTwoStepSeekIgnoresLiveKeyframes(t *testing.T) {
++	withSeekTimings(t, 2*time.Second, 5*time.Millisecond, 2*time.Second)
++	p, conn := newSeekProducer(t)
++
++	done := startSeek(p, seekTestBase+25)
++	waitFor(t, "prime command", time.Second, func() bool {
++		return len(conn.playbackRequests(t)) == 1
++	})
++
++	var audioTS uint32
++	now := int64(time.Now().Unix())
++	live := []struct {
++		name string
++		ts   uint32
++	}{
++		{"unix_now", uint32(now)},
++		{"unix_rtc_ahead", uint32(now + 300)},
++		{"unix_rtc_behind", uint32(now - 300)},
++		{"ts_zero", 0},
++		{"uptime_seconds", 100},
++		{"uptime_hours", 3600},
++	}
++	for i, frame := range live {
++		t.Run("prime/"+frame.name, func(t *testing.T) {
++			p.dispatchPacket(h265Key(frame.ts, uint64(1000+i*40)), &audioTS)
++			if stage := p.seekStage.Load(); stage != seekStagePrime {
++				t.Fatalf("%s keyframe advanced the prime: stage = %d", frame.name, stage)
++			}
++			if !p.seeking.Load() || p.videoSeq != 0 {
++				t.Fatalf("%s keyframe ended or forwarded the seek (seeking=%v videoSeq=%d)",
++					frame.name, p.seeking.Load(), p.videoSeq)
++			}
++		})
++	}
++
++	// the recording keyframe from the file start primes the seek
++	p.dispatchPacket(h265Key(seekTS(0), 1080), &audioTS)
++	waitFor(t, "position command", time.Second, func() bool {
++		return len(conn.playbackRequests(t)) == 2
++	})
++	waitForStage(t, p, seekStagePosition)
++
++	for i, frame := range live {
++		t.Run("position/"+frame.name, func(t *testing.T) {
++			p.dispatchPacket(h265Key(frame.ts, uint64(2000+i*40)), &audioTS)
++			if !p.seeking.Load() || p.videoSeq != 0 {
++				t.Fatalf("%s keyframe satisfied the position (seeking=%v videoSeq=%d)",
++					frame.name, p.seeking.Load(), p.videoSeq)
++			}
++		})
++	}
++
++	// only the recording keyframe at the target ends the seek
++	p.dispatchPacket(h265Key(seekTS(25), 2200), &audioTS)
++	call := receiveSeek(t, done, 2*time.Second)
++	if call.err != nil || call.offset != 25 {
++		t.Fatalf("SeekPlayback = %+v, want the target", call)
++	}
++	if p.videoSeq != 1 {
++		t.Fatalf("forwarded %d video packets, want only the target keyframe", p.videoSeq)
++	}
++}
++
++// (G1) The accept/reject boundaries of both camera-clock windows. None of these cases
++// involves the host clock: the frames are judged against fileStart and target only.
++func TestClassifySeekFrameBoundaries(t *testing.T) {
++	job := &seekJob{
++		fileStart: seekTestBase,
++		offset:    25,
++		speed:     1,
++		target:    uint32(seekTestBase + 25),
++	}
++
++	cases := []struct {
++		name  string
++		stage int32
++		ts    uint32
++		want  seekFrameClass
++	}{
++		{"prime_file_start_minus_slack", seekStagePrime, seekTS(-seekPrimeSlackS), seekFrameAccepted},
++		{"prime_before_file_start", seekStagePrime, seekTS(-seekPrimeSlackS - 1), seekFrameOutside},
++		{"prime_file_start", seekStagePrime, seekTS(0), seekFrameAccepted},
++		{"prime_target", seekStagePrime, seekTS(25), seekFrameAccepted},
++		{"prime_target_plus_slack", seekStagePrime, seekTS(25 + seekPrimeSlackS), seekFrameAccepted},
++		{"prime_past_target_slack", seekStagePrime, seekTS(25 + seekPrimeSlackS + 1), seekFrameOutside},
++		{"prime_ts_zero", seekStagePrime, 0, seekFrameOutside},
++		{"prime_uptime", seekStagePrime, 100, seekFrameOutside},
++		{"position_target_minus_tolerance", seekStagePosition, seekTS(25 - seekTailToleranceS), seekFrameAccepted},
++		{"position_before_tolerance_is_tail", seekStagePosition, seekTS(25 - seekTailToleranceS - 1), seekFrameStaleTail},
++		{"position_target", seekStagePosition, seekTS(25), seekFrameAccepted},
++		{"position_target_plus_ahead", seekStagePosition, seekTS(25 + seekPositionAheadS), seekFrameAccepted},
++		{"position_past_ahead", seekStagePosition, seekTS(25 + seekPositionAheadS + 1), seekFrameOutside},
++		{"position_file_start_is_tail", seekStagePosition, seekTS(0), seekFrameStaleTail},
++		{"position_ts_zero", seekStagePosition, 0, seekFrameOutside},
++		{"position_uptime", seekStagePosition, 100, seekFrameOutside},
++		{"position_wall_clock", seekStagePosition, uint32(time.Now().Unix()), seekFrameOutside},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := classifySeekFrame(tc.stage, job, tc.ts); got != tc.want {
++				t.Fatalf("classifySeekFrame(stage=%d, ts=%d) = %d, want %d", tc.stage, tc.ts, got, tc.want)
++			}
++		})
++	}
++}
++
++// (E13) the stale-tail counter belongs to one seek: a new seek and a live switch start
++// from zero, so the accepted-keyframe line never reports a previous seek's frames.
++func TestSeekTailCounterResetsPerSeek(t *testing.T) {
++	withSeekTimings(t, time.Second, 5*time.Millisecond, time.Second)
++	p, _ := newSeekProducer(t)
++
++	p.seekTail.Store(7)
++	p.isPlayback.Store(true)
++	p.startTime.Store(int64(seekTestBase))
++	p.currentTS.Store(uint32(seekTestBase))
++	call := receiveSeek(t, startSeek(p, seekTestBase+25), time.Second)
++	if call.err != nil {
++		t.Fatalf("seek failed: %v", call.err)
++	}
++	if got := p.seekTail.Load(); got != 0 {
++		t.Fatalf("tail_keyframes = %d after a new seek, want 0", got)
++	}
++
++	p.seekTail.Store(5)
++	if err := p.SwitchToLive(); err != nil {
++		t.Fatalf("SwitchToLive: %v", err)
++	}
++	if got := p.seekTail.Load(); got != 0 {
++		t.Fatalf("tail_keyframes = %d after a live switch, want 0", got)
++	}
++}
++
++// (E13) a live switch waits for a compound seek to decide (both take ctrlMu), and after a
++// failed seek it is a no-op: the producer is already live-equivalent and the session is
++// being re-dialled.
++func TestSwitchToLiveWaitsForSeekThenIsNoOp(t *testing.T) {
++	withSeekTimings(t, 200*time.Millisecond, 5*time.Millisecond, 200*time.Millisecond)
++	p, conn := newSeekProducer(t)
++
++	seekDone := startSeek(p, seekTestBase+25)
++	waitFor(t, "prime command", time.Second, func() bool {
++		return len(conn.playbackRequests(t)) == 1
++	})
++
++	liveDone := make(chan error, 1)
++	go func() { liveDone <- p.SwitchToLive() }()
++	select {
++	case err := <-liveDone:
++		t.Fatalf("SwitchToLive completed while a seek held ctrlMu: %v", err)
++	case <-time.After(50 * time.Millisecond):
++	}
++
++	call := receiveSeek(t, seekDone, 2*time.Second)
++	if !errors.Is(call.err, ErrPlaybackStartTimeout) {
++		t.Fatalf("err = %v, want ErrPlaybackStartTimeout", call.err)
++	}
++	select {
++	case err := <-liveDone:
++		if err != nil {
++			t.Fatalf("SwitchToLive after a failed seek: %v", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("SwitchToLive did not return after the seek decided")
++	}
++	if stop, start := conn.count(cmdVideoStop), conn.count(cmdVideoStart); stop != 0 || start != 0 {
++		t.Fatalf("a failed seek was followed by a live restart: stop=%d start=%d", stop, start)
++	}
++}
++
++// (G4) A deadline may only fail the stage it was computed for. The primed keyframe arrives
++// just inside the prime budget; when the budget expires the seek is already at the
++// position stage, and its own (much later) deadline must decide - a regression that failed
++// the observed stage on the stale prime deadline would return a timeout before the target.
++func TestSeekDeadlineOnlyFailsItsOwnStage(t *testing.T) {
++	withSeekTimings(t, 300*time.Millisecond, 5*time.Millisecond, 2*time.Second)
++	p, conn := newSeekProducer(t)
++
++	done := startSeek(p, seekTestBase+25)
++	waitFor(t, "prime command", time.Second, func() bool {
++		return len(conn.playbackRequests(t)) == 1
++	})
++	time.Sleep(150 * time.Millisecond)
++	var audioTS uint32
++	p.dispatchPacket(h265Key(seekTS(0), 1000), &audioTS)
++	waitFor(t, "position command", time.Second, func() bool {
++		return len(conn.playbackRequests(t)) == 2
++	})
++	waitForStage(t, p, seekStagePosition)
++
++	// well past the 300 ms prime deadline, while the position deadline is still 2 s away
++	time.Sleep(200 * time.Millisecond)
++	select {
++	case call := <-done:
++		t.Fatalf("the stale prime deadline decided the seek: %+v", call)
++	default:
++	}
++
++	p.dispatchPacket(h265Key(seekTS(25), 1040), &audioTS)
++	call := receiveSeek(t, done, 2*time.Second)
++	if call.err != nil || call.offset != 25 {
++		t.Fatalf("SeekPlayback = %+v, want the target", call)
++	}
++}
++
++// (G4/E5) The settle goroutine must only ever send the target of the job it was started
++// for; a late goroutine from a previous seek must not move the camera to an old position.
++func TestSettleSeekRejectsAnotherJob(t *testing.T) {
++	withSeekTimings(t, time.Second, 5*time.Millisecond, time.Second)
++	p, conn := newSeekProducer(t)
++
++	stale := &seekJob{
++		fileStart: seekTestBase, offset: 25, speed: 1,
++		target: uint32(seekTestBase + 25),
++		done:   make(chan seekOutcome, 1), notify: make(chan struct{}, 1),
++	}
++	current := &seekJob{
++		fileStart: seekTestBase, offset: 40, speed: 1,
++		target: uint32(seekTestBase + 40),
++		done:   make(chan seekOutcome, 1), notify: make(chan struct{}, 1),
++	}
++
++	p.seek.Store(current)
++	p.seekStage.Store(seekStageSettling)
++	p.settleSeek(stale) // must not send the stale offset
++	if requests := conn.playbackRequests(t); len(requests) != 0 {
++		t.Fatalf("a stale settle job sent %+v", requests)
++	}
++
++	p.seek.Store(stale)
++	p.settleSeek(stale) // the owning job still sends its position command
++	requests := conn.playbackRequests(t)
++	if len(requests) != 1 || requests[0].Offset != 25 {
++		t.Fatalf("owning settle job sent %+v, want one command at offset 25", requests)
++	}
++}
++
++// (G4/E7) The cleanup stage drops everything a failed seek might still deliver, and the
++// camera client is closed while the seek flags are still set (they are restored only
++// afterwards), so a queued recording frame is not forwarded as live.
++func TestFailedSeekDropsFramesAndClosesBeforeRestore(t *testing.T) {
++	t.Run("failing_stage_drops_frames", func(t *testing.T) {
++		p, _ := newSeekProducer(t)
++		job := &seekJob{
++			fileStart: seekTestBase, offset: 25, speed: 1,
++			target: uint32(seekTestBase + 25),
++			done:   make(chan seekOutcome, 1), notify: make(chan struct{}, 1),
++		}
++		p.seek.Store(job)
++		p.seekStage.Store(seekStageFailing)
++		p.seeking.Store(true)
++		p.isPlayback.Store(true)
++
++		var audioTS uint32
++		p.dispatchPacket(h265Key(seekTS(25), 1000), &audioTS)
++		if p.videoSeq != 0 {
++			t.Fatalf("the failing stage forwarded %d video packets", p.videoSeq)
++		}
++		if !p.seeking.Load() || p.seekStage.Load() != seekStageFailing {
++			t.Fatalf("the failing stage changed state: seeking=%v stage=%d",
++				p.seeking.Load(), p.seekStage.Load())
++		}
++	})
++
++	t.Run("close_before_restore", func(t *testing.T) {
++		withSeekTimings(t, 30*time.Millisecond, 5*time.Millisecond, 30*time.Millisecond)
++		p, conn := newSeekProducer(t)
++
++		var atClose struct{ seeking, playback bool }
++		conn.mu.Lock()
++		conn.onClose = func() {
++			atClose.seeking = p.seeking.Load()
++			atClose.playback = p.isPlayback.Load()
++		}
++		conn.mu.Unlock()
++
++		call := receiveSeek(t, startSeek(p, seekTestBase+25), 2*time.Second)
++		if !errors.Is(call.err, ErrPlaybackStartTimeout) {
++			t.Fatalf("err = %v, want ErrPlaybackStartTimeout", call.err)
++		}
++		if !atClose.seeking || !atClose.playback {
++			t.Fatalf("flags were restored before the client closed: %+v", atClose)
++		}
++		if p.seeking.Load() || p.isPlayback.Load() || p.seekStage.Load() != seekStageNone {
++			t.Fatal("a failed seek did not restore its flags after the close")
++		}
++	})
++}
+diff --git a/pkg/xiaomi/miss/producer_test.go b/pkg/xiaomi/miss/producer_test.go
+index 1d33493e..f2d8ad2b 100644
+--- a/pkg/xiaomi/miss/producer_test.go
++++ b/pkg/xiaomi/miss/producer_test.go
+@@ -483,7 +483,11 @@ func TestDualChannelSessionIsolation(t *testing.T) {
+ 		t.Fatalf("unexpected ch2 pos: %+v", pos2)
+ 	}
+ 
+-	// Verify LiveActive on channel 2 sends videoquality2 without touching channel 1
++	// Verify LiveActive on channel 2 sends videoquality2 without touching channel 1.
++	// C25: a switch on an already-live producer is a no-op, so put the channel into
++	// playback first - that is the transition the command belongs to.
++	p2.isPlayback.Store(true)
++	p2.startTime.Store(1700000100)
+ 	if err := LiveActive(did, "2"); err != nil {
+ 		t.Fatalf("LiveActive ch2 failed: %v", err)
+ 	}
+@@ -565,6 +569,11 @@ func TestDualChannelSDTimelineAndPlaybackPayloads(t *testing.T) {
+ 	p0 := &Producer{client: &Client{Conn: conn0, key: key, model: "isa.camera.hlmax"}, did: did, channel: ""}
+ 	p2 := &Producer{client: &Client{Conn: conn2, key: key, model: "isa.camera.hlmax"}, did: did, channel: "2"}
+ 
++	// C25: both channels are already in playback, so each seek is a single playback
++	// command (the compound prime exists only for a live producer).
++	p0.isPlayback.Store(true)
++	p2.isPlayback.Store(true)
++
+ 	sessionMu.Lock()
+ 	activeSessions[sessionKey(did, "")] = p0
+ 	activeSessions[sessionKey(did, "2")] = p2
