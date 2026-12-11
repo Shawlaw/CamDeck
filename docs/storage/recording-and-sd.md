@@ -127,6 +127,19 @@ Limits (honest):
   until the new one has a frame, and one absolute deadline bounds mint + response head + first
   frame. An acknowledged `sd_live` clears the recorded position. If the picture swap fails, the
   drawer offers a picture-only retry and can be dismissed so the tile can stop or reconnect.
+  **When the tile is showing video, returning to live closes the drawer as soon as the engine
+  acknowledges the switch** (the tile is `playing` in the `ready` phase): the existing picture is
+  kept, so the decoder swap is only a best-effort refresh that keeps running in the background
+  and its failure is recorded in the `player replacement` diagnostics line only, never shown as a
+  failed return. Closing does not by itself prove that live frames resumed — a picture that
+  stalls after the switch is reported by the C17 stall chip. The renderer's replacement
+  reservation is **global per engine origin**, not per tile, so these background swaps are queued
+  in start order: any later seek on any tile waits for the queue head instead of racing the
+  reservation into `refused`, a second return-to-live is chained behind the pending one rather
+  than overwriting its tracking, and a drawer closed while its seek is still waiting abandons
+  that unsent seek. The swap is awaited, a failure is reported with the picture-only retry, and
+  an explicit retry always awaits the swap, only when there is no live picture to keep (no
+  controller, stopped, connecting, stalled or terminal tile) — the unchanged C20-F3 contract.
   Keyboard scrubbing previews while a key is held and sends one seek on release.
   **The recording's decoder is described by the recording itself (C22).** A camera may record
   at another resolution than it streams (the owner's: 1920×1080 live, 3840×2160 on the card).

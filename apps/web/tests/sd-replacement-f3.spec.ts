@@ -14,11 +14,24 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { translate } from "../src/i18n/locales";
 import type { SessionReplacementOutcome } from "../src/player/controller";
+import type { AppStore } from "../src/stores/app";
 import { fixtureDevices, fixtureSettings } from "./fixtures";
 import { createFakeIpc, mountApp, settle, type MountedApp } from "./helpers";
 
 const SD_DEVICE = "fixture-cam-a";
 const BASE = new Date(2023, 10, 14, 10, 0, 0).getTime();
+
+/**
+ * C23 (task/sd-live-return) split the return-to-live contract: with a playing, ready tile the
+ * drawer now closes the moment `sd_live` is acknowledged and the decoder swap is best-effort
+ * (see `sd-live-return.spec.ts`). The C20-F3 drawer contract tested here is the remaining case
+ * it was written for — the engine acknowledged live but the tile is **not** showing a ready
+ * picture — so the swap is still awaited and its failure must be surfaced with a retry. Moving
+ * the tile out of `playing`/`ready` keeps every C20-F3 assertion meaningful on the new head.
+ */
+function withoutLivePicture(store: AppStore, slot: number): void {
+  store.setTilePlayback(slot, { playing: false, phase: "reconnecting" });
+}
 
 async function mountWithSd(): Promise<MountedApp & { slot: number }> {
   const ipc = createFakeIpc({ devices: fixtureDevices, settings: { ...fixtureSettings, autoLayout: true } });
@@ -101,6 +114,9 @@ describe("C20-F3: an acknowledged return to live never claims playback", () => {
     expect(store.state.sd.positionMs).toBe(BASE + 123_000);
     expect(wrapper.find('[data-testid="sd-playhead"]').exists()).toBe(true);
 
+    // C23 R1: with a playing, ready tile the drawer would close at once; this test covers the
+    // no-live-picture case (R3), see `withoutLivePicture`.
+    withoutLivePicture(store, slot);
     await wrapper.find('[data-testid="sd-close"]').trigger("click");
     await settle(20);
 
@@ -137,6 +153,9 @@ describe("C20-F3: an acknowledged return to live never claims playback", () => {
       store.attachController(slot, fake.controller as never);
       try {
         await store.sdSeek(BASE + 123_000);
+        // C23 R1: the playing tile would close the drawer at once; keep the C20-F3 contract by
+        // returning without a live picture (R3).
+        withoutLivePicture(store, slot);
         await wrapper.find('[data-testid="sd-live"]').trigger("click");
         await settle(20);
         expect(store.state.sd.error).toBe("sd.liveReplaceFailed");
