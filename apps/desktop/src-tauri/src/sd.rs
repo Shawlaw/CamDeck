@@ -2624,7 +2624,8 @@ mod tests {
     fn the_two_step_seek_failures_are_typed_definite_failures() {
         // C25: the engine's bounded two-step seek answers 504 (not even the recording's start
         // played) or 422 (playback started, the chosen position never delivered a frame). Both
-        // are definite: no acknowledgement, no cleanup request, and a typed diagnostic record.
+        // are definite: no acknowledgement, no core-side cleanup request, and a typed
+        // diagnostic record.
         for (mode, reason) in [
             (FixtureMode::SeekStartTimeout, "playback_start_timeout"),
             (FixtureMode::SeekPositionTimeout, "playback_position_timeout"),
@@ -2641,8 +2642,10 @@ mod tests {
                 "{mode:?}"
             );
 
-            // No acknowledgement: only the pre-seek activity check and the seek POST ran. The
-            // engine already restored the live stream, so the core sends no cleanup `sd_live`.
+            // No acknowledgement: only the pre-seek activity check and the seek POST ran.
+            // `seek()` never sends `sd_live` — the renderer decides that cleanup from
+            // `needsLive` — so this assertion is only a regression guard against a core-side
+            // cleanup request, not the place the cleanup policy lives.
             let requests = fixture.requests.lock().expect("requests");
             assert_eq!(requests.len(), 2, "{mode:?}: {requests:?}");
             assert!(requests[0].starts_with("GET "), "{mode:?}: {requests:?}");
@@ -2667,6 +2670,33 @@ mod tests {
             // The raw stream id is never recorded, only its fingerprint.
             assert!(!line.contains("cam-sd"), "{line}");
         }
+    }
+
+    #[test]
+    fn a_timeout_before_the_seek_post_keeps_the_shared_mapping() {
+        // C25: the two-step mapping is attached to the seek POST only. When the pre-seek
+        // activity check itself answers 504, `seek` must still report the generic `sd_timeout`
+        // (not `playback_start_timeout`), and `live` keeps the same shared mapping.
+        let fixture = SdFixture::start(FixtureMode::Timeout);
+        let service = fixture.service();
+        assert_eq!(
+            service.seek("cam-sd", 1_700_000_005_000, 1),
+            Err(IpcError::Internal {
+                reason: "sd_timeout".to_string()
+            })
+        );
+        assert_eq!(
+            service.live("cam-sd"),
+            Err(IpcError::Internal {
+                reason: "sd_timeout".to_string()
+            })
+        );
+        let requests = fixture.requests.lock().expect("requests");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests.iter().all(|line| line.starts_with("GET ")),
+            "the state-changing request is never reached: {requests:?}"
+        );
     }
 
     #[test]

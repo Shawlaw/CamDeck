@@ -8,10 +8,12 @@
  *  * `422` (`playback_position_timeout`): playback started, but the chosen position never
  *    delivered a recording keyframe.
  *
- * In both cases the engine has already stopped playback and restored the live stream when it
- * answers. The drawer must therefore show the specific message, start no decoder replacement,
- * make no `sd_playback_status` guess, publish no accepted position or playhead, and close
- * without sending another `sd_live`. The slider, the seek retry and close stay usable.
+ * In both cases the engine restores the pre-seek playback flags and then closes the camera
+ * client. The tile's existing consumer sees its stream end and re-dials, so the picture is
+ * interrupted for one camera dial and may stay frozen for a few seconds (not measured on a real
+ * camera). The drawer must show the specific message that says so, start no decoder
+ * replacement, make no `sd_playback_status` guess, publish no accepted position or playhead,
+ * and close without sending another `sd_live`. The slider, the seek retry and close stay usable.
  *
  * The controller is the same minimal scriptable surface as `sd-playback-status.spec.ts`.
  */
@@ -33,12 +35,14 @@ const CASES = [
     reason: "playback_start_timeout",
     key: "sd.playbackStartTimeout",
     message: "摄像头没有开始回放（即使从这段录像的开头）",
+    recovery: "画面恢复可能需要几秒",
     other: "摄像头已从这段录像的开头开始回放",
   },
   {
     reason: "playback_position_timeout",
     key: "sd.playbackPositionTimeout",
     message: "摄像头已从这段录像的开头开始回放，但无法跳到所选位置",
+    recovery: "画面恢复可能需要几秒",
     other: "摄像头没有开始回放（即使从这段录像的开头）",
   },
 ] as const;
@@ -100,10 +104,10 @@ async function mountWithSd(): Promise<MountedApp & { slot: number }> {
   return { ipc, store, wrapper, slot };
 }
 
-/** Moves the slider to `TARGET` and releases it: exactly one seek request. */
-async function seekWithSlider(wrapper: MountedApp["wrapper"]): Promise<void> {
+/** Moves the slider to `target` and releases it: exactly one seek request. */
+async function seekWithSlider(wrapper: MountedApp["wrapper"], target = TARGET): Promise<void> {
   const slider = wrapper.find('[data-testid="sd-position"]');
-  (slider.element as HTMLInputElement).value = String(TARGET);
+  (slider.element as HTMLInputElement).value = String(target);
   await slider.trigger("input");
   await slider.trigger("change");
   await settle(20);
@@ -134,7 +138,7 @@ describe("C25: sdFailure maps the engine's definite two-step-seek failures", () 
 });
 
 describe("C25: a definite two-step-seek failure is shown without a guess or a cleanup", () => {
-  for (const { reason, key, message, other } of CASES) {
+  for (const { reason, key, message, recovery, other } of CASES) {
     it(`${reason}: specific message, no replacement, no status query, no position, no sd_live on close`, async () => {
       const { ipc, store, wrapper, slot } = await mountWithSd();
       const fake = fakeController();
@@ -149,6 +153,7 @@ describe("C25: a definite two-step-seek failure is shown without a guess or a cl
         expect(store.state.sd.needsLive).toBe(false);
         expect(store.state.sd.liveReturned).toBe(false);
         expect(store.state.sd.seeking).toBe(false);
+        expect(store.state.sd.replacing).toBe(false);
         expect(ipc.callsFor("sd_seek")).toEqual([
           { streamId: SD_DEVICE, timestampMs: TARGET, speed: 1 },
         ]);
@@ -162,9 +167,12 @@ describe("C25: a definite two-step-seek failure is shown without a guess or a cl
         expect(shown.exists()).toBe(true);
         expect(shown.text()).toContain(translate("zh_cn", key));
         expect(shown.text()).toContain(message);
+        expect(shown.text()).toContain(recovery);
         expect(shown.text()).not.toContain(other);
-        // The status row neither claims playback nor shows a position.
+        // The status row neither claims playback nor shows a position; it says live because the
+        // engine restored the live flags (the picture itself may still be re-dialling).
         const status = wrapper.find('[data-testid="sd-status"]').text();
+        expect(status).toContain("实时");
         expect(status).not.toContain("回放中");
         expect(status).not.toContain("回放未开始");
         expect(wrapper.find('[data-testid="sd-accepted"]').text()).toBe("—");
@@ -182,12 +190,58 @@ describe("C25: a definite two-step-seek failure is shown without a guess or a cl
         expect(seeks.at(-1)).toEqual({ streamId: SD_DEVICE, timestampMs: TARGET, speed: 1 });
         expect(ipc.callsFor("sd_playback_status")).toHaveLength(0);
 
-        // Another definite failure then closing: the engine already restored live, so the
-        // drawer must not send a cleanup `sd_live`.
+        // Another definite failure then closing: the engine already restored the live flags and
+        // closed the camera client, so the drawer must not send a cleanup `sd_live`.
         ipc.failNext("sd_seek", failure(reason));
         await wrapper.find('[data-testid="sd-seek"]').trigger("click");
         await settle(20);
         expect(store.state.sd.needsLive).toBe(false);
+        await wrapper.find('[data-testid="sd-close"]').trigger("click");
+        await settle(20);
+        expect(ipc.callsFor("sd_live")).toHaveLength(0);
+        expect(wrapper.find('[data-testid="sd-drawer"]').exists()).toBe(false);
+      } finally {
+        store.detachController(slot, fake.controller as never);
+        wrapper.unmount();
+      }
+    });
+  }
+});
+
+describe("C25: a confirmed playback position is cleared when a later seek fails", () => {
+  for (const { reason, key, recovery } of CASES) {
+    it(`${reason}: an accepted position A is cleared and no replacement or status query follows`, async () => {
+      const { ipc, store, wrapper, slot } = await mountWithSd();
+      const fake = fakeController();
+      store.attachController(slot, fake.controller as never);
+      try {
+        // A: accepted, replaced and confirmed as position A.
+        await seekWithSlider(wrapper);
+        expect(store.state.sd.positionMs).toBe(TARGET);
+        expect(store.state.sd.needsLive).toBe(true);
+        expect(store.state.sd.liveReturned).toBe(false);
+        expect(store.state.sd.replacing).toBe(false);
+        expect(fake.replacements).toBe(1);
+        expect(ipc.callsFor("sd_playback_status")).toHaveLength(0);
+
+        // A second seek from that confirmed playback fails with the engine's definite reason.
+        ipc.failNext("sd_seek", failure(reason));
+        await seekWithSlider(wrapper, TARGET + 1_000);
+
+        expect(store.state.sd.error).toBe(key);
+        expect(store.state.sd.positionMs).toBeNull();
+        expect(store.state.sd.needsLive).toBe(false);
+        expect(store.state.sd.liveReturned).toBe(false);
+        expect(store.state.sd.replacing).toBe(false);
+        // Only A's earlier replacement happened; the failure starts none and asks no status.
+        expect(fake.replacements).toBe(1);
+        expect(ipc.callsFor("sd_playback_status")).toHaveLength(0);
+        expect(wrapper.find('[data-testid="sd-status"]').text()).toContain("实时");
+        expect(wrapper.find('[data-testid="sd-playhead"]').exists()).toBe(false);
+        expect(wrapper.find('[data-testid="sd-message"]').text()).toContain(recovery);
+        expect(wrapper.find('[data-testid="sd-accepted"]').text()).toBe("—");
+
+        // Closing sends no cleanup `sd_live`: the engine already restored the live flags.
         await wrapper.find('[data-testid="sd-close"]').trigger("click");
         await settle(20);
         expect(ipc.callsFor("sd_live")).toHaveLength(0);

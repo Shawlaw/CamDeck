@@ -1731,6 +1731,7 @@ export function createAppStore(options: StoreOptions): AppStore {
         // definite reason behind a second guess).
         const engineDecidedTimeout =
           response.error.code === "invalid_argument" &&
+          response.error.detail.field === "sd" &&
           (reason === "playback_start_timeout" || reason === "playback_position_timeout");
         sd.error = sdFailure(response.error) ?? "sd.seekFailed";
         if (engineDecidedTimeout) {
