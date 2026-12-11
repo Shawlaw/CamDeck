@@ -176,13 +176,20 @@ describe("Rust ↔ TypeScript IPC contract", () => {
         "$.sdPlaybackStatus",
       ),
     ).toThrow();
-    // `null` stays valid even when not playing (there is no number to present).
+    // `null` stays valid even when not playing (there is no number to present), but the key is
+    // required: Rust emits it for this output-only DTO and the TS nullable schema must not accept
+    // a document that simply omits it.
     expect(
       sdPlaybackStatusSchema(
         { ...playbackStatus, active: false, playback: false, seeking: true, positionOffsetMs: null },
         "$.sdPlaybackStatus",
       ).positionOffsetMs,
     ).toBeNull();
+    const withoutPosition = { ...playbackStatus } as Record<string, unknown>;
+    delete withoutPosition.positionOffsetMs;
+    expect(() => sdPlaybackStatusSchema(withoutPosition, "$.sdPlaybackStatus")).toThrow(
+      /positionOffsetMs/,
+    );
     expect(streamOpenedSchema(fixture.types.streamOpened, "$.streamOpened")).toBeTruthy();
     // C08-R07: the WebRTC transport value is part of the drift test in both directions.
     expect(fixture.types.streamOpenedWebRtc).toMatchObject({ transport: "webrtc" });

@@ -118,11 +118,14 @@ Reading an SD seek that "does not work":
    picture that stalls after the switch is reported by the C17 `stall` line and the tile's
    frozen-picture chip.
 4. After a failed picture swap for an acknowledged seek, the drawer reads `sd_playback_status`
-   once. A valid sample with `playback=false` or `seeking=true` gives “回放未开始”. A valid
-   sample with `active=true`, `playback=true` and `seeking=false` gives
-   “摄像头已开始回放，但画面切换失败”. A failed read, a reply for a different stream, or
-   contradictory flags gives “回放状态未知”. The confirmed position remains visible only when
-   playback is confirmed. The status query is read-only, and any retry uses the selected time.
+   once. Only a valid, matching, active producer with `playback=true` and `seeking=true` proves
+   no recording keyframe arrived and gives “回放未开始”. A valid active producer with
+   `playback=true` and `seeking=false` gives “摄像头已开始回放，但画面切换失败”. A missing
+   producer (`active=false`), `playback=false`, a failed read, a reply for a different stream,
+   or contradictory flags gives “回放状态未知”: the camera could have briefly played and stopped
+   before the read, so those samples cannot prove “not started”. The confirmed position remains
+   visible only when playback is confirmed; it is withheld while the swap or status read is still
+   pending. The status query is read-only, and any retry uses the selected time.
    In the IPC response, `positionOffsetMs` is relative to the accepted seek target. The pinned
    engine can report that target as `ts` while still waiting for a recording keyframe, so the
    IPC returns `null` for the offset until playback is confirmed.

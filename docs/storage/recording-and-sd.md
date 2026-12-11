@@ -108,8 +108,10 @@ Limits (honest):
 * `1x` is the only speed the UI offers. `4x`/`16x` are accepted and forwarded by the engine
   route, but their MISS-side semantics are unproven, so both are shown disabled and labelled
   unverified. Any other speed is rejected locally.
-* The position shown after a seek is the position the engine **accepted** (`file_start +
-  offset`, converted from seconds), not the one that was requested.
+* The position shown as confirmed is the position the engine **accepted** (`file_start +
+  offset`, converted from seconds), not the one that was requested. It is withheld (and the
+  playhead is absent) until the replacement picture is promoted, a legacy/stopped tile skips the
+  replacement, or a failed replacement's status explicitly confirms playback.
 * Closing the drawer, switching to another camera or removing the tile returns the stream to
   live first. A seek that times out is treated as possibly active, so that cleanup still runs,
   and a failed return to live stays retryable.
@@ -158,16 +160,19 @@ Limits (honest):
   (`file_start + offset` for a seek), and is `null` until the engine confirms playback.
   The command returns relative positions only.
 
-  An engine waiting for the first recording keyframe or reporting that playback is inactive
-  yields “回放未开始” and clears the confirmed position and playhead. An active producer that
-  reports playback with seeking complete yields “摄像头已开始回放，但画面切换失败” and keeps
-  the confirmed position. If the engine status is unavailable, invalid, or for another stream,
-  the drawer reports “回放状态未知” and clears the position. Retry uses the selected time, and
+  An active producer that is playing but still waiting for the first recording keyframe
+  (`active=true`, `playback=true`, `seeking=true`) yields “回放未开始” and clears the confirmed
+  position and playhead. An active producer that reports playback with seeking complete yields
+  “摄像头已开始回放，但画面切换失败” and keeps the confirmed position. A missing producer,
+  `playback=false`, an unavailable/invalid sample, or a reply for another stream yields
+  “回放状态未知” and clears the position: the camera could have briefly played and stopped
+  before the read, so those samples cannot prove “not started”. Retry uses the selected time, and
   returning to live or closing the drawer still sends `sd_live`.
   Known limits, stated rather than hidden: **WebRTC-fallback tiles are skipped** (the engine's
   in-place switch only feeds the MSE/MISS consumer); the temporary sixth media connection at a
   full 5-MSE wall can transiently starve WebRTC signalling on the engine origin; and the playhead
-  is anchored to the seek acknowledgement, so it leads the replacement picture by the swap latency.
+  is anchored to the confirmed accepted position when it is published (after the swap or the
+  status observation), so it no longer leads the replacement picture.
 
 ## Verification entry points
 

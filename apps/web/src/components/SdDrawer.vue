@@ -13,7 +13,8 @@
  *    accepted it and the replacement picture arrived; the slider is locked no longer than
  *    that;
  *  * a playhead sits at the accepted position and advances at 1x on a monotonic clock,
- *    re-anchored by every accepted seek and stopped outside playback;
+ *    re-anchored when a confirmed seek position is published (after the replacement picture is
+ *    promoted, or after the status confirms playback) and stopped outside playback;
  *  * clicking the track seeks there when a recording covers it, otherwise jumps to the next
  *    recording's start and says so; clicking a segment still seeks to its start;
  *  * keyboard: ←/→ 10 s, Shift+←/→ 60 s, Home/End first/last recording. Held keys
@@ -21,7 +22,8 @@
  *
  * Honest limits (kept in the copy, not only in code):
  * * The position shown as confirmed is the engine-acknowledged `fileStartMs + offsetMs`,
- *   never the requested slider value.
+ *   never the requested slider value; it is withheld until the swap or a status query proves
+ *   the picture/playback.
  * * 1x is the delivered speed; 4x/16x are shown as deferred until a real camera proves the
  *   MISS-side semantics, and no acknowledgement is presented as proof they took effect.
  * * Closing returns the stream to live first. If that fails the drawer stays open with a

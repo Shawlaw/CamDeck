@@ -178,6 +178,49 @@ describe("C24: a failed seek's picture swap is classified by the camera's real s
     }
   });
 
+  it("withholds the accepted position and playhead while the status query is held", async () => {
+    const mounted = await mountWithSd();
+    const fake = fakeController();
+    fake.outcomes.push("failed");
+    mounted.store.attachController(mounted.slot, fake.controller as never);
+    try {
+      mounted.ipc.state.sd.playbackStatus = {
+        active: true,
+        playback: true,
+        seeking: false,
+        speed: 1,
+        positionOffsetMs: 0,
+      };
+      const gate = mounted.ipc.hold("sd_playback_status");
+      const pending = mounted.store.sdSeek(ACCEPTED_MS);
+      await settle(20);
+      // The seek is acknowledged and the replacement failed, but the status is still held: the
+      // accepted position must not be published as confirmed yet.
+      expect(mounted.ipc.callsFor("sd_playback_status")).toHaveLength(1);
+      expect(mounted.store.state.sd.positionMs).toBeNull();
+      expect(mounted.store.state.sd.seeking).toBe(true);
+      expect(mounted.wrapper.find('[data-testid="sd-playhead"]').exists()).toBe(false);
+      expect(mounted.wrapper.find('[data-testid="sd-accepted"]').text()).toBe("—");
+      expect(mounted.wrapper.find('[data-testid="sd-status"]').text()).toBe(
+        translate("zh_cn", "sd.state.seeking"),
+      );
+      expect(mounted.wrapper.find('[data-testid="sd-status"]').text()).not.toContain("回放中");
+
+      gate.release();
+      await pending;
+      await settle(20);
+      // Only the confirming status makes the accepted position (and its playhead) publishable.
+      expect(mounted.store.state.sd.error).toBe("sd.replaceFailed");
+      expect(mounted.store.state.sd.positionMs).toBe(ACCEPTED_MS);
+      expect(mounted.wrapper.find('[data-testid="sd-playhead"]').exists()).toBe(true);
+      expect(mounted.wrapper.find('[data-testid="sd-accepted"]').text()).not.toBe("—");
+      expect(mounted.wrapper.find('[data-testid="sd-status"]').text()).toContain("回放中");
+    } finally {
+      mounted.store.detachController(mounted.slot, fake.controller as never);
+      mounted.wrapper.unmount();
+    }
+  });
+
   it("never claims live when a failed return-to-live overwrites a C24 classification", async () => {
     const mounted = await mountWithSd();
     const fake = fakeController();
@@ -216,13 +259,18 @@ describe("C24: a failed seek's picture swap is classified by the camera's real s
     }
   });
 
-  it("reports 'playback did not start' when the engine says it is not playing at all", async () => {
+  it("says the state is unconfirmed when the engine reports current live", async () => {
+    // The camera could have briefly played and stopped before this read; `playback=false`
+    // alone does not prove the recording never started.
     const { store, wrapper, slot, fake } = await seekWithFailedSwap(LIVE_STATUS);
     try {
-      expect(store.state.sd.error).toBe("sd.playbackNotStarted");
+      expect(store.state.sd.error).toBe("sd.playbackUnknown");
       expect(store.state.sd.positionMs).toBeNull();
       expect(wrapper.find('[data-testid="sd-message"]').text()).toContain(
-        translate("zh_cn", "sd.playbackNotStarted"),
+        translate("zh_cn", "sd.playbackUnknown"),
+      );
+      expect(wrapper.find('[data-testid="sd-status"]').text()).toBe(
+        translate("zh_cn", "sd.state.playbackUnknown"),
       );
     } finally {
       store.detachController(slot, fake.controller as never);
@@ -347,7 +395,9 @@ describe("C24: a failed seek's picture swap is classified by the camera's real s
     }
   });
 
-  it("reports 'playback did not start' when no producer exists at all", async () => {
+  it("says the state is unconfirmed when the producer has disappeared", async () => {
+    // A producer that exists no longer could have played and stopped before the read; only an
+    // active producer still seeking proves the recording never began.
     const { store, wrapper, slot, fake } = await seekWithFailedSwap({
       active: false,
       playback: false,
@@ -356,10 +406,10 @@ describe("C24: a failed seek's picture swap is classified by the camera's real s
       positionOffsetMs: null,
     });
     try {
-      expect(store.state.sd.error).toBe("sd.playbackNotStarted");
+      expect(store.state.sd.error).toBe("sd.playbackUnknown");
       expect(store.state.sd.positionMs).toBeNull();
       expect(wrapper.find('[data-testid="sd-status"]').text()).toBe(
-        translate("zh_cn", "sd.state.playbackNotStarted"),
+        translate("zh_cn", "sd.state.playbackUnknown"),
       );
     } finally {
       store.detachController(slot, fake.controller as never);
@@ -371,7 +421,8 @@ describe("C24: a failed seek's picture swap is classified by the camera's real s
     const { ipc, store, wrapper, slot, fake } = await seekWithFailedSwap(LIVE_STATUS, "refused");
     try {
       expect(store.state.sd.error).toBe("sd.replaceBusy");
-      expect(store.state.sd.positionMs).toBe(ACCEPTED_MS);
+      // The seek was acknowledged but nothing was observed; the position stays unconfirmed.
+      expect(store.state.sd.positionMs).toBeNull();
       expect(ipc.callsFor("sd_playback_status")).toHaveLength(0);
       // Nothing was observed about the camera, so no status claim is made in the drawer.
       expect(wrapper.find('[data-testid="sd-message"]').text()).toContain(
@@ -389,7 +440,13 @@ describe("C24: a failed seek's picture swap is classified by the camera's real s
     fake.outcomes.push("failed", "failed");
     mounted.store.attachController(mounted.slot, fake.controller as never);
     try {
-      mounted.ipc.state.sd.playbackStatus = LIVE_STATUS;
+      mounted.ipc.state.sd.playbackStatus = {
+        active: true,
+        playback: true,
+        seeking: true,
+        speed: 1,
+        positionOffsetMs: null,
+      };
       await mounted.store.sdSeek(ACCEPTED_MS);
       await settle(20);
       expect(mounted.store.state.sd.error).toBe("sd.playbackNotStarted");

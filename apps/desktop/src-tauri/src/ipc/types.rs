@@ -919,8 +919,12 @@ pub struct SdLive {
 /// recording times; `position_offset_ms` is the bounded time since the engine's playback start
 /// (the accepted seek target, `file_start + offset` — **not** the start of the recording file),
 /// reported only while playback is confirmed (`active`, `playback`, and not `seeking`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+///
+/// This type is **output-only**: the core emits the response and the desktop never reads it
+/// back, so only `Serialize` is derived. That avoids accepting a positional JSON array or an
+/// unknown object field through an unused deserializer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SdPlaybackStatusDto {
     /// Engine stream id.
     pub stream_id: String,
@@ -2169,34 +2173,6 @@ mod tests {
                 Err(IpcError::invalid("positionOffsetMs", "unconfirmed"))
             );
         }
-
-        // C24-R02: Deserialize is closed too, so an absolute field added to the document is
-        // refused rather than silently dropped.
-        let valid = json!({
-            "streamId": "demo-cam-01",
-            "active": true,
-            "playback": true,
-            "seeking": false,
-            "speed": 1,
-            "positionOffsetMs": null
-        });
-        assert_eq!(
-            serde_json::from_value::<SdPlaybackStatusDto>(valid.clone()).expect("valid status"),
-            SdPlaybackStatusDto {
-                stream_id: "demo-cam-01".to_string(),
-                active: true,
-                playback: true,
-                seeking: false,
-                speed: 1,
-                position_offset_ms: None,
-            }
-        );
-        let mut with_timestamp = valid;
-        with_timestamp["timestamp"] = json!(1_700_000_000u64);
-        assert!(
-            serde_json::from_value::<SdPlaybackStatusDto>(with_timestamp).is_err(),
-            "an unknown field must not deserialize"
-        );
     }
 
     #[test]

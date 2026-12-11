@@ -1647,10 +1647,14 @@ export function createAppStore(options: StoreOptions): AppStore {
    * read-only `sd_playback_status` query decides what actually happened:
    *  * a response for another stream, a failed query, or contradictory flags → the state is
    *    **unconfirmed** (`sd.playbackUnknown`); the drawer must not claim either outcome;
-   *  * no producer (`active=false`), `playback=false` or `seeking=true` → the camera never
-   *    started playback from the requested position (`sd.playbackNotStarted`);
+   *  * `active=true`, `playback=true` and `seeking=true` → the engine's playback producer is
+   *    still waiting for the first recording keyframe, so playback did not start
+   *    (`sd.playbackNotStarted`);
    *  * `active=true`, `playback=true` and `seeking=false` → the recording is playing and only
-   *    the swap failed (`sd.replaceFailed`, the existing copy).
+   *    the swap failed (`sd.replaceFailed`, the existing copy);
+   *  * `active=false` or `playback=false` → **unconfirmed**, not "not started": the camera may
+   *    have briefly played and stopped before this read, so the sample cannot prove the
+   *    stronger claim.
    *
    * It never retries the query and never changes `needsLive`: closing must still send the
    * (idempotent) `sd_live`, and the retry/return-to-live controls stay available.
@@ -1662,14 +1666,11 @@ export function createAppStore(options: StoreOptions): AppStore {
     // The read-only command answers about the requested id. A response for another stream
     // proves nothing about this seek, so it is neutral rather than a swap-vs-playback claim.
     if (observed.streamId !== streamId) return "sd.playbackUnknown";
-    // An inactive producer with playback still set is contradictory; do not turn it into the
-    // stronger "not started" claim.
-    if (!observed.active) {
-      return observed.playback ? "sd.playbackUnknown" : "sd.playbackNotStarted";
-    }
-    return !observed.playback || observed.seeking
-      ? "sd.playbackNotStarted"
-      : "sd.replaceFailed";
+    // Only a live, active producer still waiting for its first recording keyframe proves the
+    // recording never began. A vanished producer or a current-live report may hide a playback
+    // that came and went before this read, so neither is evidence for "not started".
+    if (!observed.active || !observed.playback) return "sd.playbackUnknown";
+    return observed.seeking ? "sd.playbackNotStarted" : "sd.replaceFailed";
   }
 
   async function seekSd(timestampMs: number): Promise<void> {
@@ -1724,38 +1725,36 @@ export function createAppStore(options: StoreOptions): AppStore {
         sd.needsLive = true;
       } else {
         const actualMs = response.value.fileStartMs + response.value.offsetMs;
+        const validPosition =
+          response.value.streamId === streamId &&
+          Number.isSafeInteger(actualMs) &&
+          actualMs > 0 &&
+          actualMs <= 8_640_000_000_000_000;
+        const acceptedMs = validPosition ? actualMs : null;
         sd.needsLive = true;
         sd.liveReturned = false;
-        if (response.value.streamId === streamId && Number.isSafeInteger(actualMs) && actualMs > 0 && actualMs <= 8_640_000_000_000_000) {
-          sd.positionMs = actualMs;
-        } else {
-          sd.error = "sd.seekFailed";
-        }
+        // C24: the ACK only proves the command was written. Keep the accepted position local
+        // and do not publish it (or its playhead) until the replacement is promoted, a legacy
+        // replacement is skipped, or a failed replacement's status explicitly confirms playback.
+        sd.positionMs = null;
+        if (!validPosition) sd.error = "sd.seekFailed";
         // The seek is acknowledged; now give the decoder a clean restart on the same stream.
         // The visible "seeking" state lasts until this replacement has a picture (C20).
         sd.replacing = true;
         const outcome = await replaceSdSession();
         if (state.sd !== sd) return;
         sd.replacing = false;
-        if (outcome === "failed" || outcome === "refused") {
-          if (outcome === "refused") {
-            // No status query: nothing ran, so nothing can have started.
-            sd.error = "sd.replaceBusy";
-          } else {
-            // The seek was accepted but the new picture never arrived. Ask the engine once
-            // whether the recording itself started; only then is the failure a swap failure.
-            const classification = await classifySdSeekFailure(streamId);
-            // The drawer may have been closed, invalidated or replaced while the query was in
-            // flight; a late answer must not be written to a stale drawer.
-            if (state.sd !== sd) return;
-            sd.error = classification;
-            if (classification === "sd.playbackNotStarted" || classification === "sd.playbackUnknown") {
-              // Playback is not confirmed (or the state could not be observed), so the
-              // requested (or previously confirmed) position must not be presented as playing.
-              // The old picture is still shown; closing still sends `sd_live` (idempotent).
-              sd.positionMs = null;
-            }
-          }
+        if (outcome === "refused") {
+          sd.error = "sd.replaceBusy";
+        } else if (outcome === "failed") {
+          // Query once to find out whether the camera supplied recording frames.
+          const classification = await classifySdSeekFailure(streamId);
+          if (state.sd !== sd) return;
+          sd.error = classification;
+          sd.positionMs = classification === "sd.replaceFailed" ? acceptedMs : null;
+        } else {
+          // The swap succeeded or the stream uses the existing path without a replacement.
+          sd.positionMs = acceptedMs;
         }
       }
       sd.seeking = false;
