@@ -41,10 +41,13 @@
  *   synthetic producer, never from one backend-wide flag.
  * * C25: the engine's two definite two-step-seek failures (`playback_start_timeout` and
  *   `playback_position_timeout`) are answered by the mock IPC backend exactly as the core now
- *   reports them (504/422). The drawer shows the specific message, keeps the live picture and
- *   frames running, starts no decoder replacement, makes no `sd_playback_status` query, shows
- *   no accepted position or playhead, and closing sends no `sd_live` because the engine has
- *   already restored the live stream.
+ *   reports them (504/422). The drawer shows the specific message (including that the picture
+ *   may take a few seconds to return), starts no decoder replacement, makes no
+ *   `sd_playback_status` query, shows no accepted position or playhead, and closing sends no
+ *   `sd_live`. On the real engine the failure also closes the camera client, so the tile's
+ *   consumer re-dials and its picture is interrupted; this synthetic engine does not model that
+ *   close, so the harness proves only the renderer's decisions and requests, not that a real
+ *   picture stays up.
  *
  * Usage:
  *   node scripts/ui/c20_sd_playback.mjs --web-dist apps/web/dist \
@@ -1811,14 +1814,17 @@ async function main() {
   engineServer.clearBehaviors();
 
   // ================================================================ C25: definite seek failures
-  // The engine's bounded two-step seek decides two failures itself and has already stopped
-  // playback and restored the live stream when it answers:
+  // The engine's bounded two-step seek decides two failures itself, restores the pre-seek
+  // playback flags and closes the camera client when it answers:
   //  * 504 `playback_start_timeout` — the camera did not start playback even at the start of
   //    the recording;
   //  * 422 `playback_position_timeout` — playback started, but the chosen position never
   //    delivered a recording keyframe.
-  // The drawer must name the reason, make no status guess, start no decoder replacement, keep
-  // the live picture running, and close without sending a cleanup `sd_live`.
+  // The drawer must name the reason, make no status guess, start no decoder replacement, and
+  // close without sending a cleanup `sd_live`. The real picture is interrupted while the tile's
+  // consumer re-dials the camera (C17 stall chip if it crosses 12 s). This synthetic engine does
+  // not close its media stream on the scripted IPC failure, so the checks below only prove that
+  // the renderer issues no extra request — not that a real picture stays up.
   const runDefiniteSeekFailure = async ({ reason, expected, forbidden, screenshotName, target }) => {
     await reloadToOneTile();
     await reopenOneTileDrawer();
@@ -1836,12 +1842,12 @@ async function main() {
     await sleep(800);
     const framesB = (await tileState()).diagnostics?.frames ?? 0;
     check(
-      `C25: ${reason} is a definite failure with its own message, no status query, no replacement, and the live picture kept`,
+      `C25: ${reason} is a definite failure with its own message, no status query, no replacement, and the harness media stream is not interrupted`,
       ui?.open === true &&
         ui?.message?.includes(expected) === true &&
+        ui?.message?.includes("画面恢复可能需要几秒") === true &&
         ui?.message?.includes(forbidden) === false &&
-        ui?.status?.includes("回放中") === false &&
-        ui?.status?.includes("回放未开始") === false &&
+        ui?.status === "实时" &&
         ui?.accepted === "—" &&
         ui?.playhead === false &&
         ui?.liveButton === false &&
@@ -1870,7 +1876,7 @@ async function main() {
     await click('[data-testid="sd-close"]');
     const closed = await drawerGone(8000);
     check(
-      `C25: closing after ${reason} sends no sd_live (the engine already restored live)`,
+      `C25: closing after ${reason} sends no sd_live (the engine already restored the live flags and closed its camera client)`,
       closed && ipcCalls.sd_live === liveBefore,
       { closed, liveCalls: ipcCalls.sd_live - liveBefore },
     );

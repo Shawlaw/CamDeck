@@ -87,7 +87,7 @@ The shipped minimal engine keeps three capability-gated Xiaomi routes (verified 
 | Route | Behaviour |
 |---|---|
 | `GET /api/xiaomi/timeline?src=<streamId>` | Registered **Xiaomi** stream only; returns `segments` (start/end/duration/type in seconds) + `days`. A non-Xiaomi stream is `400 stream is not a xiaomi stream`; no capability is `401`. |
-| `POST /api/xiaomi/playback?src=<streamId>&action=seek&ts=<unix s>&speed=<n>` | Seeks the active MISS SD playback in a bounded **two-step**: prime playback at the recording's start, then seek to the chosen offset and answer once a recording keyframe at that position was dispatched. `504` = playback did not start even at the recording's start; `422` = playback started but the chosen position delivered no frame; success is `ok:file_start/offset/speed`. Same gating. |
+| `POST /api/xiaomi/playback?src=<streamId>&action=seek&ts=<unix s>&speed=<n>` | Seeks the active MISS SD playback. **From live to a non-zero offset** the C25 engine does a bounded **two-step** (prime playback at the recording's start, wait for its keyframe, settle 400 ms, then send the chosen position and answer once a keyframe there was dispatched); from an established playback or for offset 0 it stays the previous single-command path, whose failures answer `502`, not `504`/`422`. `504` = priming did not start playback even at the recording's start; `422` = playback started there but the chosen position delivered no frame; success is `ok:file_start/offset/speed`. Same gating. **This behaviour requires the C25 engine change `engine/patches/08-two-step-seek.patch` (released with this change); the engine pin in this head is unchanged.** |
 | `POST /api/xiaomi/playback?src=<streamId>&action=live` | Returns to live. |
 
 Control API: `sd_timeline { streamId }`, `sd_seek { streamId, timestampMs, speed }`
@@ -118,7 +118,9 @@ Limits (honest):
   live first. A seek that ends without a definite result (lost/malformed acknowledgement, client
   timeout) is treated as possibly active, so that cleanup still runs and a failed return to live
   stays retryable. The two engine-decided seek failures (504/422, below) are the exception: the
-  engine has already stopped playback and restored live, so closing sends no `sd_live`.
+  engine has already restored the live flags and closed the camera client, so closing sends no
+  `sd_live`. Closing while a seek is still in flight waits for the engine's answer — bounded by
+  the two-step budget, at most about 8.5 s — before deciding whether that cleanup call is needed.
 * One absolute 90 s deadline covers the timeline request and its body; a slow card can keep the
   drawer loading for that long and there is no cancel. The timeline document is bounded at 4 MiB.
 * **"No second camera session" is a core-side rule, not an end-to-end guarantee.** The pinned
@@ -164,31 +166,44 @@ Limits (honest):
   `cs2: read udp4 … i/o timeout` lines. An in-place switch at offset 0 does deliver frames, and
   in-place seeks inside an already-established playback delivered frames at non-zero offsets.
   The engine therefore (1) primes playback at the recording's start, waits for a recording
-  keyframe, (2) seeks to the chosen position and answers only when a recording keyframe at that
-  position was dispatched. A successful seek now takes roughly one to two seconds instead of
-  milliseconds (the engine's bounded steps, not a real-camera measurement). The renderer starts
-  its make-before-break picture swap only after that acknowledgement, so the new picture may
-  wait one more recording keyframe before it appears. There is **no automatic jump to the
-  recording's start**: if the chosen position cannot be reached, the drawer reports that and the
-  user can retry the same time or choose another one. The engine never dials a second camera
-  session for this; upstream's Windows path is different — it tears the direct SD source down
-  and registers a fresh go2rtc stream, which makes go2rtc dial the camera again.
+  keyframe, settles 400 ms, (2) sends the chosen position and answers only when a recording
+  keyframe at that position was dispatched. This two-step path is only taken for the
+  live → non-zero offset transition; an established playback and an offset-0 seek keep the
+  single-command path. On the synthetic camera the prime keyframe arrived at +60 ms and the
+  position keyframe at +0.46 s. The real success latency is a design target of roughly one to
+  two seconds per answer, not measured on a camera. The renderer starts its make-before-break
+  picture swap only after that acknowledgement, so the new picture may wait one more recording
+  keyframe before it appears. There is **no automatic jump to the recording's start**: if the
+  chosen position cannot be reached, the drawer reports that and the user can retry the same
+  time or choose another one. On success the seek route opens no second camera session; on a
+  failure the engine closes the camera client and the consumer's re-dial is the only new dial
+  (below). Upstream's Windows path is different — it tears the direct SD source down and
+  registers a fresh go2rtc stream on every seek, which makes go2rtc dial the camera again.
 
-  When either step yields no frame, the engine stops playback, restores the live stream on the
-  same session and fails fast with a distinct HTTP status; the core maps only the seek POST's
-  statuses to their own typed reasons (`map_engine_error` and the pre-seek activity check are
-  unchanged):
+  When either step yields no frame, the engine restores the pre-seek playback flags and then
+  **closes the camera client**. The tile's existing consumer sees its stream end and re-dials,
+  so go2rtc dials the camera again for live; the picture is therefore **interrupted for one
+  camera dial** (not measured on a real camera; the owner's camera previously took about 10 s to
+  log in). If the gap crosses 12 s, the tile briefly shows the C17 “画面卡住 · N 秒” chip and
+  returns to `ready` when frames resume. The engine's answer is bounded: about 4 s for a `504`,
+  about 4.4 s for a `422` when priming succeeded immediately, at most about 8.4 s
+  (4 + 0.4 + 4) in the worst case. It is therefore not instant, but it fails within a bounded
+  time. The core maps only the seek POST's statuses to their own typed reasons
+  (`map_engine_error` and the pre-seek activity check are unchanged):
 
   | Engine answer | IPC reason | Meaning |
   |---|---|---|
   | `504` | `invalid_argument:playback_start_timeout` | The camera did not start playback, even at the start of this recording. |
   | `422` | `invalid_argument:playback_position_timeout` | Playback started at the recording's start, but the chosen position never delivered a frame. |
 
-  Both are **definite** failures: the drawer shows the specific message, publishes no accepted
-  position and no playhead, starts no decoder replacement, makes no `sd_playback_status` query,
-  and closing it sends no `sd_live` — the engine already returned to live and the live picture
-  keeps running. The seek slider, the seek retry (which uses the selected time) and close stay
-  usable. The diagnostic record is `event=seek accepted=false
+  Both are **definite** failures: the drawer shows the specific message (including that the
+  picture may take a few seconds to return), publishes no accepted position and no playhead,
+  starts no decoder replacement, makes no `sd_playback_status` query, and closing it sends no
+  `sd_live` — the engine already restored the live flags and closed the camera client, so there
+  is nothing for the drawer to unwind. The seek slider, the seek retry (which uses the selected
+  time) and close stay usable. Because the engine is already live, the drawer offers neither a
+  “retry picture swap” nor a “return to live” action; a picture that stays broken is handled by
+  the tile's reconnect. The diagnostic record is `event=seek accepted=false
   reason=invalid_argument:playback_start_timeout` (or `…position_timeout`).
 
   **An acknowledged seek confirms that the engine wrote the command.** When the subsequent
@@ -212,18 +227,26 @@ Limits (honest):
   in-place switch only feeds the MSE/MISS consumer); the temporary sixth media connection at a
   full 5-MSE wall can transiently starve WebRTC signalling on the engine origin; and the playhead
   is anchored to the confirmed accepted position when it is published (after the swap or the
-  status observation), so it no longer leads the replacement picture.
+  status observation), so it no longer leads the replacement picture. After an engine-decided
+  two-step failure the drawer intentionally offers no picture-swap retry and no return-to-live
+  action (the engine is already live); a picture that stays broken is recovered from the tile's
+  reconnect.
 
 ### C25 two-step seek on a real camera
 
 Proven (synthetic + automated only):
 
 * The Rust core maps a seek POST's `504`/`422` to the two typed reasons above, returns no
-  acknowledgement, sends no cleanup `sd_live`, and writes the `accepted=false reason=…` record
-  (fixture server; `cargo test` in `apps/desktop/src-tauri`).
+  acknowledgement, and writes the `accepted=false reason=…` record (fixture server; `cargo test`
+  in `apps/desktop/src-tauri`). `seek()` itself never sends `sd_live`; the renderer's
+  `needsLive` decides that, and these reasons set it false.
 * The renderer shows the two messages, starts no decoder replacement, makes zero
-  `sd_playback_status` calls, publishes no position/playhead, keeps the live picture and frames
-  running, and closes without `sd_live` (store tests plus the headless-Edge C20 harness).
+  `sd_playback_status` calls, publishes no position/playhead, and closes without `sd_live`
+  (store tests plus the headless-Edge C20 harness).
+* In the C20 harness only: because the scripted failure is answered at the IPC layer and does not
+  close the synthetic engine's media stream, its picture keeps running there. That is **not**
+  evidence that the real picture stays up — on the real engine the camera client is closed and
+  the tile must re-dial.
 * The pre-seek activity check and every other engine-error mapping are unchanged.
 
 Not proven, and not claimed:
@@ -234,9 +257,17 @@ Not proven, and not claimed:
   offset 0 and in-place seeks inside an established playback delivered frames. Whether the
   priming step makes this camera start playback, whether the subsequent seek reaches the chosen
   position, and the real answer latency therefore remain unproven.
-* The 1–2 s success figure is the engine's design target, not a measured real-camera number.
-* The engine's own 504/422 implementation is covered by its separate engine-layer change; this
-  document and the renderer tests treat those statuses as the contract.
+* The success latency is not a real-camera measurement: on the synthetic camera the prime
+  keyframe arrived at +60 ms and the position keyframe at +0.46 s; the 1–2 s figure is the
+  engine's design target. The failure answers are also synthetic-camera measurements: 504 at
+  about 4.0 s, 422 at about 4.4 s (prime immediate) to at most about 8.4 s.
+* How long the real tile is blank while it re-dials after the camera client is closed is not
+  measured; the owner's camera previously took about 10 s to log in, which is why the copy says
+  “a few seconds” and the C17 stall chip may appear.
+* The engine's own 504/422 implementation lives in the separate engine-layer change
+  `engine/patches/08-two-step-seek.patch` (released together with this change); the engine pin in
+  this head is unchanged, and this document plus the renderer tests treat those statuses as the
+  contract.
 
 ## Verification entry points
 

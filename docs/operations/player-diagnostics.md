@@ -104,13 +104,20 @@ refused also supersedes the pending playback samples of the previous seek.
 C25 note on the seek records: the engine now switches from live to a non-zero offset in two
 bounded steps (prime playback at the recording's start, then seek to the chosen position) and
 acknowledges only after a recording keyframe at that position was dispatched. A successful seek's
-`elapsed_ms` is therefore typically about 1–2 s, not milliseconds, and the renderer's picture swap
-starts only afterwards (it may need one more recording keyframe before the new picture appears).
+`elapsed_ms` is therefore no longer milliseconds: on the synthetic camera the prime keyframe
+arrived at +60 ms and the position keyframe at +0.46 s; the roughly 1–2 s product expectation is a
+design target, not measured on a real camera. The renderer's picture swap starts only afterwards
+(it may need one more recording keyframe before the new picture appears).
+
 The two definite failures are `event=seek accepted=false` with
-`reason=invalid_argument:playback_start_timeout` / `…playback_position_timeout`; because the seek
-was not acknowledged they produce **no** `event=playback` samples, and the renderer neither starts
-a replacement nor queries `sd_playback_status`. The engine has already restored live at that
-point, so closing the drawer sends no `sd_live`.
+`reason=invalid_argument:playback_start_timeout` / `…playback_position_timeout`. Their
+`elapsed_ms` is expected to be about 4000–4250 ms for a 504 and about 4400–8400 ms for a 422
+(prime immediate vs the 4 + 0.4 + 4 s worst case). Because the seek was not acknowledged they
+produce **no** `event=playback` samples, and the renderer neither starts a replacement nor queries
+`sd_playback_status`. The engine restores the pre-seek playback flags and then closes the camera
+client, so the tile's existing consumer re-dials the camera and the picture is interrupted for one
+camera dial (possibly showing the C17 stall chip if the gap crosses 12 s). Closing the drawer
+sends no `sd_live`.
 
 Reading an SD seek that "does not work":
 
@@ -118,11 +125,14 @@ Reading an SD seek that "does not work":
 2. `event=seek accepted=false reason=invalid_argument:playback_start_timeout` and
    `…playback_position_timeout` are the engine's two-step seek deciding the failure itself:
    the camera did not start playback even at the recording's start, or playback started there
-   but the chosen position never delivered a recording keyframe. In both cases the engine had
-   already stopped playback and restored the live stream when it answered. There is no
-   `event=playback` follow-up (the seek was not acknowledged), the renderer makes no
+   but the chosen position never delivered a recording keyframe. In both cases the engine
+   restored the pre-seek playback flags and then closed the camera client when it answered.
+   There is no `event=playback` follow-up (the seek was not acknowledged), the renderer makes no
    `sd_playback_status` query and starts no decoder replacement, and closing the drawer sends no
-   `sd_live`. These are definite; a lost acknowledgement or a client timeout is not.
+   `sd_live`. Expect `elapsed_ms` around 4000–4250 for a 504 and 4400–8400 for a 422. The tile's
+   consumer must re-dial the camera, so the picture is interrupted for one camera dial; if that
+   crosses 12 s, the C17 `stall` line/chip appears and clears when frames resume. These are
+   definite; a lost acknowledgement or a client timeout is not.
 3. `event=playback op=seek since_ms=6000 seeking=true` means the engine is still waiting for
    its first recording keyframe six seconds later — the camera never started the recording.
    `seeking=false` with an advancing `position_offset_s` between the two samples means frames
