@@ -23,7 +23,8 @@
   whose success JSON is unchanged and which now answers 504/422 when a compound seek's camera
   stays silent; the route test seam is an unexported package variable, the two new log lines
   are numbers and short codes, the camera session is still the single configured one, and no
-  new parameter, token, URL or goroutine per packet is added (§14).
+  new parameter, token, URL or goroutine per packet is added; the keyframe windows are
+  camera-clock relative, so a camera RTC cannot widen them (§14).
 - Scope statement: C10 minimises the **Go engine**. Several D-items are Python/desktop
   server-scope (`server.py`, `docker-compose.yml`) and are **not** claimed as fixed here;
   they stay open for the tasks that port or retire that surface. They are marked

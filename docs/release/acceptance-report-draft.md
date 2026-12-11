@@ -100,7 +100,7 @@ the owner's own account.
 
 | Item | State |
 |---|---|
-| ≤15 MB installer target | **not claimable for the full product**: the app shell is 6,944,256 B in the `9374446` try build (`.agent-local/evidence/SD-usability/lead-current/merged-main-build/`, gitignored) but the engine sidecar is 14,009,344 B (eight-layer C25 build, `dab1cb65…`). Recorded, not hidden. |
+| ≤15 MB installer target | **not claimable for the full product**: the app shell is 6,944,256 B in the `9374446` try build (`.agent-local/evidence/SD-usability/lead-current/merged-main-build/`, gitignored) but the engine sidecar is 14,008,832 B (eight-layer C25 build, `aba8d928…`). Recorded, not hidden. |
 | 9-up transport mix | owner-approved: 5×MSE + 4×WebRTC (ADR-0004 Amendment 1). An all-MSE 9-up grid is unreachable in WebView2 (per-origin connection cap measured at 6). |
 | Decode cost of 9 simultaneous streams on target hardware | **unmeasured** → C14 |
 | 16-up grid | deferred/placeholder only (needs Q1 + ADR update + C14) |
