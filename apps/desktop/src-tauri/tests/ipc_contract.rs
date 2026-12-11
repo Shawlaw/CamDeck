@@ -551,8 +551,7 @@ fn ipc_fixture_matches_the_committed_contract() {
     // `serde_json::to_vec_pretty` and pinned to LF by `.gitattributes`.
     let expected = serde_json::to_vec_pretty(&fixture).expect("serialize");
     assert_eq!(
-        raw,
-        expected,
+        raw, expected,
         "the committed IPC fixture drifted from the Rust wire types; regenerate with \
          UPDATE_IPC_FIXTURES=1 cargo test --test ipc_contract and update \
          apps/web/src/ipc/validate.ts in the same commit"
