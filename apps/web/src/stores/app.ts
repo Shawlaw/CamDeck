@@ -1493,6 +1493,12 @@ export function createAppStore(options: StoreOptions): AppStore {
     controller: TileController | null;
     /** Resolves when this swap's replacement has settled; never rejects. */
     settles: Promise<void>;
+    /**
+     * Set by `invalidateSd()`: a swap that has not started yet must never start afterwards.
+     * `cancelReplacement()` is a no-op before a replacement starts, so cancelling the controller
+     * alone cannot stop a QUEUED entry whose predecessor is cancelled (C23-R03).
+     */
+    cancelled: boolean;
   }
   /**
    * R1/R2: the best-effort decoder swaps that follow an acknowledged return to live while the
@@ -1548,6 +1554,8 @@ export function createAppStore(options: StoreOptions): AppStore {
     const drawerController = drawerSlot === null ? null : controllers.get(drawerSlot);
     if (drawerController) targets.add(drawerController);
     for (const swap of sdBackgroundSwaps) {
+      // A queued entry has no replacement to cancel yet; it must simply never start.
+      swap.cancelled = true;
       if (swap.controller) targets.add(swap.controller);
     }
     for (const controller of targets) controller.cancelReplacement();
@@ -1598,14 +1606,15 @@ export function createAppStore(options: StoreOptions): AppStore {
    */
   function trackBackgroundLiveSwap(slot: number | null, controller: TileController | null): void {
     const previous = sdBackgroundSwaps.at(-1)?.settles ?? null;
-    const entry: SdBackgroundSwap = { slot, controller, settles: Promise.resolve() };
+    const entry: SdBackgroundSwap = { slot, controller, settles: Promise.resolve(), cancelled: false };
     sdBackgroundSwaps.push(entry);
     entry.settles = (async () => {
       if (previous) await previous;
       try {
-        // A controller closed meanwhile has already cancelled its replacement; `skipped` is the
-        // honest outcome and there is nothing left to wait for.
-        if (controller && !controller.isClosed() && !controller.isTerminated()) {
+        // Skipped without a call when the queue was invalidated while this entry was waiting
+        // behind another swap (its predecessor's cancellation cannot reach it), or when its
+        // controller was closed meanwhile (that replacement is already cancelled).
+        if (!entry.cancelled && controller && !controller.isClosed() && !controller.isTerminated()) {
           await controller.replaceSession();
         }
       } catch {

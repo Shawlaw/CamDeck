@@ -598,12 +598,11 @@ describe("C23-R01/R02: the background swap queue is global (one reservation per 
     }
   });
 
-  it("invalidateSd cancels every tracked background controller exactly once (two tracked swaps)", async () => {
+  it("invalidateSd cancels every tracked background controller exactly once and a queued swap never starts (two tracked swaps)", async () => {
     const { store, wrapper, slotA, slotB } = await mountWithTwoSdTiles();
     const fakeA = fakeController();
     const fakeB = fakeController();
     fakeA.outcomes.push("swapped");
-    fakeB.outcomes.push("skipped"); // the queued refresh runs after invalidation and is harmless
     store.attachController(slotA, fakeA.controller as never);
     store.attachController(slotB, fakeB.controller as never);
     try {
@@ -627,6 +626,11 @@ describe("C23-R01/R02: the background swap queue is global (one reservation per 
       expect(fakeA.pending).toHaveLength(0);
       expect(store.state.sd.open).toBe(false);
       expect(store.state.sd.error).toBeNull();
+      // C23-R03: `cancelReplacement()` cannot reach a swap that has not started, so the queued
+      // entry must be retired by the queue itself — B's controller stays open (engine-status
+      // invalidation / slow logout), yet no replacement may start on it after invalidation.
+      expect(fakeB.closed).toBe(false);
+      expect(fakeB.replacements).toBe(0);
     } finally {
       store.detachController(slotA, fakeA.controller as never);
       store.detachController(slotB, fakeB.controller as never);
