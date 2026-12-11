@@ -1814,8 +1814,8 @@ async function main() {
   engineServer.clearBehaviors();
 
   // ================================================================ C25: definite seek failures
-  // The engine's bounded two-step seek decides two failures itself, restores the pre-seek
-  // playback flags and closes the camera client when it answers:
+  // The engine's bounded two-step seek decides two failures itself, closes the camera client and
+  // then restores the pre-seek playback flags when it answers:
   //  * 504 `playback_start_timeout` — the camera did not start playback even at the start of
   //    the recording;
   //  * 422 `playback_position_timeout` — playback started, but the chosen position never
@@ -1878,7 +1878,7 @@ async function main() {
     await click('[data-testid="sd-close"]');
     const closed = await drawerGone(8000);
     check(
-      `C25: closing after ${reason} sends no sd_live (the engine already restored the live flags and closed its camera client)`,
+      `C25: closing after ${reason} sends no sd_live (the engine already closed its camera client and restored the live flags)`,
       closed && ipcCalls.sd_live === liveBefore,
       { closed, liveCalls: ipcCalls.sd_live - liveBefore },
     );

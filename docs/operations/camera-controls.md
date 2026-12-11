@@ -156,6 +156,13 @@ Known limits (honest, no real hardware was touched):
 - Real-camera verification of PTZ speed/stop behaviour, the local MISS path when a stream is
   actively playing, and the actual `set_power` effect is **deferred to the owner's isolated
   run**. No real account, device id, token or command was used in development or tests.
+- A PTZ move and a C25 two-step SD seek share the engine's control lock (`ctrlMu`). A PTZ
+  command issued while a compound seek is running is queued behind it (normally 0.4–2 s, up to
+  the two-step budget and possibly longer on UDP), while this shell's PTZ request budget is
+  2.5 s (`PTZ_HTTP_TIMEOUTS` in `apps/desktop/src-tauri/src/camera_controls.rs`). The tile can
+  therefore report a timeout or `unconfirmed` first while the engine still executes the queued
+  step after the seek. Do not send PTZ during an SD seek, and treat a PTZ timeout as possibly
+  executed (the existing uncertain-outcome copy already does not claim otherwise).
 - The cloud `set_power`/`set_motor` request/response shapes are pinned by the ported client
   and its mock transport, not by a live device.
 - An uncertain outcome is reported, not resolved: the UI does not poll for a later state.

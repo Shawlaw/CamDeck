@@ -112,15 +112,18 @@ swap starts only afterwards (it may need one more recording keyframe before the 
 appears).
 
 The two definite failures are `event=seek accepted=false` with
-`reason=invalid_argument:playback_start_timeout` / `…playback_position_timeout`. Their
-`elapsed_ms` is expected to be about 4000–4050 ms for a 504 and about 4400–8400 ms for a 422
-(prime immediate vs the 4 + 0.4 + 4 s worst case). Because the seek was not acknowledged they
-produce **no** `event=playback` samples, and the renderer neither starts a replacement nor queries
-`sd_playback_status`. The engine restores the pre-seek playback flags and then closes the camera
-client; go2rtc dials the camera again inside the same stream, the consumer stays attached and the
-tile keeps its frozen last frame until live frames return (on the synthetic camera, live frames
-had resumed within the 1.5 s sample after the failure; possibly the C17 stall chip if the freeze
-crosses 12 s). Closing the drawer sends no `sd_live`.
+`reason=invalid_argument:playback_start_timeout` / `…playback_position_timeout`. On the
+TCP/loopback synthetic camera their `elapsed_ms` is about 4000–4050 ms for a 504 and about
+4400–8400 ms for a 422 (prime immediate vs the 4 + 0.4 + 4 s budget). Those are measurements and
+design budgets, **not hard upper bounds**: on UDP the CS2 write ACK wait can extend them (engine
+`docs/engine/minimisation.md` §14); the hard bound is the core's 50 s request deadline. Because
+the seek was not acknowledged they produce **no** `event=playback` samples, and the renderer
+neither starts a replacement nor queries `sd_playback_status`. The engine closes the camera
+client and then restores the pre-seek playback flags; go2rtc dials the camera again inside the
+same stream, the consumer stays attached and the tile keeps its frozen last frame until live
+frames return (on the synthetic camera, live frames had resumed within the 1.5 s sample after
+the failure; possibly the C17 stall chip if the freeze crosses 12 s). Closing the drawer sends no
+`sd_live`.
 
 Reading an SD seek that "does not work":
 
@@ -129,14 +132,17 @@ Reading an SD seek that "does not work":
    `…playback_position_timeout` are the engine's two-step seek deciding the failure itself:
    the camera did not start playback even at the recording's start, or playback started there
    but the chosen position never delivered a recording keyframe. In both cases the engine
-   restored the pre-seek playback flags and then closed the camera client when it answered.
+   closed the camera client and then restored the pre-seek playback flags when it answered.
    There is no `event=playback` follow-up (the seek was not acknowledged), the renderer makes no
    `sd_playback_status` query and starts no decoder replacement, and closing the drawer sends no
-   `sd_live`. Expect `elapsed_ms` around 4000–4050 for a 504 and 4400–8400 for a 422. go2rtc
-   re-dials the camera inside the same stream: the consumer stays attached and the tile keeps its
-   frozen last frame until live frames return (on the synthetic camera, within the 1.5 s sample
-   after the failure); if the freeze crosses 12 s, the C17 `stall` line/chip appears and clears
-   when frames resume. These are definite; a lost acknowledgement or a client timeout is not.
+   `sd_live`. On the TCP/loopback synthetic camera expect `elapsed_ms` around 4000–4050 for a 504
+   and 4400–8400 for a 422; on UDP the write-ACK wait can exceed that (engine
+   `docs/engine/minimisation.md` §14), with the core's 50 s request deadline as the hard bound.
+   go2rtc re-dials the camera inside the same stream: the consumer stays attached and the tile
+   keeps its frozen last frame until live frames return (on the synthetic camera, within the
+   1.5 s sample after the failure); if the freeze crosses 12 s, the C17 `stall` line/chip appears
+   and clears when frames resume. These are definite; a lost acknowledgement or a client timeout
+   is not.
 3. `event=playback op=seek since_ms=6000 seeking=true` means the engine is still waiting for
    its first recording keyframe six seconds later — the camera never started the recording.
    `seeking=false` with an advancing `position_offset_s` between the two samples means frames

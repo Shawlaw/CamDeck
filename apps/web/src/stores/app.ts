@@ -227,8 +227,8 @@ function emptySd(): SdUiState {
  * C25 adds the engine's two definite two-step-seek failures: `playback_start_timeout` (the
  * camera never started playback, not even at the recording's start) and
  * `playback_position_timeout` (playback started, but the chosen position never delivered a
- * frame). Both are engine-decided after it restored the pre-seek live flags and closed the
- * camera client, so they get their own message; every other reason keeps the C24 wording.
+ * frame). Both are engine-decided after it closed the camera client and restored the pre-seek
+ * live flags, so they get their own message; every other reason keeps the C24 wording.
  */
 export function sdFailure(error: IpcFailure): MessageKey | null {
   const reason = error.detail.reason;
@@ -1725,12 +1725,12 @@ export function createAppStore(options: StoreOptions): AppStore {
         const reason = String(response.error.detail.reason ?? "");
         // C25: the engine's bounded two-step seek decided this failure itself. It primed
         // playback at the recording's start and either could not start it (504) or could not
-        // reach the chosen position (422); in both cases it restored the pre-seek live flags and
-        // closed the camera client. go2rtc re-dials inside the same stream while the consumer
-        // stays attached, so the tile keeps its frozen last frame until live frames return.
-        // Starting a decoder replacement, querying the playback status or sending `sd_live` on
-        // close would therefore be wrong (and would hide the definite reason behind a second
-        // guess).
+        // reach the chosen position (422); in both cases it closed the camera client and
+        // restored the pre-seek live flags. go2rtc re-dials inside the same stream while the
+        // consumer stays attached, so the tile keeps its frozen last frame until live frames
+        // return. Starting a decoder replacement, querying the playback status or sending
+        // `sd_live` on close would therefore be wrong (and would hide the definite reason behind
+        // a second guess).
         const engineDecidedTimeout =
           response.error.code === "invalid_argument" &&
           response.error.detail.field === "sd" &&

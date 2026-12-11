@@ -8,8 +8,8 @@
  *  * `422` (`playback_position_timeout`): playback started, but the chosen position never
  *    delivered a recording keyframe.
  *
- * In both cases the engine restores the pre-seek playback flags and then closes the camera
- * client. go2rtc re-dials the camera inside the same stream: the existing consumer's response
+ * In both cases the engine closes the camera client and then restores the pre-seek playback
+ * flags. go2rtc re-dials the camera inside the same stream: the existing consumer's response
  * does not end, the sampled tail of the resumed stream carries only moof/mdat boxes, and the tile
  * keeps its frozen last frame (inferred from the engine evidence and the MSE reader code; not
  * observed in a browser) until live frames return. On the synthetic camera, live frames had

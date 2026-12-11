@@ -1171,8 +1171,8 @@ fn map_engine_error(error: HttpClientError) -> IpcError {
 /// * `504` — the camera did not start playback even at the recording's start;
 /// * `422` — playback started, but the chosen position never delivered a frame.
 ///
-/// In both cases the engine has already restored the pre-seek live flags and closed the camera
-/// client; go2rtc re-dials the camera inside the same stream while the consumer stays attached,
+/// In both cases the engine has already closed the camera client and restored the pre-seek live
+/// flags; go2rtc re-dials the camera inside the same stream while the consumer stays attached,
 /// so the tile keeps its frozen last frame until live frames return. The renderer must not start
 /// a decoder replacement or send a cleanup `sd_live`. Every other failure (including a client-side
 /// timeout, where the command may still have been applied) keeps the shared mapping and the
