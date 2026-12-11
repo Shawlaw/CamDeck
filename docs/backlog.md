@@ -109,7 +109,7 @@ URL to force a path.
 But **nothing exposes the resulting mode**: no API response carries it and no log line prints it
 (checked in the patches). Surfacing it therefore requires an engine patch change, which changes
 the engine binary hash and invalidates the pin-bound verification of C02, C10 and C16g — the pin
-in `engine/upstream.lock.toml` (currently `da2d9d87…`, 13,996,032 B) and everything that asserts it would
+in `engine/upstream.lock.toml` (currently `dab1cb65…`, 14,009,344 B) and everything that asserts it would
 have to be re-pinned and re-verified, including the layered patch hashes.
 
 **Owner's framing, recorded:** automatic LAN-first-then-WAN is the natural behaviour and there is
