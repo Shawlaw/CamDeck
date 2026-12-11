@@ -966,6 +966,12 @@ export function createAppStore(options: StoreOptions): AppStore {
    */
   let deviceOrderRevision = 0;
   /**
+   * C25/P1: `persistSettings` calls are serialized but their optimistic values accumulate.
+   * Only the newest call may write its whole response back or roll back a failure; older
+   * calls were already carried by the newer payload.
+   */
+  let settingsSaveRevision = 0;
+  /**
    * C25/R2: serializes camera-order saves. The next save only starts when the previous
    * `settings_set` has settled, so the core receives the user's order in UI order and the
    * last save carries the final order.
@@ -1071,7 +1077,9 @@ export function createAppStore(options: StoreOptions): AppStore {
     if (received.length === 0) return;
     if (sameIdOrder(ordered.effective, state.settings.deviceOrder)) return;
     if (ordered.effective.length > MAX_DEVICE_ORDER) return;
-    void persistDeviceOrder(ordered.effective);
+    // C25/O4: never delay the wall on the write; C25/P4: a rejected future must not surface
+    // as an unhandled rejection (the store itself already handles typed failures).
+    void persistDeviceOrder(ordered.effective).catch(() => undefined);
   }
 
   async function loadDevices(refresh: boolean): Promise<void> {
@@ -1398,9 +1406,15 @@ export function createAppStore(options: StoreOptions): AppStore {
     // C25/O1: settings changes share the camera-order save chain. Otherwise this request
     // could overtake an in-flight reorder and its response/failure would write an older
     // `deviceOrder` back over the order the rail already shows.
-    const revision = deviceOrderRevision;
+    const orderRevision = deviceOrderRevision;
+    const sequence = ++settingsSaveRevision;
     const run = orderSaveTail.then(async () => {
-      const response = await safeCall("settings_set", { settings: { ...state.settings } });
+      // C25/P1: send this call's cumulative optimistic values, not the live settings (a
+      // previous response may have written back already). The order field still follows the
+      // order chain so a queued reorder is not overwritten by a stale order.
+      const response = await safeCall("settings_set", {
+        settings: { ...optimistic, deviceOrder: state.settings.deviceOrder },
+      });
       if (!response.ok) return { ok: false as const, error: response.error };
       confirmedDeviceOrder = [...response.value.deviceOrder];
       return { ok: true as const, value: response.value };
@@ -1410,7 +1424,10 @@ export function createAppStore(options: StoreOptions): AppStore {
       () => undefined,
     );
     const result = await run;
-    const orderUnchanged = revision === deviceOrderRevision;
+    // C25/P1: a superseded call is silent — the newer call's payload already contains its
+    // fields, so writing back or rolling back here would undo the newer optimistic state.
+    if (sequence !== settingsSaveRevision) return;
+    const orderUnchanged = orderRevision === deviceOrderRevision;
     if (!result.ok) {
       // C25/R2: when the order changed while this save was queued, keep the order field the
       // order chain owns and restore only the non-order settings.
