@@ -1704,11 +1704,9 @@ async function main() {
     evidence.network.external.length === 0,
     evidence.network.external,
   );
-  // The C20-F3 regression deliberately makes the synthetic engine answer 503, which Chromium
-  // logs as a failed resource. Any other console error still fails the run.
-  const unexpectedConsole = evidence.console.errors.filter(
-    (entry) => !/503|Service Unavailable/i.test(entry),
-  );
+  // The deliberate-503 return-to-live scenario was replaced by the C23 contract (the drawer
+  // closes at once, the refresh runs in the background), so no console error is expected.
+  const unexpectedConsole = evidence.console.errors;
   check(
     "the renderer logged no unexpected console errors during the run",
     unexpectedConsole.length === 0,

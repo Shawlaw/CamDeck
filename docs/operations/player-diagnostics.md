@@ -111,8 +111,11 @@ Reading an SD seek that "does not work":
 3. `event=replacement result=failed reason=no_frame` is the tile's own decoder swap giving up;
    the drawer then shows "跳转已生效，但画面切换失败".
    A `replacement result=failed reason=start_timeout` that follows an acknowledged `event=live`
-   while the tile is playing is benign: the camera resumed live on the existing session and the
-   drawer was already closed, so only the failed background decoder refresh is recorded.
+   while the tile was playing is benign for the return itself: the engine acknowledged live, the
+   existing picture was kept and the drawer was already closed, so only the failed background
+   decoder refresh is recorded. It does not by itself prove that live frames are flowing — a
+   picture that stalls after the switch is reported by the C17 `stall` line and the tile's
+   frozen-picture chip.
 4. `event=engine_output` lines from the `miss` module (next section) say what the engine saw
    in the stream itself: which keyframe was accepted or rejected after the seek, and whether
    the recording's parameter sets differ from the live ones.
