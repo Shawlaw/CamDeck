@@ -76,15 +76,24 @@ async function moveWithKeyboard(device: Device, delta: -1 | 1): Promise<void> {
   if (from < 0) return;
   const target = from + delta;
   if (target < 0 || target >= store.state.devices.length) return;
-  const kept = await store.moveDevice(device.id, target);
-  if (!kept) return;
-  announcePosition(device.id);
-  // Re-focus the moved row's handle: the keyed row can move in the DOM, and repeated
-  // ArrowUp/ArrowDown presses must keep working without tabbing back to the handle.
+  // C25/P3: do not wait for the IPC save before handling focus. The optimistic reorder has
+  // already run synchronously; let Vue move the keyed row, then restore focus only if that
+  // move lost it — never steal focus from a control the user tabbed/clicked to meanwhile.
+  void store
+    .moveDevice(device.id, target)
+    .then((kept) => {
+      if (kept) announcePosition(device.id);
+    })
+    .catch(() => undefined);
   await nextTick();
-  railRoot.value
-    ?.querySelector<HTMLElement>(`[data-testid="device-drag-${device.id}"]`)
-    ?.focus();
+  const handle = railRoot.value?.querySelector<HTMLElement>(
+    `[data-testid="device-drag-${device.id}"]`,
+  );
+  if (!handle) return;
+  const active = document.activeElement;
+  if (active === null || active === document.body || active === handle) {
+    handle.focus();
+  }
 }
 
 /**
