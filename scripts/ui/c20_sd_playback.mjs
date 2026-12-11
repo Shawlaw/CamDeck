@@ -23,7 +23,10 @@
  * * The tile's natural `videoWidth`/`videoHeight` become the playback stream's, frames keep
  *   advancing, the tile never shows a connecting/error phase, and the old picture stays on
  *   screen until the replacement arrives.
- * * Returning to live does the same in reverse.
+ * * Returning to live does the same in reverse. When the tile is showing video (playing, ready)
+ *   the drawer closes as soon as the engine acknowledges `sd_live` (C23/R1): the decoder swap
+ *   continues in the background and its failure is recorded in the `player replacement`
+ *   diagnostics line only, never shown as a failed return.
  * * The renderer's per-origin MSE session count returns to its baseline, the temporary
  *   replacement exception is bounded to +1, and an unrelated extra session is still refused
  *   (the budget unit test in `apps/web/tests/mse-session.spec.ts` proves the refusal).
@@ -1301,9 +1304,9 @@ async function main() {
   await screenshot("08_four_up_live_restored");
 
   // ================================================================ review round 1 regressions
-  // C20-F1 repeated swaps + reconnect/stop-play, C20-F2 hung/no-frame replacement, C20-F3 live
-  // status. All waits that need a *new* feature are soft so an older bundle still evaluates every
-  // check and exits 1 with the complete failure list (C20-F4).
+  // C20-F1 repeated swaps + reconnect/stop-play, C20-F2 hung/no-frame replacement, C23/R1
+  // best-effort return to live. All waits that need a *new* feature are soft so an older bundle
+  // still evaluates every check and exits 1 with the complete failure list (C20-F4).
   const reloadToOneTile = async () => {
     await cdp.send("Page.navigate", { url: `${origin}/` });
     await waitPage(cdp, `Boolean(document.querySelector('[data-testid="camera-grid"]'))`, 30000, "grid after reload");
@@ -1508,44 +1511,86 @@ async function main() {
   engineServer.clearBehaviors();
   await closeDrawerIfPossible();
 
-  // ---- C20-F3: live acknowledged, picture swap failed ----------------------------------
+  // ---- C23/R1: live acknowledged with a playing tile → drawer closes at once ------------
+  // Owner's 2026-12-11 09:17 run: `sd live accepted`, the camera then sent no media on the
+  // current connection, the engine re-dialled (live came back through the OLD decoder) while the
+  // renderer's replacement waited 10 s for a first frame that never came and failed with
+  // `start_timeout` — yet the drawer said "已返回实时，但画面切换失败" although the picture was
+  // already live, and the user had waited for a swap that was not needed. The new contract: with
+  // a playing, ready tile the drawer closes the moment `sd_live` is acknowledged and the failed
+  // background swap is diagnostics only. The synthetic engine reproduces the 10 s timeout with
+  // the "hang" behaviour: the existing picture keeps playing while the replacement never gets
+  // response headers. (The not-playing variant of the old C20-F3 contract is covered at the
+  // store level in apps/web/tests/sd-live-return.spec.ts and sd-replacement-f3.spec.ts; the
+  // harness cannot express it because any tile action on a drawer tile closes the drawer first.)
   await reloadToOneTile();
   await reopenOneTileDrawer();
   await dragSlider(BASE + 640_000, true);
   await waitDisplayedWidth(480, 20000);
   const liveCallsBefore = ipcCalls.sd_live;
-  engineServer.setBehavior(liveStreamId, "live", "reject");
-  await click('[data-testid="sd-live"]');
-  await sleep(2500);
-  const f3State = await drawerUiState();
-  check(
-    "C20-F3: after an acknowledged return to live with a failed swap the drawer says live, stops the playhead and offers a swap-only retry",
-    f3State.open &&
-      f3State.status.includes("实时") &&
-      !f3State.status.includes("回放中") &&
-      !f3State.playhead &&
-      f3State.retrySwap &&
-      ipcCalls.sd_live === liveCallsBefore + 1,
-    { drawer: f3State, liveCalls: ipcCalls.sd_live - liveCallsBefore },
+  const f3Before = await tileState();
+  const f3BeforePlaying = await cdp.evaluate(
+    `document.querySelector('[data-testid="tile-0"]')?.classList.contains('tile--playing') ?? false`,
   );
-  await screenshot("11_review_f3_live_swap_failed");
-  engineServer.clearBehaviors();
-  if (f3State.retrySwap) {
-    await click('[data-testid="sd-retry-swap"]');
-    const retried = await drawerGone(15000);
-    check(
-      "C20-F3: the retry re-runs only the picture swap and never sends another sd_live",
-      retried && ipcCalls.sd_live === liveCallsBefore + 1,
-      { retried, liveCalls: ipcCalls.sd_live - liveCallsBefore },
-    );
-  } else {
-    check(
-      "C20-F3: the retry re-runs only the picture swap and never sends another sd_live",
-      false,
-      { reason: "no swap-only retry control on the reviewed head" },
-    );
-    await closeDrawerIfPossible();
+  engineServer.setBehavior(liveStreamId, "live", "hang");
+  const f3ClickedAt = Date.now();
+  await click('[data-testid="sd-live"]');
+  const f3Closed = await drawerGone(8000);
+  const f3CloseMs = Date.now() - f3ClickedAt;
+  const f3AfterClose = await cdp.evaluate(`(() => ({
+    drawer: Boolean(document.querySelector('[data-testid="sd-drawer"]')),
+    error: (document.querySelector('[data-testid="sd-message"]')?.textContent ?? "").trim() || null,
+    retrySwap: Boolean(document.querySelector('[data-testid="sd-retry-swap"]')),
+    liveButton: Boolean(document.querySelector('[data-testid="sd-live"]')),
+  }))()`);
+  check(
+    "C23-R1: after an acknowledged return to live with a playing tile the drawer closes at once (no failed-return error) and sd_live is sent once",
+    f3Before.displayed?.width === 480 &&
+      f3Before.diagnostics?.phase === "ready" &&
+      f3BeforePlaying &&
+      f3Closed &&
+      f3CloseMs < 5000 &&
+      ipcCalls.sd_live === liveCallsBefore + 1 &&
+      !f3AfterClose.drawer &&
+      f3AfterClose.error === null &&
+      !f3AfterClose.retrySwap &&
+      !f3AfterClose.liveButton,
+    { drawer: f3AfterClose, closeMs: f3CloseMs, liveCalls: ipcCalls.sd_live - liveCallsBefore, before: f3Before.diagnostics, playing: f3BeforePlaying },
+  );
+  await screenshot("11_review_c23_live_swap_background");
+  // The background swap reaches its 10 s bound and fails while the tile keeps its picture; the
+  // failed candidate must release its extra consumer and the temporary MSE reservation.
+  const f3SwapDeadline = Date.now() + 14000;
+  let f3Swap = null;
+  while (Date.now() < f3SwapDeadline) {
+    f3Swap = await tileState();
+    if (f3Swap.diagnostics?.lastReplacement === "failed" && f3Swap.diagnostics?.phase === "ready") break;
+    await sleep(250);
   }
+  const f3FramesA = (await tileState()).diagnostics?.frames ?? 0;
+  await sleep(800);
+  const f3End = await tileState();
+  const f3FramesB = f3End.diagnostics?.frames ?? 0;
+  engineServer.clearBehaviors();
+  check(
+    "C23-R1: the tile keeps its picture while the failed background swap releases its consumer and MSE slot (diagnostics only)",
+    f3Swap?.diagnostics?.lastReplacement === "failed" &&
+      f3Swap?.diagnostics?.phase === "ready" &&
+      f3End.displayed?.width === f3Before.displayed?.width &&
+      f3End.diagnostics?.phase === "ready" &&
+      f3FramesB > f3FramesA &&
+      f3End.slots === f3Before.slots &&
+      f3End.replacementSlots === 0 &&
+      engineServer.activeOf(liveStreamId) === 1,
+    {
+      swap: f3Swap?.diagnostics,
+      end: f3End.displayed,
+      slots: [f3Before.slots, f3End.slots],
+      replacementSlots: f3End.replacementSlots,
+      frames: [f3FramesA, f3FramesB],
+      active: engineServer.activeOf(liveStreamId),
+    },
+  );
 
   check(
     "no external network request was made (loopback app + engine only)",
