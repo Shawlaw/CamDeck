@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** Left device rail: account card, device states, capability icons, refresh/actions. */
-import { computed, ref } from "vue";
+import { computed, nextTick, ref } from "vue";
 
 import Icon from "./Icon.vue";
 import type { IconName } from "./icons";
@@ -10,6 +10,7 @@ import type { MessageKey } from "../i18n/locales";
 
 const store = useAppStore();
 const menuOpen = ref(false);
+const railRoot = ref<HTMLElement | null>(null);
 
 /**
  * C25: manual camera ordering.
@@ -37,7 +38,10 @@ function beginDrag(event: DragEvent, device: Device): void {
   dragOverId.value = null;
   if (event.dataTransfer) {
     event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData("text/plain", device.id);
+    // C25/O8: never expose the device id through the system drag payload — it can be
+    // dropped into another application. The drop path uses the in-page `dragDeviceId`; the
+    // payload is only a non-identifying marker.
+    event.dataTransfer.setData("text/plain", "camdeck-device");
   }
 }
 
@@ -56,7 +60,7 @@ function endDrag(): void {
 
 async function dropOn(event: DragEvent, device: Device): Promise<void> {
   event.preventDefault();
-  const dragged = dragDeviceId.value ?? event.dataTransfer?.getData("text/plain") ?? "";
+  const dragged = dragDeviceId.value;
   endDrag();
   if (!dragged || dragged === device.id) return;
   const from = store.state.devices.findIndex((entry) => entry.id === dragged);
@@ -73,7 +77,14 @@ async function moveWithKeyboard(device: Device, delta: -1 | 1): Promise<void> {
   const target = from + delta;
   if (target < 0 || target >= store.state.devices.length) return;
   const kept = await store.moveDevice(device.id, target);
-  if (kept) announcePosition(device.id);
+  if (!kept) return;
+  announcePosition(device.id);
+  // Re-focus the moved row's handle: the keyed row can move in the DOM, and repeated
+  // ArrowUp/ArrowDown presses must keep working without tabbing back to the handle.
+  await nextTick();
+  railRoot.value
+    ?.querySelector<HTMLElement>(`[data-testid="device-drag-${device.id}"]`)
+    ?.focus();
 }
 
 /**
@@ -150,7 +161,7 @@ async function logout(): Promise<void> {
 </script>
 
 <template>
-  <aside class="rail" :aria-label="store.t('a11y.deviceList')">
+  <aside ref="railRoot" class="rail" :aria-label="store.t('a11y.deviceList')">
     <div class="rail__head">
       <div class="rail__title">
         <Icon name="camera" :size="15" />

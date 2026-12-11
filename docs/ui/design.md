@@ -235,15 +235,22 @@ removed and not needed for the shipping path.
   `reconcileCurrentLayout` and slot filling see. The first successful list is adopted and
   saved as-is, and the saved order always wins over a later cloud order. An empty successful
   list only clears the rail; it never overwrites the saved order, so a temporarily empty
-  account does not lose the remembered list. Order saves are serialized (one in flight), so
-  the core receives them in UI order and the last save carries the final order. A failed save
-  keeps that session's order in memory, leaves the stored order untouched and shows a
-  toast. The user can reorder with the rail's drag handle (HTML5 drag and drop of the row)
-  or with `ArrowUp`/`ArrowDown` while the handle is focused; the new position is announced
-  through an `aria-live="polite"` region and saved through `settings_set`. Reordering never
-  changes the tile layout: slots keep their cameras. **Known limitation:** the order is
-  stored once per installation, not per account, so switching accounts rewrites the
-  remembered list with the new account's cameras.
+  account does not lose the remembered list. The stored order is capped at 64 ids: when the
+  effective order is longer, the session still shows it but no save is attempted and no
+  toast is shown (the shell would refuse the list). Order saves are serialized (one in
+  flight) and settings changes share that chain, so the core receives them in UI order and
+  the last save carries the final order. A failed automatic sync keeps that session's order
+  in memory, leaves the stored order untouched and shows the session-only toast; a failed
+  manual reorder rolls the rail back to the order the core last confirmed and shows the
+  "previous order was restored" toast. The user can reorder with the rail's drag handle
+  (HTML5 drag and drop of the row) or with `ArrowUp`/`ArrowDown` while the handle is
+  focused; the new position is announced through an `aria-live="polite"` region and saved
+  through `settings_set`. Reordering never changes the tile layout: slots keep their
+  cameras. A new list order reaches the wall only through the initial automatic fill, empty
+  slot filling and list growth; a camera already occupying a slot is never moved by a
+  reorder or a refresh. **Known limitation:** the order is stored once per installation,
+  not per account, so switching accounts rewrites the remembered list with the new
+  account's cameras.
 * **Empty slots** are dashed “从左侧设备列表加入摄像头” tiles. Clicking a device row adds it
   to the first free slot (growing the grid when needed, or reporting “布局已满” on the
   exposed capacity — nine by default, sixteen only with the flag); clicking it again

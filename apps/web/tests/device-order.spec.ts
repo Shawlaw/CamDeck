@@ -149,6 +149,31 @@ describe("device order (store)", () => {
     expect(ipc.callsFor("settings_set")).toHaveLength(savesBefore);
   });
 
+  it("shows more than 64 cameras but never attempts to persist that order", async () => {
+    // C25/O3: the shell's bound stays 64; a larger account keeps its session order and no
+    // save is attempted (so no permanent failure toast on every device_list).
+    const many = Array.from({ length: 65 }, (_, index) => ({
+      ...fixtureDevices[index % fixtureDevices.length]!,
+      id: `fixture-many-${index}`,
+      name: `Fixture camera ${index}`,
+    }));
+    const ipc = createFakeIpc({
+      devices: many,
+      settings: { ...fixtureSettings, deviceOrder: [] },
+    });
+    const { store } = await mountApp(ipc);
+    expect(idsOf(store.state.devices)).toEqual(idsOf(many));
+    expect(store.state.settings.deviceOrder).toEqual([]);
+    expect(ipc.callsFor("settings_set")).toHaveLength(0);
+    expect(store.state.toasts).toHaveLength(0);
+
+    // A manual move in the oversized session stays visible, silently session-only.
+    expect(await store.moveDevice("fixture-many-0", 3)).toBe(true);
+    expect(idsOf(store.state.devices)[3]).toBe("fixture-many-0");
+    expect(ipc.callsFor("settings_set")).toHaveLength(0);
+    expect(store.state.toasts).toHaveLength(0);
+  });
+
   it("keeps the in-memory order, leaves the stored order alone and toasts when the save fails", async () => {
     const received = idsOf(fixtureDevices);
     const ipc = createFakeIpc();
@@ -283,17 +308,120 @@ describe("device order (store)", () => {
     expect(errors).toHaveLength(1);
     expect(errors[0]?.message).toBe("摄像头顺序保存失败，已恢复原顺序");
   });
+
+  it("serializes a settings change behind an in-flight reorder and keeps the later order", async () => {
+    // C25/O1: persistSettings used to run outside the order chain and write an older
+    // deviceOrder back, so the next device_list silently bounced the rail.
+    const ipc = createFakeIpc({
+      settings: { ...fixtureSettings, deviceOrder: idsOf(fixtureDevices) },
+    });
+    const { store } = await mountApp(ipc);
+    const gate = ipc.hold("settings_set");
+    const move1 = store.moveDevice("fixture-cam-a", 2);
+    const settingsChange = store.updateSettings({ theme: "light" });
+    const move2 = store.moveDevice("fixture-cam-f", 0);
+    await settle();
+    expect(ipc.callsFor("settings_set")).toHaveLength(1);
+    gate.release();
+    const [firstKept, , secondKept] = await Promise.all([move1, settingsChange, move2]);
+    await settle();
+    expect(ipc.callsFor("settings_set")).toHaveLength(3);
+    expect(firstKept).toBe(false);
+    expect(secondKept).toBe(true);
+
+    const final = [
+      "fixture-cam-f",
+      "fixture-cam-b",
+      "fixture-cam-c",
+      "fixture-cam-a",
+      "fixture-cam-d",
+      "fixture-cam-e",
+    ];
+    expect(idsOf(store.state.devices)).toEqual(final);
+    expect(store.state.settings.deviceOrder).toEqual(final);
+    expect(ipc.state.settings.deviceOrder).toEqual(final);
+    // The non-order part of the settings change still landed.
+    expect(store.state.settings.theme).toBe("light");
+    expect(ipc.state.settings.theme).toBe("light");
+
+    ipc.state.devices = [...ipc.state.devices].reverse();
+    await store.refreshDevices();
+    await settle();
+    expect(idsOf(store.state.devices)).toEqual(final);
+  });
+
+  it("rolls back to the first confirmed order when only the second save fails", async () => {
+    // C25/O5(c): the first move is confirmed, so the failed second move returns to it —
+    // not to a previous optimistic order.
+    const ipc = createFakeIpc({
+      settings: { ...fixtureSettings, deviceOrder: idsOf(fixtureDevices) },
+    });
+    const { store } = await mountApp(ipc);
+    expect(await store.moveDevice("fixture-cam-a", 2)).toBe(true);
+    const confirmed = idsOf(store.state.devices);
+    expect(ipc.state.settings.deviceOrder).toEqual(confirmed);
+    ipc.failNext(
+      "settings_set",
+      IpcFailure.fromUnknown({
+        code: "persistence",
+        detail: { operation: "save_settings" },
+      }),
+    );
+    expect(await store.moveDevice("fixture-cam-f", 0)).toBe(false);
+    await settle();
+    expect(idsOf(store.state.devices)).toEqual(confirmed);
+    expect(store.state.settings.deviceOrder).toEqual(confirmed);
+    expect(ipc.state.settings.deviceOrder).toEqual(confirmed);
+    expect(store.state.toasts.at(-1)?.message).toBe("摄像头顺序保存失败，已恢复原顺序");
+  });
+
+  it("recovers when a failed reorder is followed by a successful one", async () => {
+    // C25/O5(c): the failed move rolls back, then the next move saves normally.
+    const ipc = createFakeIpc({
+      settings: { ...fixtureSettings, deviceOrder: idsOf(fixtureDevices) },
+    });
+    const { store } = await mountApp(ipc);
+    ipc.failNext(
+      "settings_set",
+      IpcFailure.fromUnknown({
+        code: "persistence",
+        detail: { operation: "save_settings" },
+      }),
+    );
+    expect(await store.moveDevice("fixture-cam-a", 2)).toBe(false);
+    await settle();
+    expect(idsOf(store.state.devices)).toEqual(idsOf(fixtureDevices));
+    expect(await store.moveDevice("fixture-cam-f", 0)).toBe(true);
+    await settle();
+    const final = [
+      "fixture-cam-f",
+      "fixture-cam-a",
+      "fixture-cam-b",
+      "fixture-cam-c",
+      "fixture-cam-d",
+      "fixture-cam-e",
+    ];
+    expect(idsOf(store.state.devices)).toEqual(final);
+    expect(store.state.settings.deviceOrder).toEqual(final);
+    expect(ipc.state.settings.deviceOrder).toEqual(final);
+  });
 });
 
 /** Dispatches a drag event carrying a minimal DataTransfer (jsdom has no constructor). */
 function dragEventOptions() {
-  const data = new Map<string, string>();
+  const written: string[] = [];
   return {
+    written,
     dataTransfer: {
       effectAllowed: "none",
       dropEffect: "none",
-      setData: (key: string, value: string) => data.set(key, value),
-      getData: (key: string) => data.get(key) ?? "",
+      setData: (_format: string, value: string) => {
+        written.push(value);
+      },
+      // C25/O8: the drop path must use the in-page drag id, never the external payload.
+      getData: (): string => {
+        throw new Error("drop must not read external drag data");
+      },
     },
   };
 }
@@ -310,7 +438,7 @@ describe("device order (rail)", () => {
       expect(handle.element.closest(`[data-testid="device-row-${device.id}"]`)).toBeNull();
     }
     expect(wrapper.find('[data-testid="device-reorder-hint"]').text()).toContain(
-      "拖动摄像头可调整列表顺序，顺序会保存。",
+      "拖动摄像头或聚焦抓手后按上下方向键可调整列表顺序，顺序会保存。",
     );
     const live = wrapper.find('[data-testid="device-order-announcement"]');
     expect(live.attributes("aria-live")).toBe("polite");
@@ -366,12 +494,16 @@ describe("device order (rail)", () => {
   it("moves a row with ArrowUp and keeps the handle focusable", async () => {
     const { wrapper, store } = await mountApp();
     const handle = wrapper.find('[data-testid="device-drag-fixture-cam-b"]');
+    (handle.element as HTMLElement).focus();
+    expect(document.activeElement).toBe(handle.element);
     await handle.trigger("keydown", { key: "ArrowUp" });
     await settle();
     expect(idsOf(store.state.devices).slice(0, 2)).toEqual(["fixture-cam-b", "fixture-cam-a"]);
     expect(wrapper.find('[data-testid="device-order-announcement"]').text()).toBe(
       "已移到第 1 位，共 6 个",
     );
+    // The keyed row moves in the DOM; focus stays on the handle of the moved row.
+    expect(document.activeElement).toBe(handle.element);
     wrapper.unmount();
   });
 
@@ -385,6 +517,9 @@ describe("device order (rail)", () => {
     await cards[2]!.trigger("dragover", options);
     await cards[2]!.trigger("drop", options);
     await settle();
+
+    // C25/O8: the system drag payload is a marker, never the device id.
+    expect(options.written).toEqual(["camdeck-device"]);
 
     expect(idsOf(store.state.devices).slice(0, 3)).toEqual([
       "fixture-cam-b",

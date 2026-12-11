@@ -613,9 +613,13 @@ button:focus-visible,
    operation a keyboard target (ArrowUp/ArrowDown). */
 .device__drag {
   flex: none;
-  width: 22px;
-  margin: 7px 0 0 4px;
-  padding: 3px 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin: 6px 0 0 2px;
+  padding: 0;
   border: 0;
   border-radius: 6px;
   background: transparent;

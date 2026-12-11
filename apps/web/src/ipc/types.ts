@@ -68,6 +68,12 @@ export interface Layout {
   fullscreenSlot: number | null;
 }
 
+/**
+ * C25: the shell's bound for the remembered camera order (`MAX_DEVICE_ORDER` in Rust).
+ * A longer effective order is shown for the session but is never sent to `settings_set`.
+ */
+export const MAX_DEVICE_ORDER = 64;
+
 export interface Settings {
   locale: Locale;
   theme: Theme;

@@ -14,6 +14,7 @@
 import {
   COMMAND_NAMES,
   GRID_CAPACITY,
+  MAX_DEVICE_ORDER,
   type AboutInfo,
   type Account,
   type AccountQrPoll,
@@ -166,8 +167,6 @@ export function looseObject<S extends Shape>(
 }
 
 export const ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
-/** C25: the shell's bound for the remembered camera order (`MAX_DEVICE_ORDER` in Rust). */
-const MAX_DEVICE_ORDER = 64;
 
 export const opaqueId: Schema<string> = (value, path) => {
   const parsed = string(value, path);
