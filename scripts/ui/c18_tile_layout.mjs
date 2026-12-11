@@ -1734,6 +1734,180 @@ async function main() {
     } finally {
       catalogueReversed = false;
     }
+
+    /** Waits until the core stored exactly `expected` (the renderer saves asynchronously). */
+    const waitForSavedOrder = async (expected, label) => {
+      let saved = [];
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        saved = backend.snapshot().settings.deviceOrder ?? [];
+        if (JSON.stringify(saved) === JSON.stringify(expected)) return saved;
+        await sleep(100);
+      }
+      log(`saved order did not settle for ${label}: ${JSON.stringify(saved.slice(0, 4))}`);
+      return saved;
+    };
+
+    // ---- R3: reorder through the real UI, then reload with the cloud order reversed -----
+    let expectedKeyboard = [];
+    if (catalogueSize >= 2) {
+      catalogueReversed = false;
+      await reloadPage("c25-keyboard-reorder-baseline");
+      await waitPage(
+        cdp,
+        `document.querySelectorAll('[data-testid^="device-row-"]').length === ${catalogueSize}`,
+        20000,
+        "device rail before the keyboard reorder",
+      );
+      const focused = await cdp.evaluate(
+        `(() => {
+          const handle = document.querySelector('[data-testid="device-drag-harness-cam-01"]');
+          if (!handle) return false;
+          handle.focus();
+          return document.activeElement === handle;
+        })()`,
+      );
+      const arrowDown = {
+        key: "ArrowDown",
+        code: "ArrowDown",
+        windowsVirtualKeyCode: 40,
+        nativeVirtualKeyCode: 40,
+      };
+      await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...arrowDown });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...arrowDown });
+      await waitPage(
+        cdp,
+        `(() => {
+          const ids = [...document.querySelectorAll('[data-testid^="device-row-"]')]
+            .map((el) => el.getAttribute('data-testid').replace('device-row-', ''));
+          return ids[0] === 'harness-cam-02' && ids[1] === 'harness-cam-01';
+        })()`,
+        15000,
+        "keyboard reorder moves the first camera down one place",
+      );
+      const keyboardOrder = await railOrder();
+      const keyboardSaved = await waitForSavedOrder(keyboardOrder, "keyboard reorder");
+      // The mock stores the new order before the renderer has handled the response and run
+      // the announcement, so poll the live region instead of reading it once.
+      let announcement = "";
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        announcement = await cdp.evaluate(
+          `document.querySelector('[data-testid="device-order-announcement"]')?.textContent.trim() ?? ""`,
+        );
+        if (announcement.length > 0) break;
+        await sleep(50);
+      }
+      expectedKeyboard = [...orderBefore];
+      [expectedKeyboard[0], expectedKeyboard[1]] = [expectedKeyboard[1], expectedKeyboard[0]];
+      catalogueReversed = true;
+      let keyboardReloaded = [];
+      try {
+        await reloadPage("c25-keyboard-reorder-cloud-reversed");
+        await waitPage(
+          cdp,
+          `document.querySelectorAll('[data-testid^="device-row-"]').length === ${catalogueSize}`,
+          20000,
+          "device rail after the keyboard reorder reload",
+        );
+        keyboardReloaded = await railOrder();
+      } finally {
+        catalogueReversed = false;
+      }
+      check(
+        "C25/R3: ArrowDown on a focused drag handle reorders the live rail, is saved and survives a reversed-cloud reload",
+        focused === true &&
+          JSON.stringify(keyboardOrder) === JSON.stringify(expectedKeyboard) &&
+          JSON.stringify(keyboardSaved) === JSON.stringify(keyboardOrder) &&
+          JSON.stringify(keyboardReloaded) === JSON.stringify(keyboardOrder) &&
+          announcement === `已移到第 2 位，共 ${catalogueSize} 个`,
+        {
+          focused,
+          announcement,
+          before: orderBefore.slice(0, 3),
+          after: keyboardOrder.slice(0, 3),
+          saved: keyboardSaved.slice(0, 3),
+          reloaded: keyboardReloaded.slice(0, 3),
+        },
+      );
+    }
+
+    // Pointer path: Chromium can construct and dispatch a real DragEvent/DataTransfer, so
+    // the same drop path is exercised without a synthetic mouse gesture.
+    if (catalogueSize >= 4) {
+      catalogueReversed = false;
+      await reloadPage("c25-pointer-reorder-baseline");
+      await waitPage(
+        cdp,
+        `document.querySelectorAll('[data-testid^="device-row-"]').length === ${catalogueSize}`,
+        20000,
+        "device rail before the pointer reorder",
+      );
+      const pointerDispatched = await cdp.evaluate(
+        `(() => {
+          const rows = [...document.querySelectorAll('[data-testid^="device-row-"]')];
+          const cardOf = (id) => rows
+            .find((el) => el.getAttribute('data-testid') === 'device-row-' + id)
+            ?.closest('.device') ?? null;
+          const source = cardOf('harness-cam-01');
+          const target = cardOf('harness-cam-04');
+          if (!source || !target || typeof DataTransfer !== 'function' || typeof DragEvent !== 'function') {
+            return false;
+          }
+          const dataTransfer = new DataTransfer();
+          const init = { bubbles: true, cancelable: true, dataTransfer };
+          source.dispatchEvent(new DragEvent('dragstart', init));
+          target.dispatchEvent(new DragEvent('dragover', init));
+          target.dispatchEvent(new DragEvent('drop', init));
+          source.dispatchEvent(new DragEvent('dragend', init));
+          return true;
+        })()`,
+      );
+      await waitPage(
+        cdp,
+        `(() => {
+          const ids = [...document.querySelectorAll('[data-testid^="device-row-"]')]
+            .map((el) => el.getAttribute('data-testid').replace('device-row-', ''));
+          return ids[0] === 'harness-cam-02' && ids[1] === 'harness-cam-03'
+            && ids[2] === 'harness-cam-04' && ids[3] === 'harness-cam-01';
+        })()`,
+        15000,
+        "pointer reorder moves the first camera below the fourth",
+      );
+      const pointerOrder = await railOrder();
+      const pointerSaved = await waitForSavedOrder(pointerOrder, "pointer reorder");
+      // Dragging cam-01 (index 1) onto cam-04 (index 3) leaves [02, 03, 04, 01, ...].
+      const pointerExpected = [...expectedKeyboard];
+      const [draggedId] = pointerExpected.splice(1, 1);
+      pointerExpected.splice(3, 0, draggedId);
+      catalogueReversed = true;
+      let pointerReloaded = [];
+      try {
+        await reloadPage("c25-pointer-reorder-cloud-reversed");
+        await waitPage(
+          cdp,
+          `document.querySelectorAll('[data-testid^="device-row-"]').length === ${catalogueSize}`,
+          20000,
+          "device rail after the pointer reorder reload",
+        );
+        pointerReloaded = await railOrder();
+      } finally {
+        catalogueReversed = false;
+      }
+      check(
+        "C25/R3: a page-dispatched HTML5 drag reorders the live rail, is saved and survives a reversed-cloud reload",
+        pointerDispatched === true &&
+          JSON.stringify(pointerOrder) === JSON.stringify(pointerExpected) &&
+          JSON.stringify(pointerSaved) === JSON.stringify(pointerOrder) &&
+          JSON.stringify(pointerReloaded) === JSON.stringify(pointerOrder),
+        {
+          dispatched: pointerDispatched,
+          before: expectedKeyboard.slice(0, 4),
+          after: pointerOrder.slice(0, 4),
+          expected: pointerExpected.slice(0, 4),
+          saved: pointerSaved.slice(0, 4),
+          reloaded: pointerReloaded.slice(0, 4),
+        },
+      );
+    }
   }
 
   // ---- audits -------------------------------------------------------------------------
