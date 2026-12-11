@@ -294,6 +294,8 @@ export const DEFAULT_SETTINGS: Settings = {
   zoomPercent: 100,
   snapshotDir: null,
   recordingDir: null,
+  // C25: no remembered order yet; the first successful `device_list` is adopted as-is.
+  deviceOrder: [],
 };
 
 export const DEFAULT_ENGINE: EngineStatus = {
@@ -382,6 +384,11 @@ export interface AppStore {
   toggleShortcuts: () => void;
   addDevice: (deviceId: string) => Promise<void>;
   removeDevice: (slot: number) => Promise<void>;
+  /**
+   * C25: move a camera in the device list to `targetIndex` (the final position). The tile
+   * layout is untouched; the optimistic order is persisted and reverted on failure.
+   */
+  moveDevice: (deviceId: string, targetIndex: number) => Promise<void>;
   setGrid: (grid: GridSize) => Promise<void>;
   setAutoLayout: (enabled: boolean) => Promise<void>;
   setTileFullscreen: (slot: number | null) => void;
@@ -941,6 +948,64 @@ export function createAppStore(options: StoreOptions): AppStore {
     applyLayout(capacity, slots);
   }
 
+  function sameIdOrder(left: readonly string[], right: readonly string[]): boolean {
+    return left.length === right.length && left.every((id, index) => id === right[index]);
+  }
+
+  /**
+   * C25: the effective camera order after a `device_list`.
+   *
+   * The ids the user saved come first, in the saved order, but only while the camera still
+   * exists; cameras the saved order does not know (first run, a newly added camera) follow
+   * in the order the core returned them. This is the whole ordering rule: the cloud's
+   * per-launch order can never reshuffle a camera that is already in the saved list.
+   */
+  function orderReceivedDevices(received: Device[]): { devices: Device[]; effective: string[] } {
+    const saved = state.settings.deviceOrder;
+    const byId = new Map(received.map((device) => [device.id, device]));
+    const effective: string[] = [];
+    const seen = new Set<string>();
+    for (const id of saved) {
+      if (!byId.has(id) || seen.has(id)) continue;
+      effective.push(id);
+      seen.add(id);
+    }
+    for (const device of received) {
+      if (seen.has(device.id)) continue;
+      effective.push(device.id);
+      seen.add(device.id);
+    }
+    return { devices: effective.map((id) => byId.get(id) as Device), effective };
+  }
+
+  /**
+   * C25: persists one device order.
+   *
+   * On failure the in-memory order is kept (this session still shows what the user chose)
+   * and the stored order is restored to the previous value; the toast says exactly that.
+   */
+  async function persistDeviceOrder(effective: string[]): Promise<boolean> {
+    const previous = state.settings;
+    const optimistic: Settings = { ...previous, deviceOrder: [...effective] };
+    state.settings = optimistic;
+    const response = await safeCall("settings_set", { settings: optimistic });
+    if (!response.ok) {
+      state.settings = previous;
+      pushToast("error", t("toast.deviceOrderSyncFailed"));
+      return false;
+    }
+    state.settings = response.value;
+    return true;
+  }
+
+  /** Sorts a fresh core list by the saved order and remembers any change (C25). */
+  async function applyReceivedDeviceOrder(received: Device[]): Promise<void> {
+    const ordered = orderReceivedDevices(received);
+    state.devices = ordered.devices;
+    if (sameIdOrder(ordered.effective, state.settings.deviceOrder)) return;
+    await persistDeviceOrder(ordered.effective);
+  }
+
   async function loadDevices(refresh: boolean): Promise<void> {
     state.devicePhase = "loading";
     const response = await safeCall("device_list", { refresh });
@@ -953,7 +1018,6 @@ export function createAppStore(options: StoreOptions): AppStore {
       // controller (`stream_close`) and blanks a working camera wall.
       return;
     }
-    state.devices = response.value.devices;
     state.account = response.value.account;
     state.devicePhase = "ready";
     state.deviceError = null;
@@ -961,6 +1025,8 @@ export function createAppStore(options: StoreOptions): AppStore {
     // A successful load re-arms the dismissible refresh-failure banner (a new problem must
     // never be hidden by a dismissal from an earlier one).
     state.deviceBannerDismissed = false;
+    // C25: the saved order is applied before `syncTiles()`/slot filling see the list.
+    await applyReceivedDeviceOrder(response.value.devices);
     knownDeviceCount = state.devices.length;
     syncTiles();
   }
@@ -976,12 +1042,13 @@ export function createAppStore(options: StoreOptions): AppStore {
       // by the dismissible banner on top of the grid (see `banners`).
       return;
     }
-    state.devices = response.value.devices;
     state.account = response.value.account;
     state.devicePhase = "ready";
     state.deviceError = null;
     state.deviceFailure = null;
     state.deviceBannerDismissed = false;
+    // C25: sort before `reconcileCurrentLayout()` fills the slots.
+    await applyReceivedDeviceOrder(response.value.devices);
     reconcileCurrentLayout();
   }
 
@@ -2092,6 +2159,32 @@ export function createAppStore(options: StoreOptions): AppStore {
     },
     toggleShortcuts() {
       state.shortcutsVisible = !state.shortcutsVisible;
+    },
+    async moveDevice(deviceId, targetIndex) {
+      const from = state.devices.findIndex((device) => device.id === deviceId);
+      if (from < 0 || !Number.isInteger(targetIndex)) return;
+      const target = Math.max(0, Math.min(targetIndex, state.devices.length - 1));
+      if (target === from) return;
+      // Optimistic: the rail follows the pointer/keyboard immediately. The tile layout is
+      // deliberately not touched — slots keep their cameras when the list is reordered.
+      const previousDevices = [...state.devices];
+      const previousSettings = state.settings;
+      const next = [...state.devices];
+      const [moved] = next.splice(from, 1);
+      next.splice(target, 0, moved);
+      state.devices = next;
+      const order = next.map((device) => device.id);
+      state.settings = { ...previousSettings, deviceOrder: order };
+      const response = await safeCall("settings_set", { settings: state.settings });
+      if (!response.ok) {
+        // Roll back only if no newer reorder replaced this one while saving.
+        const current = state.devices.map((device) => device.id);
+        if (sameIdOrder(current, order)) state.devices = previousDevices;
+        if (sameIdOrder(state.settings.deviceOrder, order)) state.settings = previousSettings;
+        pushToast("error", t("toast.deviceOrderSaveFailed"));
+        return;
+      }
+      state.settings = response.value;
     },
     async addDevice(deviceId) {
       if (inGrid.value.has(deviceId)) {
