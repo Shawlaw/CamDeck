@@ -1798,6 +1798,11 @@ async function main() {
       }
       expectedKeyboard = [...orderBefore];
       [expectedKeyboard[0], expectedKeyboard[1]] = [expectedKeyboard[1], expectedKeyboard[0]];
+      // O5(a): the keyed row moves in the DOM; the handle of the moved row must keep focus
+      // so repeated ArrowUp/ArrowDown presses keep working.
+      const focusAfter = await cdp.evaluate(
+        `document.activeElement?.getAttribute('data-testid') ?? ""`,
+      );
       catalogueReversed = true;
       let keyboardReloaded = [];
       try {
@@ -1815,12 +1820,14 @@ async function main() {
       check(
         "C25/R3: ArrowDown on a focused drag handle reorders the live rail, is saved and survives a reversed-cloud reload",
         focused === true &&
+          focusAfter === "device-drag-harness-cam-01" &&
           JSON.stringify(keyboardOrder) === JSON.stringify(expectedKeyboard) &&
           JSON.stringify(keyboardSaved) === JSON.stringify(keyboardOrder) &&
           JSON.stringify(keyboardReloaded) === JSON.stringify(keyboardOrder) &&
           announcement === `已移到第 2 位，共 ${catalogueSize} 个`,
         {
           focused,
+          focusAfter,
           announcement,
           before: orderBefore.slice(0, 3),
           after: keyboardOrder.slice(0, 3),
