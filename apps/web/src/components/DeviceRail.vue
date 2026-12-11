@@ -12,6 +12,71 @@ const store = useAppStore();
 const menuOpen = ref(false);
 
 /**
+ * C25: manual camera ordering.
+ *
+ * The pointer path is HTML5 drag and drop of the whole row; the handle exists so the same
+ * operation is reachable from the keyboard. After every move the new position is written to
+ * a polite live region, so a screen reader announces it without moving focus.
+ */
+const reorderHintId = "device-reorder-hint";
+const dragDeviceId = ref<string | null>(null);
+const dragOverId = ref<string | null>(null);
+const announcement = ref("");
+
+function announcePosition(deviceId: string): void {
+  const index = store.state.devices.findIndex((device) => device.id === deviceId);
+  if (index < 0) return;
+  announcement.value = store.t("deviceList.reorderAnnounce", {
+    index: index + 1,
+    count: store.state.devices.length,
+  });
+}
+
+function beginDrag(event: DragEvent, device: Device): void {
+  dragDeviceId.value = device.id;
+  dragOverId.value = null;
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", device.id);
+  }
+}
+
+function dragOver(event: DragEvent, device: Device): void {
+  if (!dragDeviceId.value) return;
+  // A row only becomes a drop target while a row is being dragged.
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+  dragOverId.value = device.id;
+}
+
+function endDrag(): void {
+  dragDeviceId.value = null;
+  dragOverId.value = null;
+}
+
+async function dropOn(event: DragEvent, device: Device): Promise<void> {
+  event.preventDefault();
+  const dragged = dragDeviceId.value ?? event.dataTransfer?.getData("text/plain") ?? "";
+  endDrag();
+  if (!dragged || dragged === device.id) return;
+  const from = store.state.devices.findIndex((entry) => entry.id === dragged);
+  const target = store.state.devices.findIndex((entry) => entry.id === device.id);
+  if (from < 0 || target < 0 || from === target) return;
+  await store.moveDevice(dragged, target);
+  announcePosition(dragged);
+}
+
+/** Keyboard equivalent of dropping the row one place up or down. */
+async function moveWithKeyboard(device: Device, delta: -1 | 1): Promise<void> {
+  const from = store.state.devices.findIndex((entry) => entry.id === device.id);
+  if (from < 0) return;
+  const target = from + delta;
+  if (target < 0 || target >= store.state.devices.length) return;
+  await store.moveDevice(device.id, target);
+  announcePosition(device.id);
+}
+
+/**
  * C16f: the real account has no display name (the QR login returns only the user id), so the
  * chip must derive its signed-in state from `authState` instead of rendering an empty name as
  * "未登录" while devices are loaded. The account id itself is never shown. The count is the
@@ -190,34 +255,63 @@ async function logout(): Promise<void> {
       </div>
 
       <template v-else-if="store.state.devices.length > 0">
+        <p :id="reorderHintId" class="rail__reorder-hint" data-testid="device-reorder-hint">
+          {{ store.t('deviceList.reorderHint') }}
+        </p>
         <div
           v-for="device in store.state.devices"
           :key="device.id"
           class="device"
-          :class="[`device--${device.state}`, { 'device--in-grid': store.inGrid.value.has(device.id) }]"
+          :class="[
+            `device--${device.state}`,
+            {
+              'device--in-grid': store.inGrid.value.has(device.id),
+              'device--dragging': dragDeviceId === device.id,
+              'device--drop-target': dragOverId === device.id && dragDeviceId !== null && dragDeviceId !== device.id,
+            },
+          ]"
           role="listitem"
+          draggable="true"
+          @dragstart="beginDrag($event, device)"
+          @dragover="dragOver($event, device)"
+          @drop="dropOn($event, device)"
+          @dragend="endDrag"
         >
-          <button
-            type="button"
-            class="device__main"
-            :data-testid="`device-row-${device.id}`"
-            :aria-pressed="store.inGrid.value.has(device.id)"
-            :aria-label="`${device.name} · ${store.t(STATE_KEYS[device.state])}`"
-            @click="toggleDevice(device)"
-          >
-            <span class="dot" :class="`dot--${device.state}`" aria-hidden="true" />
-            <span class="device__text">
-              <span class="device__name">{{ device.name }}</span>
-              <span class="device__model">{{ device.model }}</span>
-            </span>
-            <span v-if="device.shared" class="badge badge--shared" :title="store.t('deviceList.sharedHint')">
-              {{ store.t('deviceList.shared') }}
-            </span>
-            <span v-if="device.lensCount > 1" class="pill pill--tiny">
-              {{ store.t('grid.tile.lensCount', { count: device.lensCount }) }}
-            </span>
-            <Icon v-if="store.inGrid.value.has(device.id)" name="check" :size="14" class="device__check" />
-          </button>
+          <div class="device__row">
+            <button
+              type="button"
+              class="device__drag"
+              :data-testid="`device-drag-${device.id}`"
+              :aria-label="store.t('deviceList.reorderHandle')"
+              :title="store.t('deviceList.reorderHandle')"
+              :aria-describedby="reorderHintId"
+              @keydown.up.prevent="moveWithKeyboard(device, -1)"
+              @keydown.down.prevent="moveWithKeyboard(device, 1)"
+            >
+              <Icon name="grip" :size="14" />
+            </button>
+            <button
+              type="button"
+              class="device__main"
+              :data-testid="`device-row-${device.id}`"
+              :aria-pressed="store.inGrid.value.has(device.id)"
+              :aria-label="`${device.name} · ${store.t(STATE_KEYS[device.state])}`"
+              @click="toggleDevice(device)"
+            >
+              <span class="dot" :class="`dot--${device.state}`" aria-hidden="true" />
+              <span class="device__text">
+                <span class="device__name">{{ device.name }}</span>
+                <span class="device__model">{{ device.model }}</span>
+              </span>
+              <span v-if="device.shared" class="badge badge--shared" :title="store.t('deviceList.sharedHint')">
+                {{ store.t('deviceList.shared') }}
+              </span>
+              <span v-if="device.lensCount > 1" class="pill pill--tiny">
+                {{ store.t('grid.tile.lensCount', { count: device.lensCount }) }}
+              </span>
+              <Icon v-if="store.inGrid.value.has(device.id)" name="check" :size="14" class="device__check" />
+            </button>
+          </div>
           <div class="device__meta">
             <span class="device__state">{{ store.t(STATE_KEYS[device.state]) }}</span>
             <span
@@ -256,5 +350,15 @@ async function logout(): Promise<void> {
       <Icon name="shield" :size="12" />
       <span data-testid="privacy-note">{{ store.t(privacyKey) }}</span>
     </div>
+
+    <!-- C25: the keyboard reorder announcement. Always mounted, so updates are spoken. -->
+    <p
+      class="sr-only"
+      aria-live="polite"
+      aria-atomic="true"
+      data-testid="device-order-announcement"
+    >
+      {{ announcement }}
+    </p>
   </aside>
 </template>

@@ -531,6 +531,26 @@ button:focus-visible,
   margin: 4px 4px 0;
 }
 
+.rail__reorder-hint {
+  margin: 0 4px 2px;
+  color: var(--text-faint);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+/* Visually hidden, still announced: the C25 reorder live region. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .rail__error,
 .rail__empty {
   margin: 8px 4px;
@@ -581,6 +601,51 @@ button:focus-visible,
 .device--offline,
 .device--error {
   opacity: 0.82;
+}
+
+.device__row {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+/* C25: the drag handle. Pointer drags start anywhere on the row; this gives the same
+   operation a keyboard target (ArrowUp/ArrowDown). */
+.device__drag {
+  flex: none;
+  width: 22px;
+  margin: 7px 0 0 4px;
+  padding: 3px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: grab;
+  line-height: 0;
+}
+
+.device__drag:hover,
+.device__drag:focus-visible {
+  color: var(--text);
+  background: var(--surface-2);
+}
+
+.device__drag:active {
+  cursor: grabbing;
+}
+
+.device--dragging {
+  opacity: 0.55;
+}
+
+.device--drop-target {
+  border-color: var(--accent);
+  background: var(--surface-2);
+}
+
+.device__main {
+  flex: 1;
+  min-width: 0;
 }
 
 .device__main {

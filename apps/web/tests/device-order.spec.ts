@@ -187,3 +187,124 @@ describe("device order (store)", () => {
     expect(store.state.toasts.at(-1)?.message).toBe("摄像头顺序保存失败，已恢复原顺序");
   });
 });
+
+/** Dispatches a drag event carrying a minimal DataTransfer (jsdom has no constructor). */
+function dragEventOptions() {
+  const data = new Map<string, string>();
+  return {
+    dataTransfer: {
+      effectAllowed: "none",
+      dropEffect: "none",
+      setData: (key: string, value: string) => data.set(key, value),
+      getData: (key: string) => data.get(key) ?? "",
+    },
+  };
+}
+
+describe("device order (rail)", () => {
+  it("gives every row a labelled drag handle, a hint and a polite live region", async () => {
+    const { wrapper } = await mountApp();
+    for (const device of fixtureDevices) {
+      const handle = wrapper.find(`[data-testid="device-drag-${device.id}"]`);
+      expect(handle.exists(), device.id).toBe(true);
+      expect(handle.attributes("aria-label")).toBe("调整顺序");
+      // The handle is a real button and is not nested inside the row's action button.
+      expect(handle.element.tagName).toBe("BUTTON");
+      expect(handle.element.closest(`[data-testid="device-row-${device.id}"]`)).toBeNull();
+    }
+    expect(wrapper.find('[data-testid="device-reorder-hint"]').text()).toContain(
+      "拖动摄像头可调整列表顺序，顺序会保存。",
+    );
+    const live = wrapper.find('[data-testid="device-order-announcement"]');
+    expect(live.attributes("aria-live")).toBe("polite");
+    wrapper.unmount();
+  });
+
+  it("moves a row with ArrowDown and announces the new position without touching the layout", async () => {
+    const { wrapper, store, ipc } = await mountApp();
+    const layoutBefore = JSON.stringify(store.state.layout);
+    const handle = wrapper.find('[data-testid="device-drag-fixture-cam-a"]');
+    await handle.trigger("keydown", { key: "ArrowDown" });
+    await settle();
+
+    expect(idsOf(store.state.devices).slice(0, 3)).toEqual([
+      "fixture-cam-b",
+      "fixture-cam-a",
+      "fixture-cam-c",
+    ]);
+    expect(ipc.state.settings.deviceOrder.slice(0, 3)).toEqual([
+      "fixture-cam-b",
+      "fixture-cam-a",
+      "fixture-cam-c",
+    ]);
+    expect(wrapper.find('[data-testid="device-order-announcement"]').text()).toBe(
+      "已移到第 2 位，共 6 个",
+    );
+    expect(JSON.stringify(store.state.layout)).toBe(layoutBefore);
+    wrapper.unmount();
+  });
+
+  it("moves a row with ArrowUp and keeps the handle focusable", async () => {
+    const { wrapper, store } = await mountApp();
+    const handle = wrapper.find('[data-testid="device-drag-fixture-cam-b"]');
+    await handle.trigger("keydown", { key: "ArrowUp" });
+    await settle();
+    expect(idsOf(store.state.devices).slice(0, 2)).toEqual(["fixture-cam-b", "fixture-cam-a"]);
+    expect(wrapper.find('[data-testid="device-order-announcement"]').text()).toBe(
+      "已移到第 1 位，共 6 个",
+    );
+    wrapper.unmount();
+  });
+
+  it("reorders with HTML5 drag and drop and persists the new order", async () => {
+    const { wrapper, store, ipc } = await mountApp();
+    const options = dragEventOptions();
+    const cards = wrapper.findAll(".device");
+    expect(cards).toHaveLength(fixtureDevices.length);
+
+    await cards[0]!.trigger("dragstart", options);
+    await cards[2]!.trigger("dragover", options);
+    await cards[2]!.trigger("drop", options);
+    await settle();
+
+    expect(idsOf(store.state.devices).slice(0, 3)).toEqual([
+      "fixture-cam-b",
+      "fixture-cam-c",
+      "fixture-cam-a",
+    ]);
+    expect(ipc.state.settings.deviceOrder.slice(0, 3)).toEqual([
+      "fixture-cam-b",
+      "fixture-cam-c",
+      "fixture-cam-a",
+    ]);
+    expect(wrapper.find('[data-testid="device-order-announcement"]').text()).toBe(
+      "已移到第 3 位，共 6 个",
+    );
+    wrapper.unmount();
+  });
+
+  it("keeps the row usable with a single camera", async () => {
+    const ipc = createFakeIpc({
+      devices: [fixtureDevices[0]],
+      settings: { ...fixtureSettings, deviceOrder: ["fixture-cam-a"] },
+    });
+    const { wrapper, store } = await mountApp(ipc);
+    expect(wrapper.find('[data-testid="device-drag-fixture-cam-a"]').exists()).toBe(true);
+    const handle = wrapper.find('[data-testid="device-drag-fixture-cam-a"]');
+    await handle.trigger("keydown", { key: "ArrowUp" });
+    await handle.trigger("keydown", { key: "ArrowDown" });
+    await settle();
+    expect(idsOf(store.state.devices)).toEqual(["fixture-cam-a"]);
+    expect(store.state.toasts).toHaveLength(0);
+    // The row action still works (the first-run grid already holds the only camera, so the
+    // first click removes it and the second adds it back).
+    expect(store.inGrid.value.has("fixture-cam-a")).toBe(true);
+    await wrapper.find('[data-testid="device-row-fixture-cam-a"]').trigger("click");
+    await settle();
+    expect(store.inGrid.value.has("fixture-cam-a")).toBe(false);
+    await wrapper.find('[data-testid="device-row-fixture-cam-a"]').trigger("click");
+    await settle();
+    expect(store.inGrid.value.has("fixture-cam-a")).toBe(true);
+    wrapper.unmount();
+  });
+});

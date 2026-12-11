@@ -36,6 +36,7 @@ export type IconName =
   | "focus"
   | "mute"
   | "unmute"
+  | "grip"
   | "engine";
 
 export const ICON_PATHS: Record<IconName, string[]> = {
@@ -85,6 +86,8 @@ export const ICON_PATHS: Record<IconName, string[]> = {
   grid: ["M4 4h7v7H4z", "M13 4h7v7h-7z", "M4 13h7v7H4z", "M13 13h7v7h-7z"],
   monitor: ["M3 5h18v11H3z", "M9 20h6", "M12 16v4"],
   shield: ["M12 3l8 3v6c0 5-3.4 8.2-8 9-4.6-.8-8-4-8-9V6z"],
+  // C25: drag-handle affordance (six dots, like a reorder grip).
+  grip: ["M9 6h.01", "M15 6h.01", "M9 12h.01", "M15 12h.01", "M9 18h.01", "M15 18h.01"],
   folder: ["M3 6h6l2 2h10v11H3z"],
   key: ["M14 12a5 5 0 1 1-3.4-4.7", "M14 12h8", "M18 12v3", "M21 12v2"],
   globe: [
