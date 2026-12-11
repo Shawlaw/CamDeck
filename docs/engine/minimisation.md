@@ -622,9 +622,9 @@ out-of-scope items as done.
     `offset > 0` it now primes `StartPlayback(fileStart, 0, 0, speed, channel)`, consumes and
     drops the first playback keyframe, waits `seekPrimeSettle` (400 ms), sends
     `StartPlayback(fileStart, 0, offset, speed, channel)` and accepts only a recording
-    keyframe at or after `fileStart+offset−10 s`. Success is returned only after that keyframe
-    was dispatched to the senders; nothing is forwarded to any consumer between the prime
-    command and it.
+    keyframe inside a camera-clock window (prime `fileStart−10 s … target+10 s`, position
+    `target ± 10 s`). Success is returned only after that keyframe was dispatched to the
+    senders; nothing is forwarded to any consumer between the prime command and it.
   - One atomic stage (`none → prime → settling → position`, plus a cleanup-only `failing`
     stage) is the only arbiter; every **deciding** transition is a compare-and-swap, so the
     waiting `SeekPlayback`, the reader goroutine and the settle goroutine can never both
@@ -684,17 +684,26 @@ out-of-scope items as done.
   `da2d9d87157ee1228d874d7ddd0f90ad73ee029422216d76d0633924d23e1d15`. Module dependencies
   unchanged.
 - Verification (`.agent-local/evidence/C25-engine-implementation/`, gitignored):
-  - `go test` with the lock's package set exit 0, including 16 new tests / 25 sub-tests
+  - `go test` with the lock's package set exit 0, including 19 new tests / 48 sub-tests
     (`pkg/xiaomi/miss/producer_seek_test.go`, `internal/xiaomi/playback_status_test.go`):
     prime-then-position with only the target keyframe forwarded, both timeouts (flags
-    restored, camera client closed exactly once), stale-tail dropping up to the tolerance
-    boundary, one-command seeks from playback and at offset 0, nothing written to a consumer
-    during prime/settling, `SwitchToLive` no-op when live, still switching from playback,
-    serialised behind a compound seek and a no-op after a failed one, both write errors
-    closing the session, Unix-second live frames ignored at both stages (with the guard's
-    boundary table), the per-seek tail reset, the 504/422 mapping incl. wrapped errors, and a
-    real `apiPlayback` httptest over a registered stream + capability token that asserts the
-    504/422/502 status codes and the unchanged success JSON;
+    restored, camera client closed exactly once), stale-tail dropping inside the window,
+    one-command seeks from playback and at offset 0, nothing written to a consumer during
+    prime/settling, `SwitchToLive` no-op when live, still switching from playback, serialised
+    behind a compound seek and a no-op after a failed one, both write errors closing the
+    session, live frames ignored at both stages (Unix now, ±300 s RTC drift, `ts == 0`,
+    uptime seconds) with the `classifySeekFrame` boundary table
+    (`TestClassifySeekFrameBoundaries`: `fileStart−10`, `target−10`, `target+10` accepted;
+    `fileStart−11`, `target+11` rejected), the per-seek tail reset, the 504/422 mapping incl.
+    wrapped errors, and a real `apiPlayback` httptest over a registered stream + capability
+    token that asserts the 504/422/502 status codes and the unchanged success JSON.
+    Two of the three round-3 regression tests are deterministic: the settle goroutine's job
+    identity, and the failing stage dropping frames with the client closed before the flags
+    are restored. The third, `TestSeekDeadlineOnlyFailsItsOwnStage`, is a behavioural test:
+    it holds for the current implementation but does not deterministically recreate the old
+    defect, which only triggers when a stage migration falls between the deadline read and
+    the expiry check of the same loop iteration; it is therefore not counted as regression
+    coverage for that defect;
   - `gofmt` clean for all seven touched files (LF-normalised; the layer also removes the two
     pre-existing top-level spacing deviations in `internal/xiaomi/xiaomi.go`); `go vet` for
     the touched packages exit 0 and `go vet ./...` the same 8 pre-existing upstream findings;
@@ -722,8 +731,15 @@ out-of-scope items as done.
   live to a non-zero offset should now show the recording at that position, and a camera that
   stays silent at the start or at the position should produce the 504/422 failure instead of a
   frozen tile.
-- Known limit (not covered by the 422 guarantee): the position window's lower bound is a
-  fixed 10 s before the target, but the primed playback advances at the requested speed, so
+- Known limit, upper bound (not covered by the 422 guarantee): a position keyframe more than
+  10 s **after** the target is rejected as outside the window, so the seek fails with a
+  false **422** and re-dials. This happens when the switched stream does not start on an
+  IDR within 10 s, for example a GOP longer than 10 s; typical camera GOPs are 1–2 s, so the
+  risk is low, but it is a new source of 422. Only synthetic streams exercise it; a real
+  camera with an unusually long GOP is unverified.
+- Known limit, lower bound (not covered by the 422 guarantee): the position window's lower
+  bound is a fixed 10 s before the target, but the primed playback advances at the requested
+  speed, so
   the offset below which the primed playback's own next keyframe already satisfies the
   window grows with speed: roughly 11 s at 1x, 13–14 s at 4x and 21–28 s at 16x (plus the
   400 ms settle and the switch latency). A seek below that offset can be acknowledged with
@@ -733,3 +749,8 @@ out-of-scope items as done.
   playback read timeout re-dial. A mitigation would be to tighten the lower bound for small
   offsets, or to re-dial when no new frame arrives shortly after the ack; both are left for
   a follow-up rather than added here.
+- Follow-ups recorded by the review, deliberately not changed here: the source comment that
+  narrates the review history ("seekLooksLive was replaced by classifySeekFrame") should be
+  reduced to a plain statement of the current rule; and `classifySeekFrame`'s default branch
+  returns Accepted for an unknown stage (every call site guards the stage first), which a
+  future refactor could tighten.
