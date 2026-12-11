@@ -231,6 +231,15 @@ async function logout(): Promise<void> {
       </div>
     </section>
 
+    <p
+      v-if="store.state.devices.length > 0"
+      :id="reorderHintId"
+      class="rail__reorder-hint"
+      data-testid="device-reorder-hint"
+    >
+      {{ store.t('deviceList.reorderHint') }}
+    </p>
+
     <div class="rail__list" role="list">
       <div v-if="store.state.devicePhase === 'loading'" class="skeleton-list" data-testid="device-list-loading">
         <div v-for="index in 4" :key="index" class="skeleton" />
@@ -255,9 +264,6 @@ async function logout(): Promise<void> {
       </div>
 
       <template v-else-if="store.state.devices.length > 0">
-        <p :id="reorderHintId" class="rail__reorder-hint" data-testid="device-reorder-hint">
-          {{ store.t('deviceList.reorderHint') }}
-        </p>
         <div
           v-for="device in store.state.devices"
           :key="device.id"
