@@ -20,9 +20,11 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use camdeck_engine::{HttpClient, HttpClientError, HttpTimeouts, LoopbackEndpoint, StreamRegistration};
-use camdeck_security::SessionKey;
+use camdeck_engine::{
+    HttpClient, HttpClientError, HttpTimeouts, LoopbackEndpoint, StreamRegistration,
+};
 use camdeck_security::token::{self, CapabilityOps};
+use camdeck_security::SessionKey;
 use serde::Deserialize;
 
 use crate::engine::EngineControl;
@@ -189,9 +191,8 @@ pub struct DesktopSd {
 }
 
 /// C21: receiver of one sampled playback state (see [`DesktopSd::probe_sink`]).
-type PlaybackProbeSink = Arc<
-    dyn Fn(&str, &str, Duration, &Result<PlaybackProbe, String>) + Send + Sync,
->;
+type PlaybackProbeSink =
+    Arc<dyn Fn(&str, &str, Duration, &Result<PlaybackProbe, String>) + Send + Sync>;
 /// C21: delays after an acknowledged operation at which the engine's playback state is
 /// sampled and recorded.
 ///
@@ -286,6 +287,21 @@ impl DesktopSd {
         self.runtime.block_on(request_json(client, path, post))
     }
 
+    /// Reads one bounded JSON document with a request-specific error mapping.
+    ///
+    /// Only the seek POST uses this: its two definite failures (504/422) must not be flattened
+    /// into the generic `sd_timeout`/`sd_engine_status` codes the other routes keep.
+    fn request_json_mapped(
+        &self,
+        client: &HttpClient,
+        path: &str,
+        post: bool,
+        map_error: fn(HttpClientError) -> IpcError,
+    ) -> IpcResult<Vec<u8>> {
+        self.runtime
+            .block_on(request_json_mapped(client, path, post, map_error))
+    }
+
     fn timeline_body(&self, client: &HttpClient, path: &str) -> IpcResult<Vec<u8>> {
         // Timeline JSON can arrive `Transfer-Encoding: chunked` (Go does not know the length
         // up front), which the bounded JSON client rejects. Use the streaming reader instead,
@@ -314,11 +330,7 @@ impl DesktopSd {
     }
 
     /// Reads the engine's playback state for one registered stream.
-    fn playback_state(
-        &self,
-        client: &HttpClient,
-        path: &str,
-    ) -> IpcResult<EnginePlaybackStatus> {
+    fn playback_state(&self, client: &HttpClient, path: &str) -> IpcResult<EnginePlaybackStatus> {
         let body = self.request_json(client, path, false)?;
         serde_json::from_slice(&body).map_err(|_| protocol_error())
     }
@@ -512,12 +524,22 @@ fn mint_client(
 
 /// One bounded JSON request to the engine (typed errors, never the engine's text).
 async fn request_json(client: &HttpClient, path: &str, post: bool) -> IpcResult<Vec<u8>> {
+    request_json_mapped(client, path, post, map_engine_error).await
+}
+
+/// [`request_json`] with a request-specific mapping for the engine's HTTP failures.
+async fn request_json_mapped(
+    client: &HttpClient,
+    path: &str,
+    post: bool,
+    map_error: fn(HttpClientError) -> IpcError,
+) -> IpcResult<Vec<u8>> {
     let response = if post {
         client.post(path).await
     } else {
         client.get(path).await
     };
-    let response = response.map_err(map_engine_error)?;
+    let response = response.map_err(map_error)?;
     if response.body.len() > SD_MAX_BODY_BYTES {
         return Err(response_too_large());
     }
@@ -546,14 +568,18 @@ fn sample_playback(
     stream_id: &str,
     channel: SdChannel,
 ) -> Result<PlaybackProbe, String> {
-    let client =
-        mint_client(engine, stream_id, PLAYBACK_TIMEOUT).map_err(|error| diagnostic_code(&error))?;
+    let client = mint_client(engine, stream_id, PLAYBACK_TIMEOUT)
+        .map_err(|error| diagnostic_code(&error))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "internal:sd_runtime".to_string())?;
     let body = runtime
-        .block_on(request_json(&client, &playback_path(stream_id, channel), false))
+        .block_on(request_json(
+            &client,
+            &playback_path(stream_id, channel),
+            false,
+        ))
         .map_err(|error| diagnostic_code(&error))?;
     Ok(playback_probe(&parse_playback_status(&body)?))
 }
@@ -594,7 +620,10 @@ fn playback_probe(status: &EnginePlaybackStatus) -> PlaybackProbe {
 ///
 /// `speed` is the closed vocabulary `0` (unknown) / `1` / `4` / `16`: an engine value this
 /// build does not define becomes "unknown" instead of failing a read-only diagnostic command.
-fn playback_status_dto(stream_id: &str, status: &EnginePlaybackStatusStrict) -> SdPlaybackStatusDto {
+fn playback_status_dto(
+    stream_id: &str,
+    status: &EnginePlaybackStatusStrict,
+) -> SdPlaybackStatusDto {
     let position_offset_ms = if status.active && status.is_playback && !status.seeking {
         match (status.start_time, status.timestamp) {
             (Some(start_time), Some(timestamp))
@@ -755,7 +784,9 @@ impl SdControl for DesktopSd {
             }
             let timestamp_secs = timestamp_ms / 1000;
             let path = format!("{path}&action=seek&ts={timestamp_secs}&speed={speed}");
-            let body = self.request_json(&client, &path, true)?;
+            // C25: only this POST carries the two-step seek's definite failure statuses. The
+            // pre-seek activity check above and every other SD route keep `map_engine_error`.
+            let body = self.request_json_mapped(&client, &path, true, map_seek_engine_error)?;
             let ack: EngineSeek = serde_json::from_slice(&body).map_err(|_| protocol_error())?;
             if !ack.ok {
                 return Err(IpcError::invalid("sd", "seek_rejected"));
@@ -818,7 +849,8 @@ impl SdControl for DesktopSd {
             pre_state = Some(status);
             if status.active {
                 let body = self.request_json(&client, &format!("{path}&action=live"), true)?;
-                let ack: EngineLive = serde_json::from_slice(&body).map_err(|_| protocol_error())?;
+                let ack: EngineLive =
+                    serde_json::from_slice(&body).map_err(|_| protocol_error())?;
                 if !ack.ok {
                     return Err(IpcError::invalid("sd", "live_rejected"));
                 }
@@ -986,7 +1018,9 @@ fn log_seek_outcome(
     pre: Option<&EnginePlaybackStatus>,
 ) {
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    record_body(&seek_outcome_line(stream_id, speed, elapsed_ms, result, pre));
+    record_body(&seek_outcome_line(
+        stream_id, speed, elapsed_ms, result, pre,
+    ));
 }
 
 /// C20/C21: one `live` outcome (accepted or the typed error code), preceded by the playback
@@ -1137,6 +1171,25 @@ fn map_engine_error(error: HttpClientError) -> IpcError {
     }
 }
 
+/// C25: the two definite failures of the engine's bounded two-step seek.
+///
+/// The engine primes playback at the recording's start and only then seeks to the chosen
+/// position, answering once a recording keyframe at that position was dispatched:
+/// * `504` — the camera did not start playback even at the recording's start;
+/// * `422` — playback started, but the chosen position never delivered a frame.
+///
+/// In both cases the engine has already stopped playback and restored the live stream, so the
+/// renderer must not start a decoder replacement or send a cleanup `sd_live`. Every other
+/// failure (including a client-side timeout, where the command may still have been applied)
+/// keeps the shared mapping and the existing cleanup behaviour.
+fn map_seek_engine_error(error: HttpClientError) -> IpcError {
+    match error {
+        HttpClientError::Status(504) => IpcError::invalid("sd", "playback_start_timeout"),
+        HttpClientError::Status(422) => IpcError::invalid("sd", "playback_position_timeout"),
+        other => map_engine_error(other),
+    }
+}
+
 #[derive(Deserialize)]
 struct EngineTimeline {
     segments: Vec<EngineSegment>,
@@ -1224,11 +1277,11 @@ struct EngineLive {
 mod tests {
     use super::*;
     use crate::engine::EngineLifecycle;
-    use camdeck_engine::StreamRegistration;
     use crate::player::UnintegratedPlayer;
     use crate::services::account::CloudAccountService;
     use crate::services::device::DeviceService;
     use crate::state::AppState;
+    use camdeck_engine::StreamRegistration;
     use camdeck_micloud::{
         AccountSession, Clock, Credentials, DeviceProfileCatalog, HttpMethod, HttpRequest,
         HttpResponse, HttpTransport, Region, SystemClock, TransportError,
@@ -1236,10 +1289,10 @@ mod tests {
     use camdeck_security::store::MemorySecretStore;
     use std::future::Future;
     use std::io::{Read, Write};
-    use std::pin::Pin;
     use std::net::{TcpListener, TcpStream};
-    use std::sync::Mutex;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     /// C24 test helper: one strict playback observation.
     fn observation(
@@ -1370,8 +1423,14 @@ mod tests {
         Gateway,
         /// The seek POST stalls before answering, so a second operation can race it.
         SlowSeek,
-        /// The seek POST answers 504 (the engine/device read deadline elapsed).
-        SeekTimeout,
+        /// C25: the engine's two-step seek could not start playback at the recording's start
+        /// (`504 playback_start_timeout`).
+        SeekStartTimeout,
+        /// C25: playback started, but the chosen position never delivered a frame
+        /// (`422 playback_position_timeout`).
+        SeekPositionTimeout,
+        /// The seek POST connection dies before any response (a lost acknowledgement).
+        DropSeek,
         RejectSeek,
         RejectLive,
         /// The engine's return-to-live handler fails with the device gateway status.
@@ -1558,7 +1617,9 @@ mod tests {
                 }
                 return match mode {
                     FixtureMode::RejectSeek => status(200, r#"{"ok":false}"#),
-                    FixtureMode::SeekTimeout => status(504, "seek timeout"),
+                    FixtureMode::SeekStartTimeout => status(504, "playback start timeout"),
+                    FixtureMode::SeekPositionTimeout => status(422, "playback position timeout"),
+                    FixtureMode::DropSeek => Vec::new(),
                     FixtureMode::MalformedAck => status(
                         200,
                         r#"{"ok":true,"file_start":1700000000,"offset":18446744073709551615}"#,
@@ -1687,7 +1748,9 @@ mod tests {
                 seek: vec![Duration::from_millis(20), Duration::from_millis(60)],
                 live: Vec::new(),
             })
-            .with_playback_probe_sink(move |stream_id, op, delay, probe| sink(stream_id, op, delay, probe));
+            .with_playback_probe_sink(move |stream_id, op, delay, probe| {
+                sink(stream_id, op, delay, probe)
+            });
         service.set_streams(&[register("cam-sd", "cam-sd", "")]);
 
         let playback = service
@@ -1713,7 +1776,10 @@ mod tests {
             // Absolute recording times never reach a record: only their difference does.
             assert!(!line.contains("1700000000"), "{line}");
             assert!(!line.contains("1700000012"), "{line}");
-            assert!(!line.contains("cam-sd"), "the stream id must be fingerprinted: {line}");
+            assert!(
+                !line.contains("cam-sd"),
+                "the stream id must be fingerprinted: {line}"
+            );
         }
         assert!(recorded[0].contains("since_ms=20"), "{recorded:?}");
         assert!(recorded[1].contains("since_ms=60"), "{recorded:?}");
@@ -1731,7 +1797,9 @@ mod tests {
                 seek: vec![Duration::from_millis(250)],
                 live: vec![Duration::from_millis(20)],
             })
-            .with_playback_probe_sink(move |stream_id, op, delay, probe| sink(stream_id, op, delay, probe));
+            .with_playback_probe_sink(move |stream_id, op, delay, probe| {
+                sink(stream_id, op, delay, probe)
+            });
         service.set_streams(&[register("cam-sd", "cam-sd", "")]);
         service
             .seek("cam-sd", 1_700_000_012_000, 1)
@@ -1761,7 +1829,9 @@ mod tests {
                 seek: vec![Duration::from_millis(150), Duration::from_millis(300)],
                 live: Vec::new(),
             })
-            .with_playback_probe_sink(move |stream_id, op, delay, probe| sink(stream_id, op, delay, probe));
+            .with_playback_probe_sink(move |stream_id, op, delay, probe| {
+                sink(stream_id, op, delay, probe)
+            });
         service.set_streams(&[register("cam-sd", "cam-sd", "")]);
         let in_flight = || service.probes_in_flight.load(Ordering::SeqCst);
 
@@ -1795,12 +1865,19 @@ mod tests {
         // Only the last seek's probes survive to record; afterwards the budget is exactly 0.
         let recorded = wait_for_probe_lines(&lines, 2);
         assert_eq!(recorded.len(), 2, "{recorded:?}");
-        assert!(recorded.iter().all(|line| line.contains("op=seek")), "{recorded:?}");
+        assert!(
+            recorded.iter().all(|line| line.contains("op=seek")),
+            "{recorded:?}"
+        );
         let deadline = Instant::now() + Duration::from_secs(5);
         while in_flight() != 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(in_flight(), 0, "released slots must not be subtracted twice");
+        assert_eq!(
+            in_flight(),
+            0,
+            "released slots must not be subtracted twice"
+        );
     }
 
     #[test]
@@ -1813,13 +1890,26 @@ mod tests {
             &Err("invalid_argument:no_active_stream".to_string()),
         );
         assert!(line.contains("result=error"), "{line}");
-        assert!(line.contains("code=invalid_argument:no_active_stream"), "{line}");
+        assert!(
+            line.contains("code=invalid_argument:no_active_stream"),
+            "{line}"
+        );
         assert!(line.contains("since_ms=1500"), "{line}");
 
         // An older engine that omits the C21 fields still parses (defaults) and reports no
         // position; a position before the file start is not a position.
         let minimal = parse_playback_status(br#"{"active":true}"#).expect("minimal document");
-        assert_eq!(minimal, EnginePlaybackStatus { active: true, start_time: 0, timestamp: 0, speed: 0, is_playback: false, seeking: false });
+        assert_eq!(
+            minimal,
+            EnginePlaybackStatus {
+                active: true,
+                start_time: 0,
+                timestamp: 0,
+                speed: 0,
+                is_playback: false,
+                seeking: false
+            }
+        );
         assert_eq!(playback_probe(&minimal).position_offset_s, None);
         // C21-R11: a diagnostic field of an unexpected type falls back to its default; the
         // activity answer and therefore the seek/live result never depend on it.
@@ -1827,7 +1917,13 @@ mod tests {
             br#"{"active":true,"start_time":"soon","ts":1700000012.5,"speed":300,"is_playback":"yes","seeking":null}"#,
         )
         .expect("a document with odd diagnostic fields still parses");
-        assert_eq!(odd, EnginePlaybackStatus { active: true, ..EnginePlaybackStatus::default() });
+        assert_eq!(
+            odd,
+            EnginePlaybackStatus {
+                active: true,
+                ..EnginePlaybackStatus::default()
+            }
+        );
         let backwards = parse_playback_status(
             br#"{"active":true,"start_time":1700000100,"ts":1700000000,"speed":1,"is_playback":true,"seeking":false}"#,
         )
@@ -1839,7 +1935,13 @@ mod tests {
         .expect("document");
         assert_eq!(
             playback_probe(&advancing),
-            PlaybackProbe { active: true, playback: true, seeking: false, speed: 4, position_offset_s: Some(59) }
+            PlaybackProbe {
+                active: true,
+                playback: true,
+                seeking: false,
+                speed: 4,
+                position_offset_s: Some(59)
+            }
         );
         assert!(parse_playback_status(b"not json").is_err());
     }
@@ -1879,7 +1981,13 @@ mod tests {
         let value = serde_json::to_value(&status).expect("serialize");
         assert_eq!(value["positionOffsetMs"], 32_000u64);
         let encoded = value.to_string();
-        for leaked in ["1700000000", "1700000032", "startTime", "timestamp", "\"ts\""] {
+        for leaked in [
+            "1700000000",
+            "1700000032",
+            "startTime",
+            "timestamp",
+            "\"ts\"",
+        ] {
             assert!(!encoded.contains(leaked), "{leaked} leaked into {encoded}");
         }
     }
@@ -1947,7 +2055,10 @@ mod tests {
         // The lenient seek/live parser still accepts the minimal document unchanged.
         assert_eq!(
             parse_playback_status(br#"{"active":true}"#).expect("legacy seek/live document"),
-            EnginePlaybackStatus { active: true, ..EnginePlaybackStatus::default() }
+            EnginePlaybackStatus {
+                active: true,
+                ..EnginePlaybackStatus::default()
+            }
         );
     }
 
@@ -1968,9 +2079,30 @@ mod tests {
         );
         // Seeking, not playing, or inactive: no confirmed position even when both ends exist.
         for unconfirmed in [
-            observation(true, true, true, Some(1_700_000_000), Some(1_700_000_012), Some(4)),
-            observation(true, false, false, Some(1_700_000_000), Some(1_700_000_012), Some(4)),
-            observation(false, true, false, Some(1_700_000_000), Some(1_700_000_012), Some(4)),
+            observation(
+                true,
+                true,
+                true,
+                Some(1_700_000_000),
+                Some(1_700_000_012),
+                Some(4),
+            ),
+            observation(
+                true,
+                false,
+                false,
+                Some(1_700_000_000),
+                Some(1_700_000_012),
+                Some(4),
+            ),
+            observation(
+                false,
+                true,
+                false,
+                Some(1_700_000_000),
+                Some(1_700_000_012),
+                Some(4),
+            ),
         ] {
             assert_eq!(
                 playback_status_dto("cam-sd", &unconfirmed).position_offset_ms,
@@ -2151,8 +2283,19 @@ mod tests {
             }),
             Some(&before),
         );
-        for expected in ["event=live", "accepted=true", "elapsed_ms=76", "pre_active=true", "pre_playback=true", "pre_seeking=false", "pre_speed=1"] {
-            assert!(live_line.contains(expected), "{expected} missing from {live_line}");
+        for expected in [
+            "event=live",
+            "accepted=true",
+            "elapsed_ms=76",
+            "pre_active=true",
+            "pre_playback=true",
+            "pre_seeking=false",
+            "pre_speed=1",
+        ] {
+            assert!(
+                live_line.contains(expected),
+                "{expected} missing from {live_line}"
+            );
         }
         // The absolute recording position is not part of the record.
         assert!(!live_line.contains("1700000030"), "{live_line}");
@@ -2166,7 +2309,10 @@ mod tests {
             None,
         );
         assert!(refused_line.contains("accepted=false"), "{refused_line}");
-        assert!(refused_line.contains("reason=invalid_argument:unsupported"), "{refused_line}");
+        assert!(
+            refused_line.contains("reason=invalid_argument:unsupported"),
+            "{refused_line}"
+        );
         assert!(!refused_line.contains("pre_"), "{refused_line}");
         let timeline_line = timeline_outcome_line(
             "cam-sd",
@@ -2174,8 +2320,14 @@ mod tests {
             &Err(IpcError::invalid("sd", "no_active_stream")),
             Some(&EnginePlaybackStatus::default()),
         );
-        assert!(timeline_line.contains("code=invalid_argument:no_active_stream"), "{timeline_line}");
-        assert!(timeline_line.contains("pre_active=false"), "{timeline_line}");
+        assert!(
+            timeline_line.contains("code=invalid_argument:no_active_stream"),
+            "{timeline_line}"
+        );
+        assert!(
+            timeline_line.contains("pre_active=false"),
+            "{timeline_line}"
+        );
         // And a seek record that reached the state carries it.
         let seek_line = seek_outcome_line(
             "cam-sd",
@@ -2191,8 +2343,18 @@ mod tests {
             }),
             Some(&before),
         );
-        for expected in ["event=seek", "accepted=true", "reason=ok", "offset_seconds=12", "speed=4", "pre_playback=true"] {
-            assert!(seek_line.contains(expected), "{expected} missing from {seek_line}");
+        for expected in [
+            "event=seek",
+            "accepted=true",
+            "reason=ok",
+            "offset_seconds=12",
+            "speed=4",
+            "pre_playback=true",
+        ] {
+            assert!(
+                seek_line.contains(expected),
+                "{expected} missing from {seek_line}"
+            );
         }
         assert!(!seek_line.contains("1700000012"), "{seek_line}");
     }
@@ -2547,15 +2709,15 @@ mod tests {
     }
 
     #[test]
-    fn a_timed_out_seek_is_followed_by_live_cleanup() {
-        // A lost seek acknowledgement is not proof the camera stayed live: the producer may
-        // already be in playback, so cleanup must still be attempted.
-        let fixture = SdFixture::start(FixtureMode::SeekTimeout);
+    fn a_lost_seek_acknowledgement_still_arms_live_cleanup() {
+        // A seek connection that dies before any response is not a definite failure: the command
+        // may already have been applied, so the renderer must still be able to return to live.
+        let fixture = SdFixture::start(FixtureMode::DropSeek);
         let service = fixture.service();
         assert_eq!(
             service.seek("cam-sd", 1_700_000_005_000, 1),
             Err(IpcError::Internal {
-                reason: "sd_timeout".to_string()
+                reason: "sd_engine_protocol".to_string()
             })
         );
         assert!(service.live("cam-sd").expect("cleanup").accepted);
@@ -2563,6 +2725,90 @@ mod tests {
         assert!(
             requests.iter().any(|line| line.contains("action=live")),
             "cleanup must POST live after a seek without a definite result: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn the_two_step_seek_failures_are_typed_definite_failures() {
+        // C25: the engine's bounded two-step seek answers 504 (not even the recording's start
+        // played) or 422 (playback started, the chosen position never delivered a frame). Both
+        // are definite: no acknowledgement, no cleanup request, and a typed diagnostic record.
+        for (mode, reason) in [
+            (FixtureMode::SeekStartTimeout, "playback_start_timeout"),
+            (
+                FixtureMode::SeekPositionTimeout,
+                "playback_position_timeout",
+            ),
+        ] {
+            let fixture = SdFixture::start(mode);
+            let service = fixture.service();
+            let error = service
+                .seek("cam-sd", 1_700_000_005_000, 1)
+                .expect_err("the engine refused the seek");
+            assert_eq!(error, IpcError::invalid("sd", reason), "{mode:?}");
+            assert_eq!(
+                diagnostic_code(&error),
+                format!("invalid_argument:{reason}"),
+                "{mode:?}"
+            );
+
+            // No acknowledgement: only the pre-seek activity check and the seek POST ran. The
+            // engine already restored the live stream, so the core sends no cleanup `sd_live`.
+            let requests = fixture.requests.lock().expect("requests");
+            assert_eq!(requests.len(), 2, "{mode:?}: {requests:?}");
+            assert!(requests[0].starts_with("GET "), "{mode:?}: {requests:?}");
+            assert!(
+                requests[1].starts_with("POST ") && requests[1].contains("action=seek"),
+                "{mode:?}: {requests:?}"
+            );
+            assert!(
+                !requests.iter().any(|line| line.contains("action=live")),
+                "{mode:?}: {requests:?}"
+            );
+
+            // The outcome record names the typed reason and never claims acceptance.
+            let line = seek_outcome_line("cam-sd", 1, 42, &Err(error), None);
+            assert!(line.contains("event=seek"), "{line}");
+            assert!(line.contains("accepted=false"), "{line}");
+            assert!(
+                line.contains(&format!("reason=invalid_argument:{reason}")),
+                "{line}"
+            );
+            assert!(!line.contains("accepted=true"), "{line}");
+            // The raw stream id is never recorded, only its fingerprint.
+            assert!(!line.contains("cam-sd"), "{line}");
+        }
+    }
+
+    #[test]
+    fn only_the_seek_call_uses_the_two_step_error_mapping() {
+        // C25: the engine answers 504/422 with those exact HTTP statuses, so the control client
+        // surfaces `HttpClientError::Status`; the seek call maps only those two. Everything else
+        // (and the shared mapping used by timeline/live/status) stays unchanged.
+        assert_eq!(
+            map_seek_engine_error(HttpClientError::Status(504)),
+            IpcError::invalid("sd", "playback_start_timeout")
+        );
+        assert_eq!(
+            map_seek_engine_error(HttpClientError::Status(422)),
+            IpcError::invalid("sd", "playback_position_timeout")
+        );
+        for error in [
+            HttpClientError::Status(409),
+            HttpClientError::Status(500),
+            HttpClientError::Timeout,
+        ] {
+            assert_eq!(
+                map_seek_engine_error(error.clone()),
+                map_engine_error(error.clone()),
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            map_engine_error(HttpClientError::Status(504)),
+            IpcError::Internal {
+                reason: "sd_timeout".to_string()
+            }
         );
     }
 
