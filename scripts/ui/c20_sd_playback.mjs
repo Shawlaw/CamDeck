@@ -39,6 +39,12 @@
  *   run sends exactly one seek (never a fallback to a file start), keeps the old picture and
  *   sends exactly one `sd_live` on close. The status reply is derived per stream from the
  *   synthetic producer, never from one backend-wide flag.
+ * * C25: the engine's two definite two-step-seek failures (`playback_start_timeout` and
+ *   `playback_position_timeout`) are answered by the mock IPC backend exactly as the core now
+ *   reports them (504/422). The drawer shows the specific message, keeps the live picture and
+ *   frames running, starts no decoder replacement, makes no `sd_playback_status` query, shows
+ *   no accepted position or playhead, and closing sends no `sd_live` because the engine has
+ *   already restored the live stream.
  *
  * Usage:
  *   node scripts/ui/c20_sd_playback.mjs --web-dist apps/web/dist \
@@ -1464,6 +1470,20 @@ async function main() {
     }
     return ui;
   };
+  /**
+   * C25: waits for a seek failure the engine decided itself. Unlike a picture-swap failure there
+   * is no `sd_playback_status` query to wait for — the message appears with the error response.
+   */
+  const waitSdDefiniteFailure = async (expected, timeoutMs = 10000) => {
+    const deadline = Date.now() + timeoutMs;
+    let ui = null;
+    while (Date.now() < deadline) {
+      ui = await drawerUiState();
+      if (ui.open && !ui.seeking && !ui.closing && ui.message?.includes(expected)) return ui;
+      await sleep(150);
+    }
+    return ui;
+  };
   const reopenOneTileDrawer = async () => {
     await click('[data-testid="tile-sd-0"]');
     return waitPageSoft(cdp, `Boolean(document.querySelector('[data-testid="sd-drawer"]'))`, 8000, "drawer open");
@@ -1789,6 +1809,88 @@ async function main() {
     { expected: expectedCaseBErrors, unexpected: unexpectedCaseBErrors },
   );
   engineServer.clearBehaviors();
+
+  // ================================================================ C25: definite seek failures
+  // The engine's bounded two-step seek decides two failures itself and has already stopped
+  // playback and restored the live stream when it answers:
+  //  * 504 `playback_start_timeout` — the camera did not start playback even at the start of
+  //    the recording;
+  //  * 422 `playback_position_timeout` — playback started, but the chosen position never
+  //    delivered a recording keyframe.
+  // The drawer must name the reason, make no status guess, start no decoder replacement, keep
+  // the live picture running, and close without sending a cleanup `sd_live`.
+  const runDefiniteSeekFailure = async ({ reason, expected, forbidden, screenshotName, target }) => {
+    await reloadToOneTile();
+    await reopenOneTileDrawer();
+    backend.setSdSeekFailure({
+      code: "invalid_argument",
+      detail: { field: "sd", reason },
+    });
+    const seeksBefore = ipcCalls.sd_seek;
+    const statusBefore = ipcCalls.sd_playback_status;
+    const liveBefore = ipcCalls.sd_live;
+    await dragSlider(target, true);
+    const ui = await waitSdDefiniteFailure(expected);
+    const after = await tileState();
+    const framesA = after.diagnostics?.frames ?? 0;
+    await sleep(800);
+    const framesB = (await tileState()).diagnostics?.frames ?? 0;
+    check(
+      `C25: ${reason} is a definite failure with its own message, no status query, no replacement, and the live picture kept`,
+      ui?.open === true &&
+        ui?.message?.includes(expected) === true &&
+        ui?.message?.includes(forbidden) === false &&
+        ui?.status?.includes("回放中") === false &&
+        ui?.status?.includes("回放未开始") === false &&
+        ui?.accepted === "—" &&
+        ui?.playhead === false &&
+        ui?.liveButton === false &&
+        ui?.retrySwap === false &&
+        ui?.seekDisabled === false &&
+        ui?.closeDisabled === false &&
+        ipcCalls.sd_seek === seeksBefore + 1 &&
+        ipcCalls.sdSeekTargets[ipcCalls.sdSeekTargets.length - 1] === target &&
+        ipcCalls.sd_playback_status === statusBefore &&
+        engineServer.modeOf(liveStreamId) === "live" &&
+        engineServer.activeOf(liveStreamId) === 1 &&
+        after.displayed?.width === 320 &&
+        after.diagnostics?.phase === "ready" &&
+        framesB > framesA,
+      {
+        ui,
+        display: after.displayed,
+        phase: after.diagnostics?.phase,
+        frames: [framesA, framesB],
+        seeks: ipcCalls.sdSeekTargets.slice(seeksBefore),
+        statusQueries: ipcCalls.sd_playback_status - statusBefore,
+        engine: { mode: engineServer.modeOf(liveStreamId), active: engineServer.activeOf(liveStreamId) },
+      },
+    );
+    await screenshot(screenshotName);
+    await click('[data-testid="sd-close"]');
+    const closed = await drawerGone(8000);
+    check(
+      `C25: closing after ${reason} sends no sd_live (the engine already restored live)`,
+      closed && ipcCalls.sd_live === liveBefore,
+      { closed, liveCalls: ipcCalls.sd_live - liveBefore },
+    );
+    backend.setSdSeekFailure(null);
+  };
+
+  await runDefiniteSeekFailure({
+    reason: "playback_start_timeout",
+    expected: "摄像头没有开始回放（即使从这段录像的开头）",
+    forbidden: "摄像头已从这段录像的开头开始回放，但无法跳到所选位置",
+    screenshotName: "14_c25_playback_start_timeout",
+    target: BASE + 680_000,
+  });
+  await runDefiniteSeekFailure({
+    reason: "playback_position_timeout",
+    expected: "摄像头已从这段录像的开头开始回放，但无法跳到所选位置",
+    forbidden: "摄像头没有开始回放（即使从这段录像的开头）",
+    screenshotName: "15_c25_playback_position_timeout",
+    target: BASE + 690_000,
+  });
 
   // ---- C23/R1: live acknowledged with a playing tile → drawer closes at once ------------
   // Owner's 2026-12-11 09:17 run: `sd live accepted`, the camera then sent no media on the
