@@ -131,9 +131,13 @@ Limits (honest):
   acknowledges the switch** (the tile is `playing` in the `ready` phase): the camera is already
   live on the existing session, so the decoder swap is a best-effort refresh that keeps running
   in the background and its failure is recorded in the `player replacement` diagnostics line
-  only, never shown as a failed return. The swap is awaited and a failure is reported with the
-  picture-only retry only when there is no live picture to keep (no controller, stopped,
-  connecting, stalled or terminal tile), which is the unchanged C20-F3 contract.
+  only, never shown as a failed return. The renderer's replacement reservation is **global per
+  engine origin**, not per tile, so these background swaps are queued in start order: any later
+  seek on any tile waits for the queue head instead of racing the reservation into `refused`, and
+  a second return-to-live is chained behind the pending one rather than overwriting its tracking.
+  The swap is awaited and a failure is reported with the picture-only retry only when there is no
+  live picture to keep (no controller, stopped, connecting, stalled or terminal tile), which is
+  the unchanged C20-F3 contract.
   Keyboard scrubbing previews while a key is held and sends one seek on release.
   **The recording's decoder is described by the recording itself (C22).** A camera may record
   at another resolution than it streams (the owner's: 1920×1080 live, 3840×2160 on the card).

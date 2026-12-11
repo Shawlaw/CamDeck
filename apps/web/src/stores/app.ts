@@ -1487,18 +1487,28 @@ export function createAppStore(options: StoreOptions): AppStore {
   let sdOpenRequest = 0;
   let sdSeekPending: Promise<void> | null = null;
   let sdClosePending: Promise<boolean> | null = null;
+  /** One background return-to-live decoder swap, in start order (see `trackBackgroundLiveSwap`). */
+  interface SdBackgroundSwap {
+    slot: number | null;
+    controller: TileController | null;
+    /** Resolves when this swap's replacement has settled; never rejects. */
+    settles: Promise<void>;
+  }
   /**
-   * R1/R2: the best-effort decoder swap that follows an acknowledged return to live while the
+   * R1/R2: the best-effort decoder swaps that follow an acknowledged return to live while the
    * drawer's tile is already showing video.
    *
-   * The drawer closes the moment the engine acknowledges the live switch, so this swap is only
-   * a decoder refresh: it runs unawaited and its outcome belongs to the `player replacement`
-   * diagnostics line, never to the drawer. It is tracked here so a later seek/retry on the same
-   * tile can wait for the controller's single replacement slot instead of racing it into
-   * `sd.replaceBusy`, and so `invalidateSd()` can still cancel it.
+   * The drawer closes the moment the engine acknowledges the live switch, so these swaps are
+   * only decoder refreshes: they run unawaited and their outcome belongs to the `player
+   * replacement` diagnostics line, never to the drawer. The renderer's replacement reservation
+   * is **per engine origin, not per tile** (`mse.ts` allows one above-budget session globally),
+   * so the bookkeeping must be global: swaps are kept in start order and each new one is chained
+   * after the current head (`await head; replaceSession()`). Any later SD operation waits for the
+   * head, which transitively waits for every tracked swap, and `invalidateSd()` cancels the
+   * replacement of every tracked controller. A swap whose controller was closed meanwhile simply
+   * settles as `skipped`.
    */
-  let sdLiveSwapPending: Promise<void> | null = null;
-  let sdLiveSwapSlot: number | null = null;
+  let sdBackgroundSwaps: SdBackgroundSwap[] = [];
 
   const sdHasVideo = computed(() => {
     const { slot, streamId } = state.sd;
@@ -1523,19 +1533,24 @@ export function createAppStore(options: StoreOptions): AppStore {
     state.sd = emptySd();
     sdSeekPending = null;
     sdClosePending = null;
-    // `sdLiveSwapPending` deliberately survives: it is not drawer state but a controller
-    // operation that a later seek on the same tile must still wait for (R2).
+    // `sdBackgroundSwaps` deliberately survives: it is not drawer state but controller work
+    // that a later SD operation on any tile must still wait for (R2).
   }
 
   // Replaced engine/session or a gone tile: its former requests cannot update a new drawer.
   function invalidateSd(): void {
     // C20-F2: engine restart/logout during a replacement must abort and bound the candidate
-    // instead of leaving the single above-budget reservation held forever. A background
-    // return-to-live swap survives `resetSd()`, so it is cancelled by its own slot.
-    const slots = new Set<number>();
-    if (state.sd.slot !== null) slots.add(state.sd.slot);
-    if (sdLiveSwapSlot !== null) slots.add(sdLiveSwapSlot);
-    for (const slot of slots) controllers.get(slot)?.cancelReplacement();
+    // instead of leaving the single above-budget reservation held forever. Background
+    // return-to-live swaps survive `resetSd()`, so every tracked controller is cancelled (no
+    // controller twice: the open drawer's tile may also own a tracked swap).
+    const targets = new Set<TileController>();
+    const drawerSlot = state.sd.slot;
+    const drawerController = drawerSlot === null ? null : controllers.get(drawerSlot);
+    if (drawerController) targets.add(drawerController);
+    for (const swap of sdBackgroundSwaps) {
+      if (swap.controller) targets.add(swap.controller);
+    }
+    for (const controller of targets) controller.cancelReplacement();
     sdOpenRequest += 1;
     resetSd();
   }
@@ -1572,36 +1587,46 @@ export function createAppStore(options: StoreOptions): AppStore {
   }
 
   /**
-   * R1: keeps the unawaited return-to-live decoder swap observable without letting it fail the
-   * drawer.
+   * R1: chains one best-effort return-to-live decoder swap after the current head and tracks it.
    *
-   * A throw inside the swap must never become an unhandled rejection (nobody awaits it), and the
-   * tracked promise must clear itself whichever way the swap ends. The controller's replacement
-   * bookkeeping still reports the outcome (`player replacement result=…`).
+   * The replacement reservation is global per engine origin, so the actual `replaceSession()` of
+   * a later return-to-live may only run after every earlier one has settled; chaining here (not
+   * at the SDK call site) is what keeps the drawer closing immediately while B waits for A. A
+   * throw inside the swap must never become an unhandled rejection (nobody awaits it) and a
+   * `refused`/`skipped` outcome is diagnostics-only — it must never reach the drawer. The entry
+   * removes itself before its promise settles, so waiters never observe a stale tracker.
    */
-  function trackBackgroundLiveSwap(
-    slot: number | null,
-    request: Promise<SessionReplacementOutcome>,
-  ): void {
-    const pending = (async () => {
+  function trackBackgroundLiveSwap(slot: number | null, controller: TileController | null): void {
+    const previous = sdBackgroundSwaps.at(-1)?.settles ?? null;
+    const entry: SdBackgroundSwap = { slot, controller, settles: Promise.resolve() };
+    sdBackgroundSwaps.push(entry);
+    entry.settles = (async () => {
+      if (previous) await previous;
       try {
-        await request;
+        // A controller closed meanwhile has already cancelled its replacement; `skipped` is the
+        // honest outcome and there is nothing left to wait for.
+        if (controller && !controller.isClosed() && !controller.isTerminated()) {
+          await controller.replaceSession();
+        }
       } catch {
         /* diagnostics-only: the tile keeps its live picture either way */
+      } finally {
+        sdBackgroundSwaps = sdBackgroundSwaps.filter((candidate) => candidate !== entry);
       }
     })();
-    sdLiveSwapPending = pending;
-    sdLiveSwapSlot = slot;
-    void pending.finally(() => {
-      if (sdLiveSwapPending !== pending) return;
-      sdLiveSwapPending = null;
-      sdLiveSwapSlot = null;
-    });
   }
 
-  /** R2: the background return-to-live swap a new SD operation on `slot` must wait for. */
-  function sdBackgroundSwap(slot: number | null): Promise<void> | null {
-    return slot !== null && sdLiveSwapSlot === slot ? sdLiveSwapPending : null;
+  /**
+   * R2: waits until every tracked background return-to-live swap has settled.
+   *
+   * The head is the newest swap and is chained after all earlier ones, so awaiting it covers the
+   * whole queue regardless of tile — which is required because the replacement reservation is
+   * per engine origin, not per tile. Looping also covers a swap queued while we were waiting.
+   */
+  async function waitForBackgroundLiveSwaps(): Promise<void> {
+    for (let head = sdBackgroundSwaps.at(-1); head; head = sdBackgroundSwaps.at(-1)) {
+      await head.settles;
+    }
   }
 
   async function seekSd(timestampMs: number): Promise<void> {
@@ -1622,13 +1647,15 @@ export function createAppStore(options: StoreOptions): AppStore {
     sd.seeking = true;
     sd.replacing = false;
     const seek = async () => {
-      // R2: a return-to-live decoder swap may still be attaching on this tile. The controller
-      // serialises replacements, so wait for it instead of racing it into `sd.replaceBusy`;
-      // the seek is then sent exactly once, after the background swap has settled.
-      const backgroundSwap = sdBackgroundSwap(sd.slot);
-      if (backgroundSwap) await backgroundSwap;
+      // R2: a return-to-live decoder swap may still be attaching on ANY tile. The replacement
+      // reservation is global, so wait for the whole background queue instead of racing it into
+      // `sd.replaceBusy`; the seek is then sent exactly once, after the head has settled.
+      await waitForBackgroundLiveSwaps();
       if (state.sd !== sd) return;
       const response = await safeCall("sd_seek", { streamId, timestampMs: Math.floor(timestampMs / 1000) * 1000, speed: 1 });
+      // A seek can take seconds (the camera's in-place switch): if the drawer was closed and
+      // reopened meanwhile, its late acknowledgement must not drive a replacement on the new
+      // drawer's tile (`replaceSdSession()` reads the CURRENT slot).
       if (state.sd !== sd) return;
       if (!response.ok) {
         sd.error = sdFailure(response.error) ?? "sd.seekFailed";
@@ -1709,16 +1736,19 @@ export function createAppStore(options: StoreOptions): AppStore {
         // running in the background and a failure is diagnostics only (`player replacement`),
         // never `sd.liveReplaceFailed`, because the picture is already live.
         if (!retryPicture && sdTileShowsLiveVideo()) {
-          const request = replaceSdSession();
-          trackBackgroundLiveSwap(sd.slot, request);
+          // Capture the drawer's controller and slot *before* `resetSd()`; the swap itself is
+          // chained after the current background head (the reservation is global per engine
+          // origin, so this refresh may only start after every earlier one has settled).
+          const slot = sd.slot;
+          const controller = slot === null ? null : controllers.get(slot) ?? null;
+          if (controller) trackBackgroundLiveSwap(slot, controller);
           pushToast("success", t("toast.sdLive"));
           resetSd();
           return true;
         }
-        // R2: never race a still-attaching background swap on the same tile; the controller
-        // allows exactly one replacement at a time.
-        const backgroundSwap = sdBackgroundSwap(sd.slot);
-        if (backgroundSwap) await backgroundSwap;
+        // R2: never race an in-flight background swap on any tile; the replacement reservation
+        // is global per engine origin (one above-budget session), not per tile.
+        await waitForBackgroundLiveSwaps();
         if (state.sd !== sd) return true;
         // The live switch also needs a fresh decoder. An explicit retry refreshes the
         // picture using the live state already acknowledged by the engine.

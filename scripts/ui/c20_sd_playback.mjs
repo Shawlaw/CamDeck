@@ -26,7 +26,9 @@
  * * Returning to live does the same in reverse. When the tile is showing video (playing, ready)
  *   the drawer closes as soon as the engine acknowledges `sd_live` (C23/R1): the decoder swap
  *   continues in the background and its failure is recorded in the `player replacement`
- *   diagnostics line only, never shown as a failed return.
+ *   diagnostics line only, never shown as a failed return. Because the replacement reservation is
+ *   global per engine origin, such background swaps are queued and any later seek (on any tile)
+ *   waits for the queue head (C23-R01).
  * * The renderer's per-origin MSE session count returns to its baseline, the temporary
  *   replacement exception is bounded to +1, and an unrelated extra session is still refused
  *   (the budget unit test in `apps/web/tests/mse-session.spec.ts` proves the refusal).
@@ -1591,6 +1593,111 @@ async function main() {
       active: engineServer.activeOf(liveStreamId),
     },
   );
+
+  // ---- C23-R01: the replacement reservation is global per engine origin -----------------
+  // Reviewer probe (C23-review/renderer-probes/run.log line 11): with tile A's closed-drawer
+  // return-to-live still attaching, a seek on tile B was sent immediately, the engine entered
+  // playback, and B's replacement was then refused by the single above-budget reservation —
+  // surfacing `sd.replaceBusy` after the seek had already been applied. The fixed store waits
+  // for the whole background queue (any tile) before sending `sd_seek`, so B's picture swaps
+  // once A's swap has settled.
+  await reloadToOneTile();
+  await click('[data-testid="grid-size-four"]');
+  await waitPage(cdp, `document.querySelectorAll('[data-testid="camera-grid"] .tile').length === 4`, 10000, "four tiles for C23-R01");
+  const r01TilesLive = await waitPageSoft(
+    cdp,
+    `(() => {
+      const d0 = window.__CAMDECK_E2E__?.[0] ?? null;
+      const d1 = window.__CAMDECK_E2E__?.[1] ?? null;
+      return Boolean(d0 && d1 && d0.phase === 'ready' && d0.videoWidth === 320 && d1.phase === 'ready' && d1.videoWidth === 320);
+    })()`,
+    30000,
+    "two review tiles live",
+  );
+  await sleep(400);
+  // A (tile 0) plays back, then returns to live while its picture is showing: the drawer closes
+  // and A's decoder refresh holds the global replacement reservation (hung live fetch).
+  await click('[data-testid="tile-sd-0"]');
+  await waitPage(cdp, `Boolean(document.querySelector('[data-testid="sd-position"]'))`, 10000, "A timeline");
+  await dragSlider(BASE + 650_000, true);
+  const r01AActive = await waitPageSoft(
+    cdp,
+    `(() => window.__CAMDECK_E2E__?.[0]?.videoWidth === 480)()`,
+    20000,
+    "A playing back",
+  );
+  engineServer.setBehavior(liveStreamId, "live", "hang");
+  await click('[data-testid="sd-live"]');
+  const r01Awaiting = await waitPageSoft(
+    cdp,
+    `(() => !document.querySelector('[data-testid="sd-drawer"]') && window.__CAMDECK_MSE_REPLACEMENTS__(${JSON.stringify(ENGINE_ORIGIN)}) === 1)()`,
+    8000,
+    "A closed with its background swap holding the reservation",
+  );
+  const r01SeeksBefore = ipcCalls.sd_seek;
+  // B (tile 1) seeks while A's swap is attaching: the store must wait, not send `sd_seek`.
+  await click('[data-testid="tile-sd-1"]');
+  await waitPage(cdp, `Boolean(document.querySelector('[data-testid="sd-position"]'))`, 10000, "B timeline");
+  await dragSlider(BASE + 651_000, true);
+  await sleep(1200);
+  const r01Waiting = await cdp.evaluate(`(() => ({
+    seeking: Boolean(document.querySelector('[data-testid="sd-seeking"]')),
+    error: (document.querySelector('[data-testid="sd-message"]')?.textContent ?? "").trim() || null,
+    width: window.__CAMDECK_E2E__?.[1]?.videoWidth ?? null,
+    replacementSlots: window.__CAMDECK_MSE_REPLACEMENTS__(${JSON.stringify(ENGINE_ORIGIN)}),
+  }))()`);
+  check(
+    "C23-R01: a seek on another tile waits for the closed drawer's in-flight swap instead of racing the global reservation",
+    r01TilesLive &&
+      r01AActive &&
+      r01Awaiting &&
+      ipcCalls.sd_seek === r01SeeksBefore &&
+      r01Waiting.error === null &&
+      r01Waiting.seeking &&
+      r01Waiting.width === 320 &&
+      r01Waiting.replacementSlots === 1,
+    { awaiting: r01Awaiting, active: r01AActive, seeks: ipcCalls.sd_seek - r01SeeksBefore, waiting: r01Waiting },
+  );
+  // A's swap times out; B's queued seek is then sent exactly once and B's picture swaps.
+  const r01Deadline = Date.now() + 20000;
+  let r01End = null;
+  while (Date.now() < r01Deadline) {
+    r01End = await cdp.evaluate(`(() => {
+      const d0 = window.__CAMDECK_E2E__?.[0] ?? null;
+      return {
+        aFailed: Boolean(d0 && d0.lastReplacement === 'failed' && !d0.replacing),
+        bWidth: window.__CAMDECK_E2E__?.[1]?.videoWidth ?? null,
+        error: (document.querySelector('[data-testid="sd-message"]')?.textContent ?? "").trim() || null,
+        replacementSlots: window.__CAMDECK_MSE_REPLACEMENTS__(${JSON.stringify(ENGINE_ORIGIN)}),
+      };
+    })()`);
+    r01End.seeks = ipcCalls.sd_seek - r01SeeksBefore;
+    if (r01End.aFailed && r01End.bWidth === 480 && r01End.seeks === 1) break;
+    await sleep(250);
+  }
+  engineServer.clearBehaviors();
+  await sleep(600);
+  const r01Final = await cdp.evaluate(`(() => ({
+    bWidth: window.__CAMDECK_E2E__?.[1]?.videoWidth ?? null,
+    error: (document.querySelector('[data-testid="sd-message"]')?.textContent ?? "").trim() || null,
+    replacementSlots: window.__CAMDECK_MSE_REPLACEMENTS__(${JSON.stringify(ENGINE_ORIGIN)}),
+  }))()`);
+  check(
+    "C23-R01: the queued seek is sent exactly once after A's swap and B's picture swaps without sd.replaceBusy",
+    r01End?.aFailed === true &&
+      r01End?.seeks === 1 &&
+      r01Final.bWidth === 480 &&
+      r01Final.error === null &&
+      r01Final.replacementSlots === 0,
+    { end: r01End, final: r01Final },
+  );
+  await screenshot("12_review_c23_global_reservation");
+  if ((await drawerUiState()).open) {
+    await click('[data-testid="sd-close"]');
+    await drawerGone(15000);
+  }
+  await click('[data-testid="grid-size-one"]');
+  await sleep(600);
 
   check(
     "no external network request was made (loopback app + engine only)",
