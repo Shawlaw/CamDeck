@@ -87,7 +87,7 @@ The shipped minimal engine keeps three capability-gated Xiaomi routes (verified 
 | Route | Behaviour |
 |---|---|
 | `GET /api/xiaomi/timeline?src=<streamId>` | Registered **Xiaomi** stream only; returns `segments` (start/end/duration/type in seconds) + `days`. A non-Xiaomi stream is `400 stream is not a xiaomi stream`; no capability is `401`. |
-| `POST /api/xiaomi/playback?src=<streamId>&action=seek&ts=<unix s>&speed=<n>` | Seeks the active MISS SD playback. **From live to a non-zero offset** the C25 engine does a bounded **two-step** (prime playback at the recording's start, wait for its keyframe, settle 400 ms, then send the chosen position and answer once a keyframe there was dispatched); from an established playback or for offset 0 it stays the previous single-command path, whose failures answer `502`, not `504`/`422`. `504` = priming did not start playback even at the recording's start; `422` = playback started there but the chosen position delivered no frame; success is `ok:file_start/offset/speed`. Same gating. **This behaviour requires the C25 engine change `engine/patches/08-two-step-seek.patch` (released with this change); the engine pin in this head is unchanged.** |
+| `POST /api/xiaomi/playback?src=<streamId>&action=seek&ts=<unix s>&speed=<n>` | Seeks the active MISS SD playback. **From live to a non-zero offset** the C25 engine does a bounded **two-step** (prime playback at the recording's start, wait for its keyframe, settle 400 ms, then send the chosen position and answer once a keyframe there was dispatched); from an established playback or for offset 0 it stays the previous single-command path, whose failures answer `502`, not `504`/`422`. `504` = priming did not start playback even at the recording's start; `422` = playback started there but the chosen position delivered no frame; success is `ok:file_start/offset/speed`. Same gating. **This behaviour is shipped by the C25 engine change `engine/patches/08-two-step-seek.patch` (same release).** |
 | `POST /api/xiaomi/playback?src=<streamId>&action=live` | Returns to live. |
 
 Control API: `sd_timeline { streamId }`, `sd_seek { streamId, timestampMs, speed }`
@@ -265,9 +265,8 @@ Not proven, and not claimed:
   measured; the owner's camera previously took about 10 s to log in, which is why the copy says
   “a few seconds” and the C17 stall chip may appear.
 * The engine's own 504/422 implementation lives in the separate engine-layer change
-  `engine/patches/08-two-step-seek.patch` (released together with this change); the engine pin in
-  this head is unchanged, and this document plus the renderer tests treat those statuses as the
-  contract.
+  `engine/patches/08-two-step-seek.patch` (same release); this document and the renderer tests
+  treat those statuses as the contract.
 
 ## Verification entry points
 
