@@ -1486,6 +1486,8 @@ export function createAppStore(options: StoreOptions): AppStore {
 
   let sdOpenRequest = 0;
   let sdSeekPending: Promise<void> | null = null;
+  /** C23-R06: whether the pending seek has already been sent to the engine. */
+  let sdSeekSent = false;
   let sdClosePending: Promise<boolean> | null = null;
   /** One background return-to-live decoder swap, in start order (see `trackBackgroundLiveSwap`). */
   interface SdBackgroundSwap {
@@ -1655,12 +1657,21 @@ export function createAppStore(options: StoreOptions): AppStore {
     sd.error = null;
     sd.seeking = true;
     sd.replacing = false;
+    sdSeekSent = false;
     const seek = async () => {
       // R2: a return-to-live decoder swap may still be attaching on ANY tile. The replacement
       // reservation is global, so wait for the whole background queue instead of racing it into
       // `sd.replaceBusy`; the seek is then sent exactly once, after the head has settled.
       await waitForBackgroundLiveSwaps();
       if (state.sd !== sd) return;
+      // C23-R06: the owner asked to close the drawer while this seek was still waiting for a
+      // background swap. It was never sent, so abandon it instead of sending a seek the owner no
+      // longer wants and making the close wait for its answer.
+      if (sd.closing) {
+        sd.seeking = false;
+        return;
+      }
+      sdSeekSent = true;
       const response = await safeCall("sd_seek", { streamId, timestampMs: Math.floor(timestampMs / 1000) * 1000, speed: 1 });
       // A seek can take seconds (the camera's in-place switch): if the drawer was closed and
       // reopened meanwhile, its late acknowledgement must not drive a replacement on the new
@@ -1718,7 +1729,10 @@ export function createAppStore(options: StoreOptions): AppStore {
     }
     sd.closing = true;
     const finish = async () => {
-      await sdSeekPending;
+      // A seek that is still WAITING (for a background swap) was never sent: closing abandons
+      // it (it returns without sending once the queue clears), so the close must not wait for
+      // it. A seek that was already sent is awaited: its definite result decides the cleanup.
+      if (sdSeekSent) await sdSeekPending;
       if (state.sd !== sd) return true;
       // After a live acknowledgement, only the explicit picture retry needs another swap.
       // Closing the drawer must also let tile actions proceed if that swap keeps failing.

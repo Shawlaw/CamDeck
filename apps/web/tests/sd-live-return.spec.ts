@@ -543,6 +543,60 @@ describe("C23-R01/R02: the background swap queue is global (one reservation per 
     }
   });
 
+  it("closing a drawer whose seek is still waiting for a background swap abandons the unsent seek (R06)", async () => {
+    const { ipc, store, wrapper, slotA, slotB } = await mountWithTwoSdTiles();
+    const fakeA = fakeController();
+    const fakeB = fakeController();
+    fakeA.outcomes.push("swapped"); // A's seek replacement; A's live swap is held below
+    store.attachController(slotA, fakeA.controller as never);
+    store.attachController(slotB, fakeB.controller as never);
+    try {
+      await openDrawer(wrapper, slotA);
+      await store.sdSeek(BASE + 123_000);
+      await settle();
+      expect(await store.closeSd()).toBe(true);
+      await settle();
+      expect(fakeA.pending).toHaveLength(1); // A's return-to-live swap is still attaching
+
+      // B's drawer seeks while A's swap holds the shared reservation: the seek waits unsent.
+      await openDrawer(wrapper, slotB);
+      const seeksBefore = ipc.callsFor("sd_seek").length;
+      const livesBefore = ipc.callsFor("sd_live").length;
+      const seek = store.sdSeek(BASE + 130_000);
+      await settle(20);
+      expect(ipc.callsFor("sd_seek")).toHaveLength(seeksBefore);
+      expect(store.state.sd.seeking).toBe(true);
+
+      // Closing now must not wait for A's swap: the owner no longer wants the seek, so it is
+      // abandoned (never sent) and the drawer closes at once. B's tile never left live, so the
+      // close sends no `sd_live` either.
+      let closed = false;
+      const close = store.closeSd().then((result) => {
+        closed = true;
+        return result;
+      });
+      await settle(20);
+      expect(closed).toBe(true);
+      expect(await close).toBe(true);
+      expect(store.state.sd.open).toBe(false);
+      expect(store.state.sd.error).toBeNull();
+      expect(fakeA.pending).toHaveLength(1); // A's swap is untouched and still tracked
+
+      // When A's swap finally settles, the abandoned seek sends nothing and throws nothing.
+      settleHeldReplacements(fakeA, "failed");
+      await seek;
+      await settle(20);
+      expect(ipc.callsFor("sd_seek")).toHaveLength(seeksBefore);
+      expect(ipc.callsFor("sd_live")).toHaveLength(livesBefore);
+      expect(fakeB.replacements).toBe(0);
+      expect(store.state.sd.open).toBe(false);
+    } finally {
+      store.detachController(slotA, fakeA.controller as never);
+      store.detachController(slotB, fakeB.controller as never);
+      wrapper.unmount();
+    }
+  });
+
   it("a newer queued refresh that is refused at its turn cannot evict the older pending swap (R02)", async () => {
     const { ipc, store, wrapper, slotA, slotB } = await mountWithTwoSdTiles();
     const fakeA = fakeController();
