@@ -203,6 +203,15 @@ function syntheticDevices(size) {
 /** How many synthetic devices the current page pass should be offered. */
 let catalogueSize = args.devices;
 const syntheticCatalogue = () => syntheticDevices(catalogueSize);
+/**
+ * C25: answer `device_list` in the opposite order, modelling the cloud's per-launch shuffle.
+ * The final check toggles this off after proving a reload keeps the saved order.
+ */
+let catalogueReversed = false;
+const servedCatalogue = () => {
+  const devices = syntheticCatalogue();
+  return catalogueReversed ? [...devices].reverse() : devices;
+};
 
 /**
  * Persisted layout the current page pass should hydrate from (`layout_get`). Used for the
@@ -867,7 +876,7 @@ async function main() {
         ok: true,
         data: {
           ...answer.data,
-          devices: syntheticCatalogue(),
+          devices: servedCatalogue(),
           fetchedAtMs: 1_765_000_000_000,
         },
       };
@@ -1669,6 +1678,61 @@ async function main() {
         namePrefix: `sixteen-up slots ${first}-${first + count - 1} live`,
         shotPrefix: `sixteen_slots${first}`,
       });
+    }
+  }
+
+  // ---- C25: a reload keeps the saved camera order, not the cloud order -----------------
+  {
+    // The slot-offset passes above may have left a smaller catalogue; restore the full one.
+    await reloadPage("c25-order-baseline");
+    await waitPage(
+      cdp,
+      `document.querySelectorAll('[data-testid^="device-row-"]').length === ${catalogueSize}`,
+      20000,
+      "full device rail for the order check",
+    );
+    const railOrder = async () =>
+      (await cdp.evaluate(
+        `[...document.querySelectorAll('[data-testid^="device-row-"]')].map((el) => el.getAttribute('data-testid').replace('device-row-', ''))`,
+      )) ?? [];
+    const orderBefore = await railOrder();
+    // The renderer persists the first-seen order through `settings_set`, asynchronously.
+    let savedOrder = [];
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      savedOrder = backend.snapshot().settings.deviceOrder ?? [];
+      if (JSON.stringify(savedOrder) === JSON.stringify(orderBefore)) break;
+      await sleep(100);
+    }
+
+    // The cloud returns the catalogue in the opposite order on the next launch.
+    catalogueReversed = true;
+    try {
+      await reloadPage("c25-order-cloud-reversed");
+      await waitPage(
+        cdp,
+        `document.querySelectorAll('[data-testid^="device-row-"]').length === ${catalogueSize}`,
+        20000,
+        "device rail after the reversed cloud order",
+      );
+      const orderAfter = await railOrder();
+      const cloudOrder = syntheticDevices(catalogueSize)
+        .map((device) => device.id)
+        .reverse();
+      check(
+        "C25: a reload keeps the saved camera order even when the cloud order is reversed",
+        orderBefore.length === catalogueSize &&
+          JSON.stringify(savedOrder) === JSON.stringify(orderBefore) &&
+          JSON.stringify(orderAfter) === JSON.stringify(orderBefore) &&
+          JSON.stringify(orderAfter) !== JSON.stringify(cloudOrder),
+        {
+          saved: savedOrder.slice(0, 4),
+          before: orderBefore.slice(0, 4),
+          after: orderAfter.slice(0, 4),
+          cloud: cloudOrder.slice(0, 4),
+        },
+      );
+    } finally {
+      catalogueReversed = false;
     }
   }
 
