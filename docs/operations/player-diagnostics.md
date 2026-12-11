@@ -104,8 +104,9 @@ refused also supersedes the pending playback samples of the previous seek.
 C25 note on the seek records: the engine now switches from live to a non-zero offset in two
 bounded steps (prime playback at the recording's start, then seek to the chosen position) and
 acknowledges only after a recording keyframe at that position was dispatched. A successful seek's
-`elapsed_ms` is therefore no longer a sub-100 ms acknowledgement: on the synthetic camera the prime
-keyframe arrived at +60 ms and the position keyframe at +0.46 s (0.40–0.49 s total); the roughly
+`elapsed_ms` is therefore no longer a sub-100 ms acknowledgement: on the final engine build's
+synthetic camera the prime keyframe arrived at about +47 ms and the position keyframe at about
++0.40 s (another harness measured a 0.40–0.50 s successful answer); the roughly
 1–2 s product expectation is a design target, not measured on a real camera. The renderer's picture
 swap starts only afterwards (it may need one more recording keyframe before the new picture
 appears).
@@ -117,8 +118,9 @@ The two definite failures are `event=seek accepted=false` with
 produce **no** `event=playback` samples, and the renderer neither starts a replacement nor queries
 `sd_playback_status`. The engine restores the pre-seek playback flags and then closes the camera
 client; go2rtc dials the camera again inside the same stream, the consumer stays attached and the
-tile keeps its frozen last frame until live frames return (about 1 s on the synthetic camera;
-possibly the C17 stall chip if the freeze crosses 12 s). Closing the drawer sends no `sd_live`.
+tile keeps its frozen last frame until live frames return (on the synthetic camera, live frames
+had resumed within the 1.5 s sample after the failure; possibly the C17 stall chip if the freeze
+crosses 12 s). Closing the drawer sends no `sd_live`.
 
 Reading an SD seek that "does not work":
 
@@ -132,9 +134,9 @@ Reading an SD seek that "does not work":
    `sd_playback_status` query and starts no decoder replacement, and closing the drawer sends no
    `sd_live`. Expect `elapsed_ms` around 4000–4050 for a 504 and 4400–8400 for a 422. go2rtc
    re-dials the camera inside the same stream: the consumer stays attached and the tile keeps its
-   frozen last frame until live frames return; if the freeze crosses 12 s, the C17 `stall`
-   line/chip appears and clears when frames resume. These are definite; a lost acknowledgement or
-   a client timeout is not.
+   frozen last frame until live frames return (on the synthetic camera, within the 1.5 s sample
+   after the failure); if the freeze crosses 12 s, the C17 `stall` line/chip appears and clears
+   when frames resume. These are definite; a lost acknowledgement or a client timeout is not.
 3. `event=playback op=seek since_ms=6000 seeking=true` means the engine is still waiting for
    its first recording keyframe six seconds later — the camera never started the recording.
    `seeking=false` with an advancing `position_offset_s` between the two samples means frames

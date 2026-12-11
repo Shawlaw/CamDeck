@@ -10,11 +10,14 @@
  *
  * In both cases the engine restores the pre-seek playback flags and then closes the camera
  * client. go2rtc re-dials the camera inside the same stream: the existing consumer's response
- * does not end, no new ftyp/moov is sent, and the tile keeps its frozen last frame until live
- * frames return (about 1 s on the synthetic camera; not measured on a real camera). The drawer
- * must show the specific message that says the picture may take a few seconds, start no decoder
- * replacement, make no `sd_playback_status` guess, publish no accepted position or playhead,
- * and close without sending another `sd_live`. The slider, the seek retry and close stay usable.
+ * does not end, the sampled tail of the resumed stream carries only moof/mdat boxes, and the tile
+ * keeps its frozen last frame (inferred from the engine evidence and the MSE reader code; not
+ * observed in a browser) until live frames return. On the synthetic camera, live frames had
+ * resumed within the 1.5 s sample after the failure; this is not measured on a real camera. The
+ * drawer must show the specific message that says the picture may take a few seconds, start no
+ * decoder replacement, make no `sd_playback_status` guess, publish no accepted position or
+ * playhead, and close without sending another `sd_live`. The slider, the seek retry and close stay
+ * usable.
  *
  * The controller is the same minimal scriptable surface as `sd-playback-status.spec.ts`.
  */

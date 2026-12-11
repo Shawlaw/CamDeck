@@ -124,8 +124,9 @@ Limits (honest):
   the engine answers within about 8.4 s (a lost answer is bounded by the core's 50 s request
   deadline); an accepted seek additionally awaits the decoder replacement (at most 10 s) and, if
   that replacement fails, one status read of at most 5 s, before `sd_live` is decided. While the
-  tile is in playback, or for an offset-0 seek, the engine takes the single-command path, so that
-  wait is the ordinary seek response only.
+  tile is in playback, or for an offset-0 seek, the engine takes the single-command path, so the
+  engine's answer is the ordinary seek response (no two-step budget); the replacement wait above
+  applies to an accepted seek on either path.
 * One absolute 90 s deadline covers the timeline request and its body; a slow card can keep the
   drawer loading for that long and there is no cancel. The timeline document is bounded at 4 MiB.
 * **"No second camera session" is a core-side rule, not an end-to-end guarantee.** The pinned
@@ -174,8 +175,9 @@ Limits (honest):
   keyframe, settles 400 ms, (2) sends the chosen position and answers only when a recording
   keyframe at that position was dispatched. This two-step path is only taken for the
   live → non-zero offset transition; an established playback and an offset-0 seek keep the
-  single-command path. On the synthetic camera the prime keyframe arrived at +60 ms and the
-  position keyframe at +0.46 s. The real success latency is a design target of roughly one to
+  single-command path. On the final engine build's synthetic camera the prime keyframe arrived at
+  about +47 ms and the position keyframe at about +0.40 s (another harness measured a
+  0.40–0.50 s successful answer). The real success latency is a design target of roughly one to
   two seconds per answer, not measured on a camera. The renderer starts its make-before-break
   picture swap only after that acknowledgement, so the new picture may wait one more recording
   keyframe before it appears. There is **no automatic jump to the recording's start**: if the
@@ -188,15 +190,17 @@ Limits (honest):
   When either step yields no frame, the engine restores the pre-seek playback flags and then
   **closes the camera client**. go2rtc dials the camera again **inside the same stream**: the
   existing consumer's `/api/stream.mp4` response does not end and its connection stays attached;
-  no new `ftyp`/`moov` is sent, and the same stream resumes with live `moof`/`mdat` and live SPS.
-  The tile therefore keeps its **frozen last frame** (not a black picture) until live frames flow
-  again — about 1 s after the failure on the synthetic camera; not measured on a real camera (the
-  owner's camera previously took about 10 s to log in). If the freeze crosses 12 s, the tile shows
-  the C17 “画面卡住 · N 秒” chip and clears it when frames resume. The engine's answer is bounded:
-  about 4 s for a `504`, about 4.4 s for a `422` when priming succeeded immediately, at most about
-  8.4 s (4 + 0.4 + 4) in the worst case. It is therefore not instant, but it fails within a
-  bounded time. The core maps only the seek POST's statuses to their own typed reasons
-  (`map_engine_error` and the pre-seek activity check are unchanged):
+  the sampled tail of the resumed stream carries only `moof`/`mdat` boxes and live SPS is received
+  again. The tile therefore keeps its **frozen last frame** (not a black picture) until live frames
+  flow again — inferred from the engine evidence and the MSE reader code, not observed in a
+  browser. On the synthetic camera, live frames had resumed within the 1.5 s sample after the
+  failure; this is not measured on a real camera (the owner's camera previously took about 10 s to
+  log in). If the freeze crosses 12 s, the tile shows the C17 “画面卡住 · N 秒” chip and clears it
+  when frames resume. The engine's answer is bounded: about 4 s for a `504`, about 4.4 s for a
+  `422` when priming succeeded immediately, at most about 8.4 s (4 + 0.4 + 4) in the worst case.
+  It is therefore not instant, but it fails within a bounded time. The core maps only the seek
+  POST's statuses to their own typed reasons (`map_engine_error` and the pre-seek activity check
+  are unchanged):
 
   | Engine answer | IPC reason | Meaning |
   |---|---|---|
@@ -247,6 +251,14 @@ Proven (synthetic + automated only):
 * The renderer shows the two messages, starts no decoder replacement, makes zero
   `sd_playback_status` calls, publishes no position/playhead, and closes without `sd_live`
   (store tests plus the headless-Edge C20 harness).
+* The engine side is independently evidenced on engine branch head
+  `ad1d7c41a5b1b256cb0534372be041e38295de33`: the lead's own synthetic-camera check
+  (`.agent-local/evidence/C25-lead/engine-check/final-ad1d7c4/`; its `commands.json` reports
+  `failed_cases: 0`, with the per-case `summary-*.json`), the engine implementer's four-scenario
+  harness replayed on the lead's independent rebuild
+  (`.agent-local/evidence/C25-lead/engine-e2e/head-ad1d7c4/`), and two independent rebuilds
+  matching the pinned binary (`.agent-local/evidence/C25-lead/engine-rebuild/head-ad1d7c4/hash.json`).
+  These are gitignored local evidence directories, like the C09b evidence referenced above.
 * In the C20 harness only: because the scripted failure is answered at the IPC layer and does not
   close the synthetic engine's media stream, its frames keep advancing there. That is **not**
   evidence that the real picture keeps flowing — on the real engine the camera client is closed,
@@ -262,13 +274,19 @@ Not proven, and not claimed:
   offset 0 and in-place seeks inside an established playback delivered frames. Whether the
   priming step makes this camera start playback, whether the subsequent seek reaches the chosen
   position, and the real answer latency therefore remain unproven.
-* The success latency is not a real-camera measurement: on the synthetic camera the prime
-  keyframe arrived at +60 ms and the position keyframe at +0.46 s; the 1–2 s figure is the
-  engine's design target. The failure answers are also synthetic-camera measurements: 504 at
-  about 4.0 s, 422 at about 4.4 s (prime immediate) to at most about 8.4 s.
+* The success latency is not a real-camera measurement: on the final engine build's synthetic
+  camera the prime keyframe arrived at about +47 ms and the position keyframe at about +0.40 s
+  (another harness measured a 0.40–0.50 s successful answer); the 1–2 s figure is the engine's
+  design target. The failure answers are also synthetic-camera measurements: 504 at about 4.0 s,
+  422 at about 4.4 s (prime immediate) to at most about 8.4 s.
 * How long the real tile is frozen while go2rtc re-dials the camera after the client is closed is
   not measured; the owner's camera previously took about 10 s to log in, which is why the copy
   says “a few seconds” and the C17 stall chip may appear.
+* The engine documents a known limit in `docs/engine/minimisation.md` §14: for a small target
+  offset (about 11 s or less at 1x, larger at higher speeds), an old keyframe from the primed
+  playback can let the engine answer success before the camera has actually switched. If the
+  camera is then silent at the chosen position, the result is still a `200` followed by a
+  read-timeout re-dial, not a `422`.
 * The engine's own 504/422 implementation lives in the separate engine-layer change
   `engine/patches/08-two-step-seek.patch` (same release); this document and the renderer tests
   treat those statuses as the contract.
